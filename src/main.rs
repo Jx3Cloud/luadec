@@ -1,4 +1,4 @@
-use std::{mem::size_of, io::Read};
+use std::io::Read;
 
 use clap::Parser;
 use snafu::{Snafu, Whatever, ResultExt};
