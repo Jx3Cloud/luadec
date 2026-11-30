@@ -3,15 +3,17 @@ use std::mem::size_of;
 use super::{LuaError, Result};
 
 macro_rules! ensure_len {
-  ($input:expr, $expect:expr, $context:expr) => {
-    {
-      let input = $input;
-      let expect = $expect;
-      if input.len() < expect {
-        return Err(LuaError::NotEnoughLength { pos: input.len(), expect, parsing: $context })
-      }
+  ($input:expr, $expect:expr, $context:expr) => {{
+    let input = $input;
+    let expect = $expect;
+    if input.len() < expect {
+      return Err(LuaError::NotEnoughLength {
+        pos: input.len(),
+        expect,
+        parsing: $context,
+      });
     }
-  };
+  }};
 }
 
 pub trait LuaParse: Sized {
@@ -23,22 +25,21 @@ impl LuaParse for i64 {
   }
 }
 
-
 // https://gist.github.com/seanjensengrey/e198380afc64f0eb17a47512b48f040f
 // http://underpop.free.fr/l/lua/docs/a-no-frills-introduction-to-lua-5.1-vm-instructions.pdf
 // https://blog.tst.sh/lua-5-2-5-3-bytecode-reference-incomplete/
 #[derive(Debug)]
 #[repr(C, packed)]
 pub struct Header {
-  pub sign: [u8; 4], // 1B4C7561 or "\27Lua"
-  pub version: u8,   // 'Q' or 0x51 for lua5.1
-  pub format: u8,    // 00 for official
+  pub sign: [u8; 4],  // 1B4C7561 or "\27Lua"
+  pub version: u8,    // 'Q' or 0x51 for lua5.1
+  pub format: u8,     // 00 for official
   pub endianness: u8, // 1=little endian
   pub size_int: u8,
   pub size_usize: u8,
   pub size_inst: u8,
   pub size_number: u8,
-  pub integral: u8,  // 1=integral
+  pub integral: u8, // 1=integral
 }
 
 impl Header {
@@ -46,15 +47,21 @@ impl Header {
   const EOL_SIGNATURE: [u8; 6] = [0x19, 0x93, 0x0D, 0x0A, 0x1A, 0x0A];
   pub fn parse(input: &[u8]) -> Result<(&[u8], Self)> {
     ensure_len!(input, size_of::<Self>(), "Header");
-    let result = unsafe { std::ptr::read(input.as_ptr() as *const Self) } ;
+    let result = unsafe { std::ptr::read(input.as_ptr() as *const Self) };
     if result.sign != Self::SIGNATURE {
-      return Err(LuaError::Signature { pos: input.len(), found: result.sign.clone() })
+      return Err(LuaError::Signature {
+        pos: input.len(),
+        found: result.sign.clone(),
+      });
     }
     let input = &input[size_of::<Self>()..];
     let input = if result.version > 0x51 {
       ensure_len!(input, size_of::<Self>(), "Header:eol");
       if input[..6] != Self::EOL_SIGNATURE {
-        return Err(LuaError::Signature { pos: input.len(), found: Self::SIGNATURE.clone() })
+        return Err(LuaError::Signature {
+          pos: input.len(),
+          found: Self::SIGNATURE.clone(),
+        });
       }
       &input[6..]
     } else {
@@ -139,7 +146,9 @@ impl Header {
   }
   pub fn parse_u64<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], u64)> {
     ensure_len!(input, size_of::<u64>(), "u64");
-    let bytes = [input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7]];
+    let bytes = [
+      input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7],
+    ];
     let u = if self.endianness == 0 {
       u64::from_be_bytes(bytes)
     } else {
@@ -159,7 +168,9 @@ impl Header {
   }
   pub fn parse_f64<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], f64)> {
     ensure_len!(input, size_of::<f64>(), "f64");
-    let bytes = [input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7]];
+    let bytes = [
+      input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7],
+    ];
     let u = if self.endianness == 0 {
       f64::from_be_bytes(bytes)
     } else {
@@ -173,7 +184,7 @@ impl Header {
         let (input, u) = self.parse_u32(input)?;
         Ok((input, Instruction { data: u }))
       }
-      _ => todo!()
+      _ => todo!(),
     }
   }
   pub fn parse_constant<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], Constant)> {
@@ -183,16 +194,16 @@ impl Header {
       1 => {
         let (input, v) = self.parse_u8(input)?;
         (input, Constant::Bool(v))
-      },
+      }
       3 => {
         let (input, v) = self.parse_number(input)?;
         (input, Constant::Number(v))
-      },
+      }
       4 => {
         let (input, v) = self.parse_string(input)?;
         (input, Constant::String(v))
-      },
-      _ => todo!("unknown constant type {ty}")
+      }
+      _ => todo!("unknown constant type {ty}"),
     };
     println!("constant {ty} {}", result.1.display());
     Ok(result)
@@ -227,21 +238,24 @@ impl Header {
     let (input, debug_lines) = self.parse_vec::<DebugLine>(input)?;
     let (input, debug_locals) = self.parse_vec::<DebugLocal>(input)?;
     let (input, debug_upvalues) = self.parse_vec::<DebugUpvalueName>(input)?;
-    Ok((input, Function {
-      name,
-      first_line,
-      last_line,
-      upvalue_count,
-      args_count,
-      vargs_count,
-      max_stack_size,
-      instructions,
-      constants,
-      functions,
-      debug_lines,
-      debug_locals,
-      debug_upvalues,
-    }))
+    Ok((
+      input,
+      Function {
+        name,
+        first_line,
+        last_line,
+        upvalue_count,
+        args_count,
+        vargs_count,
+        max_stack_size,
+        instructions,
+        constants,
+        functions,
+        debug_lines,
+        debug_locals,
+        debug_upvalues,
+      },
+    ))
   }
 }
 
@@ -294,13 +308,19 @@ impl Constant {
     match self {
       Constant::Nil => "nil".into(),
       Constant::Bool(b) => if *b == 0 { "false" } else { "true" }.into(),
-      Constant::Number(i) => if *i as u64 as f64 == *i { format!("{}", *i as u64) } else { format!("{i}") },
+      Constant::Number(i) => {
+        if *i as u64 as f64 == *i {
+          format!("{}", *i as u64)
+        } else {
+          format!("{i}")
+        }
+      }
       Constant::String(v) => {
         let Ok(i) = std::str::from_utf8(v) else {
-          return format!("{v:02x?}")
+          return format!("{v:02x?}");
         };
         format!("{i:?}")
-      },
+      }
     }
   }
 }
@@ -317,11 +337,14 @@ impl LuaParse for DebugLocal {
     let (input, name) = header.parse_string(input)?;
     let (input, start_pc) = header.parse_int(input)?;
     let (input, end_pc) = header.parse_int(input)?;
-    Ok((input, Self {
-      name,
-      start_pc,
-      end_pc,
-    }))
+    Ok((
+      input,
+      Self {
+        name,
+        start_pc,
+        end_pc,
+      },
+    ))
   }
 }
 #[derive(Debug, Clone)]

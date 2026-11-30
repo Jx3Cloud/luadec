@@ -1,7 +1,7 @@
 use std::io::Read;
 
 use clap::Parser;
-use snafu::{Snafu, Whatever, ResultExt};
+use snafu::{ResultExt, Snafu, Whatever};
 
 use crate::func::Header;
 
@@ -17,7 +17,11 @@ pub mod func;
 #[derive(Snafu, Debug)]
 pub enum LuaError {
   #[snafu(display("not enough length whenb parseing {parsing} at -{pos}, expect {expect}."))]
-  NotEnoughLength { pos: usize, expect: usize, parsing: &'static str },
+  NotEnoughLength {
+    pos: usize,
+    expect: usize,
+    parsing: &'static str,
+  },
   #[snafu(display("format at -{pos}"))]
   Signature { pos: usize, found: [u8; 4] },
 }
@@ -36,7 +40,9 @@ fn main() -> Result<(), Whatever> {
   let input = content.as_slice();
   let (input, header) = Header::parse(input).whatever_context("load header")?;
   println!("header: {:x?}", header);
-  let (input, i) = header.parse_function(input).whatever_context("load function")?;
+  let (input, i) = header
+    .parse_function(input)
+    .whatever_context("load function")?;
   println!("function: {:?}", i);
   println!("left: {}", input.len());
   Ok(())
