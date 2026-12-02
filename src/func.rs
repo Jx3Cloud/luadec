@@ -205,13 +205,11 @@ impl Header {
       }
       _ => todo!("unknown constant type {ty}"),
     };
-    println!("constant {ty} {}", result.1.display());
     Ok(result)
   }
 
   pub fn parse_vec<'i, T: LuaParse>(&self, input: &'i [u8]) -> Result<(&'i [u8], Vec<T>)> {
     let (mut input, len) = self.parse_int(input)?;
-    println!("parse_vec: size={len}");
     let mut result = Vec::with_capacity(len as usize);
     for _ in 0..len {
       let (next, t) = T::parse_with_header(input, self)?;
