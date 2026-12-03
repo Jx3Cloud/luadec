@@ -37,3 +37,13 @@ function ReadFirstMatch(samples, read)
     end
   end
 end
+
+function ReadBeforeAndAfter(samples, read, log)
+  for i = 1, samples do
+    local value = read(i)
+    if value then log(value, value) end
+  end
+  local a, b, c, d, value = read()
+  if value then log(value, value) end
+  return a, b, c, d, value
+end

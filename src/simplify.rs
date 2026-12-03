@@ -665,12 +665,17 @@ fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
 // slots and values used by the parent or a loop control remain in their scope.
 pub(super) fn scope_loop_initializers(body: &mut [Stmt], mut earlier: Live) {
   let mut later = Live::EMPTY;
+  let mut later_values = Live::EMPTY;
   let suffix: Vec<_> = body
     .iter()
     .rev()
     .map(|stmt| {
-      let after = later;
-      later |= stmt.free_registers();
+      let after = (later, later_values);
+      let uses = stmt.free_registers();
+      later |= uses;
+      // The old value cannot escape through a later assignment that
+      // unconditionally overwrites the register before reading it.
+      later_values = (later_values | uses) & !stmt.local_initializer().unwrap_or(Live::EMPTY);
       after
     })
     .collect();
@@ -691,17 +696,19 @@ pub(super) fn scope_loop_initializers(body: &mut [Stmt], mut earlier: Live) {
       .fold(Live::EMPTY, |regs, stmt| regs | stmt.free_registers())
   }
 
-  for (stmt, later) in body.iter_mut().zip(suffix.into_iter().rev()) {
+  for (stmt, (later, later_values)) in body.iter_mut().zip(suffix.into_iter().rev()) {
     let used = stmt.free_registers();
     let outside = earlier | later;
     match stmt {
       // Lua allocates new iteration locals above the loop variables.
-      Stmt::For(r, bounds, body) => {
-        scope_iteration(body, outside | reads(bounds) | Live::below(*r + 1))
-      }
-      Stmt::Each(r, count, iter, body) => {
-        scope_iteration(body, outside | reads(iter) | Live::below(*r + *count))
-      }
+      Stmt::For(r, bounds, body) => scope_iteration(
+        body,
+        earlier | later_values | reads(bounds) | Live::below(*r + 1),
+      ),
+      Stmt::Each(r, count, iter, body) => scope_iteration(
+        body,
+        earlier | later_values | reads(iter) | Live::below(*r + *count),
+      ),
       Stmt::Locals(slots, body) => scope_loop_initializers(body, outside | *slots),
       Stmt::If(test, yes, no) => {
         let outside = outside | test.reads();
@@ -875,6 +882,15 @@ fn returned_value(arm: &[Stmt]) -> Option<&Expr> {
 fn return_choice(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
   if let Some(value) = retained_value(test, yes, no) {
     return Some(value);
+  }
+  // A compound truth test can contain calls or fields that return any Lua
+  // value. Folding explicit boolean returns would evaluate it as a value
+  // expression and introduce boolean coercions and extra jumps.
+  if matches!((yes, no), (Bool(_), Bool(_)))
+    && matches!(test, Binary("and" | "or", ..))
+    && !test.is_boolean()
+  {
+    return None;
   }
   let value = boolean_choice(test, yes, no)?;
   if matches!((yes, no), (Bool(_), Bool(_))) {

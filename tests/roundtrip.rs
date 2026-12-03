@@ -74,6 +74,18 @@ fn localizes_iteration_initializers_without_moving_live_or_captured_values() -> 
         function(i, prior) return prior+i end,
         function(fn) callbacks[#callbacks+1]=fn end)
       assert(total==4 and last==6 and callbacks[1]()==6 and callbacks[3]()==6)
+      local log = {}
+      local function read(i)
+        if i==2 then return false end
+        if i then return i end
+        return 1, 2, nil, 4, "tail"
+      end
+      local a, b, c, d, value = ReadBeforeAndAfter(2, read, function(x, y)
+        assert(x==y)
+        log[#log+1] = x
+      end)
+      assert(a==1 and b==2 and c==nil and d==4 and value=="tail")
+      assert(#log==2 and log[1]==1 and log[2]=="tail")
       return "ok"
     "#,
     &["    local item = ", "    local value"],
@@ -86,7 +98,7 @@ fn localizes_iteration_initializers_without_moving_live_or_captured_values() -> 
   let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
   // The item belongs after the generic loop's control slots. The other
   // sample deliberately allocates its temporary before the numeric loop.
-  for i in [0, 3] {
+  for i in [0, 3, 4] {
     let (before, after) = (&original.main.children[i], &compiled.main.children[i]);
     assert_eq!(before.signature, after.signature);
     assert_eq!(before.code, after.code);
@@ -338,8 +350,9 @@ fn field_function_declarations_keep_captured_receivers_and_shared_handlers() -> 
 
 #[test]
 fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()> {
+  let sample = include_str!("fixtures/return_guards.lua");
   check(
-    include_str!("fixtures/return_guards.lua"),
+    sample,
     r#"
       local trace={}
       local function log(x) trace[#trace+1]=x end
@@ -359,6 +372,11 @@ fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()
       assert(NotBefore(a,b)==false and NotBefore(0/0,1)==true)
       assert(Between(1,2,3)==true and Between(1,0/0,3)==false)
       assert(Between(a,b,a)==true)
+      local frame = {shown = false, IsVisible = function(self) log("visible"); return self.shown end}
+      assert(FrameVisible(function() log("absent"); return nil end)==false)
+      assert(FrameVisible(function() log("lookup"); return frame end)==false)
+      frame.shown = 0
+      assert(FrameVisible(function() log("lookup"); return frame end)==true)
       for i=1,5 do
         local x=({false,0,"",true})[i]
         local function get() log("get"); return x,17 end
@@ -377,7 +395,20 @@ fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()
       "return not not (arg1.entry or arg2 < arg3)",
       "if arg1() and arg2(not not arg1()) then",
     ],
-  )
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let (before, after) = (
+    original.main.children.last().unwrap(),
+    compiled.main.children.last().unwrap(),
+  );
+  assert_eq!(before.signature, after.signature);
+  assert_eq!(before.code, after.code);
+  Ok(())
 }
 
 #[test]

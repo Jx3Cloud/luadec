@@ -59,3 +59,11 @@ function TestEquality(get)
   if (not not get()) == get() then return "equal" end
   return "different"
 end
+
+function FrameVisible(lookup)
+  local frame = lookup()
+  if frame and frame:IsVisible() then
+    return true
+  end
+  return false
+end
