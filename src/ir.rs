@@ -1,0 +1,430 @@
+//! Lift Lua 5.1 instructions into expressions, statements and single-entry regions.
+//! Registers remain explicit until the value/liveness pass can eliminate them.
+use crate::func::{Constant, Function};
+use crate::source::fields;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Capture {
+  Local(usize),
+  Up(usize),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Expr {
+  Reg(usize),
+  Up(usize),
+  Global(usize),
+  K(usize),
+  Bool(bool),
+  Nil,
+  Field(Box<Expr>, Box<Expr>),
+  Unary(&'static str, Box<Expr>),
+  Binary(&'static str, Box<Expr>, Box<Expr>),
+  Call(Box<Expr>, Vec<Expr>),
+  Method(Box<Expr>, String, Vec<Expr>),
+  Varargs,
+  Spread(Box<Expr>),
+  Table(Vec<(Option<Expr>, Expr)>),
+  Closure(usize, Vec<Capture>),
+}
+
+#[derive(Debug)]
+pub(crate) enum Stmt {
+  Set(Vec<Expr>, Vec<Expr>),
+  Call(Expr),
+  Return(Vec<Expr>),
+  List(usize, usize, Vec<Expr>),
+  If(Expr, Vec<Stmt>, Vec<Stmt>),
+  For(usize, Vec<Expr>, Vec<Stmt>),
+  Each(usize, usize, Vec<Expr>, Vec<Stmt>),
+  While(Vec<Stmt>, Expr, Vec<Stmt>),
+  Repeat(Vec<Stmt>, Expr),
+}
+
+pub(crate) struct Node<'a> {
+  pub f: &'a Function,
+  pub body: Option<Vec<Stmt>>,
+  pub children: Vec<Node<'a>>,
+}
+impl<'a> Node<'a> {
+  pub fn lift(f: &'a Function) -> Self {
+    let children = f.children.iter().map(Node::lift).collect();
+    let mut lift = Lift {
+      f,
+      captured: vec![false; usize::from(f.signature[3])],
+      closes: Vec::new(),
+    };
+    let body = if f.signature[1] <= f.signature[3]
+      && f.signature[2] & 4 == 0
+      && f.signature[3] <= 100
+      && (f.code.len() <= 12000
+        || f
+          .code
+          .iter()
+          .all(|word| !matches!(word & 63,22..=27|31..=33)))
+    {
+      lift.region(0, f.code.len(), 0).filter(|_| {
+        !lift
+          .closes
+          .iter()
+          .any(|&a| lift.captured[a..].contains(&true))
+      })
+    } else {
+      None
+    };
+    let mut node = Self { f, body, children };
+    if let Some(body) = &mut node.body {
+      crate::simplify::block(body, &f.constants);
+    }
+    node
+  }
+}
+
+use Expr::{Reg, K};
+fn rk(x: usize) -> Expr {
+  if x < 256 {
+    Reg(x)
+  } else {
+    K(x - 256)
+  }
+}
+fn regs(start: usize, n: usize) -> Vec<Expr> {
+  (start..start + n).map(Reg).collect()
+}
+fn binary(op: &'static str, a: Expr, b: Expr) -> Expr {
+  Expr::Binary(op, Box::new(a), Box::new(b))
+}
+fn field(t: Expr, k: Expr) -> Expr {
+  Expr::Field(Box::new(t), Box::new(k))
+}
+pub(crate) fn negate(e: Expr) -> Expr {
+  match e {
+    Expr::Unary("not", x) => *x,
+    Expr::Binary("==", a, b) => Expr::Binary("~=", a, b),
+    Expr::Binary("~=", a, b) => Expr::Binary("==", a, b),
+    e => Expr::Unary("not", Box::new(e)),
+  }
+}
+struct Lift<'a> {
+  f: &'a Function,
+  captured: Vec<bool>,
+  closes: Vec<usize>,
+}
+impl Lift<'_> {
+  fn ins(&self, pc: usize) -> Option<(usize, usize, usize, usize, usize)> {
+    Some(fields(*self.f.code.get(pc)?))
+  }
+  fn target(&self, pc: usize) -> Option<usize> {
+    (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)
+  }
+  fn region(&mut self, start: usize, end: usize, depth: usize) -> Option<Vec<Stmt>> {
+    if depth > 38 || end > self.f.code.len() || end < start {
+      return None;
+    }
+    let mut body = Vec::new();
+    let mut pc = start;
+    let mut open: Option<(usize, Expr)> = None;
+    // Identify the start of repeated condition evaluation, including its operands.
+    let mut offsets = std::collections::BTreeMap::new();
+    while pc < end {
+      offsets.insert(pc, body.len());
+      let (op, a, b, c, bx) = self.ins(pc)?;
+      // Check every register operand before using it as a lexical slot.
+      let slots = self.f.signature[3] as usize;
+      let r = |x: usize| x < slots;
+      let operand = |x: usize| {
+        if x < 256 {
+          r(x)
+        } else {
+          x - 256 < self.f.constants.len()
+        }
+      };
+      let valid = match op {
+        0 | 18..=20 => r(a) && r(b),
+        1 | 5 | 7 => r(a) && bx < self.f.constants.len(),
+        2 | 10 | 26 | 35 | 36 => r(a),
+        3 | 21 => r(a) && r(b) && (op != 21 || r(c)),
+        4 | 8 => r(a) && b < self.f.signature[0] as usize,
+        6 | 11 => r(a) && r(b) && operand(c) && (op != 11 || r(a + 1)),
+        9 | 12..=17 => r(a) && operand(b) && operand(c),
+        23..=25 => operand(b) && operand(c),
+        27 => r(a) && r(b),
+        28 | 29 => r(a) && (b == 0 || r(a + b - 1)) && (c < 2 || r(a + c - 2)),
+        30 | 37 => (b == 1 || r(a)) && (b < 2 || r(a + b - 2)),
+        31 | 32 => r(a + 3),
+        33 => c > 0 && r(a + 2 + c),
+        34 => r(a) && r(a + b),
+        22 => true,
+        _ => false,
+      };
+      if !valid {
+        return None;
+      }
+      if open.is_some() && !(matches!(op, 28..=30 | 34) && b == 0) {
+        return None;
+      }
+      let mut values = |first: usize, count: usize| -> Option<Vec<Expr>> {
+        if count != 0 {
+          return Some(regs(first, count - 1));
+        }
+        let (last, e) = open.take()?;
+        let mut args = regs(first, last.checked_sub(first)?);
+        args.push(Expr::Spread(Box::new(e)));
+        Some(args)
+      };
+      let mut next = pc + 1;
+      let assign = |e| Stmt::Set(vec![Reg(a)], vec![e]);
+      let stmt = match op {
+        0 => assign(Reg(b)),
+        1 => assign(K(bx)),
+        2 if c == 0 => assign(Expr::Bool(b != 0)),
+        3 => Stmt::Set(regs(a, b.checked_sub(a)? + 1), vec![Expr::Nil]),
+        4 => assign(Expr::Up(b)),
+        5 => assign(Expr::Global(bx)),
+        6 => assign(field(Reg(b), rk(c))),
+        7 => Stmt::Set(vec![Expr::Global(bx)], vec![Reg(a)]),
+        8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
+        9 => Stmt::Set(vec![field(Reg(a), rk(b))], vec![rk(c)]),
+        10 => assign(Expr::Table(Vec::new())),
+        11 => {
+          body.push(Stmt::Set(vec![Reg(a + 1)], vec![Reg(b)]));
+          assign(field(Reg(a + 1), rk(c)))
+        }
+        12..=17 => assign(binary(
+          ["+", "-", "*", "/", "%", "^"][op - 12],
+          rk(b),
+          rk(c),
+        )),
+        18..=20 => assign(Expr::Unary(["-", "not", "#"][op - 18], Box::new(Reg(b)))),
+        21 if c > b => {
+          let mut e = Reg(c);
+          for i in (b..c).rev() {
+            e = binary("..", Reg(i), e)
+          }
+          assign(e)
+        }
+        22 => {
+          let iter = self.target(pc)?;
+          if iter <= pc || iter + 2 > end {
+            return None;
+          }
+          let (op, base, _, count, _) = self.ins(iter)?;
+          if op != 33
+            || count == 0
+            || base + 2 + count >= slots
+            || self.ins(iter + 1)?.0 != 22
+            || self.target(iter + 1)? != pc + 1
+          {
+            return None;
+          }
+          let loop_body = self.region(pc + 1, iter, depth + 1)?;
+          next = iter + 2;
+          Stmt::Each(base + 3, count, regs(base, 3), loop_body)
+        }
+        23..=27 => {
+          if pc + 1 >= end || self.ins(pc + 1)?.0 != 22 {
+            return None;
+          }
+          let dest = self.target(pc + 1)?;
+          if dest > end {
+            return None;
+          }
+          let mut cond = if op >= 26 {
+            Reg(if op == 27 { b } else { a })
+          } else {
+            binary(["==", "<", "<="][op - 23], rk(b), rk(c))
+          };
+          if (op >= 26 && c != 0) || (op < 26 && a != 0) {
+            cond = negate(cond)
+          }
+          if dest <= pc && op != 27 {
+            let repeated = body.split_off(*offsets.get(&dest)?);
+            offsets.retain(|&offset, _| offset < dest);
+            body.push(Stmt::Repeat(repeated, cond));
+            pc += 2;
+            continue;
+          }
+          if dest < pc + 2 {
+            return None;
+          }
+          if op == 27 {
+            body.push(Stmt::If(
+              cond,
+              self.region(pc + 2, dest, depth + 1)?,
+              vec![assign(Reg(b))],
+            ));
+            pc = dest;
+            continue;
+          }
+          // The compiler materializes a comparison with two adjacent LOADBOOLs.
+          if dest == pc + 3 && dest < end {
+            let (first, slot, on_fall, skip, _) = self.ins(pc + 2)?;
+            let (second, other, on_jump, skip2, _) = self.ins(dest)?;
+            if first == 2
+              && second == 2
+              && slot == other
+              && skip != 0
+              && skip2 == 0
+              && on_fall != on_jump
+            {
+              let boolean = if on_fall != 0 { cond } else { negate(cond) };
+              // TEST can hold arbitrary truthy values. LOADBOOL always produces a boolean.
+              let e = if op == 26 {
+                Expr::Unary("not", Box::new(Expr::Unary("not", Box::new(boolean))))
+              } else {
+                boolean
+              };
+              body.push(Stmt::Set(vec![Reg(slot)], vec![e]));
+              pc = dest + 1;
+              continue;
+            }
+          }
+          // (object and object.field) or a literal default: both failed tests
+          // share one LOADK. Preserve the conditional evaluation of the field.
+          if op == 26 && c == 0 && dest == pc + 5 && dest < end {
+            let (get, result, obj, key, _) = self.ins(pc + 2)?;
+            let (test, tested, _, sense, _) = self.ins(pc + 3)?;
+            let (load, dst, _, _, k) = self.ins(dest)?;
+            if get == 6
+              && obj == a
+              && test == 26
+              && tested == result
+              && sense == 1
+              && self.ins(pc + 4)?.0 == 22
+              && self.target(pc + 4)? == dest + 1
+              && load == 1
+              && dst == result
+            {
+              let value = binary("or", binary("and", Reg(a), field(Reg(obj), rk(key))), K(k));
+              body.push(Stmt::Set(vec![Reg(dst)], vec![value]));
+              pc = dest + 1;
+              continue;
+            }
+          }
+          let jump = if dest > pc + 2 && self.ins(dest - 1)?.0 == 22 {
+            Some(self.target(dest - 1)?)
+          } else {
+            None
+          };
+          next = dest;
+          match jump {
+            Some(head) if head <= pc => {
+              let setup = body.split_off(*offsets.get(&head)?);
+              offsets.retain(|&offset, _| offset < head);
+              Stmt::While(setup, cond, self.region(pc + 2, dest - 1, depth + 1)?)
+            }
+            Some(exit) if exit > dest && exit <= end => {
+              next = exit;
+              Stmt::If(
+                cond,
+                self.region(pc + 2, dest - 1, depth + 1)?,
+                self.region(dest, exit, depth + 1)?,
+              )
+            }
+            _ => Stmt::If(cond, self.region(pc + 2, dest, depth + 1)?, Vec::new()),
+          }
+        }
+        28 | 29 => {
+          let call = Expr::Call(Box::new(Reg(a)), values(a + 1, b)?);
+          if op == 29 {
+            if self.ins(next).is_some_and(|i| i.0 == 30 && i.2 == 0) && next < end {
+              next += 1
+            }
+            Stmt::Return(vec![Expr::Spread(Box::new(call))])
+          } else if c == 0 {
+            open = Some((a, call));
+            pc = next;
+            continue;
+          } else if c == 1 {
+            Stmt::Call(call)
+          } else {
+            Stmt::Set(regs(a, c - 1), vec![call])
+          }
+        }
+        30 => Stmt::Return(values(a, b)?),
+        32 => {
+          let latch = self.target(pc)?;
+          let (op, reg, _, _, _) = self.ins(latch)?;
+          if latch <= pc || latch >= end || op != 31 || reg != a || self.target(latch)? != pc + 1 {
+            return None;
+          }
+          next = latch + 1;
+          Stmt::For(a + 3, regs(a, 3), self.region(pc + 1, latch, depth + 1)?)
+        }
+        34 => {
+          let block = if c == 0 {
+            next += 1;
+            *self.f.code.get(pc + 1)? as usize
+          } else {
+            c
+          };
+          Stmt::List(
+            a,
+            block.checked_sub(1)?.checked_mul(50)?,
+            if b == 0 {
+              values(a + 1, 0)?
+            } else {
+              regs(a + 1, b)
+            },
+          )
+        }
+        35 => {
+          if a >= self.captured.len() {
+            return None;
+          }
+          self.closes.push(a);
+          pc = next;
+          continue;
+        }
+        36 => {
+          let child = self.f.children.get(bx)?;
+          let mut up = Vec::new();
+          for _ in 0..child.signature[0] {
+            let (op, _, index, _, _) = self.ins(next)?;
+            up.push(match op {
+              0 => {
+                *self.captured.get_mut(index)? = true;
+                Capture::Local(index)
+              }
+              4 => Capture::Up(index),
+              _ => return None,
+            });
+            next += 1;
+          }
+          assign(Expr::Closure(bx, up))
+        }
+        37 if b == 0 => {
+          open = Some((a, Expr::Varargs));
+          pc = next;
+          continue;
+        }
+        37 if b == 1 => {
+          pc = next;
+          continue;
+        }
+        37 => Stmt::Set(regs(a, b - 1), vec![Expr::Varargs]),
+        _ => return None,
+      };
+      if next > end {
+        return None;
+      }
+      let returned = matches!(stmt, Stmt::Return(_));
+      body.push(stmt);
+      pc = next;
+      if returned {
+        if !(pc..end).all(|i| self.ins(i).is_some_and(|v| v.0 == 30)) {
+          return None;
+        }
+        break;
+      }
+    }
+    open.is_none().then_some(body)
+  }
+}
+
+pub(crate) fn global_name(f: &Function, k: usize) -> Option<&str> {
+  let Constant::String(s) = f.constants.get(k)? else {
+    return None;
+  };
+  crate::source::identifier(s)
+}

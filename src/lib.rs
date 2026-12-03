@@ -1,0 +1,7 @@
+//! Decode Lua 5.1 chunks according to their producer's serialized layout.
+pub mod func;
+mod ir;
+pub mod listing;
+mod render;
+mod simplify;
+pub mod source;

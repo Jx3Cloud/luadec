@@ -1,0 +1,476 @@
+//! Backwards register liveness and local expression propagation. An effectful
+//! expression can move into its immediate consumer only in VM evaluation order.
+use crate::func::Constant;
+use crate::ir::{Capture, Expr, Stmt};
+use Expr::*;
+type Live = u128;
+fn bit(r: usize) -> Live {
+  1u128.checked_shl(r as u32).unwrap_or(0)
+}
+
+impl Expr {
+  pub fn reads(&self) -> Live {
+    match self {
+      Reg(r) => bit(*r),
+      Field(a, b) | Binary(_, a, b) => a.reads() | b.reads(),
+      Call(f, args) | Method(f, _, args) => f.reads() | reads(args),
+      Unary(_, a) | Spread(a) => a.reads(),
+      Table(fields) => fields.iter().fold(0, |m, (k, v)| {
+        m | k.as_ref().map_or(0, Expr::reads) | v.reads()
+      }),
+      Closure(_, u) => u.iter().fold(0, |m, c| {
+        if let Capture::Local(r) = c {
+          m | bit(*r)
+        } else {
+          m
+        }
+      }),
+      _ => 0,
+    }
+  }
+  fn inert(&self) -> bool {
+    matches!(self, Reg(_) | K(_) | Bool(_) | Nil | Up(_))
+  }
+}
+fn reads(values: &[Expr]) -> Live {
+  values.iter().fold(0, |m, x| m | x.reads())
+}
+fn before(body: &[Stmt], after: Live) -> Live {
+  body.iter().rev().fold(after, |live, s| live_in(s, live))
+}
+fn loop_live(body: &[Stmt], exit: Live, defs: Live) -> Live {
+  let mut live = exit;
+  loop {
+    let next = live | (before(body, live) & !defs);
+    if next == live {
+      return live;
+    }
+    live = next;
+  }
+}
+// Values that must still exist after evaluating a statement's operands.
+fn through(stmt: &Stmt, after: Live) -> Live {
+  match stmt {
+    Stmt::Set(lhs, _) => lhs
+      .iter()
+      .fold(after, |m, v| if let Reg(r) = v { m & !bit(*r) } else { m }),
+    Stmt::Return(_) => 0,
+    Stmt::If(_, yes, no) => before(yes, after) | before(no, after),
+    Stmt::For(r, _, body) => loop_live(body, after, bit(*r)),
+    Stmt::Each(r, n, _, body) => loop_live(body, after, (*r..r + n).fold(0, |m, i| m | bit(i))),
+    Stmt::Repeat(body, cond) => {
+      let mut head = 0;
+      loop {
+        let next = head | before(body, cond.reads() | after | head);
+        if next == head {
+          return head;
+        }
+        head = next;
+      }
+    }
+    Stmt::While(setup, cond, body) => {
+      let mut head = after;
+      loop {
+        let next = head | before(setup, cond.reads() | after | before(body, head));
+        if head == next {
+          return head;
+        }
+        head = next;
+      }
+    }
+    _ => after,
+  }
+}
+fn live_in(stmt: &Stmt, after: Live) -> Live {
+  through(stmt, after)
+    | match stmt {
+      Stmt::Set(lhs, v) => {
+        reads(v)
+          | lhs
+            .iter()
+            .filter(|v| matches!(v, Field(..)))
+            .fold(0, |m, x| m | x.reads())
+      }
+      Stmt::Return(v) | Stmt::Each(_, _, v, _) | Stmt::For(_, v, _) => reads(v),
+      Stmt::If(c, _, _) | Stmt::Call(c) => c.reads(),
+      Stmt::List(r, _, v) => bit(*r) | reads(v),
+      Stmt::While(..) | Stmt::Repeat(..) => 0,
+    }
+}
+fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
+  match s {
+    Stmt::Set(lhs, rhs) => {
+      for dst in lhs {
+        if let Field(t, k) = dst {
+          visit(t);
+          visit(k)
+        }
+      }
+      for e in rhs {
+        visit(e)
+      }
+    }
+    Stmt::Call(e) | Stmt::If(e, _, _) => visit(e),
+    Stmt::Return(v) | Stmt::List(_, _, v) | Stmt::For(_, v, _) | Stmt::Each(_, _, v, _) => {
+      for e in v {
+        visit(e)
+      }
+    }
+    // Moving a definition into a repeated condition changes its frequency.
+    Stmt::While(..) | Stmt::Repeat(..) => {}
+  }
+}
+// Count reads in evaluation order. Stop inlining across earlier calls, global
+// reads or table access, all of which can run Lua through a metamethod.
+struct UseSite {
+  reg: usize,
+  captured: Live,
+  count: usize,
+  earlier_effect: bool,
+  ordered: bool,
+  replacement: Option<Expr>,
+}
+impl UseSite {
+  fn visit(&mut self, e: &mut Expr, level: usize) {
+    if level > 55 {
+      self.count = 2;
+      return;
+    }
+    if matches!(e,Reg(r) if *r==self.reg) {
+      self.count += 1;
+      self.ordered &= !self.earlier_effect;
+      if let Some(value) = self.replacement.take() {
+        *e = value
+      }
+      return;
+    }
+    match e {
+      Binary("and" | "or", a, b) => {
+        self.visit(a, level + 1);
+        self.earlier_effect = true; // the right operand can be skipped
+        self.visit(b, level + 1);
+      }
+      Field(a, b) | Binary(_, a, b) => {
+        self.visit(a, level + 1);
+        self.visit(b, level + 1)
+      }
+      Unary(_, a) | Spread(a) => self.visit(a, level + 1),
+      Method(f, _, args) => {
+        self.visit(f, level + 1);
+        self.earlier_effect = true; // method lookup precedes argument evaluation
+        for v in args {
+          self.visit(v, level + 1)
+        }
+      }
+      Call(f, args) => {
+        self.visit(f, level + 1);
+        for v in args {
+          self.visit(v, level + 1)
+        }
+      }
+      Table(fields) => {
+        for (k, v) in fields {
+          if let Some(k) = k {
+            self.visit(k, level + 1)
+          }
+          self.visit(v, level + 1)
+        }
+      }
+      _ => {}
+    }
+    if matches!(e, Up(_))
+      || matches!(e,Reg(r) if self.captured&bit(*r)!=0)
+      || (!e.inert() && !matches!(e, Spread(_) | Table(_) | Closure(..) | Varargs))
+    {
+      self.earlier_effect = true
+    }
+  }
+}
+fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live) -> bool {
+  fn literal_value(v: &Expr) -> bool {
+    match v {
+      K(_) | Nil | Bool(_) => true,
+      Table(fields) => fields
+        .iter()
+        .all(|(k, v)| k.as_ref().is_none_or(literal_value) && literal_value(v)),
+      _ => false,
+    }
+  }
+  if matches!(s,Stmt::List(r,..) if *r==reg || !literal_value(value)) {
+    return false;
+  }
+  let mut site = UseSite {
+    reg,
+    captured,
+    count: 0,
+    earlier_effect: false,
+    ordered: true,
+    replacement: None,
+  };
+  operands(s, |e| site.visit(e, 0));
+  let stable = value.inert() && value.reads() & captured == 0 && !matches!(value, Up(_));
+  if site.count != 1 || (!site.ordered && !stable) {
+    return false;
+  }
+  // Keep compound expressions shallow enough for Lua 5.1's parser.
+  fn depth(e: &Expr) -> usize {
+    match e {
+      Field(a, b) | Binary(_, a, b) => 1 + depth(a).max(depth(b)),
+      Unary(_, x) | Spread(x) => 1 + depth(x),
+      Call(f, v) | Method(f, _, v) => 1 + depth(f).max(v.iter().map(depth).max().unwrap_or(0)),
+      Table(fields) => {
+        1 + fields
+          .iter()
+          .map(|(k, v)| k.as_ref().map_or(0, depth).max(depth(v)))
+          .max()
+          .unwrap_or(0)
+      }
+      _ => 1,
+    }
+  }
+  if depth(value) > 32 {
+    return false;
+  }
+  site.replacement = Some(value.clone());
+  operands(s, |e| site.visit(e, 0));
+  true
+}
+// SELF caches the receiver before looking up a method. Colon syntax has
+// that same evaluation order when the receiver is an uncaptured local.
+fn methods(e: &mut Expr, pins: Live, constants: &[Constant]) -> bool {
+  let mut changed = false;
+  match e {
+    Field(a, b) | Binary(_, a, b) => {
+      changed |= methods(a, pins, constants);
+      changed |= methods(b, pins, constants)
+    }
+    Unary(_, a) | Spread(a) => changed |= methods(a, pins, constants),
+    Call(f, args) | Method(f, _, args) => {
+      changed |= methods(f, pins, constants);
+      for v in args.iter_mut() {
+        changed |= methods(v, pins, constants)
+      }
+    }
+    Table(entries) => {
+      for (k, v) in entries {
+        if let Some(k) = k {
+          changed |= methods(k, pins, constants)
+        }
+        changed |= methods(v, pins, constants)
+      }
+    }
+    _ => {}
+  }
+  if let Call(f, args) = e {
+    if let Field(base, k) = &**f {
+      if let (Reg(r), K(i), Some(Reg(arg))) = (&**base, &**k, args.first()) {
+        if r == arg && pins & bit(*r) == 0 {
+          if let Some(Constant::String(bytes)) = constants.get(*i) {
+            if let Some(name) = crate::source::identifier(bytes) {
+              *e = Method(base.clone(), name.into(), args.drain(1..).collect());
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  changed
+}
+fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) -> bool {
+  let mut merged = Vec::with_capacity(body.len());
+  let mut changed = false;
+  for stmt in body.drain(..) {
+    if let Some(Stmt::Set(lhs, values)) = merged.last_mut() {
+      if let ([Reg(r)], [Table(fields)]) = (&lhs[..], &mut values[..]) {
+        if captured & bit(*r) == 0
+          && fields.len() < 256
+          && !matches!(fields.last(), Some((None, Spread(_))))
+        {
+          match &stmt {
+            Stmt::Set(to, values) => {
+              if let ([Field(table, key)], [value]) = (&to[..], &values[..]) {
+                let same_table = matches!(**table, Reg(slot) if slot==*r);
+                let string_key =
+                  matches!(**key, K(i) if matches!(constants.get(i),Some(Constant::String(_))));
+                if same_table && string_key && (key.reads() | value.reads()) & bit(*r) == 0 {
+                  fields.push((Some(*key.clone()), value.clone()));
+                  changed = true;
+                  continue;
+                }
+              }
+            }
+            Stmt::List(i, offset, v)
+              if *i == *r
+                && *offset == fields.iter().filter(|(k, _)| k.is_none()).count()
+                && reads(v) & bit(*r) == 0 =>
+            {
+              fields.extend(v.iter().cloned().map(|x| (None, x)));
+              changed = true;
+              continue;
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+    merged.push(stmt);
+  }
+  *body = merged;
+  changed
+}
+// Before propagation the only expression that captures slots is the RHS of
+// CLOSURE. A slot used as a temporary before its first capture is still free
+// to inline. Within a conditional or loop, conservatively pin it on entry.
+fn new_captures(stmt: &Stmt) -> Live {
+  let captures = |b: &[Stmt]| b.iter().fold(0, |m, s| m | new_captures(s));
+  match stmt {
+    Stmt::Set(_, rhs) => rhs
+      .iter()
+      .filter(|x| matches!(x, Closure(..)))
+      .fold(0, |m, x| m | x.reads()),
+    Stmt::If(_, a, b) | Stmt::While(a, _, b) => captures(a) | captures(b),
+    Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) => captures(b),
+    _ => 0,
+  }
+}
+pub fn block(body: &mut Vec<Stmt>, constants: &[Constant]) {
+  let mut segments = Vec::new();
+  let mut pins = 0;
+  for (i, stmt) in body.iter().enumerate() {
+    let next = pins | new_captures(stmt);
+    // Split long table initializers into bounded optimization windows.
+    if next != pins || i % 2048 == 0 {
+      segments.push((i, next));
+      pins = next;
+    }
+  }
+  let mut exit = pins;
+  let mut optimized = Vec::new();
+  for (start, pins) in segments.into_iter().rev() {
+    let mut part = body.split_off(start);
+    simplify(&mut part, exit, pins, constants);
+    exit = before(&part, exit) | pins;
+    optimized.push(part);
+  }
+  body.extend(optimized.into_iter().rev().flatten());
+}
+fn simplify(body: &mut Vec<Stmt>, exit: Live, pins: Live, constants: &[Constant]) {
+  let mut live = exit;
+  for s in body.iter_mut().rev() {
+    let across = through(s, live);
+    match s {
+      Stmt::If(_, a, b) => {
+        simplify(a, live, pins, constants);
+        simplify(b, live, pins, constants)
+      }
+      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) => simplify(b, across, pins, constants),
+      Stmt::Repeat(b, c) => {
+        b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
+        simplify(b, across | live, pins, constants);
+        let Some(Stmt::If(value, _, _)) = b.pop() else {
+          unreachable!()
+        };
+        *c = value;
+      }
+      Stmt::While(setup, c, b) => {
+        simplify(b, across, pins, constants);
+        // Optimize the operand and its setup together. The temporary return
+        // represents one condition evaluation each time around the loop.
+        let tail = before(b, across) | live;
+        setup.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
+        simplify(setup, tail, pins, constants);
+        if let Some(Stmt::If(value, _, _)) = setup.pop() {
+          *c = value
+        } else {
+          unreachable!()
+        }
+      }
+      _ => {}
+    }
+    if let Stmt::If(test, yes, no) = s {
+      if let [Stmt::Set(to, val)] = &yes[..] {
+        if let ([Reg(dst)], [rhs]) = (&to[..], &val[..]) {
+          let tested = match &*test {
+            Reg(i) => Some((*i, "and")),
+            Unary("not", e) => {
+              if let Reg(i) = **e {
+                Some((i, "or"))
+              } else {
+                None
+              }
+            }
+            _ => None,
+          };
+          if let Some((src, op)) = tested {
+            let retains = if no.is_empty() {
+              src == *dst
+            } else {
+              matches!(&no[..],[Stmt::Set(to,from)] if matches!((&to[..],&from[..]),([Reg(a)],[Reg(b)]) if a==dst && *b==src))
+            };
+            if retains && pins & bit(*dst) == 0 {
+              *s = Stmt::Set(
+                vec![Reg(*dst)],
+                vec![Binary(op, Box::new(Reg(src)), Box::new(rhs.clone()))],
+              )
+            }
+          }
+        }
+      }
+    }
+    live = live_in(s, live) | pins;
+  }
+  for _ in 0..12 {
+    let mut changed = constructors(body, pins, constants);
+    let mut rev: Vec<(Stmt, Live)> = Vec::with_capacity(body.len());
+    let mut live = exit;
+    for mut s in body.drain(..).rev() {
+      operands(&mut s, |e| changed |= methods(e, pins, constants));
+      if let (Stmt::Set(to, from), Some((Stmt::Each(i, _, iter, b), after))) = (&s, rev.last_mut())
+      {
+        let base = *i - 3;
+        let hidden = bit(base) | bit(base + 1) | bit(base + 2);
+        if matches!(&to[..],[Reg(a),Reg(b),Reg(c)] if *a==base && *b==base+1 && *c==base+2)
+          && matches!(&iter[..],[Reg(a),Reg(b),Reg(c)] if *a==base && *b==base+1 && *c==base+2)
+          && matches!(&from[..], [Call(..) | Method(..) | Varargs])
+          && (before(b, *after) | pins) & hidden == 0
+        {
+          *iter = vec![Spread(Box::new(from[0].clone()))];
+          let (next, after) = rev.last().unwrap();
+          live = live_in(next, *after) | pins;
+          changed = true;
+          continue;
+        }
+      }
+      if let Stmt::Set(lhs, rhs) = &s {
+        if let ([Reg(r)], [value]) = (&lhs[..], &rhs[..]) {
+          if pins & bit(*r) == 0 {
+            if live & bit(*r) == 0 {
+              if value.inert() || matches!(value,Table(v) if v.is_empty()) {
+                changed = true;
+                continue;
+              }
+              if matches!(value, Call(..) | Method(..)) {
+                s = Stmt::Call(value.clone());
+                changed = true
+              }
+            } else if let Some((next, after)) = rev.last_mut() {
+              if through(next, *after) & bit(*r) == 0 && substitute(next, *r, value, pins) {
+                live = live_in(next, *after) | pins;
+                changed = true;
+                continue;
+              }
+            }
+          }
+        }
+      }
+      let after = live;
+      live = live_in(&s, after) | pins;
+      rev.push((s, after));
+    }
+    body.extend(rev.into_iter().rev().map(|(s, _)| s));
+    if !changed {
+      break;
+    }
+  }
+}
