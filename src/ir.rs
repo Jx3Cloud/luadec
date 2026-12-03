@@ -36,6 +36,8 @@ pub(crate) enum Stmt {
   Call(Expr),
   Return(Vec<Expr>),
   Break,
+  Close(u128),
+  Locals(u128, Vec<Stmt>),
   List(usize, usize, Vec<Expr>),
   If(Expr, Vec<Stmt>, Vec<Stmt>),
   For(usize, Vec<Expr>, Vec<Stmt>),
@@ -44,10 +46,32 @@ pub(crate) enum Stmt {
   Repeat(Vec<Stmt>, Expr),
 }
 
+impl Stmt {
+  pub fn free_registers(&self) -> u128 {
+    let all = |v: &[Expr]| v.iter().fold(0, |m, v| m | v.reads());
+    let block = |b: &[Stmt]| b.iter().fold(0, |m, s| m | s.free_registers());
+    match self {
+      Stmt::Set(l, r) => all(l) | all(r),
+      Stmt::Call(c) => c.reads(),
+      Stmt::Return(v) => all(v),
+      Stmt::Break => 0,
+      Stmt::Close(slots) => *slots,
+      Stmt::Locals(slots, b) => block(b) & !slots,
+      Stmt::List(i, _, v) => (1 << i) | all(v),
+      Stmt::If(c, a, b) => c.reads() | block(a) | block(b),
+      Stmt::For(i, v, b) => all(v) | (block(b) & !(1 << i)),
+      Stmt::Each(i, n, v, b) => all(v) | (block(b) & !(((1 << n) - 1) << i)),
+      Stmt::While(a, c, b) => block(a) | c.reads() | block(b),
+      Stmt::Repeat(b, c) => block(b) | c.reads(),
+    }
+  }
+}
+
 pub(crate) struct Node<'a> {
   pub f: &'a Function,
   pub body: Option<Vec<Stmt>>,
   pub children: Vec<Node<'a>>,
+  pub cells: u128,
 }
 impl<'a> Node<'a> {
   pub fn lift(f: &'a Function) -> Self {
@@ -56,7 +80,7 @@ impl<'a> Node<'a> {
       f,
       all_captures: guards::captures(f),
     };
-    let body = if f.signature[1] <= f.signature[3]
+    let mut body = if f.signature[1] <= f.signature[3]
       && f.signature[2] & 4 == 0
       && f.signature[3] <= 100
       && (f.code.len() <= 12000
@@ -69,11 +93,48 @@ impl<'a> Node<'a> {
     } else {
       None
     };
-    let mut node = Self { f, body, children };
+    // A straight-line close can shadow the old local. A close on one
+    // branch must also change which storage subsequent branches capture.
+    let mut cells = 0;
+    if let Some(body) = &mut body {
+      if lift.all_captures != 0 && f.code.iter().any(|word| word & 63 == 35) {
+        crate::simplify::trim_closes(body, 0, 0);
+      }
+      let mut shadows = 0;
+      for stmt in body.iter() {
+        if let Stmt::Close(bits) = stmt {
+          shadows += bits.count_ones() as usize;
+        } else {
+          cells |= closed_slots(stmt);
+        }
+      }
+      // Leave room below Lua 5.1's 200-local limit for parameters with
+      // cells, hidden loop controls and the chunk prelude.
+      if shadows + f.signature[3] as usize > 145 {
+        cells |= body.iter().fold(0, |m, s| m | closed_slots(s));
+      }
+    }
+    let mut node = Self {
+      f,
+      body,
+      children,
+      cells,
+    };
     if let Some(body) = &mut node.body {
-      crate::simplify::block(body, &f.constants);
+      crate::simplify::block(body, &f.constants, cells);
     }
     node
+  }
+}
+
+pub(super) fn closed_slots(stmt: &Stmt) -> u128 {
+  let block = |b: &[Stmt]| b.iter().fold(0, |m, s| m | closed_slots(s));
+  match stmt {
+    Stmt::Close(bits) => *bits,
+    Stmt::Locals(slots, b) => block(b) & !slots,
+    Stmt::If(_, a, b) | Stmt::While(a, _, b) => block(a) | block(b),
+    Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) => block(b),
+    _ => 0,
   }
 }
 
@@ -103,10 +164,11 @@ pub(crate) fn negate(e: Expr) -> Expr {
   }
 }
 // A backwards branch can wrap statements already lifted in the outer loop.
-fn has_free_break(body: &[Stmt]) -> bool {
+pub(super) fn has_free_break(body: &[Stmt]) -> bool {
   body.iter().any(|stmt| match stmt {
     Stmt::Break => true,
     Stmt::If(_, yes, no) => has_free_break(yes) || has_free_break(no),
+    Stmt::Locals(_, b) => has_free_break(b),
     _ => false,
   })
 }
@@ -120,6 +182,41 @@ impl Lift<'_> {
   }
   fn target(&self, pc: usize) -> Option<usize> {
     (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)
+  }
+  fn for_body(
+    &mut self,
+    start: usize,
+    latch: usize,
+    exit: usize,
+    bindings: u128,
+    depth: usize,
+  ) -> Option<Vec<Stmt>> {
+    let mut body = self.region(start, latch, depth, Some(exit))?;
+    // Lua creates fresh lexical for variables on every iteration. Use them
+    // directly if this loop accounts for the entire captured lifetime.
+    if let Some(Stmt::Close(slots)) = body.last() {
+      let mut native = slots & bindings;
+      if native != 0 && self.ins(latch - 1)?.0 == 35 && !has_free_break(&body) {
+        native &= !(guards::captures_in(self.f, 0..start)
+          | guards::captures_in(self.f, latch..self.f.code.len()));
+        for (pc, word) in self.f.code.iter().enumerate() {
+          let (op, a, _, _, _) = fields(*word);
+          if pc != latch - 1 && op == 35 && a < 128 {
+            native &= (1u128 << a) - 1;
+          }
+        }
+        if native != 0 && self.dead_from(vec![(exit, native)]) {
+          let Some(Stmt::Close(slots)) = body.last_mut() else {
+            unreachable!()
+          };
+          *slots &= !native;
+          if *slots == 0 {
+            body.pop();
+          }
+        }
+      }
+    }
+    Some(body)
   }
   fn region(
     &mut self,
@@ -239,7 +336,8 @@ impl Lift<'_> {
           {
             return None;
           }
-          let loop_body = self.region(pc + 1, iter, depth + 1, Some(iter + 2))?;
+          let bindings = ((1u128 << count) - 1) << (base + 3);
+          let loop_body = self.for_body(pc + 1, iter, iter + 2, bindings, depth + 1)?;
           next = iter + 2;
           Stmt::Each(base + 3, count, regs(base, 3), loop_body)
         }
@@ -397,7 +495,7 @@ impl Lift<'_> {
           Stmt::For(
             a + 3,
             regs(a, 3),
-            self.region(pc + 1, latch, depth + 1, Some(latch + 1))?,
+            self.for_body(pc + 1, latch, latch + 1, 1 << (a + 3), depth + 1)?,
           )
         }
         34 => {
@@ -418,11 +516,13 @@ impl Lift<'_> {
           )
         }
         35 => {
-          if self.all_captures >> a != 0 {
-            return None;
+          let closes = self.all_captures & (!0u128 << a);
+          // RETURN only copies register values and closes every open upvalue.
+          if closes == 0 || self.ins(next).is_some_and(|i| i.0 == 30) {
+            pc = next;
+            continue;
           }
-          pc = next;
-          continue;
+          Stmt::Close(closes)
         }
         36 => {
           let child = self.f.children.get(bx)?;

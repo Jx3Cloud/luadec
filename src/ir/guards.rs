@@ -13,9 +13,12 @@ fn range(first: usize, end: usize) -> u128 {
 }
 
 pub(super) fn captures(f: &crate::func::Function) -> u128 {
+  captures_in(f, 0..f.code.len())
+}
+pub(super) fn captures_in(f: &crate::func::Function, pcs: std::ops::Range<usize>) -> u128 {
   let mut captures = 0;
-  for (pc, word) in f.code.iter().enumerate() {
-    let (op, _, _, _, child) = fields(*word);
+  for pc in pcs {
+    let (op, _, _, _, child) = fields(f.code[pc]);
     if op == 36 {
       if let Some(child) = f.children.get(child) {
         for w in f.code.iter().skip(pc + 1).take(child.signature[0] as usize) {
@@ -75,7 +78,10 @@ impl Lift<'_> {
     let Some(dest) = self.target(test + 1) else {
       return false;
     };
-    let mut work = vec![(test + 2, slots), (dest, slots)];
+    self.dead_from(vec![(test + 2, slots), (dest, slots)])
+  }
+
+  pub(super) fn dead_from(&self, mut work: Vec<(usize, u128)>) -> bool {
     let mut seen = HashMap::<usize, u128>::new();
     while let Some((pc, remaining)) = work.pop() {
       let visited = seen.entry(pc).or_default();

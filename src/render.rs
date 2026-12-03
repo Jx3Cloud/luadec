@@ -17,9 +17,40 @@ struct Render {
   env: bool,
   setlist: bool,
 }
+#[derive(Clone)]
 struct Scope {
   regs: Vec<String>,
-  up: Vec<String>,
+  cells: HashMap<usize, String>,
+  up: Vec<Binding>,
+}
+#[derive(Clone)]
+enum Binding {
+  Value(String),
+  Cell(String),
+}
+impl Binding {
+  fn name(&self) -> &str {
+    match self {
+      Self::Value(name) | Self::Cell(name) => name,
+    }
+  }
+  fn read(&self) -> String {
+    match self {
+      Self::Value(value) => value.clone(),
+      Self::Cell(cell) => format!("{cell}[1]"),
+    }
+  }
+}
+impl Scope {
+  fn register(&self, r: usize) -> Result<Binding> {
+    if let Some(cell) = self.cells.get(&r) {
+      Ok(Binding::Cell(cell.clone()))
+    } else {
+      Ok(Binding::Value(
+        self.regs.get(r).context("invalid IR register")?.clone(),
+      ))
+    }
+  }
 }
 fn allocate(base: String, names: &mut HashSet<String>) -> String {
   if names.insert(base.clone()) {
@@ -37,9 +68,9 @@ fn id_for(parent: &str, i: usize) -> String {
   format!("{parent}.{i}")
 }
 impl Render {
-  fn scope(&self, node: &Node, up: Vec<String>) -> Scope {
+  fn scope(&self, node: &Node, up: Vec<Binding>) -> Scope {
     let mut used = self.globals.clone();
-    used.extend(up.iter().cloned());
+    used.extend(up.iter().map(|u| u.name().to_owned()));
     let f = node.f;
     let mut names: HashMap<usize, HashSet<&str>> = HashMap::new();
     let mut active = Vec::new();
@@ -54,7 +85,7 @@ impl Render {
     if let Some(body) = &node.body {
       infer_names(node, body, &mut inferred)
     }
-    let regs = (0..f.signature[3] as usize)
+    let regs: Vec<_> = (0..f.signature[3] as usize)
       .map(|r| {
         let base = names
           .get(&r)
@@ -83,7 +114,13 @@ impl Render {
         allocate(base, &mut used)
       })
       .collect();
-    Scope { regs, up }
+    let cells = regs
+      .iter()
+      .enumerate()
+      .filter(|(r, _)| node.cells & (1 << r) != 0)
+      .map(|(r, name)| (r, allocate(format!("{name}Cell"), &mut used)))
+      .collect();
+    Scope { regs, cells, up }
   }
   fn line(&mut self, indent: usize, s: &str) {
     self.out.push_str(&"  ".repeat(indent));
@@ -106,15 +143,11 @@ impl Render {
       )
     ))
   }
-  fn binding(&self, s: &Scope, c: &Capture) -> Result<String> {
-    Ok(
-      match c {
-        Capture::Local(i) => s.regs.get(*i),
-        Capture::Up(i) => s.up.get(*i),
-      }
-      .context("invalid closure capture")?
-      .clone(),
-    )
+  fn binding(&self, s: &Scope, c: &Capture) -> Result<Binding> {
+    match c {
+      Capture::Local(i) => s.register(*i),
+      Capture::Up(i) => s.up.get(*i).cloned().context("invalid closure capture"),
+    }
   }
   fn closure(
     &mut self,
@@ -135,6 +168,10 @@ impl Render {
         .iter()
         .enumerate()
         .map(|(i, u)| {
+          if let Binding::Cell(cell) = u {
+            return format!("[{i}] = {{{cell}, 1}}");
+          }
+          let u = u.name();
           let get = format!("function() return {u} end");
           let set = format!("function(__captured) {u} = __captured end");
           format!("[{i}] = H.reference({get}, {set})")
@@ -145,24 +182,49 @@ impl Render {
         "H.closure(\"{child_id}\", {{{cells}}}, __lua_env(1))"
       ));
     }
+    // Capture the current cell by value. A later CLOSE rebinds the
+    // parent's cell while sibling closures keep sharing its old contents.
+    let mut frozen = Vec::new();
+    for capture in bindings {
+      if let Capture::Local(r) = capture {
+        if let Some(cell) = s.cells.get(r) {
+          if !frozen.contains(&cell.as_str()) {
+            frozen.push(cell.as_str());
+          }
+        }
+      }
+    }
     let scope = self.scope(child, up);
     let buffer = std::mem::take(&mut self.out);
+    if !frozen.is_empty() {
+      writeln!(self.out, "(function({})", frozen.join(", "))?;
+      write!(self.out, "{}return ", "  ".repeat(indent + 1))?;
+    }
+    let inner = indent + usize::from(!frozen.is_empty());
     writeln!(
       self.out,
       "function{}({})",
       name.map(|n| format!(" {n}")).unwrap_or_default(),
       params(child, &scope)
     )?;
-    self.body(child, &scope, child_id, indent + 1)?;
-    write!(self.out, "{}end", "  ".repeat(indent))?;
+    self.body(child, &scope, child_id, inner + 1)?;
+    write!(self.out, "{}end", "  ".repeat(inner))?;
+    if !frozen.is_empty() {
+      write!(
+        self.out,
+        "\n{}end)({})",
+        "  ".repeat(indent),
+        frozen.join(", ")
+      )?;
+    }
     Ok(std::mem::replace(&mut self.out, buffer))
   }
   fn expr(&mut self, e: &Expr, n: &Node, s: &Scope, id: &str, level: usize) -> Result<String> {
     use Expr::*;
     let mut sub = |v: &Expr| self.expr(v, n, s, id, level);
     Ok(match e {
-      Reg(r) => s.regs.get(*r).context("invalid IR register")?.clone(),
-      Up(i) => s.up.get(*i).context("invalid IR upvalue")?.clone(),
+      Reg(r) => s.register(*r)?.read(),
+      Up(i) => s.up.get(*i).context("invalid IR upvalue")?.read(),
       K(k) => lua_literal(
         n.f.constants.get(*k).context("invalid constant")?,
         self.layout,
@@ -282,9 +344,19 @@ impl Render {
   }
   fn body(&mut self, n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
     let body = n.body.as_ref().context("missing structured body")?;
-    let mut declared = (1u128 << n.f.signature[1]) - 1;
+    let mut declared = ((1u128 << n.f.signature[1]) - 1) | n.cells;
+    for (i, name) in s.regs.iter().enumerate() {
+      if let Some(cell) = s.cells.get(&i) {
+        let initial = if i < n.f.signature[1] as usize {
+          name.as_str()
+        } else {
+          ""
+        };
+        self.line(level, &format!("local {cell} = {{{initial}}}"));
+      }
+    }
     for (index, stmt) in body.iter().enumerate() {
-      let needed = used(stmt) & !declared;
+      let needed = stmt.free_registers() & !declared;
       declared |= needed;
       let inline = if let Stmt::Set(lhs, rhs) = stmt {
         needed != 0
@@ -314,6 +386,18 @@ impl Render {
     Ok(())
   }
   fn block(&mut self, b: &[Stmt], n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
+    if let [Stmt::Locals(slots, body)] = b {
+      let mut inner = s.clone();
+      let mut names = Vec::new();
+      for (r, name) in s.regs.iter().enumerate() {
+        if slots & (1 << r) != 0 {
+          names.push(name.as_str());
+          inner.cells.remove(&r);
+        }
+      }
+      self.line(level, &format!("local {}", names.join(", ")));
+      return self.block(body, n, &inner, id, level);
+    }
     for stmt in b {
       self.statement(stmt, n, s, id, level, false)?
     }
@@ -369,7 +453,11 @@ impl Render {
       Stmt::Set(lhs, rhs) => {
         if let ([Global(k)], [Closure(i, up)]) = (&lhs[..], &rhs[..]) {
           if let Some(name) = global_name(n.f, *k).filter(|x| !RESERVED.contains(x)) {
-            if n.children[*i].body.is_some() {
+            if n.children[*i].body.is_some()
+              && !up
+                .iter()
+                .any(|c| matches!(c,Capture::Local(r) if s.cells.contains_key(r)))
+            {
               let function =
                 self.closure(&n.children[*i], s, &id_for(id, *i), up, d, Some(name))?;
               if !self.out.is_empty() && !self.out.ends_with("\n\n") {
@@ -389,6 +477,24 @@ impl Render {
       }
       Stmt::Call(e) => self.expr(e, n, s, id, d)?,
       Stmt::Break => "break".into(),
+      Stmt::Locals(..) => {
+        self.line(d, "do");
+        self.block(std::slice::from_ref(stmt), n, s, id, d + 1)?;
+        "end".into()
+      }
+      Stmt::Close(slots) => {
+        for (r, name) in s.regs.iter().enumerate() {
+          if slots & (1 << r) == 0 {
+            continue;
+          }
+          if let Some(cell) = s.cells.get(&r) {
+            self.line(d, &format!("{cell} = {{{cell}[1]}}"));
+          } else {
+            self.line(d, &format!("local {name} = {name}"));
+          }
+        }
+        return Ok(());
+      }
       Stmt::Return(v) => {
         if v.is_empty() {
           "return".into()
@@ -399,7 +505,10 @@ impl Render {
       Stmt::List(r, offset, v) => {
         self.setlist = true;
         let args = self.values(v, n, s, id, d, false)?.join(", ");
-        format!("__lua_setlist({}, {offset}, {args})", s.regs[*r])
+        format!(
+          "__lua_setlist({}, {offset}, {args})",
+          s.register(*r)?.read()
+        )
       }
       Stmt::If(cond, yes, no) => {
         let c = self.condition(cond, n, s, id, d)?;
@@ -424,6 +533,9 @@ impl Render {
           vals.pop();
         }
         self.line(d, &format!("for {} = {} do", s.regs[*r], vals.join(", ")));
+        if let Some(cell) = s.cells.get(r) {
+          self.line(d + 1, &format!("{cell}[1] = {}", s.regs[*r]));
+        }
         self.block(body, n, s, id, d + 1)?;
         "end".into()
       }
@@ -435,6 +547,11 @@ impl Render {
           .join(", ");
         let vals = self.values(iter, n, s, id, d, true)?.join(", ");
         self.line(d, &format!("for {vars} in {vals} do"));
+        for i in *r..r + count {
+          if let Some(cell) = s.cells.get(&i) {
+            self.line(d + 1, &format!("{cell}[1] = {}", s.regs[i]));
+          }
+        }
         self.block(body, n, s, id, d + 1)?;
         "end".into()
       }
@@ -478,7 +595,7 @@ impl Render {
       self.out.push_str(std::str::from_utf8(&bytes)?);
     } else if parent_uses_blocks {
       let up = (0..n.f.signature[0])
-        .map(|i| format!("__lua_up[{i}][1][__lua_up[{i}][2]]"))
+        .map(|i| Binding::Value(format!("__lua_up[{i}][1][__lua_up[{i}][2]]")))
         .collect();
       let scope = self.scope(n, up);
       self.line(0, &format!("functions[\"{id}\"] = function(__lua_up)"));
@@ -581,7 +698,7 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
         record(hints, *r, Some("index".into()));
         infer_names(n, b, hints)
       }
-      Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) => infer_names(n, b, hints),
+      Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) | Stmt::Locals(_, b) => infer_names(n, b, hints),
       Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
         infer_names(n, a, hints);
         infer_names(n, b, hints)
@@ -603,22 +720,6 @@ fn prefix(e: &Expr, s: String) -> String {
     s
   } else {
     format!("({s})")
-  }
-}
-fn used(s: &Stmt) -> u128 {
-  let all = |v: &[Expr]| v.iter().fold(0, |m, v| m | v.reads());
-  let block = |b: &[Stmt]| b.iter().fold(0, |m, s| m | used(s));
-  match s {
-    Stmt::Set(l, r) => all(l) | all(r),
-    Stmt::Call(c) => c.reads(),
-    Stmt::Return(v) => all(v),
-    Stmt::Break => 0,
-    Stmt::List(i, _, v) => (1 << i) | all(v),
-    Stmt::If(c, a, b) => c.reads() | block(a) | block(b),
-    Stmt::For(i, v, b) => all(v) | (block(b) & !(1 << i)),
-    Stmt::Each(i, n, v, b) => all(v) | (block(b) & !(((1 << n) - 1) << i)),
-    Stmt::While(a, c, b) => block(a) | c.reads() | block(b),
-    Stmt::Repeat(b, c) => block(b) | c.reads(),
   }
 }
 pub fn write_chunk(c: &Chunk, out: &mut impl Write) -> Result<()> {
@@ -654,7 +755,7 @@ pub fn write_chunk(c: &Chunk, out: &mut impl Write) -> Result<()> {
     let up = (0..root.f.signature[0])
       .map(|i| allocate(format!("upvalue{}", i + 1), &mut taken))
       .collect::<Vec<_>>();
-    let scope = r.scope(&root, up.clone());
+    let scope = r.scope(&root, up.iter().cloned().map(Binding::Value).collect());
     if !up.is_empty() {
       r.line(0, &format!("local {}", up.join(", ")))
     }
