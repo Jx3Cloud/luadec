@@ -19,3 +19,18 @@ function ChangingSlot(arg1, change)
   if change then count = arg1:GetCapacity() end
   return count, count
 end
+
+function ReadActivity(panel)
+  local isServiceReady = IsServiceReady()
+  local uiIsDrawerOpen = UI_IsDrawerOpen()
+  local hasFocus = panel:HasFocus()
+  local canOpen = Panel.CanOpen()
+  return isServiceReady, uiIsDrawerOpen, hasFocus, canOpen,
+    isServiceReady, uiIsDrawerOpen, hasFocus, canOpen
+end
+
+function ChangeActivity(panel, change)
+  local state = IsServiceReady()
+  if change then state = panel:HasFocus() end
+  return state, state
+end

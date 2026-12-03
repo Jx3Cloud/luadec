@@ -758,7 +758,24 @@ fn operand(e: &Expr, text: String, level: u8, group_equal: bool) -> String {
     text
   }
 }
-fn getter_name(name: &str) -> Option<String> {
+fn call_result_name(name: &str) -> Option<String> {
+  // Keep the verb for predicates, including package APIs such as UI_IsDrawerOpen.
+  let (namespace, predicate) = name.split_once('_').unwrap_or(("", name));
+  if namespace.bytes().all(|b| b.is_ascii_uppercase())
+    && !name.starts_with('_')
+    && ["Is", "Has", "Can"].iter().any(|verb| {
+      predicate
+        .strip_prefix(verb)
+        .and_then(|s| s.as_bytes().first())
+        .is_some_and(u8::is_ascii_uppercase)
+    })
+  {
+    return Some(if namespace.is_empty() {
+      format!("{}{}", predicate[..1].to_ascii_lowercase(), &predicate[1..])
+    } else {
+      format!("{}{predicate}", namespace.to_ascii_lowercase())
+    });
+  }
   let suffix = name.strip_prefix("Get")?;
   let capitals = suffix.bytes().take_while(u8::is_ascii_uppercase).count();
   if capitals == 0 {
@@ -781,7 +798,7 @@ fn getter_name(name: &str) -> Option<String> {
     &suffix[word..]
   ))
 }
-// Use a getter or field as a hint only when every surviving assignment to
+// Use a call or field as a hint only when every surviving assignment to
 // this slot agrees. Reused VM slots otherwise keep a neutral name.
 fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String>>) {
   fn record(hints: &mut HashMap<usize, Option<String>>, r: usize, hint: Option<String>) {
@@ -801,11 +818,11 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
           if let Expr::Reg(r) = lhs {
             let hint = match v.get(i) {
               Some(Expr::Call(f, _)) => match f.as_ref() {
-                Expr::Global(k) => global_name(n.f, *k).and_then(getter_name),
-                Expr::Field(_, k) => key(n, k).and_then(getter_name),
+                Expr::Global(k) => global_name(n.f, *k).and_then(call_result_name),
+                Expr::Field(_, k) => key(n, k).and_then(call_result_name),
                 _ => None,
               },
-              Some(Expr::Method(_, name, _)) => getter_name(name),
+              Some(Expr::Method(_, name, _)) => call_result_name(name),
               Some(Expr::Field(_, k)) => key(n, k).map(str::to_owned),
               _ => None,
             };
