@@ -135,6 +135,9 @@ fn mixed_record_fields_preserve_staged_values_and_list_flushes() -> Result<()> {
       function BeforeWrite(box, change)
         return { box.value, score=change(), box.value }
       end
+      function WithGaps(box, change, ...)
+        return { nil, nil, box.value, score=change(), box.value, ... }
+      end
       function Pages(get)
         return {
     "#,
@@ -155,13 +158,46 @@ fn mixed_record_fields_preserve_staged_values_and_list_flushes() -> Result<()> {
       local box = {value="old"}
       local mixed = BeforeWrite(box, function() box.value="new"; return false end)
       assert(mixed[1]=="old" and mixed.score==false and mixed[2]=="new")
+      local gaps = WithGaps(box, function() box.value="last"; return 5 end, nil, false)
+      assert(gaps[1]==nil and gaps[2]==nil and gaps[3]=="new" and gaps[4]=="last")
+      assert(gaps.score==5 and gaps[5]==nil and gaps[6]==false)
       local page = Pages(get)
       for i=1,50 do assert(page[i]==i) end
       assert(page.first==3 and page.second==4 and page.third==5 and page[51]==nil and page[52]==52)
       return table.concat(log, ",")
     "#,
-    &["stage = true, 49, 1 }", "50, false, nil, \"boss\" }"],
+    &[
+      "{ 49, 1, max = 1",
+      "{ 50, false, nil, \"boss\"",
+      ".value, score = ",
+      "return { nil, nil,",
+    ],
   )
+}
+
+#[test]
+fn staged_list_value_can_remain_live_after_the_flush() -> Result<()> {
+  let lua = Lua::new();
+  let sample = "function Fill(read) local t = {read(), kind=7}; return t end";
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let code = &mut chunk.main.children[0].code;
+  let ret = code
+    .iter_mut()
+    .find(|word| **word == abc(30, 1, 2, 0))
+    .unwrap();
+  *ret = abc(30, 1, 3, 0); // Return the table and its staged element.
+  let exercise = r#"
+    local calls, token = 0, {}
+    local row, element = Fill(function() calls=calls+1;return token end)
+    assert(calls==1 and row[1]==token and element==token)
+    return tostring(row.kind)
+  "#;
+  assert_eq!(run(&chunk.encode(chunk.layout)?, exercise)?, "7");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, "7");
+  Ok(())
 }
 
 #[test]

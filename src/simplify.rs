@@ -421,6 +421,107 @@ fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) ->
   *body = merged;
   changed
 }
+
+// Within a constructor, Lua evaluates each positional expression into the
+// next register, but delays the writes until SETLIST. Record writes happen
+// immediately. Put both kinds of field back in their evaluation order.
+fn staged_constructor(stmt: &mut Stmt, tail: &mut Vec<(Stmt, Live)>, pins: Live) -> Option<Live> {
+  let Stmt::Set(to, from) = stmt else {
+    return None;
+  };
+  let (
+    [Reg(owner)],
+    [Table {
+      fields,
+      remaining_records,
+    }],
+  ) = (to.as_slice(), from.as_mut_slice())
+  else {
+    return None;
+  };
+  if pins.contains(*owner)
+    || *remaining_records == 0
+    || matches!(fields.last(), Some((None, Spread(_))))
+  {
+    return None;
+  }
+  let mut staged = Live::EMPTY;
+  let mut used = Live::EMPTY;
+  let mut entries = 0;
+  let mut records = 0;
+  let mut scan = tail.iter().rev();
+  let after = loop {
+    let (next, after) = scan.next()?;
+    match next {
+      Stmt::Set(to, from) => match (to.as_slice(), from.as_slice()) {
+        (slots, [value])
+          if !slots.is_empty()
+            && (slots.len() == 1 || matches!(value, Nil))
+            && entries + slots.len() <= 50
+            && slots
+              .iter()
+              .enumerate()
+              .all(|(i, slot)| matches!(slot, Reg(r) if *r == *owner + 1 + entries + i)) =>
+        {
+          let first = *owner + 1 + entries;
+          staged |= crate::registers::range(first, first + slots.len());
+          entries += slots.len();
+          used |= value.reads();
+        }
+        ([Field(base, key)], [value])
+          if matches!(**base, Reg(r) if r == *owner)
+            && entries < 50
+            && records < *remaining_records =>
+        {
+          records += 1;
+          used |= key.reads() | value.reads();
+        }
+        _ => return None,
+      },
+      Stmt::List(r, offset, values)
+        if r == owner
+          && entries > 0
+          && records > 0
+          && values.len() <= 50
+          && values.len() >= entries
+          && values[..entries]
+            .iter()
+            .enumerate()
+            .all(|(i, v)| matches!(v, Reg(r) if *r == *owner + 1 + i))
+          && *offset == fields.iter().filter(|(k, _)| k.is_none()).count()
+          && offset % 50 == 0 =>
+      {
+        used |= reads(&values[entries..]);
+        if used.contains(*owner) || (used | *after | pins) & staged != Live::EMPTY {
+          return None;
+        }
+        break *after;
+      }
+      _ => return None,
+    }
+  };
+  *remaining_records -= records;
+  while let Some((next, _)) = tail.pop() {
+    match next {
+      Stmt::Set(mut to, mut from) => {
+        let key = match to.pop().unwrap() {
+          Reg(_) => None,
+          Field(_, key) => Some(*key),
+          _ => unreachable!(),
+        };
+        fields.push((key, from.pop().unwrap()));
+        fields.extend(to.into_iter().map(|_| (None, Nil)));
+      }
+      Stmt::List(_, _, values) => {
+        fields.extend(values.into_iter().skip(entries).map(|v| (None, v)));
+        break;
+      }
+      _ => unreachable!(),
+    }
+  }
+  Some(after)
+}
+
 // Before propagation the only expression that captures slots is the RHS of
 // CLOSURE. A slot used as a temporary before its first capture is still free
 // to inline. Within a conditional or loop, conservatively pin it on entry.
@@ -704,6 +805,10 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
     let mut live = exit;
     for mut s in body.drain(..).rev() {
       operands(&mut s, |e| changed |= simplify_expr(e, pins, constants));
+      if let Some(after) = staged_constructor(&mut s, &mut rev, pins) {
+        live = after;
+        changed = true;
+      }
       if let (Stmt::Set(to, from), Some((Stmt::Each(i, _, iter, b), after))) = (&s, rev.last_mut())
       {
         let base = *i - 3;

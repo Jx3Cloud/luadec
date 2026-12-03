@@ -40,4 +40,6 @@ The forward-join sample follows guards whose paths return different Lua values, 
 
 The harness also generates functions that capture locals on both sides of register 128 and a table initializer with over 12,000 instructions. These exercise the register tracking and branch analysis on the same alternate serialized layouts as the smaller samples.
 
+The callback options sample creates two entries with callbacks and passes positional arguments that include nil. The table tests also compare Lua 5.1 iteration order for keyed records and check when a positional value is read relative to a later named field. [Callback options sample](tests/fixtures/callback_options.lua)
+
 The loop-exit sample checks which rows an iterator visits before a forwarded `break` and which code runs after the loop. A generated 300-event dispatcher checks the first, middle, last and unmatched cases, including callbacks that return `nil` or `false`. [Loop-exit sample](tests/fixtures/loop_exits.lua)
