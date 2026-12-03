@@ -8,6 +8,8 @@ cargo run -p luadec -- --source script.luac > recovered.lua
 
 Omit `--source` for the instruction listing. The reader takes endianness, integer widths, instruction width and number format from each chunk header. The decompiler lifts functions into an intermediate representation, follows register uses and renders structured Lua. A function with unrecognized control flow uses explicit basic blocks. Its neighbors can still use ordinary Lua syntax.
 
+Printable UTF-8 appears directly in string literals. For GB18030, the renderer keeps the original byte escapes and adds a readable comment. When a byte sequence is valid in both encodings, the renderer uses the other strings in the chunk as evidence.
+
 ## Round-trip samples
 
 ```sh

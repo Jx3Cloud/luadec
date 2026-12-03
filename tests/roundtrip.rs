@@ -174,3 +174,25 @@ fn a_condition_can_write_a_register_used_after_the_join() -> Result<()> {
   assert_eq!(run(&source, exercise)?, run(&binary, exercise)?);
   Ok(())
 }
+
+#[test]
+fn localized_labels_keep_their_bytes_and_use_chunk_wide_encoding_hints() -> Result<()> {
+  check(
+    include_str!("fixtures/labels.lua"),
+    r#"
+      local bytes = {}
+      for _, label in ipairs({labels()}) do
+        for i=1,#label do bytes[#bytes+1] = label:byte(i) end
+      end
+      return table.concat(bytes,",")
+    "#,
+    &["一", "十", "中文"],
+  )?;
+  let sample = r#"function labels() return 'һ', 'UTF-8 中文 "quotes" \\ path' end"#;
+  check(
+    sample,
+    "return table.concat({labels()},'|')",
+    &["һ", r#"UTF-8 中文 \"quotes\" \\ path"#],
+  )?;
+  Ok(())
+}

@@ -2,7 +2,7 @@
 //! edges shares upvalue cells with its surrounding lexical functions.
 use crate::func::{Chunk, Constant, Layout};
 use crate::ir::{global_name, Capture, Expr, Node, Stmt};
-use crate::source::{fields, identifier, lua_literal, prototype};
+use crate::source::{fields, identifier, lua_literal, prototype, TextEncoding};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -10,6 +10,7 @@ use std::io::Write;
 
 struct Render {
   layout: Layout,
+  encoding: TextEncoding,
   globals: HashSet<String>,
   out: String,
   helpers: bool,
@@ -100,7 +101,8 @@ impl Render {
       "__lua_env(1)[{}]",
       lua_literal(
         node.f.constants.get(k).context("unknown global")?,
-        self.layout
+        self.layout,
+        self.encoding
       )
     ))
   }
@@ -164,6 +166,7 @@ impl Render {
       K(k) => lua_literal(
         n.f.constants.get(*k).context("invalid constant")?,
         self.layout,
+        self.encoding,
       ),
       Global(k) => self.global(n, *k)?,
       Bool(v) => v.to_string(),
@@ -428,7 +431,14 @@ impl Render {
     if n.body.is_none() {
       self.helpers = true;
       let mut bytes = Vec::new();
-      prototype(n.f, id, "basic blocks", self.layout, &mut bytes)?;
+      prototype(
+        n.f,
+        id,
+        "basic blocks",
+        self.layout,
+        self.encoding,
+        &mut bytes,
+      )?;
       self.out.push_str(std::str::from_utf8(&bytes)?);
     } else if parent_uses_blocks {
       let up = (0..n.f.signature[0])
@@ -594,6 +604,7 @@ pub fn write_chunk(c: &Chunk, out: &mut impl Write) -> Result<()> {
   collect(&root, &mut globals);
   let mut r = Render {
     layout: c.layout,
+    encoding: TextEncoding::infer(&c.main),
     globals,
     out: String::new(),
     helpers: false,

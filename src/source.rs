@@ -4,6 +4,7 @@
 use crate::func::{Chunk, Constant, Function, Layout};
 use crate::listing::{literal, quoted};
 use anyhow::{bail, ensure, Context, Result};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::Write;
 
@@ -36,7 +37,57 @@ pub(super) fn fields(word: u32) -> (usize, usize, usize, usize, usize) {
   )
 }
 
-pub(super) fn lua_literal(k: &Constant, layout: Layout) -> String {
+// Lua strings carry bytes, with no encoding tag. Only strings that are
+// unambiguous printable text vote on the interpretation of ambiguous ones.
+#[derive(Clone, Copy)]
+pub(super) enum TextEncoding {
+  Utf8,
+  Gb18030,
+}
+
+fn printable(text: &str) -> bool {
+  !text.chars().any(char::is_control)
+}
+
+fn gb18030(bytes: &[u8]) -> Option<Cow<'_, str>> {
+  encoding_rs::GB18030
+    .decode_without_bom_handling_and_without_replacement(bytes)
+    .filter(|s| printable(s))
+}
+
+impl TextEncoding {
+  pub fn infer(f: &Function) -> Self {
+    fn count(f: &Function, utf: &mut usize, gb: &mut usize) {
+      for k in &f.constants {
+        let Constant::String(raw) = k else { continue };
+        let bytes = raw.strip_suffix(&[0]).unwrap_or(raw);
+        if bytes.is_ascii() {
+          continue;
+        }
+        match (
+          std::str::from_utf8(bytes).is_ok_and(printable),
+          gb18030(bytes).is_some(),
+        ) {
+          (true, false) => *utf += 1,
+          (false, true) => *gb += 1,
+          _ => {}
+        }
+      }
+      for child in &f.children {
+        count(child, utf, gb);
+      }
+    }
+    let (mut utf, mut gb) = (0, 0);
+    count(f, &mut utf, &mut gb);
+    if gb > utf {
+      Self::Gb18030
+    } else {
+      Self::Utf8
+    }
+  }
+}
+
+pub(super) fn lua_literal(k: &Constant, layout: Layout, encoding: TextEncoding) -> String {
   let value = literal(k, layout);
   if matches!(k, Constant::Number(_)) {
     return match value.as_str() {
@@ -51,13 +102,18 @@ pub(super) fn lua_literal(k: &Constant, layout: Layout) -> String {
   if let Constant::String(raw) = k {
     let bytes = raw.strip_suffix(&[0]).unwrap_or(raw);
     if !bytes.is_ascii() {
-      let decoded = std::str::from_utf8(bytes)
-        .ok()
-        .map(std::borrow::Cow::Borrowed)
-        .or_else(|| {
-          encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(bytes)
-        });
-      if let Some(hint) = decoded.filter(|v| !v.chars().any(char::is_control)) {
+      let utf8 = std::str::from_utf8(bytes).ok().filter(|s| printable(s));
+      let legacy = if matches!(encoding, TextEncoding::Gb18030) || utf8.is_none() {
+        gb18030(bytes)
+      } else {
+        None
+      };
+      if legacy.is_none() {
+        if let Some(text) = utf8 {
+          return format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+        }
+      }
+      if let Some(hint) = legacy {
         let mut sep = "=".to_owned();
         while hint.contains(&format!("]{sep}]")) {
           sep.push('=');
@@ -74,6 +130,7 @@ pub(super) fn prototype(
   id: &str,
   label: &str,
   layout: Layout,
+  encoding: TextEncoding,
   out: &mut impl Write,
 ) -> Result<()> {
   writeln!(
@@ -87,7 +144,11 @@ pub(super) fn prototype(
     f.signature[1],
     f.signature[2] & 4 != 0
   )?;
-  let constants: Vec<_> = f.constants.iter().map(|k| lua_literal(k, layout)).collect();
+  let constants: Vec<_> = f
+    .constants
+    .iter()
+    .map(|k| lua_literal(k, layout, encoding))
+    .collect();
   let constant = |i: usize| {
     constants
       .get(i)
