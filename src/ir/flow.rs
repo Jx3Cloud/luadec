@@ -1,7 +1,7 @@
 //! Register capture and liveness along Lua 5.1 control-flow edges.
 use super::Lift;
 use crate::source::fields;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) fn slot(r: usize) -> u128 {
   1u128.checked_shl(r as u32).unwrap_or(0)
@@ -32,11 +32,60 @@ pub(super) fn captures_in(f: &crate::func::Function, pcs: std::ops::Range<usize>
 }
 
 impl Lift<'_> {
-  // Folding across a back-edge target would move a one-time guard into
-  // the repeated condition, or remove the entry point of the loop.
-  pub(super) fn crosses_loop_header(&self, start: usize, end: usize) -> bool {
-    let headers = self.loop_headers.get_or_init(|| {
-      let mut headers: Vec<_> = self
+  // The lowest pending PC can only reach later instructions in a forward
+  // region. Once a single PC remains, both arms meet there or have exited.
+  pub(super) fn forward_join(
+    &self,
+    fall: usize,
+    jump: usize,
+    end: usize,
+    loop_exit: Option<usize>,
+    local_target: impl Fn(usize) -> usize,
+  ) -> Option<usize> {
+    let mut pending = BTreeSet::from([fall, jump]);
+    for _ in 0..256 {
+      let pc = pending.pop_first()?;
+      if pending.is_empty() {
+        return Some(pc);
+      }
+      let (op, _, _, c, bx) = self.ins(pc)?;
+      let next = match op {
+        2 if c != 0 => pc + 2,
+        22 => local_target(self.target(pc)?),
+        23..=27 => {
+          if self.ins(pc + 1)?.0 != 22 {
+            return None;
+          }
+          let target = local_target(self.target(pc + 1)?);
+          if Some(target) != loop_exit {
+            if target <= pc || target > end {
+              return None;
+            }
+            pending.insert(target);
+          }
+          pc + 2
+        }
+        29 | 30 => continue, // A returning path cannot reach the continuation.
+        31..=33 => return None,
+        34 if c == 0 => pc + 2,
+        36 => pc + 1 + usize::from(self.f.children.get(bx)?.signature[0]),
+        0..=37 => pc + 1,
+        _ => return None,
+      };
+      if Some(next) == loop_exit {
+        continue;
+      }
+      if next <= pc || next > end {
+        return None;
+      }
+      pending.insert(next);
+    }
+    None
+  }
+
+  pub(super) fn loop_headers(&self) -> &BTreeMap<usize, usize> {
+    self.loop_headers.get_or_init(|| {
+      self
         .f
         .code
         .iter()
@@ -45,16 +94,34 @@ impl Lift<'_> {
           if !matches!(w & 63, 22 | 31 | 32) {
             return None;
           }
-          self.target(pc).filter(|&to| to <= pc)
+          self
+            .target(pc)
+            .filter(|&to| to <= pc)
+            .map(|head| (head, pc))
         })
-        .collect();
-      headers.sort_unstable();
-      headers.dedup();
-      headers
-    });
-    headers
-      .get(headers.partition_point(|&pc| pc <= start))
-      .is_some_and(|&pc| pc < end)
+        .collect()
+    })
+  }
+  // Folding across a back-edge target would move a one-time guard into
+  // the repeated condition, or remove the entry point of the loop.
+  pub(super) fn crosses_loop_header(&self, start: usize, end: usize) -> bool {
+    self
+      .loop_headers()
+      .range(..end)
+      .next_back()
+      .is_some_and(|(&head, _)| head > start)
+  }
+
+  pub(super) fn unconditional_back_edge(&self, pc: usize) -> Option<usize> {
+    if self.ins(pc)?.0 != 22
+      || pc
+        .checked_sub(1)
+        .and_then(|prev| self.ins(prev))
+        .is_some_and(|i| matches!(i.0, 23..=27 | 33))
+    {
+      return None;
+    }
+    self.target(pc).filter(|&head| head <= pc)
   }
 
   // Propagate each local capture from its CLOSURE until CLOSE or return.

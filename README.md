@@ -35,3 +35,5 @@ The value-choice sample covers expressions such as `enabled and task.startTime o
 The boolean branch sample checks which paths return a strict boolean and which preserve a selected value, including nil. A guarded loop checks method lookup order, how often the receiver is evaluated, and how many arguments reach the method. The vararg case captures the Lua 5.1 implicit argument table and checks its identity, length and nil entries. [Sample source](tests/fixtures/boolean_branches.lua)
 
 To cover another reconstruction pattern, add a Lua sample, exercise both sides of its branches, and assert the source construct a reader should see.
+
+The forward-join sample follows guards whose paths return different Lua values, build a table, or return early. Its loops remove adjacent rows and wrap indices across multiple iterations. The harness checks which field reads and callbacks occur on each path. [Sample source](tests/fixtures/forward_joins.lua)

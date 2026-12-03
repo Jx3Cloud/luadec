@@ -31,6 +31,18 @@ impl Expr {
   fn inert(&self) -> bool {
     matches!(self, Reg(_) | K(_) | Bool(_) | Nil | Up(_) | LegacyArgs)
   }
+  fn truth(&self, constants: &[Constant]) -> Option<bool> {
+    match self {
+      Table(_) | Closure(..) | LegacyArgs => Some(true),
+      Nil => Some(false),
+      Bool(b) => Some(*b),
+      K(i) => Some(!matches!(
+        constants.get(*i)?,
+        Constant::Nil | Constant::Bool(false)
+      )),
+      _ => None,
+    }
+  }
 }
 fn reads(values: &[Expr]) -> Live {
   values.iter().fold(0, |m, x| m | x.reads())
@@ -246,32 +258,39 @@ pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live)
   operands(s, |e| site.visit(e, 0));
   true
 }
-// SELF caches the receiver before looking up a method. Colon syntax has
-// that same evaluation order when the receiver is an uncaptured local.
-pub(super) fn methods(e: &mut Expr, pins: Live, constants: &[Constant]) -> bool {
+pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) -> bool {
   let mut changed = false;
   match e {
     Field(a, b) | Binary(_, a, b) => {
-      changed |= methods(a, pins, constants);
-      changed |= methods(b, pins, constants)
+      changed |= simplify_expr(a, pins, constants);
+      changed |= simplify_expr(b, pins, constants)
     }
-    Unary(_, a) | Spread(a) => changed |= methods(a, pins, constants),
+    Unary(_, a) | Spread(a) => changed |= simplify_expr(a, pins, constants),
     Call(f, args) | Method(f, _, args) => {
-      changed |= methods(f, pins, constants);
+      changed |= simplify_expr(f, pins, constants);
       for v in args.iter_mut() {
-        changed |= methods(v, pins, constants)
+        changed |= simplify_expr(v, pins, constants)
       }
     }
     Table(entries) => {
       for (k, v) in entries {
         if let Some(k) = k {
-          changed |= methods(k, pins, constants)
+          changed |= simplify_expr(k, pins, constants)
         }
-        changed |= methods(v, pins, constants)
+        changed |= simplify_expr(v, pins, constants)
       }
     }
     _ => {}
   }
+  if let Binary(op @ ("and" | "or"), left, _) = e {
+    // The left operand still executes, including effects in table fields.
+    if left.truth(constants) == Some(*op == "or") {
+      *e = std::mem::replace(&mut **left, Nil);
+      return true;
+    }
+  }
+  // SELF caches the receiver before lookup. Colon syntax preserves that
+  // evaluation order for an uncaptured local.
   if let Call(f, args) = e {
     if let Field(base, k) = &**f {
       if let (Reg(r), K(i), Some(Reg(arg))) = (&**base, &**k, args.first()) {
@@ -444,10 +463,9 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
     body.retain(|s| !matches!(s, Stmt::Close(0)));
   }
 }
-// When a branch supplies a literal boolean, the other arm can stay lazy
-// in a Lua expression. Only the condition is coerced, so a selected nil,
-// number or table survives unchanged.
-fn boolean_choice(test: &Expr, yes: &[Stmt], no: &[Stmt]) -> Option<Stmt> {
+// A known boolean or a truthy then-arm can express a branch as a lazy
+// Lua expression. Preserve the selected operand, including nil.
+fn value_choice(test: &Expr, yes: &[Stmt], no: &[Stmt], constants: &[Constant]) -> Option<Stmt> {
   fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
     let [Stmt::Set(to, values)] = arm else {
       return None;
@@ -478,6 +496,11 @@ fn boolean_choice(test: &Expr, yes: &[Stmt], no: &[Stmt]) -> Option<Stmt> {
     (Bool(false), rhs) => choose("and", false, rhs),
     (rhs, Bool(true)) => choose("or", false, rhs),
     (rhs, Bool(false)) => choose("and", true, rhs),
+    (yes, no) if yes.truth(constants) == Some(true) => Binary(
+      "or",
+      Box::new(Binary("and", Box::new(test.clone()), Box::new(yes.clone()))),
+      Box::new(no.clone()),
+    ),
     _ => return None,
   };
   Some(Stmt::Set(vec![Reg(dst)], vec![value]))
@@ -520,7 +543,7 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
       _ => {}
     }
     if let Stmt::If(test, yes, no) = s {
-      if let Some(choice) = boolean_choice(test, yes, no) {
+      if let Some(choice) = value_choice(test, yes, no, constants) {
         *s = choice;
       } else if let [Stmt::Set(to, val)] = &yes[..] {
         if let ([Reg(dst)], [rhs]) = (&to[..], &val[..]) {
@@ -558,7 +581,7 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
     let mut rev: Vec<(Stmt, Live)> = Vec::with_capacity(body.len());
     let mut live = exit;
     for mut s in body.drain(..).rev() {
-      operands(&mut s, |e| changed |= methods(e, pins, constants));
+      operands(&mut s, |e| changed |= simplify_expr(e, pins, constants));
       if let (Stmt::Set(to, from), Some((Stmt::Each(i, _, iter, b), after))) = (&s, rev.last_mut())
       {
         let base = *i - 3;

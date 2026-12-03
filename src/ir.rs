@@ -84,6 +84,7 @@ impl<'a> Node<'a> {
       all_captures: flow::captures(f),
       open_at: std::cell::OnceCell::new(),
       loop_headers: std::cell::OnceCell::new(),
+      graph_budget: None,
     };
     let mut body = if f.signature[1] <= f.signature[3]
       && (f.signature[2] & 4 == 0 || (f.signature[2] & 7 == 7 && f.signature[1] < f.signature[3]))
@@ -94,7 +95,12 @@ impl<'a> Node<'a> {
           .iter()
           .all(|word| !matches!(word & 63,22..=27|31..=33)))
     {
-      lift.region(0, f.code.len(), 0, None)
+      lift.region(0, f.code.len(), 0, None).or_else(|| {
+        // Shared branch tails may need to appear in more than one arm.
+        // Bound the work and output when the graph is deeply interleaved.
+        lift.graph_budget = Some(256 + 8 * f.code.len());
+        lift.region(0, f.code.len(), 0, None)
+      })
     } else {
       None
     };
@@ -191,11 +197,44 @@ pub(super) fn has_free_break(body: &[Stmt]) -> bool {
     _ => false,
   })
 }
+
+// A loop with several back edges can still have one entry condition.
+// Peel its first break guard, keeping any receiver or call setup inside
+// the loop so it runs again on every iteration.
+fn while_loop(mut body: Vec<Stmt>) -> Stmt {
+  fn break_guard(stmt: &Stmt) -> Option<Expr> {
+    let Stmt::If(test, yes, no) = stmt else {
+      return None;
+    };
+    let (test, arm) = match (&yes[..], &no[..]) {
+      ([inner], []) => (test.clone(), inner),
+      ([], [inner]) => (negate(test.clone()), inner),
+      _ => return None,
+    };
+    if matches!(arm, Stmt::Break) {
+      Some(test)
+    } else {
+      Some(binary("and", test, break_guard(arm)?))
+    }
+  }
+  if let Some(i) = body
+    .iter()
+    .position(|stmt| !matches!(stmt, Stmt::Set(..) | Stmt::Call(_)))
+  {
+    if let Some(guard) = break_guard(&body[i]) {
+      let rest = body.split_off(i + 1);
+      body.pop();
+      return Stmt::While(body, guards::invert_guard(guard), rest);
+    }
+  }
+  Stmt::While(Vec::new(), Expr::Bool(true), body)
+}
 struct Lift<'a> {
   f: &'a Function,
   all_captures: u128,
   open_at: std::cell::OnceCell<Vec<u128>>,
-  loop_headers: std::cell::OnceCell<Vec<usize>>,
+  loop_headers: std::cell::OnceCell<std::collections::BTreeMap<usize, usize>>,
+  graph_budget: Option<usize>,
 }
 impl Lift<'_> {
   fn ins(&self, pc: usize) -> Option<(usize, usize, usize, usize, usize)> {
@@ -259,10 +298,40 @@ impl Lift<'_> {
     } else {
       None
     };
-    let local_target = |target| if Some(target) == join { end } else { target };
+    // An early jump to this loop's head has the same effect as reaching
+    // its final back edge. Numeric and generic for loops have distinct
+    // iterator instructions and keep their original targets.
+    let back_edge = loop_exit
+      .and_then(|exit| {
+        let latch = exit.checked_sub(1)?;
+        Some((self.unconditional_back_edge(latch)?, latch))
+      })
+      .filter(|_| self.graph_budget.is_some());
+    let local_target = |target| {
+      if Some(target) == join {
+        return end;
+      }
+      if let Some((head, latch)) = back_edge {
+        if target == head {
+          return latch;
+        }
+      }
+      target
+    };
     // Identify the start of repeated condition evaluation, including its operands.
     let mut offsets = std::collections::BTreeMap::new();
     while pc < end {
+      if let Some(remaining) = &mut self.graph_budget {
+        *remaining = remaining.checked_sub(1)?;
+        if let Some(&latch) = self.loop_headers().get(&pc) {
+          if open.is_none() && latch < end && self.unconditional_back_edge(latch) == Some(pc) {
+            let inner = self.region(pc, latch, depth + 1, Some(latch + 1))?;
+            body.push(while_loop(inner));
+            pc = latch + 1;
+            continue;
+          }
+        }
+      }
       offsets.insert(pc, body.len());
       let (op, a, b, c, bx) = self.ins(pc)?;
       // Check every register operand before using it as a lexical slot.
@@ -348,6 +417,10 @@ impl Lift<'_> {
           if iter == end {
             break;
           }
+          if self.graph_budget.is_some() && pc < iter && iter < end && self.ins(iter)?.0 != 33 {
+            pc = iter;
+            continue;
+          }
           if iter <= pc || iter + 2 > end {
             return None;
           }
@@ -407,6 +480,34 @@ impl Lift<'_> {
           if dest < pc + 2 {
             return None;
           }
+          if op != 27 {
+            if let Some((join, value)) = self.boolean_value(pc + 2, dest, end, &cond) {
+              body.push(value);
+              pc = join;
+              continue;
+            }
+            if let Some((join, value)) = self.guarded_value(pc, dest, end, depth, loop_exit, &cond)
+            {
+              body.extend(value);
+              pc = join;
+              continue;
+            }
+          }
+          if self.graph_budget.is_some() {
+            if let Some(join) = self
+              .forward_join(pc + 2, dest, end, loop_exit, local_target)
+              .filter(|&join| !self.crosses_loop_header(pc, join))
+            {
+              let yes = self.region(pc + 2, join, depth + 1, loop_exit)?;
+              let mut no = self.region(dest, join, depth + 1, loop_exit)?;
+              if op == 27 {
+                no.insert(0, assign(Reg(b)));
+              }
+              body.push(Stmt::If(cond, yes, no));
+              pc = join;
+              continue;
+            }
+          }
           if op == 27 {
             body.push(Stmt::If(
               cond,
@@ -414,16 +515,6 @@ impl Lift<'_> {
               vec![assign(Reg(b))],
             ));
             pc = dest;
-            continue;
-          }
-          if let Some((join, value)) = self.boolean_value(pc + 2, dest, end, &cond) {
-            body.push(value);
-            pc = join;
-            continue;
-          }
-          if let Some((join, value)) = self.guarded_value(pc, dest, end, depth, loop_exit, &cond) {
-            body.extend(value);
-            pc = join;
             continue;
           }
           let jump = if dest > pc + 2 && self.ins(dest - 1)?.0 == 22 {
