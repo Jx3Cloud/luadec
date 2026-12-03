@@ -134,6 +134,14 @@ impl Lift<'_> {
     let mut body = Vec::new();
     let mut pc = start;
     let mut open: Option<(usize, Expr)> = None;
+    // A then-arm ends at the JMP over its else-arm. A nested test can jump
+    // directly to the same join instead of landing on that final JMP.
+    let join = if self.ins(end).is_some_and(|i| i.0 == 22) {
+      self.target(end).filter(|&target| target > end)
+    } else {
+      None
+    };
+    let local_target = |target| if Some(target) == join { end } else { target };
     // Identify the start of repeated condition evaluation, including its operands.
     let mut offsets = std::collections::BTreeMap::new();
     while pc < end {
@@ -215,7 +223,10 @@ impl Lift<'_> {
         }
         22 if self.target(pc) == loop_exit && loop_exit.is_some() => Stmt::Break,
         22 => {
-          let iter = self.target(pc)?;
+          let iter = local_target(self.target(pc)?);
+          if iter == end {
+            break;
+          }
           if iter <= pc || iter + 2 > end {
             return None;
           }
@@ -239,7 +250,7 @@ impl Lift<'_> {
           let compound = if op == 27 {
             None
           } else {
-            self.compound_guard(pc, end, depth)
+            self.compound_guard(pc, end, depth, local_target)
           };
           let is_compound = compound.is_some();
           let cond = if let Some((last, cond)) = compound {
@@ -248,7 +259,7 @@ impl Lift<'_> {
           } else {
             self.predicate(pc)?
           };
-          let dest = self.target(pc + 1)?;
+          let dest = local_target(self.target(pc + 1)?);
           if dest > end {
             if op != 27 && Some(dest) == loop_exit {
               body.push(Stmt::If(negate(cond), vec![Stmt::Break], vec![]));
@@ -325,7 +336,7 @@ impl Lift<'_> {
             }
           }
           let jump = if dest > pc + 2 && self.ins(dest - 1)?.0 == 22 {
-            Some(self.target(dest - 1)?)
+            Some(local_target(self.target(dest - 1)?))
           } else {
             None
           };
@@ -446,9 +457,8 @@ impl Lift<'_> {
       body.push(stmt);
       pc = next;
       if terminates {
-        if !(pc..end).all(|i| self.ins(i).is_some_and(|v| v.0 == 30)) {
-          return None;
-        }
+        // The region has a single entry. Other branches entering later
+        // instructions are lifted separately by the enclosing region.
         break;
       }
     }

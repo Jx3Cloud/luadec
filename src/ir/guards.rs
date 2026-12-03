@@ -147,8 +147,9 @@ impl Lift<'_> {
     first: usize,
     end: usize,
     depth: usize,
+    local_target: impl Fn(usize) -> usize,
   ) -> Option<(usize, Expr)> {
-    let mut tests = vec![(first, first, self.target(first + 1)?)];
+    let mut tests = vec![(first, first, local_target(self.target(first + 1)?))];
     let mut limit = end.min(tests[0].2);
     let mut start = first + 2;
     let mut matched = 0;
@@ -167,7 +168,7 @@ impl Lift<'_> {
       if pc + 1 >= limit || !matches!(self.ins(pc)?.0, 23..=26) || self.ins(pc + 1)?.0 != 22 {
         break;
       }
-      let jump = self.target(pc + 1)?;
+      let jump = local_target(self.target(pc + 1)?);
       if jump <= pc + 2 || jump > end {
         break;
       }
