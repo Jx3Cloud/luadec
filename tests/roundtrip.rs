@@ -54,6 +54,81 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn grouped_guards_keep_short_circuit_calls_in_bytecode_order() -> Result<()> {
+  check(
+    include_str!("fixtures/grouped_guards.lua"),
+    r#"
+      local records = {}
+      on_remove(nil)
+      for first=1,3 do
+        for second=1,3 do
+          for levels=0,3 do
+            local calls, n = {}, 0
+            on_remove({
+              GetMode=function()
+                n=n+1; calls[#calls+1]="attachment"; return n==1 and first or second
+              end,
+              GetOptionLevel=function(id)
+                calls[#calls+1]=id; return math.floor(levels / (id==10 and 1 or 2)) % 2
+              end,
+              activate=function() calls[#calls+1]="activated" end,
+            })
+            records[#records+1] = table.concat(calls, ",")
+          end
+        end
+      end
+      for mask=0,255 do
+        local calls = {}
+        local result = select_group(function(i)
+          calls[#calls+1]=i
+          if math.floor(mask/2^(i-1))%2==1 then return 0 end
+        end)
+        records[#records+1] = result..table.concat(calls)
+      end
+      for _, active in ipairs({true, false}) do
+        for _, used in ipairs({0, 4, 5, 6, 0/0}) do
+          local calls = {}
+          local fields = {
+            active=active, used=used, capacity=10, hasFlag=function() return false end,
+            add=function() calls[#calls+1]="added" end, remove=function() calls[#calls+1]="removed" end
+          }
+          eligible(setmetatable({}, {__index=function(_,k) calls[#calls+1]=k return fields[k] end}))
+          records[#records+1] = table.concat(calls, ",")
+        end
+      end
+      return table.concat(records, "/")
+    "#,
+    &[
+      ".GetMode() == 1 and ",
+      "\n      or ",
+      "elseif ",
+      ".used >= 0.5 * ",
+    ],
+  )
+}
+
+#[test]
+fn reversed_comparisons_preserve_lookup_and_metamethod_order() -> Result<()> {
+  check(
+    "function compare(t) return t.left > t.right, t.left >= t.right, not (t.left < t.right) end",
+    r#"
+      local logs = {}
+      for _, useLE in ipairs({false, true}) do
+        local meta = {__lt=function(a,b) logs[#logs+1]=a.name.."<"..b.name return true end}
+        if useLE then meta.__le=function(a,b) logs[#logs+1]=a.name.."<="..b.name return false end end
+        local t=setmetatable({}, {__index=function(_, name)
+          logs[#logs+1]=name; return setmetatable({name=name},meta)
+        end})
+        local a,b,c=compare(t)
+        logs[#logs+1]=tostring(a)..tostring(b)..tostring(c)
+      end
+      return table.concat(logs, ",")
+    "#,
+    &[".left > ", ".left >= "],
+  )
+}
+
+#[test]
 fn nested_branches_share_a_join_and_skip_dead_code() -> Result<()> {
   check(
     include_str!("fixtures/shared_join.lua"),
@@ -171,6 +246,54 @@ fn mixed_guards_preserve_truthiness_and_side_effect_order() -> Result<()> {
         }
       }
     }
+  }
+  Ok(())
+}
+
+#[test]
+fn all_five_operand_branch_shapes_preserve_their_call_traces() -> Result<()> {
+  fn expressions(start: u8, end: u8) -> Vec<String> {
+    if end == start {
+      return vec![format!("p({start})")];
+    }
+    let mut shapes = Vec::new();
+    for split in start..end {
+      let right = expressions(split + 1, end);
+      for left in expressions(start, split) {
+        for right in &right {
+          for op in ["and", "or"] {
+            shapes.push(format!("({left} {op} {right})"));
+          }
+        }
+      }
+    }
+    shapes
+  }
+  let exercise = r#"
+    local result = {}
+    for mask=0,31 do
+      local calls = {}
+      local branch = choose(function(i)
+        calls[#calls+1]=i
+        if math.floor(mask / 2^(i-1)) % 2 == 1 then return "" end
+      end)
+      result[#result+1] = branch .. table.concat(calls)
+    end
+    return table.concat(result,"/")
+  "#;
+  let compiler = Lua::new();
+  for expr in expressions(1, 5) {
+    let sample = format!("function choose(p) if {expr} then return 'T' else return 'F' end end");
+    let original = compiler.load(&sample).into_function()?.dump(false);
+    let mut source = Vec::new();
+    reconstruct(&Chunk::decode(&original)?, &mut source)?;
+    let text = std::str::from_utf8(&source)?;
+    assert!(!text.contains("local code ="), "{sample}\n{text}");
+    assert_eq!(
+      run(&source, exercise)?,
+      run(&original, exercise)?,
+      "{sample}\n{text}"
+    );
   }
   Ok(())
 }

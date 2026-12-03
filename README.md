@@ -26,4 +26,6 @@ cargo test -p luadec
 
 The tests compile small Lua programs with the bundled Lua 5.1 compiler and execute the original bytecode and recovered source in separate VMs. The [sample programs](tests/fixtures) cover short-circuit guards, branches that share an exit, unreachable statements and exits from nested loops. The [test harness](tests/roundtrip.rs) checks call order, return values and the expected source constructs. It also reconstructs each sample with debug names stripped and with an alternate serialized layout.
 
+The grouped guard sample uses callbacks that read the same state more than once. Its tests vary the values returned by successive getter calls. The harness also compares the call trace for every way to group five predicates with `and` and `or`, and checks the operand order seen by Lua comparison metamethods. [Sample source](tests/fixtures/grouped_guards.lua)
+
 To cover another reconstruction pattern, add a Lua sample, exercise both sides of its branches, and assert the source construct a reader should see.

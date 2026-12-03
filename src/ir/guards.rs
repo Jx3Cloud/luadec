@@ -41,6 +41,13 @@ impl Lift<'_> {
       }
     };
     let (test, inverted) = match op {
+      24 | 25 if operand(b) && operand(c) && b > c => {
+        // Lua encodes x > y as LT y x. At this instruction both operands
+        // are already values. Try the lower register first, which matches
+        // the compiler's usual order of temporary allocation. Substitution
+        // separately checks whether each producer can move into that order.
+        (binary([">", ">="][op - 24], rk(c), rk(b)), a != 0)
+      }
       23..=25 if operand(b) && operand(c) => {
         (binary(["==", "<", "<="][op - 23], rk(b), rk(c)), a != 0)
       }
@@ -142,6 +149,10 @@ impl Lift<'_> {
     true
   }
 
+  // A predicate jumps over its fallthrough arm when it is false. Adjacent
+  // groups with a common exit form a short-circuit expression. Reducing a
+  // group keeps the two exits of its rightmost test, so an earlier jump can
+  // skip an entire parenthesized operand.
   pub(super) fn compound_guard(
     &mut self,
     first: usize,
@@ -149,53 +160,64 @@ impl Lift<'_> {
     depth: usize,
     local_target: impl Fn(usize) -> usize,
   ) -> Option<(usize, Expr)> {
-    let mut tests = vec![(first, first, local_target(self.target(first + 1)?))];
-    let mut limit = end.min(tests[0].2);
+    let first_jump = local_target(self.target(first + 1)?);
+    if first_jump <= first + 2 || first_jump > end {
+      return None;
+    }
+    let mut groups = vec![Guard {
+      condition: self.predicate(first)?,
+      jump: first_jump,
+    }];
     let mut start = first + 2;
-    let mut matched = 0;
-    while tests.len() < 24 {
-      let mut pc = start;
-      while pc + 1 < limit && pc - start < 32 {
-        let (op, _, b, c, _) = self.ins(pc)?;
-        if matches!(op, 23..=26) {
+    let mut best = None;
+    for _ in 1..24 {
+      let Some(test) = self.next_guard_test(start, end) else {
+        break;
+      };
+      let jump = local_target(self.target(test + 1)?);
+      let fallthrough = test + 2;
+      if jump <= fallthrough || jump > end {
+        break;
+      }
+      let Some(mut condition) = self.guard_operand(start, test, depth) else {
+        break;
+      };
+      while let Some(left) = groups.last() {
+        if left.jump != fallthrough && left.jump != jump {
           break;
         }
-        if !(matches!(op, 0|1|4..=6|11..=21) || op == 2 && c == 0 || op == 28 && b > 0 && c == 2) {
-          return finish_guard(self, &tests[..matched], depth);
-        }
-        pc += 1;
+        let left = groups.pop().unwrap();
+        condition = if left.jump == jump {
+          binary("and", left.condition, condition)
+        } else {
+          binary("or", invert_guard(left.condition), condition)
+        };
       }
-      if pc + 1 >= limit || !matches!(self.ins(pc)?.0, 23..=26) || self.ins(pc + 1)?.0 != 22 {
-        break;
+      if groups.is_empty() {
+        best = Some((test, condition.clone()));
       }
-      let jump = local_target(self.target(pc + 1)?);
-      if jump <= pc + 2 || jump > end {
-        break;
-      }
-      let common = tests
-        .iter()
-        .all(|&(_, _, dest)| dest == pc + 2 || dest == jump);
-      tests.push((start, pc, jump));
-      if common {
-        matched = tests.len();
-      }
-      start = pc + 2;
-      limit = limit.min(jump);
+      groups.push(Guard { condition, jump });
+      start = fallthrough;
     }
-    finish_guard(self, &tests[..matched], depth)
+    best
   }
-}
 
-fn finish_guard(
-  lift: &mut Lift<'_>,
-  tests: &[(usize, usize, usize)],
-  depth: usize,
-) -> Option<(usize, Expr)> {
-  let (_, last, _) = *tests.last()?;
-  let mut result = None;
-  for &(start, test, jump) in tests.iter().rev() {
-    let setup = lift.region(start, test, depth + 1, None)?;
-    let mut predicate = Stmt::If(lift.predicate(test)?, Vec::new(), Vec::new());
+  fn next_guard_test(&self, start: usize, end: usize) -> Option<usize> {
+    for pc in start..end.saturating_sub(1).min(start + 32) {
+      let (op, _, b, c, _) = self.ins(pc)?;
+      if matches!(op, 23..=26) {
+        return (self.ins(pc + 1)?.0 == 22).then_some(pc);
+      }
+      if !(matches!(op, 0|1|4..=6|11..=21) || op == 2 && c == 0 || op == 28 && b > 0 && c == 2) {
+        break;
+      }
+    }
+    None
+  }
+
+  fn guard_operand(&mut self, start: usize, test: usize, depth: usize) -> Option<Expr> {
+    let setup = self.region(start, test, depth + 1, None)?;
+    let mut predicate = Stmt::If(self.predicate(test)?, Vec::new(), Vec::new());
     let mut written = 0;
     for stmt in setup.into_iter().rev() {
       let Stmt::Set(lhs, rhs) = stmt else {
@@ -204,22 +226,29 @@ fn finish_guard(
       let ([Expr::Reg(r)], [value]) = (&lhs[..], &rhs[..]) else {
         return None;
       };
-      if !crate::simplify::substitute(&mut predicate, *r, value, lift.all_captures) {
+      if !crate::simplify::substitute(&mut predicate, *r, value, self.all_captures) {
         return None;
       }
       written |= slot(*r);
     }
-    if !lift.dead_on_edges(test, written) {
-      return None;
-    }
     let Stmt::If(cond, _, _) = predicate else {
       unreachable!()
     };
-    result = Some(match result {
-      None => cond,
-      Some(rhs) if jump == last + 2 => binary("or", negate(cond), rhs),
-      Some(rhs) => binary("and", cond, rhs),
-    });
+    self.dead_on_edges(test, written).then_some(cond)
   }
-  Some((last, result?))
+}
+
+struct Guard {
+  condition: Expr,
+  jump: usize,
+}
+
+// Only used in truth tests. Push the inversion down to the leaves so a
+// grouped pair of comparisons can render as e.g. "a == b and c == d".
+fn invert_guard(e: Expr) -> Expr {
+  match e {
+    Expr::Binary("and", a, b) => binary("or", invert_guard(*a), invert_guard(*b)),
+    Expr::Binary("or", a, b) => binary("and", invert_guard(*a), invert_guard(*b)),
+    e => negate(e),
+  }
 }
