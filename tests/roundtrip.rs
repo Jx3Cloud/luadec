@@ -89,6 +89,40 @@ fn list_constructors_keep_evaluation_order_and_open_results() -> Result<()> {
 }
 
 #[test]
+fn option_constructors_preserve_callbacks_and_nil_arguments() -> Result<()> {
+  check(
+    include_str!("fixtures/callback_options.lua"),
+    r#"
+      local trace = {}
+      local token = "first"
+      local labels = setmetatable({}, {__index = function(_, k)
+        trace[#trace + 1] = k
+        return k == "token" and token or k
+      end})
+      local actions = BuildActions(labels,
+        function(value, tag) return tag, value end,
+        function(value, tag) return value, tag end)
+      assert(actions.title == "title" and actions[1].text == "yes" and actions[2].text == "no")
+      assert(table.concat(trace, ",") == "title,yes,no")
+      token = "second"
+      local tag, value = actions[1].action(false)
+      assert(tag == "second" and value == false)
+      value, tag = actions[2].action(nil)
+      assert(value == nil and tag == "second")
+      local t = Bind(false, 4, nil, 6)
+      assert(t[1] == false and t[2] == nil and t[3] == nil and t[4] == 4 and t[5] == nil and t[6] == 6)
+      Reset(1, 2, 3, function(b, snapshot)
+        local a, c = snapshot()
+        assert(b == nil and a == nil and c == nil and select('#', snapshot()) == 2)
+        trace[#trace + 1] = "reset"
+      end)
+      return table.concat(trace, ",")
+    "#,
+    &["return {\n    title =", "nil, nil, ... }"],
+  )
+}
+
+#[test]
 fn large_array_constructors_preserve_native_iteration_across_optimization_windows() -> Result<()> {
   use std::fmt::Write;
   let mut sample = String::from("function Records(read) return {\n");

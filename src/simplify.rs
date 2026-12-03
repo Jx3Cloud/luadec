@@ -490,7 +490,24 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
     exit = before(&part, exit, Live::EMPTY) | pins;
     optimized.push((pins, after, part));
   }
-  body.extend(optimized.into_iter().rev().flat_map(|(_, _, part)| part));
+  // A callback's first capture can split a table constructor or an argument
+  // list. Finish simplifying each lifetime separately before joining them,
+  // then protect all the captured slots while folding across the boundary.
+  let mut windows = optimized.into_iter().rev().peekable();
+  while let Some((initial_pins, mut exit, mut part)) = windows.next() {
+    let mut pins = initial_pins;
+    while let Some((more_pins, after, mut tail)) = windows.next_if(|(next, _, tail)| {
+      *next != pins && pins & !*next == Live::EMPTY && part.len() + tail.len() <= 2048
+    }) {
+      part.append(&mut tail);
+      pins = more_pins;
+      exit = after;
+    }
+    if pins != initial_pins {
+      simplify(&mut part, exit, Live::EMPTY, pins, constants);
+    }
+    body.append(&mut part);
+  }
   if body.iter().any(|s| matches!(s, Stmt::Close(_))) {
     let mut later = cells;
     for stmt in body.iter_mut().rev() {
@@ -643,6 +660,27 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
           live = live_in(next, *after, on_break) | pins;
           changed = true;
           continue;
+        }
+      }
+      // LOADNIL can fill several arguments or list fields in one instruction.
+      // Keep any slots that are captured or still needed after this consumer.
+      if let (Stmt::Set(slots, values), Some((next, after))) = (&mut s, rev.last_mut()) {
+        if slots.len() > 1 && matches!(values.as_slice(), [Nil]) {
+          let across = through(next, *after, on_break) | pins;
+          let count = slots.len();
+          slots.retain(|slot| match slot {
+            Reg(r) => {
+              across.contains(*r) || (live.contains(*r) && !substitute(next, *r, &Nil, pins))
+            }
+            _ => true,
+          });
+          if slots.len() != count {
+            changed = true;
+            live = live_in(next, *after, on_break) | pins;
+            if slots.is_empty() {
+              continue;
+            }
+          }
         }
       }
       if let Stmt::Set(lhs, rhs) = &s {
