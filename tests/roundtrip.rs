@@ -1540,3 +1540,31 @@ fn string_literals_preserve_whitespace_binary_data_and_comment_delimiters() -> R
     &[r#"UTF-8\t中文\n\"字\"\\路径\r\n"#],
   )
 }
+
+#[test]
+fn local_names_follow_getters_and_lexically_visible_globals() -> Result<()> {
+  check(
+    include_str!("fixtures/local_names.lua"),
+    r#"
+      arg1, rowCount, zoom = "event", 19, 99
+      Panel = { GetZoom = function() return 2 end }
+      function GetID() return 7 end
+      local object = { count = 13, GetRowCount = function(self) return self.count end,
+                       GetCapacity = function() return 81 end }
+      assert(InspectPanel(object) == 22)
+      local listen = ListenForItem(object)
+      object.count, rowCount = 1, 23
+      assert(ChangingSlot(object, false) == 1 and ChangingSlot(object, true) == 81)
+      local captured, current, event = listen()
+      assert(captured == 13 and current == 23 and event == "event")
+      return table.concat({EventArguments()}, "/")
+    "#,
+    &[
+      "function InspectPanel(arg1)",
+      "local rowCount = arg1:GetRowCount()",
+      "local zoom = Panel.GetZoom()",
+      "local id = GetID()",
+      "function ListenForItem(arg1_2)",
+    ],
+  )
+}

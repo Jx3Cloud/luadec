@@ -8,6 +8,7 @@ pub(crate) use guards::invert_guard;
 use crate::func::{Constant, Function};
 use crate::registers::{range, slot, Registers};
 use crate::source::fields;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Capture {
@@ -87,10 +88,23 @@ pub(crate) struct Node<'a> {
   pub body: Option<Vec<Stmt>>,
   pub children: Vec<Node<'a>>,
   pub cells: Registers,
+  // A local in this function must leave these global accesses visible in
+  // its own body and in every closure it encloses.
+  pub globals: HashSet<&'a str>,
 }
 impl<'a> Node<'a> {
   pub fn lift(f: &'a Function) -> Self {
-    let children = f.children.iter().map(Node::lift).collect();
+    let children: Vec<_> = f.children.iter().map(Node::lift).collect();
+    let mut globals: HashSet<_> = children
+      .iter()
+      .flat_map(|child| child.globals.iter().copied())
+      .collect();
+    for word in &f.code {
+      let (op, _, _, _, k) = fields(*word);
+      if matches!(op, 5 | 7) {
+        globals.extend(global_name(f, k));
+      }
+    }
     let mut lift = Lift {
       f,
       all_captures: flow::captures(f),
@@ -156,6 +170,7 @@ impl<'a> Node<'a> {
       body,
       children,
       cells,
+      globals,
     };
     if let Some(body) = &mut node.body {
       crate::simplify::block(body, &f.constants, cells);
