@@ -3,7 +3,7 @@
 use crate::func::{Chunk, Constant, Layout};
 use crate::ir::{global_name, Capture, Expr, Node, Stmt};
 use crate::registers::Registers;
-use crate::source::{fields, identifier, lua_literal, prototype, TextEncoding};
+use crate::source::{identifier, lua_literal, prototype, TextEncoding};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -12,7 +12,6 @@ use std::io::Write;
 struct Render {
   layout: Layout,
   encoding: TextEncoding,
-  globals: HashSet<String>,
   out: String,
   helpers: bool,
   env: bool,
@@ -77,7 +76,7 @@ fn can_declare(child: &Node, captures: &[Capture], scope: &Scope) -> bool {
 }
 impl Render {
   fn scope(&self, node: &Node, up: Vec<Binding>) -> Scope {
-    let mut used = self.globals.clone();
+    let mut used = reserved_names(node);
     used.extend(up.iter().map(|u| u.name().to_owned()));
     let f = node.f;
     let mut names: HashMap<usize, HashSet<&str>> = HashMap::new();
@@ -654,6 +653,13 @@ const RESERVED: &[&str] = &[
   "__lua_main",
   "arg",
 ];
+fn reserved_names(n: &Node) -> HashSet<String> {
+  RESERVED
+    .iter()
+    .chain(&n.globals)
+    .map(|s| (*s).to_owned())
+    .collect()
+}
 fn params(n: &Node, s: &Scope) -> String {
   let mut params = s.regs[..n.f.signature[1] as usize].to_vec();
   if n.f.signature[2] & 2 != 0 {
@@ -698,6 +704,29 @@ fn operand(e: &Expr, text: String, level: u8, group_equal: bool) -> String {
     text
   }
 }
+fn getter_name(name: &str) -> Option<String> {
+  let suffix = name.strip_prefix("Get")?;
+  let capitals = suffix.bytes().take_while(u8::is_ascii_uppercase).count();
+  if capitals == 0 {
+    return None;
+  }
+  // Lowercase the initial word or acronym: GetName, GetID, GetUIScale.
+  let word = if capitals > 1
+    && suffix
+      .as_bytes()
+      .get(capitals)
+      .is_some_and(u8::is_ascii_lowercase)
+  {
+    capitals - 1
+  } else {
+    capitals
+  };
+  Some(format!(
+    "{}{}",
+    suffix[..word].to_ascii_lowercase(),
+    &suffix[word..]
+  ))
+}
 // Use a getter or field as a hint only when every surviving assignment to
 // this slot agrees. Reused VM slots otherwise keep a neutral name.
 fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String>>) {
@@ -717,16 +746,12 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
         for (i, lhs) in to.iter().enumerate() {
           if let Expr::Reg(r) = lhs {
             let hint = match v.get(i) {
-              Some(Expr::Call(f, _)) => {
-                if let Expr::Global(k) = **f {
-                  global_name(n.f, k)
-                    .and_then(|s| s.strip_prefix("Get"))
-                    .filter(|s| s.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
-                    .map(|s| format!("{}{}", s[..1].to_ascii_lowercase(), &s[1..]))
-                } else {
-                  None
-                }
-              }
+              Some(Expr::Call(f, _)) => match f.as_ref() {
+                Expr::Global(k) => global_name(n.f, *k).and_then(getter_name),
+                Expr::Field(_, k) => key(n, k).and_then(getter_name),
+                _ => None,
+              },
+              Some(Expr::Method(_, name, _)) => getter_name(name),
               Some(Expr::Field(_, k)) => key(n, k).map(str::to_owned),
               _ => None,
             };
@@ -738,7 +763,13 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
         record(hints, *r, Some("index".into()));
         infer_names(n, b, hints)
       }
-      Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) | Stmt::Locals(_, b) => infer_names(n, b, hints),
+      Stmt::Each(r, count, _, b) => {
+        for i in *r..r + count {
+          record(hints, i, None);
+        }
+        infer_names(n, b, hints)
+      }
+      Stmt::Repeat(b, _) | Stmt::Locals(_, b) => infer_names(n, b, hints),
       Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
         infer_names(n, a, hints);
         infer_names(n, b, hints)
@@ -769,26 +800,10 @@ fn prefix(e: &Expr, s: String) -> String {
   }
 }
 pub fn write_chunk(c: &Chunk, out: &mut impl Write) -> Result<()> {
-  fn collect(n: &Node, g: &mut HashSet<String>) {
-    for w in &n.f.code {
-      let (op, _, _, _, k) = fields(*w);
-      if matches!(op, 5 | 7) {
-        if let Some(name) = global_name(n.f, k) {
-          g.insert(name.into());
-        }
-      }
-    }
-    for n in &n.children {
-      collect(n, g)
-    }
-  }
   let root = Node::lift(&c.main);
-  let mut globals = RESERVED.iter().map(|s| s.to_string()).collect();
-  collect(&root, &mut globals);
   let mut r = Render {
     layout: c.layout,
     encoding: TextEncoding::infer(&c.main),
-    globals,
     out: String::new(),
     helpers: false,
     env: false,
@@ -798,7 +813,7 @@ pub fn write_chunk(c: &Chunk, out: &mut impl Write) -> Result<()> {
   r.factories(&root, "0", false)?;
   let factories = std::mem::take(&mut r.out);
   if root.body.is_some() {
-    let mut taken = r.globals.clone();
+    let mut taken = reserved_names(&root);
     let up = (0..root.f.signature[0])
       .map(|i| allocate(format!("upvalue{}", i + 1), &mut taken))
       .collect::<Vec<_>>();

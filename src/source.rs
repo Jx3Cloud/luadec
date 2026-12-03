@@ -2,7 +2,7 @@
 //! Lua expressions. Block transitions preserve arbitrary branches in stripped
 //! prototypes, including branches which cannot be expressed as a single loop.
 use crate::func::{Chunk, Constant, Function, Layout};
-use crate::listing::{literal, quoted};
+use crate::listing::{literal, quoted, quoted_text};
 use anyhow::{bail, ensure, Context, Result};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -45,14 +45,16 @@ pub(super) enum TextEncoding {
   Gb18030,
 }
 
-fn printable(text: &str) -> bool {
-  !text.chars().any(char::is_control)
+fn readable_text(text: &str) -> bool {
+  text
+    .chars()
+    .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
 }
 
 fn gb18030(bytes: &[u8]) -> Option<Cow<'_, str>> {
   encoding_rs::GB18030
     .decode_without_bom_handling_and_without_replacement(bytes)
-    .filter(|s| printable(s))
+    .filter(|s| readable_text(s))
 }
 
 impl TextEncoding {
@@ -65,7 +67,7 @@ impl TextEncoding {
           continue;
         }
         match (
-          std::str::from_utf8(bytes).is_ok_and(printable),
+          std::str::from_utf8(bytes).is_ok_and(readable_text),
           gb18030(bytes).is_some(),
         ) {
           (true, false) => *utf += 1,
@@ -101,7 +103,7 @@ pub(super) fn lua_literal(k: &Constant, layout: Layout, encoding: TextEncoding) 
   if let Constant::String(raw) = k {
     let bytes = raw.strip_suffix(&[0]).unwrap_or(raw);
     if !bytes.is_ascii() {
-      let utf8 = std::str::from_utf8(bytes).ok().filter(|s| printable(s));
+      let utf8 = std::str::from_utf8(bytes).ok().filter(|s| readable_text(s));
       let legacy = if matches!(encoding, TextEncoding::Gb18030) || utf8.is_none() {
         gb18030(bytes)
       } else {
@@ -109,14 +111,20 @@ pub(super) fn lua_literal(k: &Constant, layout: Layout, encoding: TextEncoding) 
       };
       if legacy.is_none() {
         if let Some(text) = utf8 {
-          return format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+          return quoted_text(text);
         }
       }
       if let Some(hint) = legacy {
         let mut sep = "=".to_owned();
-        while hint.contains(&format!("]{sep}]")) {
+        // A closing delimiter may also start at the very end of the hint,
+        // taking its final ']' from the delimiter we append.
+        while hint.contains(&format!("]{sep}]")) || hint.ends_with(&format!("]{sep}")) {
           sep.push('=');
         }
+        let hint = hint
+          .replace('\t', r"\t")
+          .replace('\r', r"\r")
+          .replace('\n', r"\n");
         return format!("{value} --[{sep}[{hint}]{sep}] ");
       }
     }
