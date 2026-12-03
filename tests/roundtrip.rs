@@ -58,6 +58,25 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn implicit_nil_keeps_arguments_captures_and_multiple_results() -> Result<()> {
+  check(
+    include_str!("fixtures/initial_nil.lua"),
+    r##"
+    StoredGlobal=19
+    assert(SaveArgument(false)==false and SaveArgument(31)==31)
+    assert(select("#",ClearSaved())==2 and ClearSaved()==nil and StoredGlobal==nil)
+    assert(select("#",BranchValue(false))==2 and BranchValue(false)==nil and BranchValue(true)==23)
+    assert(CapturedValue(function(save) save("kept") end)=="kept")
+    local first,n,last=LegacyValue(false,nil)
+    assert(select("#",LegacyValue(false,nil))==3 and first==false and n==2 and last==nil)
+    return "ok"
+  "##,
+    &["StoredGlobal = nil"],
+  )?;
+  Ok(())
+}
+
+#[test]
 fn iterator_names_preserve_scopes_captures_and_result_positions() -> Result<()> {
   let sample = include_str!("fixtures/iterator_bindings.lua");
   check(
