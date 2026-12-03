@@ -58,7 +58,39 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
-fn single_precision_constants_keep_their_values_in_reconstructed_source() -> Result<()> {
+fn numeric_literals_preserve_power_precedence_and_signs() -> Result<()> {
+  check(
+    include_str!("fixtures/numeric_literals.lua"),
+    r#"
+      local base, exponent = PowerPair(2)
+      assert(base==4 and exponent==0.125)
+      local t={}; local calls=0
+      setmetatable(t,{__pow=function(a,b)
+        calls=calls+1
+        if a==t then assert(b==-3) else assert(a==-2 and b==t) end
+        return calls
+      end})
+      base,exponent=PowerPair(t)
+      assert(base==1 and exponent==2)
+      local key,list,tiny,last=NegativeFields(2)
+      assert(key==-9 and list==-12 and tiny==1e-8 and last==-9)
+      local a,b,c,d=SignedOperands(2)
+      assert(a==-0.25 and b==0.25 and c==4 and d=="2-2")
+      return tostring(calls)
+    "#,
+    &[
+      "(-2) ^ arg1",
+      "arg1 ^ -3",
+      "[-4]",
+      "1e-8",
+      "arg1 - -2",
+      "arg1 .. -2",
+    ],
+  )
+}
+
+#[test]
+fn floating_point_literals_round_trip_across_exponents_and_layouts() -> Result<()> {
   let lua = Lua::new();
   let mut chunk = Chunk::decode(&lua.load("return 1").into_function()?.dump(false))?;
   let equals = lua
@@ -79,26 +111,36 @@ fn single_precision_constants_keep_their_values_in_reconstructed_source() -> Res
     integral: false,
     ..chunk.layout
   };
-  for little_endian in [false, true] {
-    chunk.layout.little_endian = little_endian;
-    for number in [
-      0.1_f32,
-      -0.1,
-      f32::from_bits(1),
-      f32::MAX,
-      -0.0,
-      f32::INFINITY,
-      f32::NAN,
-    ] {
-      chunk.main.constants[0] = Constant::Number(u64::from(number.to_bits()));
-      let bytes = chunk.encode(chunk.layout)?;
-      let mut source = Vec::new();
-      reconstruct(&Chunk::decode(&bytes)?, &mut source)?;
-      assert!(
-        equals.call::<_, bool>((lua.load(&source).into_function()?, f64::from(number)))?,
-        "{}",
-        String::from_utf8_lossy(&source)
-      );
+  for (width, fraction_bits, exponents) in [(4, 23, 256), (8, 52, 2048)] {
+    chunk.layout.number = width;
+    let fraction_mask = (1_u64 << fraction_bits) - 1;
+    let infinity = (exponents - 1) << fraction_bits;
+    let mut patterns = vec![0, 1, fraction_mask, infinity - 1, infinity, infinity + 1];
+    for exponent in 0..exponents {
+      let fraction = exponent.wrapping_mul(0x9e3779b97f4a7c15) & fraction_mask;
+      patterns.push((exponent << fraction_bits) | fraction);
+    }
+    for little_endian in [false, true] {
+      chunk.layout.little_endian = little_endian;
+      for &magnitude in &patterns {
+        for sign in [0, 1_u64 << (8 * width - 1)] {
+          let bits = magnitude | sign;
+          let expected = if width == 4 {
+            f64::from(f32::from_bits(bits as u32))
+          } else {
+            f64::from_bits(bits)
+          };
+          chunk.main.constants[0] = Constant::Number(bits);
+          let bytes = chunk.encode(chunk.layout)?;
+          let mut source = Vec::new();
+          reconstruct(&Chunk::decode(&bytes)?, &mut source)?;
+          assert!(
+            equals.call::<_, bool>((lua.load(&source).into_function()?, expected))?,
+            "{width}-byte number {bits:x} in {}",
+            String::from_utf8_lossy(&source)
+          );
+        }
+      }
     }
   }
   Ok(())

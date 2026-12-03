@@ -263,7 +263,7 @@ impl Render {
         let right = operand(
           r,
           sub(r)?,
-          prec,
+          if *op == "^" { 7 } else { prec },
           !right_assoc && !matches!(*op, "and" | "or"),
         );
         format!("{left} {op} {right}")
@@ -685,7 +685,13 @@ fn precedence(e: &Expr) -> u8 {
   }
 }
 fn operand(e: &Expr, text: String, level: u8, group_equal: bool) -> String {
-  let child = precedence(e);
+  // The VM stores negative numbers as constants. In source the minus is
+  // a unary operator, so e.g. a negative base must be grouped before '^'.
+  let child = if matches!(e, Expr::K(_)) && text.starts_with('-') {
+    7
+  } else {
+    precedence(e)
+  };
   if child < level || (group_equal && child == level) {
     format!("({text})")
   } else {

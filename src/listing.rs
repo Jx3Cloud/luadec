@@ -73,8 +73,20 @@ pub(crate) fn literal(k: &Constant, layout: Layout) -> String {
     }
     // A decimal that round-trips to f32 can denote a different value when
     // the recovered source is parsed by a double-precision Lua VM.
-    Constant::Number(n) if layout.number == 4 => f64::from(f32::from_bits(*n as u32)).to_string(),
-    Constant::Number(n) => f64::from_bits(*n).to_string(),
+    Constant::Number(n) => {
+      let value = if layout.number == 4 {
+        f64::from(f32::from_bits(*n as u32))
+      } else {
+        f64::from_bits(*n)
+      };
+      // The shortest round-trip float format uses an exponent for extreme
+      // magnitudes. Lua also accepts whole numbers without a fractional part.
+      let mut text = format!("{value:?}");
+      if text.ends_with(".0") {
+        text.truncate(text.len() - 2);
+      }
+      text
+    }
   }
 }
 
