@@ -58,6 +58,43 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn localizes_iteration_initializers_without_moving_live_or_captured_values() -> Result<()> {
+  let sample = include_str!("fixtures/iteration_locals.lua");
+  check(
+    sample,
+    r#"
+      local slots = { [1]=true, [2]=true, [3]=true }
+      local bag = { GetItem=function(key) return key==2 and {ready=false} or nil end }
+      assert(not AllItemsReady(bag, slots))
+      assert(AllItemsReady(bag, {[1]=true,[3]=true}))
+      local total = LastSample(3, function(i) return i~=2 and i or nil end)
+      assert(ReadFirstMatch(3, function(i) return i==2 and i or false end)==2)
+      local callbacks = {}
+      local last = CarryAcrossIterations(3,
+        function(i, prior) return prior+i end,
+        function(fn) callbacks[#callbacks+1]=fn end)
+      assert(total==4 and last==6 and callbacks[1]()==6 and callbacks[3]()==6)
+      return "ok"
+    "#,
+    &["    local item = ", "    local value"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  // The item belongs after the generic loop's control slots. The other
+  // sample deliberately allocates its temporary before the numeric loop.
+  for i in [0, 3] {
+    let (before, after) = (&original.main.children[i], &compiled.main.children[i]);
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+  }
+  Ok(())
+}
+
+#[test]
 fn discovers_the_names_actually_exported_by_a_package_module() -> Result<()> {
   let sample = include_str!("fixtures/module_exports.lua");
   check(

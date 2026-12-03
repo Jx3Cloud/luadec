@@ -58,6 +58,22 @@ pub(crate) enum Stmt {
 }
 
 impl Stmt {
+  pub fn local_initializer(&self) -> Option<Registers> {
+    let Self::Set(targets, values) = self else {
+      return None;
+    };
+    let slots = targets.iter().try_fold(Registers::EMPTY, |slots, target| {
+      let Expr::Reg(slot) = target else {
+        return None;
+      };
+      Some(slots | crate::registers::slot(*slot))
+    })?;
+    (slots != Registers::EMPTY
+      && slots.count() == targets.len()
+      && values.iter().all(|v| v.reads() & slots == Registers::EMPTY))
+    .then_some(slots)
+  }
+
   pub fn free_registers(&self) -> Registers {
     let all = |v: &[Expr]| v.iter().fold(Registers::EMPTY, |m, v| m | v.reads());
     let block = |b: &[Stmt]| {
@@ -180,6 +196,10 @@ impl<'a> Node<'a> {
       crate::simplify::initial_nil(
         body,
         range(incoming, f.signature[3] as usize) & !lift.all_captures,
+      );
+      crate::simplify::scope_loop_initializers(
+        body,
+        Registers::below(incoming) | lift.all_captures | cells,
       );
       if f.signature[3] > 100 && !fits_wide_frame(f, body, cells) {
         node.body = None;

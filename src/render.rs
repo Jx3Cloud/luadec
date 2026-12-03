@@ -470,6 +470,12 @@ impl Render {
           inner.cells.remove(&r);
         }
       }
+      if let Some((first, rest)) = body.split_first() {
+        if first.local_initializer() == Some(*slots) {
+          self.statement(first, n, &inner, id, level, true)?;
+          return self.block(rest, n, &inner, id, level);
+        }
+      }
       self.line(level, &format!("local {}", names.join(", ")));
       return self.block(body, n, &inner, id, level);
     }

@@ -659,6 +659,65 @@ fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
   let scoped = std::mem::take(body);
   body.push(Stmt::Locals(private, scoped));
 }
+
+// An initializer can introduce a fresh lexical local on each iteration when
+// it writes before any use and the slot is private to the loop body. Captured
+// slots and values used by the parent or a loop control remain in their scope.
+pub(super) fn scope_loop_initializers(body: &mut [Stmt], mut earlier: Live) {
+  let mut later = Live::EMPTY;
+  let suffix: Vec<_> = body
+    .iter()
+    .rev()
+    .map(|stmt| {
+      let after = later;
+      later |= stmt.free_registers();
+      after
+    })
+    .collect();
+
+  fn scope_iteration(body: &mut Vec<Stmt>, outside: Live) {
+    scope_loop_initializers(body, outside);
+    if let Some(slots) = body.first().and_then(Stmt::local_initializer) {
+      if slots & outside == Live::EMPTY {
+        let statements = std::mem::take(body);
+        body.push(Stmt::Locals(slots, statements));
+      }
+    }
+  }
+
+  fn registers(body: &[Stmt]) -> Live {
+    body
+      .iter()
+      .fold(Live::EMPTY, |regs, stmt| regs | stmt.free_registers())
+  }
+
+  for (stmt, later) in body.iter_mut().zip(suffix.into_iter().rev()) {
+    let used = stmt.free_registers();
+    let outside = earlier | later;
+    match stmt {
+      // Lua allocates new iteration locals above the loop variables.
+      Stmt::For(r, bounds, body) => {
+        scope_iteration(body, outside | reads(bounds) | Live::below(*r + 1))
+      }
+      Stmt::Each(r, count, iter, body) => {
+        scope_iteration(body, outside | reads(iter) | Live::below(*r + *count))
+      }
+      Stmt::Locals(slots, body) => scope_loop_initializers(body, outside | *slots),
+      Stmt::If(test, yes, no) => {
+        let outside = outside | test.reads();
+        scope_loop_initializers(yes, outside | registers(no));
+        scope_loop_initializers(no, outside | registers(yes));
+      }
+      Stmt::While(setup, test, body) => {
+        scope_loop_initializers(body, outside | registers(setup) | test.reads());
+      }
+      Stmt::Repeat(body, test) => scope_loop_initializers(body, outside | test.reads()),
+      _ => {}
+    }
+    earlier |= used;
+  }
+}
+
 pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
   let mut segments = Vec::new();
   let mut pins = Live::EMPTY;
