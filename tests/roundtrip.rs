@@ -238,6 +238,31 @@ fn function_declarations_keep_recursive_bindings_and_table_lookup_order() -> Res
 }
 
 #[test]
+fn field_function_declarations_keep_captured_receivers_and_shared_handlers() -> Result<()> {
+  check(
+    include_str!("fixtures/field_functions.lua"),
+    r#"
+      local target, stored, trace = {}, {}, {}
+      local original = setmetatable({}, {__newindex=function(self, key, fn)
+        trace[#trace+1] = key
+        stored[key] = fn
+        assert(fn(target) == self)
+      end})
+      InstallBoard(original)
+      assert(table.concat(trace) == "OnScore" and stored.OnReset == nil)
+      assert(target.OnReset() == target)
+      assert(stored.OnScore(original) == target and target.OnReset() == original)
+      local callbacks = {}
+      local registered = InstallAliases(callbacks)
+      assert(registered == callbacks.OnJoin and registered == callbacks.OnLeave)
+      assert(registered() == callbacks)
+      return table.concat(trace)
+    "#,
+    &[".OnScore(", ".OnReset("],
+  )
+}
+
+#[test]
 fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()> {
   check(
     include_str!("fixtures/return_guards.lua"),

@@ -679,13 +679,13 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
   let mut optimized: Vec<(Live, Live, Vec<Stmt>)> = Vec::new();
   for (start, pins) in segments.into_iter().rev() {
     let mut part = body.split_off(start);
-    simplify(&mut part, exit, Live::EMPTY, pins, constants);
+    simplify(&mut part, exit, Live::EMPTY, pins, cells, constants);
     // A window can end halfway through a list element. Rejoin neighboring
     // windows once they are small enough to recover a single Lua constructor.
     if let Some((right_pins, right_exit, right)) = optimized.last_mut() {
       if pins == *right_pins && part.len() + right.len() <= 2048 {
         part.append(right);
-        simplify(&mut part, *right_exit, Live::EMPTY, pins, constants);
+        simplify(&mut part, *right_exit, Live::EMPTY, pins, cells, constants);
         exit = before(&part, *right_exit, Live::EMPTY) | pins;
         *right = part;
         continue;
@@ -709,7 +709,7 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
       exit = after;
     }
     if pins != initial_pins {
-      simplify(&mut part, exit, Live::EMPTY, pins, constants);
+      simplify(&mut part, exit, Live::EMPTY, pins, cells, constants);
     }
     body.append(&mut part);
   }
@@ -932,42 +932,72 @@ fn fold_returns(body: &mut Vec<Stmt>) {
   }
   body.extend(following);
 }
-fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, constants: &[Constant]) {
+// A literal field of a lexical table is a SETTABLE on the table register
+// itself. Lua creates the closure before reading that register, even when
+// another closure captures the table. A cell or computed receiver needs a
+// separate lookup and cannot use this ordering guarantee.
+fn store_field_function(stmt: &mut Stmt, temp: usize, value: &Expr, cells: Live) -> bool {
+  let Stmt::Set(dst, src) = stmt else {
+    return false;
+  };
+  let ([Field(table, key)], [Reg(r)]) = (dst.as_slice(), src.as_slice()) else {
+    return false;
+  };
+  if *r != temp
+    || !matches!(value, Closure(..))
+    || !matches!(key.as_ref(), K(_))
+    || !matches!(table.as_ref(), Reg(owner) if *owner != temp && !cells.contains(*owner))
+  {
+    return false;
+  }
+  src[0] = value.clone();
+  true
+}
+fn simplify(
+  body: &mut Vec<Stmt>,
+  exit: Live,
+  on_break: Live,
+  pins: Live,
+  cells: Live,
+  constants: &[Constant],
+) {
   let mut live = exit;
   for s in body.iter_mut().rev() {
     let across = through(s, live, on_break);
     match s {
       Stmt::If(_, a, b) => {
-        simplify(a, live, on_break, pins, constants);
-        simplify(b, live, on_break, pins, constants)
+        simplify(a, live, on_break, pins, cells, constants);
+        simplify(b, live, on_break, pins, cells, constants)
       }
       Stmt::ElseIf(arms, tail) => {
         for (test, b) in arms {
           simplify_expr(test, pins, constants);
-          simplify(b, live, on_break, pins, constants);
+          simplify(b, live, on_break, pins, cells, constants);
         }
-        simplify(tail, live, on_break, pins, constants);
+        simplify(tail, live, on_break, pins, cells, constants);
       }
       Stmt::Locals(slots, b) => {
         let scoped_pins = pins | captures(b);
-        simplify(b, live & !*slots, on_break, scoped_pins, constants);
+        simplify(b, live & !*slots, on_break, scoped_pins, cells, constants);
       }
-      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) => simplify(b, across, live, pins, constants),
+      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) => {
+        simplify(b, across, live, pins, cells, constants)
+      }
       Stmt::Repeat(b, c) => {
         b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
-        simplify(b, across | live, live, pins, constants);
+        simplify(b, across | live, live, pins, cells, constants);
         let Some(Stmt::If(value, _, _)) = b.pop() else {
           unreachable!()
         };
         *c = value;
       }
       Stmt::While(setup, c, b) => {
-        simplify(b, across, live, pins, constants);
+        simplify(b, across, live, pins, cells, constants);
         // Optimize the operand and its setup together. The temporary return
         // represents one condition evaluation each time around the loop.
         let tail = before(b, across, live) | live;
         setup.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
-        simplify(setup, tail, live, pins, constants);
+        simplify(setup, tail, live, pins, cells, constants);
         if let Some(Stmt::If(value, _, _)) = setup.pop() {
           *c = value
         } else {
@@ -1045,7 +1075,8 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
               }
             } else if let Some((next, after)) = rev.last_mut() {
               if through(next, *after, on_break) & bit(*r) == Live::EMPTY
-                && substitute(next, *r, value, pins)
+                && (store_field_function(next, *r, value, cells)
+                  || substitute(next, *r, value, pins))
               {
                 live = live_in(next, *after, on_break) | pins;
                 changed = true;
