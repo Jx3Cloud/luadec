@@ -10,12 +10,20 @@ Omit `--source` for the instruction listing. The reader takes endianness, intege
 
 Printable UTF-8 appears directly in string literals. For GB18030, the renderer keeps the original byte escapes and adds a readable comment. When a byte sequence is valid in both encodings, the renderer uses the other strings in the chunk as evidence.
 
+To reconstruct an already extracted directory, run the same tool on the local files.
+
+```sh
+cargo run --release -p luadec -- --source extracted/scripts --output-dir recovered
+```
+
+The command identifies compiled chunks by their Lua signature, including chunks with unusual extensions. It preserves relative paths and copies text scripts and supporting assets byte for byte. Choose a new output directory outside the input tree, with an existing parent. An unreadable chunk or a symbolic link inside the tree reports the input path and discards the partial output.
+
 ## Round-trip samples
 
 ```sh
 cargo test -p luadec
 ```
 
-The tests compile small Lua programs with the bundled Lua 5.1 compiler and execute the original bytecode and recovered source in separate VMs. The [sample programs](tests/fixtures) cover short-circuit guards, branch chains and exits from nested loops. The [test harness](tests/roundtrip.rs) checks call order, return values and the expected source constructs. It also reconstructs each sample with debug names stripped and with an alternate serialized layout.
+The tests compile small Lua programs with the bundled Lua 5.1 compiler and execute the original bytecode and recovered source in separate VMs. The [sample programs](tests/fixtures) cover short-circuit guards, branches that share an exit, unreachable statements and exits from nested loops. The [test harness](tests/roundtrip.rs) checks call order, return values and the expected source constructs. It also reconstructs each sample with debug names stripped and with an alternate serialized layout.
 
 To cover another reconstruction pattern, add a Lua sample, exercise both sides of its branches, and assert the source construct a reader should see.

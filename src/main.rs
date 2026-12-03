@@ -1,16 +1,22 @@
-use anyhow::{Context, Result};
+mod tree;
+
+use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use luadec::{func::Chunk, listing::listing};
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 
-/// Disassemble a compiled Lua 5.1 chunk and all its nested functions.
+/// Disassemble a Lua 5.1 chunk or reconstruct source from local scripts.
 #[derive(Parser)]
 struct Args {
+  /// Compiled chunk, or a directory of extracted files with --source --output-dir.
   name: PathBuf,
   /// Emit executable, reconstructed Lua 5.1 source.
   #[arg(long, conflicts_with = "line")]
   source: bool,
+  /// Write a local input tree to this new directory, preserving relative paths.
+  #[arg(long, requires = "source")]
+  output_dir: Option<PathBuf>,
   /// Show functions that start on this source line.
   #[arg(long)]
   line: Option<u64>,
@@ -18,6 +24,18 @@ struct Args {
 
 fn main() -> Result<()> {
   let args = Args::parse();
+  if let Some(dest) = args.output_dir {
+    let counts = tree::reconstruct_tree(&args.name, &dest)?;
+    eprintln!(
+      "Reconstructed {} chunks and copied {} other files.",
+      counts.chunks, counts.copied
+    );
+    return Ok(());
+  }
+  ensure!(
+    !args.name.is_dir(),
+    "for a directory, use --source --output-dir <NEW_DIRECTORY>"
+  );
   let bytes = std::fs::read(&args.name).with_context(|| args.name.display().to_string())?;
   let mut out = BufWriter::new(io::stdout().lock());
   let chunk = Chunk::decode(&bytes)?;

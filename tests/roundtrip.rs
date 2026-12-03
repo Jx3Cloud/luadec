@@ -54,6 +54,37 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn nested_branches_share_a_join_and_skip_dead_code() -> Result<()> {
+  check(
+    include_str!("fixtures/shared_join.lua"),
+    r#"
+      local log = {}
+      local function record(event) log[#log + 1] = event end
+      apply(nil, record)
+      for _, active in ipairs({false, true}) do
+        for _, present in ipairs({false, true}) do
+          apply({active=active, has_effect=function() record("test") return present end}, record)
+        end
+      end
+      local used, handled = on_use(record)
+      for _, restricted in ipairs({false, true}) do
+        for id = 1, 3 do
+          local option = setmetatable({}, {__index=function() record("lookup") return id end})
+          assert(rule(option, restricted, record))
+        end
+      end
+      return table.concat(log, ",") .. "/" .. tostring(used) .. "/" .. tostring(handled)
+    "#,
+    &[
+      ".active then",
+      ".has_effect()",
+      " or ",
+      "return false, true",
+    ],
+  )
+}
+
+#[test]
 fn short_circuit_guards_keep_each_call_lazy() -> Result<()> {
   check(
     include_str!("fixtures/guards.lua"),
