@@ -443,8 +443,8 @@ fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()
       return table.concat(trace,",")
     "#,
     &[
-      "return not not ",
-      "return not (",
+      ".flag then",
+      "then\n    return false\n  else\n    return true",
       "return arg1 or arg2",
       "return arg1 < arg2 and arg2 < arg3",
       "return not not (arg1.entry or arg2 < arg3)",
@@ -457,12 +457,14 @@ fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()
   let mut recovered = Vec::new();
   reconstruct(&original, &mut recovered)?;
   let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
-  let (before, after) = (
-    original.main.children.last().unwrap(),
-    compiled.main.children.last().unwrap(),
-  );
-  assert_eq!(before.signature, after.signature);
-  assert_eq!(before.code, after.code);
+  for index in [0, original.main.children.len() - 1] {
+    let (before, after) = (
+      &original.main.children[index],
+      &compiled.main.children[index],
+    );
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+  }
   Ok(())
 }
 

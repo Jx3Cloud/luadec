@@ -883,19 +883,13 @@ fn return_choice(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
   if let Some(value) = retained_value(test, yes, no) {
     return Some(value);
   }
-  // A compound truth test can contain calls or fields that return any Lua
-  // value. Folding explicit boolean returns would evaluate it as a value
-  // expression and introduce boolean coercions and extra jumps.
-  if matches!((yes, no), (Bool(_), Bool(_)))
-    && matches!(test, Binary("and" | "or", ..))
-    && !test.is_boolean()
-  {
+  // The bytecode returns separately from the two arms. Keep the predicate
+  // in branch context. A value expression materializes a boolean instead
+  // and changes the Lua 5.1 control flow at recompilation.
+  if matches!((yes, no), (Bool(_), Bool(_))) {
     return None;
   }
   let value = boolean_choice(test, yes, no)?;
-  if matches!((yes, no), (Bool(_), Bool(_))) {
-    return Some(value);
-  }
   let Binary(op @ ("and" | "or"), left, right) = value else {
     return Some(value);
   };
