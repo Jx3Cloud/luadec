@@ -58,6 +58,57 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn keeps_entry_literals_that_reserve_a_local_slot() -> Result<()> {
+  let sample = r#"
+    function ReadWithFlag(option)
+      local configured = false
+      local level = option.rank
+      return true
+    end
+    function ReadWithNumber(option)
+      local unused = 23
+      local level = option.rank
+      return true
+    end
+    function ReadWithoutPrefix(option)
+      local level = option.rank
+      return true
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local option = setmetatable({}, {__index = function(_, field)
+        trace[#trace+1] = field
+        return 4
+      end})
+      assert(ReadWithFlag(option) and ReadWithNumber(option) and ReadWithoutPrefix(option))
+      assert(table.concat(trace, ",") == "rank,rank,rank")
+      return "read"
+    "#,
+    &[" = false", " = 23", ".rank"],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+    assert!(
+      before.constants == after.constants,
+      "constant order changed"
+    );
+  }
+  Ok(())
+}
+
+#[test]
 fn restores_nil_locals_before_the_first_temporary() -> Result<()> {
   let sample = r#"
     function ReadSlots(kind)
@@ -1281,6 +1332,58 @@ fn preserves_table_receiver_locals_and_temporary_lookups() -> Result<()> {
       before.constants == after.constants,
       "constant order changed"
     );
+  }
+  Ok(())
+}
+
+#[test]
+fn preserves_lexical_table_indexes_and_inlines_temporary_indexes() -> Result<()> {
+  let sample = r#"
+    function LastLocal(load)
+      local values, extra = load()
+      local index = #values
+      return values[index]
+    end
+    function LastInline(load)
+      local values, extra = load()
+      return values[#values]
+    end
+    function ReadLocalIndex(load, getIndex)
+      local values = load()
+      local index = getIndex()
+      return values[index]
+    end
+    function ReadInlineIndex(load, getIndex)
+      local values = load()
+      return values[getIndex()]
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local values = setmetatable({0, false}, {__index = function(_, key)
+        trace[#trace+1] = "lookup" .. key
+        if key == 3 then return 42 end
+      end})
+      local function load() trace[#trace+1] = "table"; return values, 27 end
+      local function getIndex() trace[#trace+1] = "index"; return 3, false end
+      assert(LastLocal(load) == false and LastInline(load) == false)
+      assert(ReadLocalIndex(load, getIndex) == 42 and ReadInlineIndex(load, getIndex) == 42)
+      return table.concat(trace, ",")
+    "#,
+    &[" = #", "[#", "()]"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
   }
   Ok(())
 }

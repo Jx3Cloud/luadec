@@ -20,8 +20,8 @@ pub(crate) enum Capture {
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
   Reg(usize),
-  // A lookup receiver whose original register is below the result slots.
-  Receiver(usize),
+  // A table or index whose register is below the original lookup result.
+  LookupLocal(usize),
   Up(usize),
   Global(usize),
   K(usize),
@@ -191,10 +191,14 @@ impl<'a> Node<'a> {
       globals,
     };
     if let Some(body) = &mut node.body {
+      let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
+      let initial = unused_entry_literal(f, body, incoming).then(|| body.remove(0));
       crate::simplify::block(body, &f.constants, cells);
+      if let Some(initial) = initial {
+        body.insert(0, initial);
+      }
       // At entry Lua clears every non-argument stack slot. A captured slot
       // can be changed indirectly and the legacy vararg table is an input.
-      let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
       crate::simplify::initial_nil(
         body,
         range(incoming, f.signature[3] as usize) & !lift.all_captures,
@@ -222,6 +226,29 @@ impl<'a> Node<'a> {
     }
     node
   }
+}
+
+// A literal can reserve the first local slot even when the program never
+// reads it. The original lookup still starts above that slot.
+fn unused_entry_literal(f: &Function, body: &[Stmt], incoming: usize) -> bool {
+  let Some((Stmt::Set(to, from), rest)) = body.split_first() else {
+    return false;
+  };
+  let ([Reg(reg)], [Expr::Bool(_) | K(_)], [initial, next, ..]) =
+    (to.as_slice(), from.as_slice(), f.code.as_slice())
+  else {
+    return false;
+  };
+  let (op, a, _, c, _) = fields(*initial);
+  let (next_op, next_dest, ..) = fields(*next);
+  *reg == incoming
+    && a == *reg
+    && (op == 1 || (op == 2 && c == 0))
+    && matches!(next_op, 5 | 6)
+    && next_dest > *reg
+    && rest
+      .iter()
+      .all(|stmt| !stmt.free_registers().contains(*reg))
 }
 
 // The VM can reuse stack slots that become distinct locals or temporary
@@ -294,6 +321,13 @@ fn rk(x: usize) -> Expr {
     Reg(x)
   } else {
     K(x - 256)
+  }
+}
+fn lookup_operand(operand: usize, dest: usize) -> Expr {
+  if operand < dest {
+    Expr::LookupLocal(operand)
+  } else {
+    rk(operand)
   }
 }
 fn regs(start: usize, n: usize) -> Vec<Expr> {
@@ -566,10 +600,7 @@ impl<'a> Lift<'a> {
         3 => Stmt::Set(regs(a, b.checked_sub(a)? + 1), vec![Expr::Nil]),
         4 => assign(Expr::Up(b)),
         5 => assign(Expr::Global(bx)),
-        6 => {
-          let receiver = if b < a { Expr::Receiver(b) } else { Reg(b) };
-          assign(field(receiver, rk(c)))
-        }
+        6 => assign(field(lookup_operand(b, a), lookup_operand(c, a))),
         7 => Stmt::Set(vec![Expr::Global(bx)], vec![Reg(a)]),
         8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
         9 => Stmt::Set(vec![field(Reg(a), rk(b))], vec![rk(c)]),
@@ -588,7 +619,7 @@ impl<'a> Lift<'a> {
         11 => {
           // Lua releases a temporary receiver before reserving the call
           // slots. A receiver below the call base retains its local slot.
-          let receiver = if b < a { Expr::Receiver(b) } else { Reg(b) };
+          let receiver = lookup_operand(b, a);
           body.push(Stmt::Set(vec![Reg(a + 1)], vec![receiver]));
           assign(field(Reg(a + 1), rk(c)))
         }
