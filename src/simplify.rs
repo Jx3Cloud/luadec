@@ -318,21 +318,20 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
 }
 fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) -> bool {
   let mut merged = Vec::with_capacity(body.len());
+  let mut list_length = None;
   let mut changed = false;
-  for stmt in body.drain(..) {
+  for mut stmt in body.drain(..) {
     if let Some(Stmt::Set(lhs, values)) = merged.last_mut() {
       if let ([Reg(r)], [Table(fields)]) = (&lhs[..], &mut values[..]) {
-        if captured & bit(*r) == Live::EMPTY
-          && fields.len() < 256
-          && !matches!(fields.last(), Some((None, Spread(_))))
-        {
-          match &stmt {
+        if captured & bit(*r) == Live::EMPTY && !matches!(fields.last(), Some((None, Spread(_)))) {
+          match &mut stmt {
             Stmt::Set(to, values) => {
               if let ([Field(table, key)], [value]) = (&to[..], &values[..]) {
                 let same_table = matches!(**table, Reg(slot) if slot==*r);
                 let string_key =
                   matches!(**key, K(i) if matches!(constants.get(i),Some(Constant::String(_))));
                 if same_table
+                  && fields.len() < 256
                   && string_key
                   && (key.reads() | value.reads()) & bit(*r) == Live::EMPTY
                 {
@@ -344,10 +343,13 @@ fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) ->
             }
             Stmt::List(i, offset, v)
               if *i == *r
-                && *offset == fields.iter().filter(|(k, _)| k.is_none()).count()
+                && *offset
+                  == *list_length
+                    .get_or_insert_with(|| fields.iter().filter(|(k, _)| k.is_none()).count())
                 && reads(v) & bit(*r) == Live::EMPTY =>
             {
-              fields.extend(v.iter().cloned().map(|x| (None, x)));
+              list_length = Some(*offset + v.len());
+              fields.extend(v.drain(..).map(|x| (None, x)));
               changed = true;
               continue;
             }
@@ -356,6 +358,7 @@ fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) ->
         }
       }
     }
+    list_length = None;
     merged.push(stmt);
   }
   *body = merged;
@@ -468,14 +471,26 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
     }
   }
   let mut exit = pins;
-  let mut optimized = Vec::new();
+  let mut optimized: Vec<(Live, Live, Vec<Stmt>)> = Vec::new();
   for (start, pins) in segments.into_iter().rev() {
     let mut part = body.split_off(start);
     simplify(&mut part, exit, Live::EMPTY, pins, constants);
+    // A window can end halfway through a list element. Rejoin neighboring
+    // windows once they are small enough to recover a single Lua constructor.
+    if let Some((right_pins, right_exit, right)) = optimized.last_mut() {
+      if pins == *right_pins && part.len() + right.len() <= 2048 {
+        part.append(right);
+        simplify(&mut part, *right_exit, Live::EMPTY, pins, constants);
+        exit = before(&part, *right_exit, Live::EMPTY) | pins;
+        *right = part;
+        continue;
+      }
+    }
+    let after = exit;
     exit = before(&part, exit, Live::EMPTY) | pins;
-    optimized.push(part);
+    optimized.push((pins, after, part));
   }
-  body.extend(optimized.into_iter().rev().flatten());
+  body.extend(optimized.into_iter().rev().flat_map(|(_, _, part)| part));
   if body.iter().any(|s| matches!(s, Stmt::Close(_))) {
     let mut later = cells;
     for stmt in body.iter_mut().rev() {

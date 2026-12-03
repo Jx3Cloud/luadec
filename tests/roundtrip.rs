@@ -89,6 +89,42 @@ fn list_constructors_keep_evaluation_order_and_open_results() -> Result<()> {
 }
 
 #[test]
+fn large_array_constructors_preserve_native_iteration_across_optimization_windows() -> Result<()> {
+  use std::fmt::Write;
+  let mut sample = String::from("function Records(read) return {\n");
+  for i in 1..=357 {
+    writeln!(
+      sample,
+      "{{id={i}, name='field{i}', count=12, width=0.25, getter=read, update=read, extra='extra{i}'}},"
+    )?;
+  }
+  sample.push_str("} end");
+  let exercise = r#"
+    local sum = 0
+    local function read(n) sum = sum + n end
+    local rows = Records(read)
+    local previous = 0
+    for index, row in pairs(rows) do
+      assert(index == previous + 1 and row.id == index)
+      assert(row.name == "field"..index and row.extra == "extra"..index and row.getter == read)
+      row.update(row.count * row.width)
+      previous = index
+    end
+    assert(previous == 357)
+    return tostring(sum)
+  "#;
+  check(&sample, exercise, &["return {"])?;
+  let lua = Lua::new();
+  let mut source = Vec::new();
+  reconstruct(
+    &Chunk::decode(&lua.load(&sample).into_function()?.dump(false))?,
+    &mut source,
+  )?;
+  assert!(!String::from_utf8(source)?.contains("__lua_setlist"));
+  Ok(())
+}
+
+#[test]
 fn list_write_uses_the_destination_left_by_the_element_call() -> Result<()> {
   let lua = Lua::new();
   let sample = "function Fill() local t={}; return function() t={}; return 'written' end end";
