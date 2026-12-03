@@ -27,12 +27,23 @@ struct Args {
   /// Fail if any recompiled chunk has a different executable structure.
   #[arg(long, requires = "roundtrip")]
   require_identical: bool,
+  /// Write recompiled chunks in their original layout to this new directory.
+  #[arg(long, requires = "roundtrip", value_name = "NEW_DIRECTORY")]
+  recompiled_dir: Option<PathBuf>,
+  /// Include the path and first mismatch for each differing prototype.
+  #[arg(long, requires = "roundtrip")]
+  roundtrip_details: bool,
 }
 
 fn main() -> Result<()> {
   let args = Args::parse();
   if args.roundtrip {
-    return roundtrip::run(&args.name, args.require_identical);
+    return roundtrip::run(
+      &args.name,
+      args.recompiled_dir.as_deref(),
+      args.require_identical,
+      args.roundtrip_details,
+    );
   }
   if let Some(dest) = args.output_dir {
     let counts = tree::reconstruct_tree(&args.name, &dest)?;

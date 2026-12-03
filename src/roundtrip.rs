@@ -17,16 +17,46 @@ struct Differences {
   code: usize,
   constants: usize,
   children: usize,
+  prototypes: Option<Vec<Value>>,
 }
 
 impl Differences {
-  fn compare(&mut self, original: &Function, recompiled: &Function) {
-    self.signature += usize::from(original.signature != recompiled.signature);
-    self.code += usize::from(original.code != recompiled.code);
-    self.constants += usize::from(original.constants != recompiled.constants);
-    self.children += usize::from(original.children.len() != recompiled.children.len());
-    for (left, right) in original.children.iter().zip(&recompiled.children) {
-      self.compare(left, right);
+  fn compare(&mut self, original: &Function, recompiled: &Function, path: &mut Vec<usize>) {
+    let signature_changed = original.signature != recompiled.signature;
+    let code_changed = original.code != recompiled.code;
+    let constants_changed = original.constants != recompiled.constants;
+    let children_changed = original.children.len() != recompiled.children.len();
+    self.signature += usize::from(signature_changed);
+    self.code += usize::from(code_changed);
+    self.constants += usize::from(constants_changed);
+    self.children += usize::from(children_changed);
+    if let Some(prototypes) = &mut self.prototypes {
+      if signature_changed || code_changed || constants_changed || children_changed {
+        let id = path
+          .iter()
+          .fold("main".to_owned(), |id, i| format!("{id}.{i}"));
+        let instruction = first_difference(&original.code, &recompiled.code).map(|pc| {
+          let word = |code: &[u32]| code.get(pc).map(|word| format!("0x{word:08x}"));
+          json!({"pc": pc, "original_word": word(&original.code), "recompiled_word": word(&recompiled.code)})
+        });
+        prototypes.push(json!({
+          "prototype": id,
+          "original": prototype_shape(original),
+          "recompiled": prototype_shape(recompiled),
+          "instruction": instruction,
+          "constant_index": first_difference(&original.constants, &recompiled.constants),
+        }));
+      }
+    }
+    for (i, (left, right)) in original
+      .children
+      .iter()
+      .zip(&recompiled.children)
+      .enumerate()
+    {
+      path.push(i);
+      self.compare(left, right, path);
+      path.pop();
     }
   }
 
@@ -35,7 +65,30 @@ impl Differences {
   }
 }
 
-fn compare(lua: &Lua, path: &Path, bytes: &[u8]) -> Result<Value> {
+fn first_difference<T: Eq>(a: &[T], b: &[T]) -> Option<usize> {
+  a.iter()
+    .zip(b)
+    .position(|(x, y)| x != y)
+    .or_else(|| (a.len() != b.len()).then(|| a.len().min(b.len())))
+}
+
+fn prototype_shape(f: &Function) -> Value {
+  json!({
+    "lines": [f.first_line, f.last_line],
+    "signature": f.signature,
+    "instruction_count": f.code.len(),
+    "constant_count": f.constants.len(),
+    "child_count": f.children.len(),
+  })
+}
+
+fn compare(
+  lua: &Lua,
+  path: &Path,
+  bytes: &[u8],
+  details: bool,
+  export: Option<&Path>,
+) -> Result<Value> {
   let original = Chunk::decode(bytes).context("decode original chunk")?;
   let binary_identical = original.encode(original.layout)? == bytes;
   let mut source = Vec::new();
@@ -49,9 +102,20 @@ fn compare(lua: &Lua, path: &Path, bytes: &[u8]) -> Result<Value> {
   let recompiled = Chunk::decode(&recompiled).context("decode recompiled chunk")?;
   let same_number_model = (original.layout.number, original.layout.integral)
     == (recompiled.layout.number, recompiled.layout.integral);
-  let mut diff = Differences::default();
-  diff.compare(&original.main, &recompiled.main);
-  Ok(json!({
+  if let Some(target) = export {
+    let data = recompiled
+      .encode(original.layout)
+      .context("encode recompiled chunk in the original layout")?;
+    File::create_new(target)
+      .with_context(|| target.display().to_string())?
+      .write_all(&data)?;
+  }
+  let mut diff = Differences {
+    prototypes: details.then(Vec::new),
+    ..Default::default()
+  };
+  diff.compare(&original.main, &recompiled.main, &mut Vec::new());
+  let mut row = json!({
     "binary_identical": binary_identical,
     "unreachable_suffix_only": same_number_model && !diff.is_empty()
       && original.main.differs_only_after_last_reachable_instruction(&recompiled.main),
@@ -68,7 +132,11 @@ fn compare(lua: &Lua, path: &Path, bytes: &[u8]) -> Result<Value> {
       "constants": diff.constants,
       "child_count": diff.children,
     },
-  }))
+  });
+  if let Some(prototypes) = diff.prototypes {
+    row["prototype_differences"] = json!(prototypes);
+  }
+  Ok(row)
 }
 
 #[derive(Default)]
@@ -80,19 +148,37 @@ struct Counts {
   errors: usize,
 }
 
-pub fn run(input: &Path, require_identical: bool) -> Result<()> {
+pub fn run(
+  input: &Path,
+  dest: Option<&Path>,
+  require_identical: bool,
+  details: bool,
+) -> Result<()> {
   let metadata = fs::symlink_metadata(input).with_context(|| input.display().to_string())?;
   let root = if metadata.is_dir() {
     input
   } else {
     input.parent().unwrap_or(Path::new(""))
   };
+  let output = if let Some(dest) = dest {
+    let source = metadata.is_dir().then(|| root.canonicalize()).transpose()?;
+    Some(crate::tree::reserve_output(dest, source.as_deref())?)
+  } else {
+    None
+  };
   let mut paths = vec![(input.to_owned(), metadata.file_type())];
   let lua = Lua::new();
   let mut out = BufWriter::new(io::stdout().lock());
   let mut counts = Counts::default();
   while let Some((path, kind)) = paths.pop() {
+    let name = path.strip_prefix(root).unwrap_or(&path);
+    let target = output.as_ref().map(|temp| temp.path().join(name));
     if kind.is_dir() {
+      if let Some(path) = &target {
+        if !name.as_os_str().is_empty() {
+          fs::create_dir(path).with_context(|| path.display().to_string())?;
+        }
+      }
       let mut children = Vec::new();
       for entry in fs::read_dir(&path).with_context(|| path.display().to_string())? {
         let entry = entry?;
@@ -102,7 +188,6 @@ pub fn run(input: &Path, require_identical: bool) -> Result<()> {
       paths.extend(children);
       continue;
     }
-    let name = path.strip_prefix(root).unwrap_or(&path);
     let result = (|| {
       ensure!(kind.is_file(), "expected a regular file or directory");
       let mut file = File::open(&path)?;
@@ -110,10 +195,15 @@ pub fn run(input: &Path, require_identical: bool) -> Result<()> {
       (&mut file).take(LUA.len() as u64).read_to_end(&mut bytes)?;
       if bytes != LUA {
         ensure!(metadata.is_dir(), "missing Lua signature");
+        if let Some(path) = &target {
+          let mut copied = File::create_new(path).with_context(|| path.display().to_string())?;
+          copied.write_all(&bytes)?;
+          io::copy(&mut file, &mut copied)?;
+        }
         return Ok(None);
       }
       file.read_to_end(&mut bytes)?;
-      compare(&lua, name, &bytes).map(Some)
+      compare(&lua, name, &bytes, details, target.as_deref()).map(Some)
     })();
     let mut row = match result {
       Ok(Some(row)) => {
@@ -150,5 +240,8 @@ pub fn run(input: &Path, require_identical: bool) -> Result<()> {
     !require_identical || counts.different + counts.different_number_model == 0,
     "some recompiled chunks differ from the original"
   );
+  if let Some(output) = output {
+    let _ = output.keep();
+  }
   Ok(())
 }

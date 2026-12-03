@@ -26,6 +26,17 @@ cargo run --release -p luadec -- --roundtrip extracted/scripts > roundtrip.jsonl
 
 The command reconstructs and recompiles each local Lua 5.1 chunk. Each report row records whether decoding and re-encoding reproduced the input bytes and whether the recompiled executable structure matches. The source comparison uses the layouts declared by the two chunks, ignores debug metadata, and compares function signatures, instructions, constants, and child prototypes. `unreachable_suffix_only` identifies differences confined to code that control flow cannot reach. Add `--require-identical` to make any executable difference fail the command. A chunk using a different Lua number model receives its own status.
 
+Use `--roundtrip-details` to locate differences by prototype path. Paths such as `main.0.2` use zero-based child indices, as in the disassembly. Each entry gives the first differing instruction word or constant index, both sizes, and both signatures in the order upvalues, parameters, vararg flags, and stack slots. A change in the number of child functions appears on their parent.
+
+To run the bytecode produced from the recovered source, write it to a new tree.
+
+```sh
+cargo run --release -p luadec -- --roundtrip --roundtrip-details \
+  --recompiled-dir lua-output/recompiled lua-output/scripts > roundtrip.jsonl
+```
+
+The export preserves each original chunk's serialized layout and copies accompanying files byte for byte. If the compiler uses a different Lua number model or a chunk cannot fit its original layout, the export reports the error and removes the partial tree.
+
 The iteration-local sample checks that a temporary introduced inside a loop stays in the loop even when a later assignment reuses its register. It compares the original register assignments and verifies that callbacks retain the shared value of a local captured across iterations. [Sample source](tests/fixtures/iteration_locals.lua)
 
 ```sh

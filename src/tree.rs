@@ -22,27 +22,7 @@ pub fn reconstruct_tree(root: &Path, dest: &Path) -> Result<Counts> {
     "input must be a directory: {}",
     root.display()
   );
-  let name = dest
-    .file_name()
-    .context("expected a new output directory name")?;
-  let parent = dest
-    .parent()
-    .filter(|p| !p.as_os_str().is_empty())
-    .unwrap_or(Path::new("."));
-  let parent = parent
-    .canonicalize()
-    .with_context(|| format!("output parent {}", parent.display()))?;
-  ensure!(
-    !parent.starts_with(&root),
-    "output directory must be outside the input tree"
-  );
-  // Reserve the exact name exclusively. An error drops the partial tree so
-  // fixing an input and retrying the same command works.
-  let output = tempfile::Builder::new()
-    .prefix(name)
-    .rand_bytes(0)
-    .tempdir_in(&parent)
-    .with_context(|| format!("create new output directory {}", dest.display()))?;
+  let output = reserve_output(dest, Some(&root))?;
   let mut counts = Counts::default();
   let mut directories = vec![(root, output.path().to_owned())];
   while let Some((from, to)) = directories.pop() {
@@ -66,6 +46,30 @@ pub fn reconstruct_tree(root: &Path, dest: &Path) -> Result<Counts> {
   }
   let _ = output.keep();
   Ok(counts)
+}
+
+/// Reserve a new directory that is removed on failure. The optional source
+/// tree has already been canonicalized by the caller.
+pub(super) fn reserve_output(dest: &Path, source: Option<&Path>) -> Result<tempfile::TempDir> {
+  let name = dest
+    .file_name()
+    .context("expected a new output directory name")?;
+  let parent = dest
+    .parent()
+    .filter(|p| !p.as_os_str().is_empty())
+    .unwrap_or(Path::new("."));
+  let parent = parent
+    .canonicalize()
+    .with_context(|| format!("output parent {}", parent.display()))?;
+  ensure!(
+    !source.is_some_and(|root| parent.starts_with(root)),
+    "output directory must be outside the input tree"
+  );
+  tempfile::Builder::new()
+    .prefix(name)
+    .rand_bytes(0)
+    .tempdir_in(&parent)
+    .with_context(|| format!("create new output directory {}", dest.display()))
 }
 
 fn convert(input: &Path, target: &Path, counts: &mut Counts) -> Result<()> {

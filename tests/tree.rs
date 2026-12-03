@@ -109,7 +109,7 @@ fn roundtrip_distinguishes_identical_code_from_unreachable_code() -> Result<()> 
   fs::write(dir.path().join("unreachable.luac"), unreachable)?;
   fs::write(dir.path().join("plain.lua"), "return 1")?;
   let result = Command::new(env!("CARGO_BIN_EXE_luadec"))
-    .args(["--roundtrip", "--require-identical"])
+    .args(["--roundtrip", "--require-identical", "--roundtrip-details"])
     .arg(dir.path())
     .output()?;
   assert!(!result.status.success());
@@ -120,10 +120,84 @@ fn roundtrip_distinguishes_identical_code_from_unreachable_code() -> Result<()> 
   assert_eq!(rows.len(), 2);
   assert_eq!(rows[0]["path"], "identical.dat");
   assert_eq!(rows[0]["status"], "identical");
+  assert_eq!(rows[0]["prototype_differences"], serde_json::json!([]));
   assert_eq!(rows[1]["path"], "unreachable.luac");
   assert_eq!(rows[1]["status"], "different");
   assert_eq!(rows[1]["unreachable_suffix_only"], true);
+  let mismatch = &rows[1]["prototype_differences"][0];
+  assert_eq!(mismatch["prototype"], "main");
+  assert_eq!(mismatch["instruction"]["pc"], 3);
+  assert_ne!(
+    mismatch["instruction"]["original_word"],
+    mismatch["instruction"]["recompiled_word"]
+  );
   assert!(rows.iter().all(|row| row["binary_identical"] == true));
+  Ok(())
+}
+
+#[test]
+fn roundtrip_exports_in_the_original_layout_and_preserves_the_tree() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let input = dir.path().join("original");
+  let output = dir.path().join("recompiled");
+  fs::create_dir_all(input.join("nested/empty"))?;
+  let lua = Lua::new();
+  let sample = lua
+    .load("return false, 'value', 17")
+    .into_function()?
+    .dump(false);
+  let chunk = Chunk::decode(&sample)?;
+  let layout = Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..chunk.layout
+  };
+  let package_bytes = chunk.encode(layout)?;
+  fs::write(input.join("nested/entry.dat"), &package_bytes)?;
+  fs::write(input.join("nested/labels.lua"), b"return '\xd2\xbb'\r\n")?;
+  fs::write(input.join("resource.dat"), [0xff, 0, 1, 2, 3, 4, 5])?;
+  let run = |dest: &Path| {
+    Command::new(env!("CARGO_BIN_EXE_luadec"))
+      .args(["--roundtrip", "--require-identical", "--recompiled-dir"])
+      .arg(dest)
+      .arg(&input)
+      .output()
+  };
+  let result = run(&output)?;
+  assert!(
+    result.status.success(),
+    "{}",
+    String::from_utf8_lossy(&result.stderr)
+  );
+  let bytes = fs::read(output.join("nested/entry.dat"))?;
+  let recompiled = Chunk::decode(&bytes)?;
+  assert_eq!(recompiled.layout, layout);
+  assert_eq!(fs::read(input.join("nested/entry.dat"))?, package_bytes);
+  assert_ne!(bytes, package_bytes);
+  let native = recompiled.encode(chunk.layout)?;
+  assert_eq!(
+    lua.load(&native).eval::<(bool, String, u32)>()?,
+    (false, "value".into(), 17)
+  );
+  for path in ["nested/labels.lua", "resource.dat"] {
+    assert_eq!(fs::read(input.join(path))?, fs::read(output.join(path))?);
+  }
+  assert!(output.join("nested/empty").is_dir());
+  assert!(!run(&input.join("inside"))?.status.success());
+  assert!(!run(&output)?.status.success());
+  assert_eq!(fs::read(output.join("nested/entry.dat"))?, bytes);
+
+  let broken = dir.path().join("partial");
+  let unreachable = lua
+    .load("do return 17 end; return 11")
+    .into_function()?
+    .dump(false);
+  fs::write(input.join("z-unreachable.luac"), unreachable)?;
+  let result = run(&broken)?;
+  assert!(!result.status.success());
+  assert!(!broken.exists());
   Ok(())
 }
 
