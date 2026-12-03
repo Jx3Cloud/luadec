@@ -5,6 +5,7 @@ mod guards;
 mod values;
 
 use crate::func::{Constant, Function};
+use crate::registers::{range, slot, Registers};
 use crate::source::fields;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,8 +40,8 @@ pub(crate) enum Stmt {
   Call(Expr),
   Return(Vec<Expr>),
   Break,
-  Close(u128),
-  Locals(u128, Vec<Stmt>),
+  Close(Registers),
+  Locals(Registers, Vec<Stmt>),
   List(usize, usize, Vec<Expr>),
   If(Expr, Vec<Stmt>, Vec<Stmt>),
   For(usize, Vec<Expr>, Vec<Stmt>),
@@ -50,20 +51,23 @@ pub(crate) enum Stmt {
 }
 
 impl Stmt {
-  pub fn free_registers(&self) -> u128 {
-    let all = |v: &[Expr]| v.iter().fold(0, |m, v| m | v.reads());
-    let block = |b: &[Stmt]| b.iter().fold(0, |m, s| m | s.free_registers());
+  pub fn free_registers(&self) -> Registers {
+    let all = |v: &[Expr]| v.iter().fold(Registers::EMPTY, |m, v| m | v.reads());
+    let block = |b: &[Stmt]| {
+      b.iter()
+        .fold(Registers::EMPTY, |m, s| m | s.free_registers())
+    };
     match self {
       Stmt::Set(l, r) => all(l) | all(r),
       Stmt::Call(c) => c.reads(),
       Stmt::Return(v) => all(v),
-      Stmt::Break => 0,
+      Stmt::Break => Registers::EMPTY,
       Stmt::Close(slots) => *slots,
-      Stmt::Locals(slots, b) => block(b) & !slots,
-      Stmt::List(i, _, v) => (1 << i) | all(v),
+      Stmt::Locals(slots, b) => block(b) & !*slots,
+      Stmt::List(i, _, v) => slot(*i) | all(v),
       Stmt::If(c, a, b) => c.reads() | block(a) | block(b),
-      Stmt::For(i, v, b) => all(v) | (block(b) & !(1 << i)),
-      Stmt::Each(i, n, v, b) => all(v) | (block(b) & !(((1 << n) - 1) << i)),
+      Stmt::For(i, v, b) => all(v) | (block(b) & !slot(*i)),
+      Stmt::Each(i, n, v, b) => all(v) | (block(b) & !range(*i, *i + *n)),
       Stmt::While(a, c, b) => block(a) | c.reads() | block(b),
       Stmt::Repeat(b, c) => block(b) | c.reads(),
     }
@@ -74,7 +78,7 @@ pub(crate) struct Node<'a> {
   pub f: &'a Function,
   pub body: Option<Vec<Stmt>>,
   pub children: Vec<Node<'a>>,
-  pub cells: u128,
+  pub cells: Registers,
 }
 impl<'a> Node<'a> {
   pub fn lift(f: &'a Function) -> Self {
@@ -88,12 +92,16 @@ impl<'a> Node<'a> {
     };
     let mut body = if f.signature[1] <= f.signature[3]
       && (f.signature[2] & 4 == 0 || (f.signature[2] & 7 == 7 && f.signature[1] < f.signature[3]))
-      && f.signature[3] <= 100
+      && f.signature[1] <= 200
+      // Large data initializers often contain only a handful of branches.
       && (f.code.len() <= 12000
         || f
           .code
           .iter()
-          .all(|word| !matches!(word & 63,22..=27|31..=33)))
+          .filter(|word| matches!(**word & 63,22..=27|31..=33))
+          .take(12001)
+          .count()
+          <= 12000)
     {
       lift.region(0, f.code.len(), 0, None).or_else(|| {
         // Shared branch tails may need to appear in more than one arm.
@@ -106,7 +114,7 @@ impl<'a> Node<'a> {
     };
     // A straight-line close can shadow the old local. A close on one
     // branch must also change which storage subsequent branches capture.
-    let mut cells = 0;
+    let mut cells = Registers::EMPTY;
     if let Some(body) = &mut body {
       if f.signature[2] & 4 != 0 {
         body.insert(
@@ -114,13 +122,13 @@ impl<'a> Node<'a> {
           Stmt::Set(vec![Reg(f.signature[1] as usize)], vec![Expr::LegacyArgs]),
         );
       }
-      if lift.all_captures != 0 && f.code.iter().any(|word| word & 63 == 35) {
-        crate::simplify::trim_closes(body, 0, 0);
+      if lift.all_captures != Registers::EMPTY && f.code.iter().any(|word| word & 63 == 35) {
+        crate::simplify::trim_closes(body, Registers::EMPTY, Registers::EMPTY);
       }
       let mut shadows = 0;
       for stmt in body.iter() {
         if let Stmt::Close(bits) = stmt {
-          shadows += bits.count_ones() as usize;
+          shadows += bits.count();
         } else {
           cells |= closed_slots(stmt);
         }
@@ -128,7 +136,9 @@ impl<'a> Node<'a> {
       // Leave room below Lua 5.1's 200-local limit for parameters with
       // cells, hidden loop controls and the chunk prelude.
       if shadows + f.signature[3] as usize > 145 {
-        cells |= body.iter().fold(0, |m, s| m | closed_slots(s));
+        cells |= body
+          .iter()
+          .fold(Registers::EMPTY, |m, s| m | closed_slots(s));
       }
     }
     let mut node = Self {
@@ -139,19 +149,72 @@ impl<'a> Node<'a> {
     };
     if let Some(body) = &mut node.body {
       crate::simplify::block(body, &f.constants, cells);
+      if f.signature[3] > 100 && !fits_wide_frame(f, body, cells) {
+        node.body = None;
+        node.cells = Registers::EMPTY;
+      }
     }
     node
   }
 }
 
-pub(super) fn closed_slots(stmt: &Stmt) -> u128 {
-  let block = |b: &[Stmt]| b.iter().fold(0, |m, s| m | closed_slots(s));
+// The VM can reuse stack slots that become distinct locals or temporary
+// argument lists in source. Check wide frames after eliminating temporaries.
+fn fits_wide_frame(f: &Function, body: &[Stmt], cells: Registers) -> bool {
+  fn scoped_locals(body: &[Stmt], cells: Registers) -> usize {
+    let mut shadows = 0;
+    let mut peak = 0;
+    for stmt in body {
+      let nested = match stmt {
+        Stmt::Close(slots) => {
+          shadows += (*slots & !cells).count();
+          0
+        }
+        Stmt::Locals(slots, b) => slots.count() + scoped_locals(b, cells & !*slots),
+        Stmt::For(_, _, b) => 4 + scoped_locals(b, cells),
+        Stmt::Each(_, n, _, b) => 3 + n + scoped_locals(b, cells),
+        Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
+          scoped_locals(a, cells).max(scoped_locals(b, cells))
+        }
+        Stmt::Repeat(b, _) => scoped_locals(b, cells),
+        _ => 0,
+      };
+      peak = peak.max(shadows + nested);
+    }
+    peak
+  }
+  let params = Registers::below(f.signature[1] as usize);
+  let declared = body
+    .iter()
+    .fold(params | cells, |set, s| set | s.free_registers());
+  // A captured parameter can have both an incoming name and a cell.
+  // Reserve three locals for the chunk prelude and one for implicit arg.
+  let locals = declared.count() + (params & cells).count() + scoped_locals(body, cells) + 4;
+  let span = f
+    .code
+    .iter()
+    .map(|w| {
+      let (op, _, b, c, _) = fields(*w);
+      match op {
+        28 => b.max(c.saturating_sub(1)),
+        29 | 30 | 37 => b,
+        34 => b + 3, // the list helper also receives the table and offset
+        _ => 0,
+      }
+    })
+    .max()
+    .unwrap_or(0);
+  locals <= 200 && locals + span < 250
+}
+
+pub(super) fn closed_slots(stmt: &Stmt) -> Registers {
+  let block = |b: &[Stmt]| b.iter().fold(Registers::EMPTY, |m, s| m | closed_slots(s));
   match stmt {
     Stmt::Close(bits) => *bits,
-    Stmt::Locals(slots, b) => block(b) & !slots,
+    Stmt::Locals(slots, b) => block(b) & !*slots,
     Stmt::If(_, a, b) | Stmt::While(a, _, b) => block(a) | block(b),
     Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) => block(b),
-    _ => 0,
+    _ => Registers::EMPTY,
   }
 }
 
@@ -231,8 +294,8 @@ fn while_loop(mut body: Vec<Stmt>) -> Stmt {
 }
 struct Lift<'a> {
   f: &'a Function,
-  all_captures: u128,
-  open_at: std::cell::OnceCell<Vec<u128>>,
+  all_captures: Registers,
+  open_at: std::cell::OnceCell<Vec<Registers>>,
   loop_headers: std::cell::OnceCell<std::collections::BTreeMap<usize, usize>>,
   graph_budget: Option<usize>,
 }
@@ -248,29 +311,29 @@ impl Lift<'_> {
     start: usize,
     latch: usize,
     exit: usize,
-    bindings: u128,
+    bindings: Registers,
     depth: usize,
   ) -> Option<Vec<Stmt>> {
     let mut body = self.region(start, latch, depth, Some(exit))?;
     // Lua creates fresh lexical for variables on every iteration. Use them
     // directly if this loop accounts for the entire captured lifetime.
     if let Some(Stmt::Close(slots)) = body.last() {
-      let mut native = slots & bindings;
-      if native != 0 && self.ins(latch - 1)?.0 == 35 && !has_free_break(&body) {
+      let mut native = *slots & bindings;
+      if native != Registers::EMPTY && self.ins(latch - 1)?.0 == 35 && !has_free_break(&body) {
         native &= !(flow::captures_in(self.f, 0..start)
           | flow::captures_in(self.f, latch..self.f.code.len()));
         for (pc, word) in self.f.code.iter().enumerate() {
           let (op, a, _, _, _) = fields(*word);
-          if pc != latch - 1 && op == 35 && a < 128 {
-            native &= (1u128 << a) - 1;
+          if pc != latch - 1 && op == 35 {
+            native &= Registers::below(a);
           }
         }
-        if native != 0 && self.dead_from(vec![(exit, native)]) {
+        if native != Registers::EMPTY && self.dead_from(vec![(exit, native)]) {
           let Some(Stmt::Close(slots)) = body.last_mut() else {
             unreachable!()
           };
           *slots &= !native;
-          if *slots == 0 {
+          if *slots == Registers::EMPTY {
             body.pop();
           }
         }
@@ -332,7 +395,9 @@ impl Lift<'_> {
           }
         }
       }
-      offsets.insert(pc, body.len());
+      if self.loop_headers().contains_key(&pc) {
+        offsets.insert(pc, body.len());
+      }
       let (op, a, b, c, bx) = self.ins(pc)?;
       // Check every register operand before using it as a lexical slot.
       let slots = self.f.signature[3] as usize;
@@ -433,7 +498,7 @@ impl Lift<'_> {
           {
             return None;
           }
-          let bindings = ((1u128 << count) - 1) << (base + 3);
+          let bindings = range(base + 3, base + 3 + count);
           let loop_body = self.for_body(pc + 1, iter, iter + 2, bindings, depth + 1)?;
           next = iter + 2;
           Stmt::Each(base + 3, count, regs(base, 3), loop_body)
@@ -579,7 +644,7 @@ impl Lift<'_> {
           Stmt::For(
             a + 3,
             regs(a, 3),
-            self.for_body(pc + 1, latch, latch + 1, 1 << (a + 3), depth + 1)?,
+            self.for_body(pc + 1, latch, latch + 1, slot(a + 3), depth + 1)?,
           )
         }
         34 => {
@@ -600,9 +665,9 @@ impl Lift<'_> {
           )
         }
         35 => {
-          let closes = self.all_captures & (!0u128 << a);
+          let closes = self.all_captures & !Registers::below(a);
           // RETURN only copies register values and closes every open upvalue.
-          if closes == 0 || self.ins(next).is_some_and(|i| i.0 == 30) {
+          if closes == Registers::EMPTY || self.ins(next).is_some_and(|i| i.0 == 30) {
             pc = next;
             continue;
           }

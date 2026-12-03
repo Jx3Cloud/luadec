@@ -2,6 +2,7 @@
 pub mod func;
 mod ir;
 pub mod listing;
+mod registers;
 mod render;
 mod simplify;
 pub mod source;

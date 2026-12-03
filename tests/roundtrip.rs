@@ -105,6 +105,78 @@ fn forward_joins_preserve_values_returns_and_each_loop_visit() -> Result<()> {
 }
 
 #[test]
+fn wide_registers_keep_captures_separate_across_the_128th_slot() -> Result<()> {
+  let params = (1..=126)
+    .map(|i| format!("p{i}"))
+    .collect::<Vec<_>>()
+    .join(",");
+  let sample = format!(
+    r#"
+    function Store({params})
+      local low = p126
+      local read, write
+      do
+        local high = p1
+        read = function() return low, high end
+        write = function(a,b) low, high = a,b end
+      end
+      local later = p2
+      return read, write, function() return later end
+    end
+  "#
+  );
+  check(
+    &sample,
+    r#"
+    local args = {[1]="first",[2]="second",[126]="last"}
+    local read, write, later = Store(unpack(args, 1, 126))
+    local a,b = read()
+    assert(a == "last" and b == "first")
+    write(false, nil)
+    a,b = read()
+    assert(a == false and b == nil and later() == "second")
+    return later()
+  "#,
+    &["function Store(", "function()"],
+  )
+}
+
+#[test]
+fn oversized_return_lists_still_compile_as_source() -> Result<()> {
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load("function many() end").into_function()?.dump(false))?;
+  let f = &mut chunk.main.children[0];
+  strip_debug(f);
+  f.signature[3] = 211;
+  f.code = vec![3 | (209 << 23), 30 | (211 << 23), 30 | (1 << 23)];
+  let exercise = "return tostring(select('#', many()))";
+  let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+  assert_eq!(expected, "210");
+  let mut recovered = Vec::new();
+  reconstruct(&chunk, &mut recovered)?;
+  assert_eq!(run(&recovered, exercise)?, expected);
+  Ok(())
+}
+
+#[test]
+fn a_large_initializer_with_a_branch_round_trips() -> Result<()> {
+  use std::fmt::Write;
+  let mut sample = String::from("Items = {}\n");
+  for i in 1..=4800 {
+    writeln!(sample, "Items[{i}] = {i}")?;
+  }
+  sample.push_str("if Items[4800] == 4800 then Items.ready = true end");
+  let lua = Lua::new();
+  let chunk = Chunk::decode(&lua.load(&sample).into_function()?.dump(false))?;
+  assert!(chunk.main.code.len() > 12000);
+  check(
+    &sample,
+    "assert(Items.ready and #Items==4800); return tostring(Items[3210])",
+    &["Items.ready = true"],
+  )
+}
+
+#[test]
 fn forward_edges_copy_testset_only_on_the_taken_path() -> Result<()> {
   // The package compiler forwards jumps through both arms of TESTSET.
   // Generate overlapping branch tails that the bundled compiler would
@@ -370,9 +442,11 @@ fn block_and_lexical_closures_can_write_the_same_closed_local() -> Result<()> {
   "#;
   for child in 0..2 {
     let mut chunk = Chunk::decode(&original)?;
-    // A wider register frame selects the basic-block backend for just
-    // this child, and leaves the bytecode and captures intact.
-    chunk.main.children[0].children[child].signature[3] = 101;
+    // The VM accepts more fixed parameters than the source parser can
+    // declare. Unused trailing parameters select the block backend for
+    // this child while preserving its instructions and captures.
+    chunk.main.children[0].children[child].signature[1] = 201;
+    chunk.main.children[0].children[child].signature[3] = 202;
     let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
     let mut bytes = Vec::new();
     reconstruct(&chunk, &mut bytes)?;

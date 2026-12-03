@@ -37,3 +37,5 @@ The boolean branch sample checks which paths return a strict boolean and which p
 To cover another reconstruction pattern, add a Lua sample, exercise both sides of its branches, and assert the source construct a reader should see.
 
 The forward-join sample follows guards whose paths return different Lua values, build a table, or return early. Its loops remove adjacent rows and wrap indices across multiple iterations. The harness checks which field reads and callbacks occur on each path. [Sample source](tests/fixtures/forward_joins.lua)
+
+The harness also generates functions that capture locals on both sides of register 128 and a table initializer with over 12,000 instructions. These exercise the register tracking and branch analysis on the same alternate serialized layouts as the smaller samples.

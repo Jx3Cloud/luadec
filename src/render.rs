@@ -2,6 +2,7 @@
 //! edges shares upvalue cells with its surrounding lexical functions.
 use crate::func::{Chunk, Constant, Layout};
 use crate::ir::{global_name, Capture, Expr, Node, Stmt};
+use crate::registers::Registers;
 use crate::source::{fields, identifier, lua_literal, prototype, TextEncoding};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -118,7 +119,7 @@ impl Render {
     let cells = regs
       .iter()
       .enumerate()
-      .filter(|(r, _)| node.cells & (1 << r) != 0)
+      .filter(|(r, _)| node.cells.contains(*r))
       .map(|(r, name)| (r, allocate(format!("{name}Cell"), &mut used)))
       .collect();
     Scope { regs, cells, up }
@@ -349,7 +350,7 @@ impl Render {
   }
   fn body(&mut self, n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
     let body = n.body.as_ref().context("missing structured body")?;
-    let mut declared = ((1u128 << n.f.signature[1]) - 1) | n.cells;
+    let mut declared = Registers::below(n.f.signature[1] as usize) | n.cells;
     for (i, name) in s.regs.iter().enumerate() {
       if let Some(cell) = s.cells.get(&i) {
         let initial = if i < n.f.signature[1] as usize {
@@ -364,21 +365,21 @@ impl Render {
       let needed = stmt.free_registers() & !declared;
       declared |= needed;
       let inline = if let Stmt::Set(lhs, rhs) = stmt {
-        needed != 0
-          && lhs.len() == needed.count_ones() as usize
+        needed != Registers::EMPTY
+          && lhs.len() == needed.count()
           && lhs
             .iter()
-            .all(|v| matches!(v,Expr::Reg(i) if needed&(1<<i)!=0))
-          && rhs.iter().all(|v| v.reads() & needed == 0)
+            .all(|v| matches!(v,Expr::Reg(i) if needed.contains(*i)))
+          && rhs.iter().all(|v| v.reads() & needed == Registers::EMPTY)
       } else {
         false
       };
-      if needed != 0 && !inline {
+      if needed != Registers::EMPTY && !inline {
         let vars = s
           .regs
           .iter()
           .enumerate()
-          .filter(|(i, _)| needed & (1 << i) != 0)
+          .filter(|(i, _)| needed.contains(*i))
           .map(|(_, v)| v.as_str())
           .collect::<Vec<_>>();
         self.line(level, &format!("local {}", vars.join(", ")));
@@ -395,7 +396,7 @@ impl Render {
       let mut inner = s.clone();
       let mut names = Vec::new();
       for (r, name) in s.regs.iter().enumerate() {
-        if slots & (1 << r) != 0 {
+        if slots.contains(r) {
           names.push(name.as_str());
           inner.cells.remove(&r);
         }
@@ -489,7 +490,7 @@ impl Render {
       }
       Stmt::Close(slots) => {
         for (r, name) in s.regs.iter().enumerate() {
-          if slots & (1 << r) == 0 {
+          if !slots.contains(r) {
             continue;
           }
           if let Some(cell) = s.cells.get(&r) {

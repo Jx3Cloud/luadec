@@ -1,20 +1,14 @@
 //! Register capture and liveness along Lua 5.1 control-flow edges.
 use super::Lift;
+use crate::registers::{range, slot, Registers};
 use crate::source::fields;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub(super) fn slot(r: usize) -> u128 {
-  1u128.checked_shl(r as u32).unwrap_or(0)
-}
-fn range(first: usize, end: usize) -> u128 {
-  (first..end.min(128)).fold(0, |bits, r| bits | slot(r))
-}
-
-pub(super) fn captures(f: &crate::func::Function) -> u128 {
+pub(super) fn captures(f: &crate::func::Function) -> Registers {
   captures_in(f, 0..f.code.len())
 }
-pub(super) fn captures_in(f: &crate::func::Function, pcs: std::ops::Range<usize>) -> u128 {
-  let mut captures = 0;
+pub(super) fn captures_in(f: &crate::func::Function, pcs: std::ops::Range<usize>) -> Registers {
+  let mut captures = Registers::EMPTY;
   for pc in pcs {
     let (op, _, _, _, child) = fields(f.code[pc]);
     if op == 36 {
@@ -126,12 +120,12 @@ impl Lift<'_> {
 
   // Propagate each local capture from its CLOSURE until CLOSE or return.
   // A capture created later can already be open here on a loop back edge.
-  pub(super) fn captured_at(&self, pc: usize) -> u128 {
-    if self.all_captures == 0 {
-      return 0;
+  pub(super) fn captured_at(&self, pc: usize) -> Registers {
+    if self.all_captures == Registers::EMPTY {
+      return Registers::EMPTY;
     }
     let open = self.open_at.get_or_init(|| {
-      let mut open = vec![0; self.f.code.len()];
+      let mut open = vec![Registers::EMPTY; self.f.code.len()];
       let mut work = Vec::new();
       for (pc, word) in self.f.code.iter().enumerate() {
         let (op, _, _, _, child) = fields(*word);
@@ -149,7 +143,7 @@ impl Lift<'_> {
           continue;
         };
         let bits = bits & !*seen;
-        if bits == 0 {
+        if bits == Registers::EMPTY {
           continue;
         }
         *seen |= bits;
@@ -167,7 +161,7 @@ impl Lift<'_> {
           23..=27 | 33 => work.extend([(pc + 1, bits), (pc + 2, bits)]),
           2 if c != 0 => work.push((pc + 2, bits)),
           34 if c == 0 => work.push((pc + 2, bits)),
-          35 => work.push((pc + 1, bits & !u128::MAX.checked_shl(a as u32).unwrap_or(0))),
+          35 => work.push((pc + 1, bits & Registers::below(a))),
           36 => {
             if let Some(child) = self.f.children.get(bx) {
               work.push((pc + 1 + usize::from(child.signature[0]), bits));
@@ -183,11 +177,11 @@ impl Lift<'_> {
 
   // Prove each scratch slot is overwritten or the function returns before a
   // read. Unknown instructions and the work limit conservatively stop folding.
-  pub(super) fn dead_on_edges(&self, test: usize, slots: u128) -> bool {
-    if slots == 0 {
+  pub(super) fn dead_on_edges(&self, test: usize, slots: Registers) -> bool {
+    if slots == Registers::EMPTY {
       return true;
     }
-    if slots & self.captured_at(test) != 0 {
+    if slots & self.captured_at(test) != Registers::EMPTY {
       return false;
     }
     let Some(dest) = self.target(test + 1) else {
@@ -196,12 +190,12 @@ impl Lift<'_> {
     self.dead_from(vec![(test + 2, slots), (dest, slots)])
   }
 
-  pub(super) fn dead_from(&self, mut work: Vec<(usize, u128)>) -> bool {
-    let mut seen = HashMap::<usize, u128>::new();
+  pub(super) fn dead_from(&self, mut work: Vec<(usize, Registers)>) -> bool {
+    let mut seen = HashMap::<usize, Registers>::new();
     while let Some((pc, remaining)) = work.pop() {
       let visited = seen.entry(pc).or_default();
       let remaining = remaining & !*visited;
-      if remaining == 0 {
+      if remaining == Registers::EMPTY {
         continue;
       }
       *visited |= remaining;
@@ -214,17 +208,17 @@ impl Lift<'_> {
       let mut next = pc + 1;
       let (reads, writes) = match op {
         0 | 18..=20 => (slot(b), slot(a)),
-        1 | 4 | 5 | 10 => (0, slot(a)),
+        1 | 4 | 5 | 10 => (Registers::EMPTY, slot(a)),
         2 => {
           if c != 0 {
             next += 1;
           }
-          (0, slot(a))
+          (Registers::EMPTY, slot(a))
         }
-        3 => (0, range(a, b + 1)),
+        3 => (Registers::EMPTY, range(a, b + 1)),
         6 => (slot(b) | slot(c), slot(a)),
-        7 | 8 => (slot(a), 0),
-        9 => (slot(a) | slot(b) | slot(c), 0),
+        7 | 8 => (slot(a), Registers::EMPTY),
+        9 => (slot(a) | slot(b) | slot(c), Registers::EMPTY),
         11 => (slot(b) | slot(c), slot(a) | slot(a + 1)),
         12..=17 => (slot(b) | slot(c), slot(a)),
         21 => (range(b, c + 1), slot(a)),
@@ -233,7 +227,7 @@ impl Lift<'_> {
             return false;
           };
           next = target;
-          (0, 0)
+          (Registers::EMPTY, Registers::EMPTY)
         }
         23..=27 => {
           // TESTSET only copies its operand on the edge that takes the JMP.
@@ -244,22 +238,22 @@ impl Lift<'_> {
               27 => slot(b),
               _ => slot(b) | slot(c),
             },
-            if op == 27 { slot(a) } else { 0 },
+            if op == 27 { slot(a) } else { Registers::EMPTY },
           )
         }
         28 => (
-          range(a, if b == 0 { 128 } else { a + b }),
+          range(a, if b == 0 { 256 } else { a + b }),
           range(a, a + c.saturating_sub(1)),
         ),
         29 | 30 => {
           let end = if b == 0 {
-            128
+            256
           } else if op == 29 {
             a + b
           } else {
             a + b - 1
           };
-          if remaining & range(a, end) != 0 {
+          if remaining & range(a, end) != Registers::EMPTY {
             return false;
           }
           continue;
@@ -288,9 +282,12 @@ impl Lift<'_> {
         }
         34 => {
           next += usize::from(c == 0);
-          (range(a, if b == 0 { 128 } else { a + b + 1 }), 0)
+          (
+            range(a, if b == 0 { 256 } else { a + b + 1 }),
+            Registers::EMPTY,
+          )
         }
-        35 => (self.captured_at(pc) & range(a, 128), 0),
+        35 => (self.captured_at(pc) & range(a, 256), Registers::EMPTY),
         36 => {
           let Some(child) = self.f.children.get(bx) else {
             return false;
@@ -298,10 +295,10 @@ impl Lift<'_> {
           next += child.signature[0] as usize;
           (captures_in(self.f, pc..pc + 1), slot(a))
         }
-        37 => (0, range(a, a + b.saturating_sub(1))),
+        37 => (Registers::EMPTY, range(a, a + b.saturating_sub(1))),
         _ => return false,
       };
-      if remaining & reads != 0 {
+      if remaining & reads != Registers::EMPTY {
         return false;
       }
       work.push((next, remaining & !writes));
