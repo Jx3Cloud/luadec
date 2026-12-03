@@ -58,6 +58,61 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn restores_nil_locals_before_the_first_temporary() -> Result<()> {
+  let sample = r#"
+    function ReadSlots(kind)
+      local first, second, third
+      if kind == Mode.First then first = Read("first") end
+      if kind == Mode.Second then second, third = Read("second"), Read("third") end
+      return first, second, third
+    end
+    function ReplacePair(read)
+      local a, b = false, nil
+      local function current() return a, b end
+      a, b = read("left", current), read("right", current)
+      return current
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      Mode = {First = 1, Second = 2}
+      local trace = {}
+      function Read(name)
+        trace[#trace + 1] = name
+        return name == "third" and 0 or false
+      end
+      local a,b,c = ReadSlots(1)
+      assert(a == false and b == nil and c == nil)
+      a,b,c = ReadSlots(2)
+      assert(a == nil and b == false and c == 0)
+      a,b,c = ReadSlots(3)
+      assert(a == nil and b == nil and c == nil)
+      local current = ReplacePair(function(name, get)
+        local left,right = get()
+        assert(left == false and right == nil)
+        trace[#trace + 1] = name
+        return name, 99
+      end)
+      local left,right = current()
+      assert(left == "left" and right == "right")
+      return table.concat(trace, ",")
+    "#,
+    &[r#"Read("second"), Read("third")"#],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let recompiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let (before, after) = (&original.main.children[0], &recompiled.main.children[0]);
+  assert_eq!(before.signature, after.signature);
+  assert_eq!(before.code, after.code);
+  Ok(())
+}
+
+#[test]
 fn localizes_iteration_initializers_without_moving_live_or_captured_values() -> Result<()> {
   let sample = include_str!("fixtures/iteration_locals.lua");
   check(

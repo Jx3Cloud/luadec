@@ -127,6 +127,61 @@ fn can_declare(child: &Node, captures: &[Capture], scope: &Scope) -> bool {
       .iter()
       .any(|c| matches!(c, Capture::Local(r) if scope.cells.contains_key(r)))
 }
+
+fn can_initialize(stmt: &Stmt, new: Registers, node: &Node, scope: &Scope) -> bool {
+  let Stmt::Set(lhs, rhs) = stmt else {
+    return false;
+  };
+  new != Registers::EMPTY
+    && lhs.len() == new.count()
+    && lhs
+      .iter()
+      .all(|v| matches!(v, Expr::Reg(i) if new.contains(*i)))
+    && (rhs.iter().all(|v| v.reads() & new == Registers::EMPTY)
+      // A local function can capture its own name from its declaration.
+      || matches!((&lhs[..], &rhs[..]), ([Expr::Reg(_)], [Expr::Closure(i, up)])
+        if can_declare(&node.children[*i], up, scope)))
+}
+
+fn entry_nil_slots(
+  node: &Node,
+  scope: &Scope,
+  body: &[Stmt],
+  mut declared: Registers,
+) -> Registers {
+  let Some(&word) = node.f.code.first() else {
+    return Registers::EMPTY;
+  };
+  // These opcodes write their results at A or above. An initial operation
+  // targeting a temporary above the parameters leaves the lower slots nil.
+  if !matches!(word & 63, 0..=6 | 10..=21 | 37)
+    || node.f.signature[2] & 4 != 0
+    || !scope.cells.is_empty()
+  {
+    return Registers::EMPTY;
+  }
+  let end = ((word >> 6) & 255) as usize;
+  let candidates = Registers::below(end) & !declared;
+  if candidates == Registers::EMPTY {
+    return candidates;
+  }
+  let mut bare = Registers::EMPTY;
+  for stmt in body {
+    let needed = stmt.free_registers() & !declared;
+    declared |= needed;
+    if !can_initialize(stmt, needed, node, scope) {
+      bare |= needed;
+    }
+  }
+  // Keep the entry layout only when every slot in the prefix is already
+  // represented by an uninitialized local in the lifted source.
+  if candidates & bare == candidates {
+    candidates
+  } else {
+    Registers::EMPTY
+  }
+}
+
 impl Render {
   fn scope(&self, node: &Node, up: Vec<Binding>) -> Scope {
     let mut used = reserved_names(node);
@@ -426,32 +481,27 @@ impl Render {
         self.line(level, &format!("local {cell} = {{{initial}}}"));
       }
     }
-    for (index, stmt) in body.iter().enumerate() {
-      let needed = stmt.free_registers() & !declared;
-      declared |= needed;
-      let inline = if let Stmt::Set(lhs, rhs) = stmt {
-        needed != Registers::EMPTY
-          && lhs.len() == needed.count()
-          && lhs
-            .iter()
-            .all(|v| matches!(v,Expr::Reg(i) if needed.contains(*i)))
-          && (rhs.iter().all(|v| v.reads() & needed == Registers::EMPTY)
-            // A local function declaration introduces its name before the
-            // body captures it, including a recursive call to the same slot.
-            || matches!((&lhs[..], &rhs[..]), ([Expr::Reg(_)], [Expr::Closure(i, up)])
-              if can_declare(&n.children[*i], up, s)))
-      } else {
-        false
-      };
-      if needed != Registers::EMPTY && !inline {
+    let declare = |render: &mut Self, slots: Registers| {
+      if slots != Registers::EMPTY {
         let vars = s
           .regs
           .iter()
           .enumerate()
-          .filter(|(i, _)| needed.contains(*i))
+          .filter(|(i, _)| slots.contains(*i))
           .map(|(_, v)| v.as_str())
           .collect::<Vec<_>>();
-        self.line(level, &format!("local {}", vars.join(", ")));
+        render.line(level, &format!("local {}", vars.join(", ")));
+      }
+    };
+    let initial = entry_nil_slots(n, s, body, declared);
+    declare(self, initial);
+    declared |= initial;
+    for (index, stmt) in body.iter().enumerate() {
+      let needed = stmt.free_registers() & !declared;
+      declared |= needed;
+      let inline = can_initialize(stmt, needed, n, s);
+      if !inline {
+        declare(self, needed);
       }
       if index + 1 == body.len() && matches!(stmt,Stmt::Return(v) if v.is_empty()) {
         break;

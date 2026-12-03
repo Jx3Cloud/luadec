@@ -1028,6 +1028,74 @@ fn store_field_function(stmt: &mut Stmt, temp: usize, value: &Expr, cells: Live)
   src[0] = value.clone();
   true
 }
+
+// Lua evaluates parallel assignment values from left to right and copies
+// them to their destinations from right to left. Recover that assignment
+// once each temporary is independent of the other values and dead afterward.
+fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
+  fn assignment(stmt: &Stmt) -> Option<(usize, &Expr)> {
+    let Stmt::Set(to, from) = stmt else {
+      return None;
+    };
+    let ([Reg(dst)], [value]) = (to.as_slice(), from.as_slice()) else {
+      return None;
+    };
+    Some((*dst, value))
+  }
+  let (first_dst, Reg(base)) = assignment(body.last()?)? else {
+    return None;
+  };
+  if first_dst >= *base || live.contains(*base) {
+    return None;
+  }
+  let mut targets = Vec::new();
+  let mut assigned = Live::EMPTY;
+  for stmt in body.iter().rev() {
+    let Some((dst, Reg(src))) = assignment(stmt) else {
+      break;
+    };
+    if dst >= *base || assigned.contains(dst) || *src != *base + targets.len() {
+      break;
+    }
+    assigned |= bit(dst);
+    targets.push(Reg(dst));
+  }
+  let copied = targets.len();
+  let temps = crate::registers::range(*base, *base + copied);
+  if live & temps != Live::EMPTY {
+    return None;
+  }
+  let before_copies = &body[..body.len() - copied];
+  let staged_values = |statements: &[Stmt]| {
+    statements
+      .iter()
+      .enumerate()
+      .map(|(i, stmt)| {
+        let (dst, value) = assignment(stmt)?;
+        (dst == *base + i && value.reads() & temps == Live::EMPTY).then(|| value.clone())
+      })
+      .collect::<Option<Vec<Expr>>>()
+  };
+  let start = before_copies.len().checked_sub(copied)?;
+  if copied > 1 {
+    if let Some(values) = staged_values(&before_copies[start..]) {
+      return Some((start, Stmt::Set(targets, values)));
+    }
+  }
+  // The preceding pass may already have inlined the last value into its
+  // destination, leaving only the copies of the earlier staged results.
+  let (last, earlier) = before_copies.split_last()?;
+  let (dst, value) = assignment(last)?;
+  if dst >= *base || assigned.contains(dst) || value.reads() & temps != Live::EMPTY {
+    return None;
+  }
+  let start = start.checked_sub(1)?;
+  let mut values = staged_values(&earlier[start..])?;
+  targets.push(Reg(dst));
+  values.push(value.clone());
+  Some((start, Stmt::Set(targets, values)))
+}
+
 fn simplify(
   body: &mut Vec<Stmt>,
   exit: Live,
@@ -1093,7 +1161,15 @@ fn simplify(
     changed |= constructors(body, pins, constants);
     let mut rev: Vec<(Stmt, Live)> = Vec::with_capacity(body.len());
     let mut live = exit;
-    for mut s in body.drain(..).rev() {
+    let mut remaining = std::mem::take(body);
+    while !remaining.is_empty() {
+      let mut s = if let Some((start, assignment)) = staged_assignment(&remaining, live | pins) {
+        remaining.truncate(start);
+        changed = true;
+        assignment
+      } else {
+        remaining.pop().unwrap()
+      };
       operands(&mut s, |e| changed |= simplify_expr(e, pins, constants));
       if let Some(after) = staged_constructor(&mut s, &mut rev, pins) {
         live = after;
