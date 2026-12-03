@@ -27,6 +27,7 @@ pub(crate) enum Expr {
   Call(Box<Expr>, Vec<Expr>),
   Method(Box<Expr>, String, Vec<Expr>),
   Varargs,
+  LegacyArgs,
   Spread(Box<Expr>),
   Table(Vec<(Option<Expr>, Expr)>),
   Closure(usize, Vec<Capture>),
@@ -82,9 +83,10 @@ impl<'a> Node<'a> {
       f,
       all_captures: flow::captures(f),
       open_at: std::cell::OnceCell::new(),
+      loop_headers: std::cell::OnceCell::new(),
     };
     let mut body = if f.signature[1] <= f.signature[3]
-      && f.signature[2] & 4 == 0
+      && (f.signature[2] & 4 == 0 || (f.signature[2] & 7 == 7 && f.signature[1] < f.signature[3]))
       && f.signature[3] <= 100
       && (f.code.len() <= 12000
         || f
@@ -100,6 +102,12 @@ impl<'a> Node<'a> {
     // branch must also change which storage subsequent branches capture.
     let mut cells = 0;
     if let Some(body) = &mut body {
+      if f.signature[2] & 4 != 0 {
+        body.insert(
+          0,
+          Stmt::Set(vec![Reg(f.signature[1] as usize)], vec![Expr::LegacyArgs]),
+        );
+      }
       if lift.all_captures != 0 && f.code.iter().any(|word| word & 63 == 35) {
         crate::simplify::trim_closes(body, 0, 0);
       }
@@ -166,6 +174,14 @@ pub(crate) fn negate(e: Expr) -> Expr {
     e => Expr::Unary("not", Box::new(e)),
   }
 }
+pub(super) fn boolean(e: Expr) -> Expr {
+  match e {
+    Expr::Bool(_)
+    | Expr::Unary("not", _)
+    | Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", _, _) => e,
+    e => Expr::Unary("not", Box::new(Expr::Unary("not", Box::new(e)))),
+  }
+}
 // A backwards branch can wrap statements already lifted in the outer loop.
 pub(super) fn has_free_break(body: &[Stmt]) -> bool {
   body.iter().any(|stmt| match stmt {
@@ -179,6 +195,7 @@ struct Lift<'a> {
   f: &'a Function,
   all_captures: u128,
   open_at: std::cell::OnceCell<Vec<u128>>,
+  loop_headers: std::cell::OnceCell<Vec<usize>>,
 }
 impl Lift<'_> {
   fn ins(&self, pc: usize) -> Option<(usize, usize, usize, usize, usize)> {
@@ -296,7 +313,10 @@ impl Lift<'_> {
       let stmt = match op {
         0 => assign(Reg(b)),
         1 => assign(K(bx)),
-        2 if c == 0 => assign(Expr::Bool(b != 0)),
+        2 => {
+          next += usize::from(c != 0);
+          assign(Expr::Bool(b != 0))
+        }
         3 => Stmt::Set(regs(a, b.checked_sub(a)? + 1), vec![Expr::Nil]),
         4 => assign(Expr::Up(b)),
         5 => assign(Expr::Global(bx)),
@@ -359,7 +379,6 @@ impl Lift<'_> {
           } else {
             self.compound_guard(pc, end, depth, local_target)
           };
-          let is_compound = compound.is_some();
           let cond = if let Some((last, cond)) = compound {
             pc = last;
             cond
@@ -397,28 +416,10 @@ impl Lift<'_> {
             pc = dest;
             continue;
           }
-          // The compiler materializes a comparison with two adjacent LOADBOOLs.
-          if dest == pc + 3 && dest < end {
-            let (first, slot, on_fall, skip, _) = self.ins(pc + 2)?;
-            let (second, other, on_jump, skip2, _) = self.ins(dest)?;
-            if first == 2
-              && second == 2
-              && slot == other
-              && skip != 0
-              && skip2 == 0
-              && on_fall != on_jump
-            {
-              let boolean = if on_fall != 0 { cond } else { negate(cond) };
-              // TEST can hold arbitrary truthy values. LOADBOOL always produces a boolean.
-              let e = if op == 26 || is_compound {
-                Expr::Unary("not", Box::new(Expr::Unary("not", Box::new(boolean))))
-              } else {
-                boolean
-              };
-              body.push(Stmt::Set(vec![Reg(slot)], vec![e]));
-              pc = dest + 1;
-              continue;
-            }
+          if let Some((join, value)) = self.boolean_value(pc + 2, dest, end, &cond) {
+            body.push(value);
+            pc = join;
+            continue;
           }
           if let Some((join, value)) = self.guarded_value(pc, dest, end, depth, loop_exit, &cond) {
             body.extend(value);

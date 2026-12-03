@@ -16,6 +16,7 @@ struct Render {
   helpers: bool,
   env: bool,
   setlist: bool,
+  legacy_args: bool,
 }
 #[derive(Clone)]
 struct Scope {
@@ -234,6 +235,10 @@ impl Render {
       Bool(v) => v.to_string(),
       Nil => "nil".into(),
       Varargs => "...".into(),
+      LegacyArgs => {
+        self.legacy_args = true;
+        "{ n = __lua_select('#', ...), ... }".into()
+      }
       Spread(v) => sub(v)?,
       Unary(op, v) => {
         let rhs = operand(v, sub(v)?, 7, false);
@@ -615,6 +620,7 @@ const RESERVED: &[&str] = &[
   "functions",
   "__lua_env",
   "__lua_setlist",
+  "__lua_select",
   "__lua_up",
   "__captured",
   "__lua_main",
@@ -747,6 +753,7 @@ pub fn write_chunk(c: &Chunk, out: &mut impl Write) -> Result<()> {
     helpers: false,
     env: false,
     setlist: false,
+    legacy_args: false,
   };
   r.factories(&root, "0", false)?;
   let factories = std::mem::take(&mut r.out);
@@ -784,6 +791,9 @@ pub fn write_chunk(c: &Chunk, out: &mut impl Write) -> Result<()> {
     );
   }
   writeln!(out, "-- Reconstructed Lua 5.1 source.")?;
+  if r.legacy_args {
+    writeln!(out, "local __lua_select = select")?;
+  }
   if r.env || r.helpers {
     writeln!(out, "local __lua_env = getfenv")?
   }

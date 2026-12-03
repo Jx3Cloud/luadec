@@ -32,6 +32,31 @@ pub(super) fn captures_in(f: &crate::func::Function, pcs: std::ops::Range<usize>
 }
 
 impl Lift<'_> {
+  // Folding across a back-edge target would move a one-time guard into
+  // the repeated condition, or remove the entry point of the loop.
+  pub(super) fn crosses_loop_header(&self, start: usize, end: usize) -> bool {
+    let headers = self.loop_headers.get_or_init(|| {
+      let mut headers: Vec<_> = self
+        .f
+        .code
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, w)| {
+          if !matches!(w & 63, 22 | 31 | 32) {
+            return None;
+          }
+          self.target(pc).filter(|&to| to <= pc)
+        })
+        .collect();
+      headers.sort_unstable();
+      headers.dedup();
+      headers
+    });
+    headers
+      .get(headers.partition_point(|&pc| pc <= start))
+      .is_some_and(|&pc| pc < end)
+  }
+
   // Propagate each local capture from its CLOSURE until CLOSE or return.
   // A capture created later can already be open here on a loop back edge.
   pub(super) fn captured_at(&self, pc: usize) -> u128 {
@@ -116,7 +141,7 @@ impl Lift<'_> {
       if seen.len() > 128 {
         return false;
       }
-      let Some((op, a, b, c, _)) = self.ins(pc) else {
+      let Some((op, a, b, c, bx)) = self.ins(pc) else {
         return false;
       };
       let mut next = pc + 1;
@@ -144,6 +169,7 @@ impl Lift<'_> {
           (0, 0)
         }
         23..=27 => {
+          // TESTSET only copies its operand on the edge that takes the JMP.
           work.push((pc + 2, remaining));
           (
             match op {
@@ -151,10 +177,13 @@ impl Lift<'_> {
               27 => slot(b),
               _ => slot(b) | slot(c),
             },
-            0,
+            if op == 27 { slot(a) } else { 0 },
           )
         }
-        28 if b > 0 && c > 0 => (range(a, a + b), range(a, a + c - 1)),
+        28 => (
+          range(a, if b == 0 { 128 } else { a + b }),
+          range(a, a + c.saturating_sub(1)),
+        ),
         29 | 30 => {
           let end = if b == 0 {
             128
@@ -168,6 +197,41 @@ impl Lift<'_> {
           }
           continue;
         }
+        31 | 32 => {
+          let Some(target) = self.target(pc) else {
+            return false;
+          };
+          if op == 31 {
+            work.push((pc + 1, remaining));
+          }
+          next = target;
+          (
+            range(a, a + 3),
+            if op == 31 {
+              slot(a) | slot(a + 3)
+            } else {
+              range(a, a + 3)
+            },
+          )
+        }
+        33 => {
+          let results = range(a + 3, a + 3 + c);
+          work.push((pc + 2, remaining & !results));
+          (range(a, a + 3), results | slot(a + 2))
+        }
+        34 => {
+          next += usize::from(c == 0);
+          (range(a, if b == 0 { 128 } else { a + b + 1 }), 0)
+        }
+        35 => (self.captured_at(pc) & range(a, 128), 0),
+        36 => {
+          let Some(child) = self.f.children.get(bx) else {
+            return false;
+          };
+          next += child.signature[0] as usize;
+          (captures_in(self.f, pc..pc + 1), slot(a))
+        }
+        37 => (0, range(a, a + b.saturating_sub(1))),
         _ => return false,
       };
       if remaining & reads != 0 {

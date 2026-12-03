@@ -1,18 +1,66 @@
 //! Reconstruct short-circuit expressions that return the selected Lua value.
 use super::flow::slot;
 use super::guards::invert_guard;
-use super::{binary, negate, Expr, Lift, Stmt};
+use super::{binary, boolean, negate, Expr, Lift, Stmt};
 use crate::source::fields;
 
-fn value_instruction(word: u32) -> bool {
+pub(super) fn value_instruction(word: u32) -> bool {
   let (op, _, b, c, _) = fields(word);
   matches!(op, 0 | 1 | 3..=6 | 10..=21)
     || op == 2 && c == 0
-    || op == 28 && b != 0 && c == 2
-    || op == 37 && b == 2
+    || op == 28 && matches!(c, 0 | 2)
+    || op == 37 && matches!(b, 0 | 2)
 }
 
 impl Lift<'_> {
+  // Different edges can reach a boolean literal through forwarding jumps.
+  // LOADBOOL can itself skip the literal for the opposite result.
+  fn bool_arm(&self, start: usize, end: usize) -> Option<(usize, bool, usize)> {
+    let forward = |mut pc: usize| -> Option<usize> {
+      for _ in 0..8 {
+        if pc >= end || self.ins(pc)?.0 != 22 {
+          return Some(pc);
+        }
+        let next = self.target(pc)?;
+        if next <= pc || next > end {
+          return Some(pc);
+        }
+        pc = next;
+      }
+      None
+    };
+    let pc = forward(start)?;
+    if pc >= end {
+      return None;
+    }
+    let (op, reg, value, skip, _) = self.ins(pc)?;
+    if op != 2 || reg >= self.f.signature[3] as usize {
+      return None;
+    }
+    let join = forward(pc + 1 + usize::from(skip != 0))?;
+    (join <= end).then_some((reg, value != 0, join))
+  }
+
+  pub(super) fn boolean_value(
+    &self,
+    fall: usize,
+    jump: usize,
+    end: usize,
+    cond: &Expr,
+  ) -> Option<(usize, Stmt)> {
+    let (reg, on_fall, join) = self.bool_arm(fall, end)?;
+    let (other, on_jump, exit) = self.bool_arm(jump, end)?;
+    if reg != other || join != exit || on_fall == on_jump {
+      return None;
+    }
+    let value = if on_fall {
+      cond.clone()
+    } else {
+      negate(cond.clone())
+    };
+    Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![boolean(value)])))
+  }
+
   // Recover a value expression from the true and false successors of each
   // operand. Edges to the common join must carry that operand's exact value.
   pub(super) fn logical_value(
@@ -44,7 +92,7 @@ impl Lift<'_> {
         return None;
       }
     }
-    if tests.len() < 2 {
+    if tests.len() < 2 || self.crosses_loop_header(first, join) {
       return None;
     }
     let join_test = tests.iter().find(|(_, _, to)| *to == join)?.1;
@@ -137,7 +185,12 @@ impl Lift<'_> {
     let join = self.target(default - 1)?;
     let tested = if test == 26 { dst } else { src };
     let registers = self.f.signature[3] as usize;
-    if join <= default || join > end || dst >= registers || tested >= registers {
+    if join <= default
+      || join > end
+      || dst >= registers
+      || tested >= registers
+      || self.crosses_loop_header(pc, default)
+    {
       return None;
     }
     // Restrict the candidate to a straight-line calculation of one value.
