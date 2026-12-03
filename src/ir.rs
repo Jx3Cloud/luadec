@@ -3,6 +3,7 @@
 mod flow;
 mod guards;
 mod values;
+pub(crate) use guards::invert_guard;
 
 use crate::func::{Constant, Function};
 use crate::registers::{range, slot, Registers};
@@ -256,12 +257,22 @@ pub(crate) fn negate(e: Expr) -> Expr {
     e => Expr::Unary("not", Box::new(e)),
   }
 }
+impl Expr {
+  pub(super) fn is_boolean(&self) -> bool {
+    match self {
+      Expr::Bool(_)
+      | Expr::Unary("not", _)
+      | Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", _, _) => true,
+      Expr::Binary("and" | "or", left, right) => left.is_boolean() && right.is_boolean(),
+      _ => false,
+    }
+  }
+}
 pub(super) fn boolean(e: Expr) -> Expr {
-  match e {
-    Expr::Bool(_)
-    | Expr::Unary("not", _)
-    | Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", _, _) => e,
-    e => Expr::Unary("not", Box::new(Expr::Unary("not", Box::new(e)))),
+  if e.is_boolean() {
+    e
+  } else {
+    Expr::Unary("not", Box::new(Expr::Unary("not", Box::new(e))))
   }
 }
 // A backwards branch can wrap statements already lifted in the outer loop.

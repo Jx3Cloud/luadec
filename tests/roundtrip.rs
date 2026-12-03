@@ -150,9 +150,26 @@ fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()
       local meta={__lt=function(a,b) log(a.id..b.id); return "yes" end}
       local a,b=setmetatable({id="a"},meta),setmetatable({id="b"},meta)
       assert(NotBefore(a,b)==false and NotBefore(0/0,1)==true)
+      assert(Between(1,2,3)==true and Between(1,0/0,3)==false)
+      assert(Between(a,b,a)==true)
+      for i=1,5 do
+        local x=({false,0,"",true})[i]
+        local function get() log("get"); return x,17 end
+        local function accept(...) log("accept"); assert(select('#',...)==1 and type((...))=="boolean"); return ... end
+        assert(Guarded(get,accept)==(x and "match" or "miss"))
+        assert(TestEquality(get)==((type(x)=="boolean") and "equal" or "different"))
+        assert(LookupOrCompare({entry=x},3,2)==(not not x))
+      end
       return table.concat(trace,",")
     "#,
-    &["return not not ", "return not (", "return arg1 or arg2"],
+    &[
+      "return not not ",
+      "return not (",
+      "return arg1 or arg2",
+      "return arg1 < arg2 and arg2 < arg3",
+      "return not not (arg1.entry or arg2 < arg3)",
+      "if arg1() and arg2(not not arg1()) then",
+    ],
   )
 }
 

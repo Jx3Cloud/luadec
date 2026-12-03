@@ -1,10 +1,17 @@
 //! Backwards register liveness and local expression propagation. An effectful
 //! expression can move into its immediate consumer only in VM evaluation order.
 use crate::func::Constant;
-use crate::ir::{binary, boolean, negate, Capture, Expr, Stmt};
+use crate::ir::{binary, boolean, invert_guard, negate, Capture, Expr, Stmt};
 use crate::registers::{slot as bit, Registers as Live};
 use Expr::*;
 impl Expr {
+  fn can_invert_without_not(&self) -> bool {
+    match self {
+      Unary("not", _) | Binary("==" | "~=", _, _) => true,
+      Binary("and" | "or", a, b) => a.can_invert_without_not() && b.can_invert_without_not(),
+      _ => false,
+    }
+  }
   pub fn reads(&self) -> Live {
     match self {
       Reg(r) => bit(*r),
@@ -298,6 +305,18 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
     if left.truth(constants) == Some(*op == "or") {
       *e = std::mem::replace(&mut **left, Nil);
       return true;
+    }
+  }
+  if let Unary("not", inner) = e {
+    if matches!(**inner, Binary("and" | "or", _, _)) && inner.can_invert_without_not() {
+      *e = boolean(invert_guard(std::mem::replace(&mut **inner, Nil)));
+      return true;
+    }
+    if let Unary("not", value) = &mut **inner {
+      if value.is_boolean() {
+        *e = std::mem::replace(&mut **value, Nil);
+        return true;
+      }
     }
   }
   // SELF caches the receiver before lookup. Colon syntax preserves that
@@ -771,6 +790,9 @@ fn return_choice(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
     return Some(value);
   }
   let value = boolean_choice(test, yes, no)?;
+  if matches!((yes, no), (Bool(_), Bool(_))) {
+    return Some(value);
+  }
   let Binary(op @ ("and" | "or"), left, right) = value else {
     return Some(value);
   };
@@ -800,24 +822,47 @@ fn return_choice(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
   }
 }
 
+// In a branch only truthiness is observed. This also holds for both sides
+// of a logical operator in that branch, but a comparison or call can observe
+// the operand's actual type, so stop there.
+fn simplify_test(test: &mut Expr) {
+  match test {
+    Unary("not", inner) => {
+      if let Unary("not", value) = &mut **inner {
+        *test = std::mem::replace(&mut **value, Nil);
+        simplify_test(test);
+      } else {
+        simplify_test(inner);
+      }
+    }
+    Binary("and" | "or", left, right) => {
+      simplify_test(left);
+      simplify_test(right);
+    }
+    _ => {}
+  }
+}
+
 fn fold_returns(body: &mut Vec<Stmt>) {
   for stmt in body.iter_mut() {
     match stmt {
-      Stmt::If(_, yes, no) => {
+      Stmt::If(test, yes, no) => {
+        simplify_test(test);
         fold_returns(yes);
         fold_returns(no);
       }
       Stmt::ElseIf(arms, tail) => {
-        for (_, arm) in arms {
+        for (test, arm) in arms {
+          simplify_test(test);
           fold_returns(arm);
         }
         fold_returns(tail);
       }
-      Stmt::While(_, _, b)
-      | Stmt::For(_, _, b)
-      | Stmt::Each(_, _, _, b)
-      | Stmt::Locals(_, b)
-      | Stmt::Repeat(b, _) => fold_returns(b),
+      Stmt::While(_, test, b) | Stmt::Repeat(b, test) => {
+        simplify_test(test);
+        fold_returns(b);
+      }
+      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Locals(_, b) => fold_returns(b),
       _ => {}
     }
   }

@@ -207,7 +207,7 @@ struct Guard {
 
 // Only used in truth tests. Push the inversion down to the leaves so a
 // grouped pair of comparisons can render as e.g. "a == b and c == d".
-pub(super) fn invert_guard(e: Expr) -> Expr {
+pub(crate) fn invert_guard(e: Expr) -> Expr {
   match e {
     Expr::Binary("and", a, b) => binary("or", invert_guard(*a), invert_guard(*b)),
     Expr::Binary("or", a, b) => binary("and", invert_guard(*a), invert_guard(*b)),
