@@ -174,6 +174,13 @@ impl<'a> Node<'a> {
     };
     if let Some(body) = &mut node.body {
       crate::simplify::block(body, &f.constants, cells);
+      // At entry Lua clears every non-argument stack slot. A captured slot
+      // can be changed indirectly and the legacy vararg table is an input.
+      let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
+      crate::simplify::initial_nil(
+        body,
+        range(incoming, f.signature[3] as usize) & !lift.all_captures,
+      );
       if f.signature[3] > 100 && !fits_wide_frame(f, body, cells) {
         node.body = None;
         node.cells = Registers::EMPTY;

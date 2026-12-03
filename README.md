@@ -49,3 +49,5 @@ The callback options sample creates two entries with callbacks and passes positi
 The loop-exit sample checks which rows an iterator visits before a forwarded `break` and which code runs after the loop. A generated 300-event dispatcher checks the first, middle, last and unmatched cases, including callbacks that return `nil` or `false`. [Loop-exit sample](tests/fixtures/loop_exits.lua)
 
 For stripped generic loops, the renderer uses `index, item` for `ipairs` and `key, value` for `pairs` when those names are available. An unused result can appear as `_` in its original position. The iterator sample covers nested callbacks, a three-result custom iterator, globals named `_` and `item`, and the names recorded in a chunk with debug information. [Iterator sample](tests/fixtures/iterator_bindings.lua)
+
+Lua 5.1 can clear an upvalue by copying a fresh stack slot into it. The decompiler renders that assignment as `saved = nil`. The sample also checks conditional writes, captured locals, the implicit vararg table and trailing nil return values. [Initial nil sample](tests/fixtures/initial_nil.lua)

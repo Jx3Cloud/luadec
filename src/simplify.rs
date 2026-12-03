@@ -50,6 +50,34 @@ impl Expr {
 fn reads(values: &[Expr]) -> Live {
   values.iter().fold(Live::EMPTY, |m, x| m | x.reads())
 }
+
+/// A leading SETUPVAL or RETURN can read a fresh slot without any preceding
+/// LOADNIL. Propagate its initial value until a statement could change it.
+pub(super) fn initial_nil(body: &mut [Stmt], mut fresh: Live) {
+  for stmt in body {
+    if fresh == Live::EMPTY {
+      break;
+    }
+    if let Stmt::Set(_, values) | Stmt::Return(values) = stmt {
+      for v in values {
+        if matches!(v, Reg(r) if fresh.contains(*r)) {
+          *v = Nil;
+        }
+      }
+    }
+    match stmt {
+      Stmt::Set(to, _) => {
+        for dst in to {
+          if let Reg(r) = dst {
+            fresh &= !bit(*r);
+          }
+        }
+      }
+      // At a branch or loop, either path might have assigned the slot.
+      _ => fresh &= !stmt.free_registers(),
+    }
+  }
+}
 fn before(body: &[Stmt], after: Live, on_break: Live) -> Live {
   body
     .iter()
