@@ -87,6 +87,13 @@ pub struct Function {
 }
 
 impl Function {
+  pub(super) fn entry_write_base(&self) -> Option<usize> {
+    let (op, a, ..) = crate::source::fields(*self.code.first()?);
+    // An eligible entry instruction writes at A or above. Earlier slots
+    // can hold locals initialized to nil by the VM on function entry.
+    (self.signature[2] & 4 == 0 && matches!(op, 0..=6 | 10..=21 | 37)).then_some(a)
+  }
+
   /// Compare executable instructions while allowing a differing suffix that
   /// control flow cannot reach. Callers must also compare Lua number models.
   pub fn differs_only_after_last_reachable_instruction(&self, other: &Self) -> bool {

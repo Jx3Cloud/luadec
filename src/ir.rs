@@ -20,7 +20,8 @@ pub(crate) enum Capture {
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
   Reg(usize),
-  MethodReceiver(usize),
+  // A lookup receiver whose original register is below the result slots.
+  Receiver(usize),
   Up(usize),
   Global(usize),
   K(usize),
@@ -198,8 +199,10 @@ impl<'a> Node<'a> {
         body,
         range(incoming, f.signature[3] as usize) & !lift.all_captures,
       );
-      // A LOADNIL can mark an outer local even when its initial value is dead.
-      let explicit_nil = f.code.iter().fold(Registers::EMPTY, |slots, word| {
+      // A reserved slot can mark an outer local even when its initial value
+      // is dead. Lua clears entry locals implicitly and later locals explicitly.
+      let entry_nil = range(incoming, f.entry_write_base().unwrap_or(incoming));
+      let reserved_nil = f.code.iter().fold(entry_nil, |slots, word| {
         let (op, a, b, _, _) = fields(*word);
         if op == 3 {
           slots | range(a, b + 1)
@@ -210,7 +213,7 @@ impl<'a> Node<'a> {
       crate::simplify::scope_initializers(
         body,
         Registers::below(incoming) | lift.all_captures | cells,
-        explicit_nil,
+        reserved_nil,
       );
       if f.signature[3] > 100 && !fits_wide_frame(f, body, cells) {
         node.body = None;
@@ -563,7 +566,10 @@ impl<'a> Lift<'a> {
         3 => Stmt::Set(regs(a, b.checked_sub(a)? + 1), vec![Expr::Nil]),
         4 => assign(Expr::Up(b)),
         5 => assign(Expr::Global(bx)),
-        6 => assign(field(Reg(b), rk(c))),
+        6 => {
+          let receiver = if b < a { Expr::Receiver(b) } else { Reg(b) };
+          assign(field(receiver, rk(c)))
+        }
         7 => Stmt::Set(vec![Expr::Global(bx)], vec![Reg(a)]),
         8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
         9 => Stmt::Set(vec![field(Reg(a), rk(b))], vec![rk(c)]),
@@ -582,11 +588,7 @@ impl<'a> Lift<'a> {
         11 => {
           // Lua releases a temporary receiver before reserving the call
           // slots. A receiver below the call base retains its local slot.
-          let receiver = if b < a {
-            Expr::MethodReceiver(b)
-          } else {
-            Reg(b)
-          };
+          let receiver = if b < a { Expr::Receiver(b) } else { Reg(b) };
           body.push(Stmt::Set(vec![Reg(a + 1)], vec![receiver]));
           assign(field(Reg(a + 1), rk(c)))
         }

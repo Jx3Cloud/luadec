@@ -149,18 +149,12 @@ fn entry_nil_slots(
   body: &[Stmt],
   mut declared: Registers,
 ) -> Registers {
-  let Some(&word) = node.f.code.first() else {
+  let Some(end) = node.f.entry_write_base() else {
     return Registers::EMPTY;
   };
-  // These opcodes write their results at A or above. An initial operation
-  // targeting a temporary above the parameters leaves the lower slots nil.
-  if !matches!(word & 63, 0..=6 | 10..=21 | 37)
-    || node.f.signature[2] & 4 != 0
-    || !scope.cells.is_empty()
-  {
+  if !scope.cells.is_empty() {
     return Registers::EMPTY;
   }
-  let end = ((word >> 6) & 255) as usize;
   let candidates = Registers::below(end) & !declared;
   if candidates == Registers::EMPTY {
     return candidates;
@@ -343,7 +337,7 @@ impl Render {
     use Expr::*;
     let mut sub = |v: &Expr| self.expr(v, n, s, id, level);
     Ok(match e {
-      Reg(r) | MethodReceiver(r) => s.register(*r)?.read(),
+      Reg(r) | Receiver(r) => s.register(*r)?.read(),
       Up(i) => s.up.get(*i).context("invalid IR upvalue")?.read(),
       K(k) => lua_literal(
         n.f.constants.get(*k).context("invalid constant")?,
@@ -916,7 +910,7 @@ fn prefix(e: &Expr, s: String) -> String {
     e,
     Expr::Global(_)
       | Expr::Reg(_)
-      | Expr::MethodReceiver(_)
+      | Expr::Receiver(_)
       | Expr::Up(_)
       | Expr::Call(..)
       | Expr::Method(..)

@@ -14,7 +14,7 @@ impl Expr {
   }
   pub fn reads(&self) -> Live {
     match self {
-      Reg(r) | MethodReceiver(r) => bit(*r),
+      Reg(r) | Receiver(r) => bit(*r),
       Field(a, b) | Binary(_, a, b) => a.reads() | b.reads(),
       Call(f, args) | Method(f, _, args) => f.reads() | reads(args),
       Unary(_, a) | Spread(a) => a.reads(),
@@ -34,7 +34,7 @@ impl Expr {
   fn inert(&self) -> bool {
     matches!(
       self,
-      Reg(_) | MethodReceiver(_) | K(_) | Bool(_) | Nil | Up(_) | LegacyArgs
+      Reg(_) | Receiver(_) | K(_) | Bool(_) | Nil | Up(_) | LegacyArgs
     )
   }
   fn truth(&self, constants: &[Constant]) -> Option<bool> {
@@ -210,9 +210,9 @@ impl UseSite {
       self.count = 2;
       return;
     }
-    if matches!(e, MethodReceiver(r) if *r == self.reg) {
+    if matches!(e, Receiver(r) if *r == self.reg) {
       // Replacing this read would let the compiler reuse the receiver slot
-      // for the call base. Keep the producer as its own assignment.
+      // for the lookup result. Keep the producer as its own assignment.
       self.count += 2;
       return;
     }
@@ -259,7 +259,7 @@ impl UseSite {
       _ => {}
     }
     if matches!(e, Up(_))
-      || matches!(e, Reg(r) | MethodReceiver(r) if self.captured.contains(*r))
+      || matches!(e, Reg(r) | Receiver(r) if self.captured.contains(*r))
       || (!e.inert() && !matches!(e, Spread(_) | Table { .. } | Closure(..) | Varargs))
     {
       self.earlier_effect = true
@@ -672,7 +672,7 @@ fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
 // An initializer can introduce a lexical local inside a branch or an
 // iteration when it writes before any use and the slot is private to the body.
 // Keep captured slots and values used outside that body in their scope.
-pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, explicit_nil: Live) {
+pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_nil: Live) {
   let mut later = Live::EMPTY;
   let mut later_values = Live::EMPTY;
   let suffix: Vec<_> = body
@@ -690,7 +690,7 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, explicit_
     .collect();
 
   let scope_body = |body: &mut Vec<Stmt>, outside: Live, reserved: Live| {
-    scope_initializers(body, outside, explicit_nil);
+    scope_initializers(body, outside, reserved_nil);
     if let Some(slots) = body.first().and_then(Stmt::local_initializer) {
       if slots & (outside | reserved) == Live::EMPTY {
         let statements = std::mem::take(body);
@@ -720,21 +720,35 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, explicit_
         earlier | later_values | reads(iter) | Live::below(*r + *count),
         Live::EMPTY,
       ),
-      Stmt::Locals(slots, body) => scope_initializers(body, outside | *slots, explicit_nil),
+      Stmt::Locals(slots, body) => scope_initializers(body, outside | *slots, reserved_nil),
       Stmt::If(test, yes, no) => {
         let outside = outside | test.reads();
         let yes_slots = registers(yes);
-        scope_body(yes, outside | registers(no), explicit_nil);
-        scope_body(no, outside | yes_slots, explicit_nil);
+        scope_body(yes, outside | registers(no), reserved_nil);
+        scope_body(no, outside | yes_slots, reserved_nil);
+      }
+      Stmt::While(setup, test, body) if setup.is_empty() => {
+        scope_body(body, outside | test.reads(), reserved_nil);
       }
       Stmt::While(setup, test, body) => {
         scope_initializers(
           body,
           outside | registers(setup) | test.reads(),
-          explicit_nil,
+          reserved_nil,
         );
+        if let Some(slots) = setup.first().and_then(Stmt::local_initializer) {
+          if slots & (earlier | later_values | reserved_nil) == Live::EMPTY {
+            // Lua's loop block must cover the initializer, the break
+            // condition and the rest of the iteration.
+            let mut iteration = std::mem::take(setup);
+            let stop = negate(std::mem::replace(test, Bool(true)));
+            iteration.push(Stmt::If(stop, vec![Stmt::Break], vec![]));
+            iteration.append(body);
+            body.push(Stmt::Locals(slots, iteration));
+          }
+        }
       }
-      Stmt::Repeat(body, test) => scope_initializers(body, outside | test.reads(), explicit_nil),
+      Stmt::Repeat(body, test) => scope_initializers(body, outside | test.reads(), reserved_nil),
       _ => {}
     }
     earlier |= used;

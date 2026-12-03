@@ -193,6 +193,110 @@ fn localizes_branch_initializers_without_shadowing_shared_slots() -> Result<()> 
 }
 
 #[test]
+fn while_setup_initializers_stay_with_their_iteration() -> Result<()> {
+  let sample = r#"
+    function LastSegment(path)
+      local start = 1
+      while true do
+        local found = string.find(path, "/", start)
+        if not found then break end
+        start = found + 1
+      end
+      return string.sub(path, start)
+    end
+    function ReadUntilStop(read)
+      local latest = 0
+      while true do
+        local keepGoing
+        latest, keepGoing = read(latest)
+        if not keepGoing then break end
+      end
+      return latest
+    end
+    function KeepIterations(get, save)
+      while true do
+        local value = get()
+        if not value then break end
+        save(function() return value end)
+      end
+    end
+    function VisitWhile(ready, get, save)
+      while ready() do
+        local item = get()
+        save(item)
+        save(item)
+      end
+    end
+    function VisitItems(window)
+      local item
+      local box = window:Lookup("box")
+      local count = box:GetCount()
+      local index = 0
+      while count > index do
+        item = box:Lookup(index)
+        if item then item:Show() end
+        index = index + 1
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      assert(LastSegment("") == "" and LastSegment("folder/") == "")
+      assert(LastSegment("name") == "name" and LastSegment("dir/path/name") == "name")
+      local reads = {}
+      local last = ReadUntilStop(function(previous)
+        reads[#reads+1] = previous
+        if previous == 0 then return 1, 0 end
+        if previous == 1 then return 2, true end
+        return false, nil
+      end)
+      assert(last == false and table.concat(reads, ",") == "0,1,2")
+      local values = {10, 0, false}
+      local i, saved = 0, {}
+      KeepIterations(function() i = i + 1; return values[i] end,
+        function(capture) saved[#saved+1] = capture end)
+      assert(i == 3 and #saved == 2 and saved[1]() == 10 and saved[2]() == 0)
+      local steps, seen = 0, {}
+      VisitWhile(function() steps = steps + 1; return steps < 3 end,
+        function() return "item" .. steps end, function(item) seen[#seen+1] = item end)
+      assert(steps == 3 and table.concat(seen, ",") == "item1,item1,item2,item2")
+      local shown = {}
+      local box = {
+        GetCount = function() return 3 end,
+        Lookup = function(_, index)
+          if index ~= 1 then return {Show = function() shown[#shown+1] = index end} end
+        end,
+      }
+      VisitItems({Lookup = function(_, key) assert(key == "box"); return box end})
+      assert(table.concat(shown, ",") == "0,2")
+      return "while setup"
+    "#,
+    &["while true do\n    local "],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  for index in [0, 3, 4] {
+    let (before, after) = (
+      &original.main.children[index],
+      &compiled.main.children[index],
+    );
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+    assert!(
+      before.constants == after.constants,
+      "constant order changed"
+    );
+  }
+  Ok(())
+}
+
+#[test]
 fn localizes_iteration_initializers_without_moving_live_or_captured_values() -> Result<()> {
   let sample = include_str!("fixtures/iteration_locals.lua");
   check(
@@ -1119,6 +1223,64 @@ fn forward_edges_copy_testset_only_on_the_taken_path() -> Result<()> {
         }
       }
     }
+  }
+  Ok(())
+}
+
+#[test]
+fn preserves_table_receiver_locals_and_temporary_lookups() -> Result<()> {
+  let sample = r#"
+    function ReadLocal(load, index)
+      local items = load()
+      return items[index]
+    end
+    function ReadInline(load, index)
+      return load()[index]
+    end
+    function ReadNamed(load)
+      local items = load()
+      return items.bonus
+    end
+    function CallField(load)
+      local items = load()
+      return items.Current(items)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local object = setmetatable({}, {__index = function(self, key)
+        trace[#trace+1] = tostring(key)
+        if key == "Current" then return function(items) assert(items == self); return 27, 0 end end
+        if key == 1 then return false end
+        if key == "bonus" then return 42 end
+      end})
+      local function load() trace[#trace+1] = "load"; return object end
+      assert(ReadLocal(load, 1) == false and ReadInline(load, 1) == false)
+      assert(ReadLocal(load, 2) == nil and ReadInline(load, 2) == nil)
+      assert(ReadNamed(load) == 42)
+      local score, second = CallField(load)
+      assert(score == 27 and second == 0)
+      return table.concat(trace, ",")
+    "#,
+    &["()[", ".bonus", ".Current("],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+    assert!(
+      before.constants == after.constants,
+      "constant order changed"
+    );
   }
   Ok(())
 }
