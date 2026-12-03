@@ -1671,3 +1671,52 @@ fn local_names_follow_getters_and_lexically_visible_globals() -> Result<()> {
     ],
   )
 }
+
+#[test]
+fn stripped_parameter_names_follow_consistent_field_stores() -> Result<()> {
+  let sample = include_str!("fixtures/parameter_names.lua");
+  check(
+    sample,
+    r#"
+      function Submit(request, header)
+        assert(request.header.areaId == header.areaId)
+        return request.header.areaId, request.rowIndex, request.enabledFlag
+      end
+      local map, slot, enabled = SubmitSelection(23, nil, false)
+      assert(map == 23 and slot == nil and enabled == false)
+      assert(Ambiguous(3, true).width == 3 and Ambiguous(4, false).height == 4)
+      assert(Replace(7, function() return false end).before == false)
+      local row, change = Capture(11)
+      assert(change(6) == 6 and row.current == 11)
+      local t = Unnamed(false, "key")
+      assert(t[1] == false and t.key == false and t["end"] == false)
+      width = 31
+      local first, second, read = ConflictingBindings(5, 13)
+      return table.concat({first.width, second.width, read()}, "/")
+    "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert!(String::from_utf8(source)?.contains("function SubmitSelection(map, slot, enabled)"));
+  strip_debug(&mut chunk.main);
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  let source = String::from_utf8(source)?;
+  for signature in [
+    "SubmitSelection(areaId, rowIndex, enabledFlag)",
+    "Ambiguous(arg1, arg2)",
+    "Replace(arg1, arg2)",
+    "Capture(arg1)",
+    "Unnamed(arg1, arg2)",
+    "ConflictingBindings(width_2, width_3)",
+  ] {
+    assert!(
+      source.contains(signature),
+      "missing {signature} in {source}"
+    );
+  }
+  Ok(())
+}
