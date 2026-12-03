@@ -73,3 +73,62 @@ fn malformed_chunk_identifies_input_and_allows_a_clean_retry() -> Result<()> {
   assert!(recover(&input, &output)?.status.success());
   Ok(())
 }
+
+#[test]
+fn roundtrip_distinguishes_identical_code_from_unreachable_code() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let lua = Lua::new();
+  let plain = lua.load("return 17").into_function()?.dump(false);
+  let chunk = Chunk::decode(&plain)?;
+  fs::write(
+    dir.path().join("identical.dat"),
+    chunk.encode(Layout {
+      little_endian: !chunk.layout.little_endian,
+      int: 2,
+      size_t: 4,
+      instruction: 8,
+      ..chunk.layout
+    })?,
+  )?;
+  let unreachable = lua
+    .load("do return false, true end; return false, false")
+    .into_function()?
+    .dump(false);
+  let original = Chunk::decode(&unreachable)?;
+  let mut reachable = Chunk::decode(&lua.load("return false, true").into_function()?.dump(false))?;
+  assert!(original
+    .main
+    .differs_only_after_last_reachable_instruction(&reachable.main));
+  reachable.main.code[0] ^= 1 << 23; // Flip the first returned boolean.
+  assert!(!original
+    .main
+    .differs_only_after_last_reachable_instruction(&reachable.main));
+  let recovered = recover_source(&original)?;
+  let expected = lua.load(&unreachable).eval::<(bool, bool)>()?;
+  assert_eq!(lua.load(&recovered).eval::<(bool, bool)>()?, expected);
+  fs::write(dir.path().join("unreachable.luac"), unreachable)?;
+  fs::write(dir.path().join("plain.lua"), "return 1")?;
+  let result = Command::new(env!("CARGO_BIN_EXE_luadec"))
+    .args(["--roundtrip", "--require-identical"])
+    .arg(dir.path())
+    .output()?;
+  assert!(!result.status.success());
+  let rows: Vec<serde_json::Value> = String::from_utf8(result.stdout)?
+    .lines()
+    .map(serde_json::from_str)
+    .collect::<Result<_, _>>()?;
+  assert_eq!(rows.len(), 2);
+  assert_eq!(rows[0]["path"], "identical.dat");
+  assert_eq!(rows[0]["status"], "identical");
+  assert_eq!(rows[1]["path"], "unreachable.luac");
+  assert_eq!(rows[1]["status"], "different");
+  assert_eq!(rows[1]["unreachable_suffix_only"], true);
+  assert!(rows.iter().all(|row| row["binary_identical"] == true));
+  Ok(())
+}
+
+fn recover_source(chunk: &Chunk) -> Result<Vec<u8>> {
+  let mut bytes = Vec::new();
+  luadec::source::reconstruct(chunk, &mut bytes)?;
+  Ok(bytes)
+}

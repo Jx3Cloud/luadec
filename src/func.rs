@@ -86,6 +86,32 @@ pub struct Function {
   pub upvalues: Vec<Vec<u8>>,
 }
 
+impl Function {
+  /// Compare executable instructions while allowing a differing suffix that
+  /// control flow cannot reach. Callers must also compare Lua number models.
+  pub fn differs_only_after_last_reachable_instruction(&self, other: &Self) -> bool {
+    self.signature == other.signature
+      && self.constants == other.constants
+      && self.children.len() == other.children.len()
+      && (self.code == other.code
+        || crate::ir::flow::code_stays_in_prefix(
+          self,
+          self
+            .code
+            .iter()
+            .zip(&other.code)
+            .take_while(|(a, b)| a == b)
+            .count(),
+        ))
+      && self
+        .children
+        .iter()
+        .zip(&other.children)
+        .all(|(a, b)| a.differs_only_after_last_reachable_instruction(b))
+  }
+}
+
+#[derive(PartialEq, Eq)]
 pub enum Constant {
   Nil,
   Bool(bool),

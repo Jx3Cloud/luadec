@@ -4,6 +4,45 @@ use crate::registers::{range, slot, Registers};
 use crate::source::fields;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Check that all executed instructions and their data words lie in the
+/// identical prefix of two instruction streams.
+pub(crate) fn code_stays_in_prefix(f: &crate::func::Function, length: usize) -> bool {
+  let lift = Lift::new(f);
+  let mut seen = vec![false; length];
+  let mut pending = vec![0];
+  while let Some(pc) = pending.pop() {
+    let Some(visited) = seen.get_mut(pc) else {
+      return false;
+    };
+    if std::mem::replace(visited, true) {
+      continue;
+    }
+    let (op, _, _, c, bx) = fields(f.code[pc]);
+    let words = match op {
+      34 if c == 0 => 2,
+      36 => {
+        let Some(child) = f.children.get(bx) else {
+          return false;
+        };
+        1 + usize::from(child.signature[0])
+      }
+      _ => 1,
+    };
+    if pc + words > length {
+      return false;
+    }
+    // A tail call to a C function can continue to the following RETURN.
+    if op == 29 {
+      pending.push(pc + 1);
+      continue;
+    }
+    let Some(flow) = lift.instruction_flow(pc) else {
+      return false;
+    };
+    pending.extend(flow.successors.into_iter().flatten().map(|(next, _)| next));
+  }
+  true
+}
 pub(super) fn captures(f: &crate::func::Function) -> Registers {
   captures_in(f, 0..f.code.len())
 }

@@ -1,6 +1,6 @@
 //! Lift Lua 5.1 instructions into expressions, statements and single-entry regions.
 //! Registers remain explicit until the value/liveness pass can eliminate them.
-mod flow;
+pub(crate) mod flow;
 mod guards;
 mod names;
 mod values;
@@ -107,15 +107,7 @@ impl<'a> Node<'a> {
         globals.extend(global_name(f, k));
       }
     }
-    let mut lift = Lift {
-      f,
-      all_captures: flow::captures(f),
-      open_at: std::cell::OnceCell::new(),
-      loop_headers: std::cell::OnceCell::new(),
-      next_control: std::cell::OnceCell::new(),
-      live_before: std::cell::OnceCell::new(),
-      graph_budget: None,
-    };
+    let mut lift = Lift::new(f);
     let mut body = if f.signature[1] <= f.signature[3]
       && (f.signature[2] & 4 == 0 || (f.signature[2] & 7 == 7 && f.signature[1] < f.signature[3]))
       && f.signature[1] <= 200
@@ -356,7 +348,18 @@ struct Lift<'a> {
   live_before: std::cell::OnceCell<Vec<Registers>>,
   graph_budget: Option<usize>,
 }
-impl Lift<'_> {
+impl<'a> Lift<'a> {
+  fn new(f: &'a Function) -> Self {
+    Self {
+      f,
+      all_captures: flow::captures(f),
+      open_at: std::cell::OnceCell::new(),
+      loop_headers: std::cell::OnceCell::new(),
+      next_control: std::cell::OnceCell::new(),
+      live_before: std::cell::OnceCell::new(),
+      graph_budget: None,
+    }
+  }
   fn ins(&self, pc: usize) -> Option<(usize, usize, usize, usize, usize)> {
     Some(fields(*self.f.code.get(pc)?))
   }

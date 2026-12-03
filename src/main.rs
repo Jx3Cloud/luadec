@@ -1,3 +1,4 @@
+mod roundtrip;
 mod tree;
 
 use anyhow::{ensure, Context, Result};
@@ -9,7 +10,7 @@ use std::path::PathBuf;
 /// Disassemble a Lua 5.1 chunk or reconstruct source from local scripts.
 #[derive(Parser)]
 struct Args {
-  /// Compiled chunk, or a directory of extracted files with --source --output-dir.
+  /// Compiled chunk, or a directory of extracted files.
   name: PathBuf,
   /// Emit executable, reconstructed Lua 5.1 source.
   #[arg(long, conflicts_with = "line")]
@@ -20,10 +21,19 @@ struct Args {
   /// Show functions that start on this source line.
   #[arg(long)]
   line: Option<u64>,
+  /// Recompile recovered source and emit a JSON Lines comparison against the original.
+  #[arg(long, conflicts_with_all = ["source", "line"])]
+  roundtrip: bool,
+  /// Fail if any recompiled chunk has a different executable structure.
+  #[arg(long, requires = "roundtrip")]
+  require_identical: bool,
 }
 
 fn main() -> Result<()> {
   let args = Args::parse();
+  if args.roundtrip {
+    return roundtrip::run(&args.name, args.require_identical);
+  }
   if let Some(dest) = args.output_dir {
     let counts = tree::reconstruct_tree(&args.name, &dest)?;
     eprintln!(

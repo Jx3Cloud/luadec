@@ -21,6 +21,12 @@ The command identifies compiled chunks by their Lua signature, including chunks 
 ## Round-trip samples
 
 ```sh
+cargo run --release -p luadec -- --roundtrip extracted/scripts > roundtrip.jsonl
+```
+
+The command reconstructs and recompiles each local Lua 5.1 chunk. Each report row records whether decoding and re-encoding reproduced the input bytes and whether the recompiled executable structure matches. The source comparison uses the layouts declared by the two chunks, ignores debug metadata, and compares function signatures, instructions, constants, and child prototypes. `unreachable_suffix_only` identifies differences confined to code that control flow cannot reach. Add `--require-identical` to make any executable difference fail the command. A chunk using a different Lua number model receives its own status.
+
+```sh
 cargo test -p luadec
 ```
 
