@@ -30,4 +30,6 @@ The grouped guard sample uses callbacks that read the same state more than once.
 
 The closure sample exercises callbacks after their creating function or loop has finished. It checks that sibling callbacks see each other's writes, including `false` and `nil`, and that separate iterations retain independent values. The decompiler uses lexical locals for proven branch and loop lifetimes. Where a close can change the binding on just one control-flow path, a one-element Lua table tracks the shared value. [Sample source](tests/fixtures/captured_locals.lua)
 
+The value-choice sample covers expressions such as `enabled and task.startTime or task.endTime`. The tests check which fields and functions Lua evaluates, which operand it returns, and how many values reach the caller. They also exercise all 224 ways to group five operands with `and` and `or` in both branch and return expressions. [Sample source](tests/fixtures/value_choices.lua)
+
 To cover another reconstruction pattern, add a Lua sample, exercise both sides of its branches, and assert the source construct a reader should see.
