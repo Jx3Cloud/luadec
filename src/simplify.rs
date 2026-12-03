@@ -316,6 +316,45 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
   }
   changed
 }
+// Lua stages list entries in registers while it writes named fields of the
+// same table. SETLIST flushes the entries together. Recover literal operands
+// across those writes and let liveness remove only the unused register loads.
+fn list_literals(body: &mut [Stmt], captured: Live) -> bool {
+  let mut changed = false;
+  for i in 0..body.len() {
+    let (setup, tail) = body.split_at_mut(i);
+    let Stmt::List(owner, _, values) = &mut tail[0] else {
+      continue;
+    };
+    let writes = setup
+      .iter()
+      .rev()
+      .take_while(|stmt| {
+        let Stmt::Set(to, _) = stmt else { return false };
+        matches!(to.as_slice(), [Field(base, _)] if matches!(**base, Reg(r) if r == *owner))
+      })
+      .count();
+    if writes == 0 {
+      continue;
+    }
+    for stmt in setup[..setup.len() - writes].iter().rev() {
+      let Stmt::Set(to, from) = stmt else { break };
+      let ([Reg(r)], [literal @ (K(_) | Nil | Bool(_))]) = (to.as_slice(), from.as_slice()) else {
+        break;
+      };
+      if !captured.contains(*r) {
+        for value in values.iter_mut() {
+          if matches!(value, Reg(slot) if slot == r) {
+            *value = literal.clone();
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  changed
+}
+
 fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) -> bool {
   let mut merged = Vec::with_capacity(body.len());
   let mut list_length = None;
@@ -641,7 +680,8 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
     live = live_in(s, live, on_break) | pins;
   }
   for _ in 0..12 {
-    let mut changed = constructors(body, pins, constants);
+    let mut changed = list_literals(body, pins);
+    changed |= constructors(body, pins, constants);
     let mut rev: Vec<(Stmt, Live)> = Vec::with_capacity(body.len());
     let mut live = exit;
     for mut s in body.drain(..).rev() {

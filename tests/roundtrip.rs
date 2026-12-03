@@ -123,6 +123,72 @@ fn option_constructors_preserve_callbacks_and_nil_arguments() -> Result<()> {
 }
 
 #[test]
+fn mixed_record_fields_preserve_staged_values_and_list_flushes() -> Result<()> {
+  let mut sample = String::from(
+    r#"
+      function ResultValues(get)
+        return {
+          {49, 1, max=1, score=get("weekly"), stage=true},
+          {50, false, nil, "boss", score=get("boss"), stage=false}
+        }
+      end
+      function BeforeWrite(box, change)
+        return { box.value, score=change(), box.value }
+      end
+      function Pages(get)
+        return {
+    "#,
+  );
+  for i in 1..50 {
+    sample.push_str(&format!("{i},"));
+  }
+  sample.push_str("first=get(1), 50, second=get(2), nil, 52, third=get(3)} end");
+  check(
+    &sample,
+    r#"
+      local log = {}
+      local function get(k) log[#log+1] = k; return #log, "unused" end
+      local rows = ResultValues(get)
+      assert(rows[1].score == 1 and rows[1][1] == 49 and rows[1][2] == 1 and rows[1].stage)
+      assert(rows[2].score == 2 and rows[2][1] == 50 and rows[2][2] == false)
+      assert(rows[2][3] == nil and rows[2][4] == "boss" and rows[2].stage == false)
+      local box = {value="old"}
+      local mixed = BeforeWrite(box, function() box.value="new"; return false end)
+      assert(mixed[1]=="old" and mixed.score==false and mixed[2]=="new")
+      local page = Pages(get)
+      for i=1,50 do assert(page[i]==i) end
+      assert(page.first==3 and page.second==4 and page.third==5 and page[51]==nil and page[52]==52)
+      return table.concat(log, ",")
+    "#,
+    &["stage = true, 49, 1 }", "50, false, nil, \"boss\" }"],
+  )
+}
+
+#[test]
+fn record_metamethod_can_change_a_staged_list_entry() -> Result<()> {
+  let lua = Lua::new();
+  let sample = "function Fill(t) local x='pending'; local function change() x='changed' end; t.trigger=change; return t end";
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let fill = &mut chunk.main.children[0];
+  fill.code = vec![
+    abc(36, 2, 0, 0), // Capture R1 before loading the pending list entry.
+    abc(0, 0, 1, 0),
+    abc(1, 1, 0, 0),   // R1 = "pending".
+    abc(9, 0, 257, 2), // t.trigger = change.
+    abc(34, 0, 1, 1),
+    abc(30, 0, 2, 0),
+    abc(30, 0, 1, 0),
+  ];
+  let exercise = "return Fill(setmetatable({}, {__newindex=function(_,k,change) assert(k=='trigger'); change() end}))[1]";
+  assert_eq!(run(&chunk.encode(chunk.layout)?, exercise)?, "changed");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, "changed");
+  Ok(())
+}
+
+#[test]
 fn large_array_constructors_preserve_native_iteration_across_optimization_windows() -> Result<()> {
   use std::fmt::Write;
   let mut sample = String::from("function Records(read) return {\n");
