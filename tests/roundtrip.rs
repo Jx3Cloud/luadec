@@ -83,6 +83,33 @@ fn function_declarations_keep_recursive_bindings_and_table_lookup_order() -> Res
 }
 
 #[test]
+fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()> {
+  check(
+    include_str!("fixtures/return_guards.lua"),
+    r#"
+      local trace={}
+      local function log(x) trace[#trace+1]=x end
+      local function get() log("get"); return nil,false,17 end
+      for i=1,5 do
+        local x=({false,0,"",true})[i]
+        local row=setmetatable({}, {__index=function(_,k) log(k); return x end})
+        assert(HasFlag(row)==(not not x) and Default(x, 23)==(x or 23))
+        assert(select('#',First(x,get))==1)
+        if x then assert(First(x,get)==nil and select('#',All(x,get))==3)
+        else assert(First(x,get)==false and All(x,get)==false) end
+        assert(select('#',Maybe(x,nil,false,nil))==(x and 3 or 0))
+        log(tostring(Route(i, log))); log(tostring(Fallback(i,log)))
+      end
+      local meta={__lt=function(a,b) log(a.id..b.id); return "yes" end}
+      local a,b=setmetatable({id="a"},meta),setmetatable({id="b"},meta)
+      assert(NotBefore(a,b)==false and NotBefore(0/0,1)==true)
+      return table.concat(trace,",")
+    "#,
+    &["return not not ", "return not (", "return arg1 or arg2"],
+  )
+}
+
+#[test]
 fn list_constructors_keep_evaluation_order_and_open_results() -> Result<()> {
   check(
     r#"

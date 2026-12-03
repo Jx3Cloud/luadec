@@ -677,6 +677,7 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
     }
     body.retain(|s| !matches!(s, Stmt::Close(Live::EMPTY)));
   }
+  fold_returns(body);
 }
 // A known boolean or a truthy then-arm can express a branch as a lazy
 // Lua expression. Preserve the selected operand, including nil.
@@ -704,30 +705,38 @@ fn value_choice(
     None if keeps_dst && pins & bit(dst) == Live::EMPTY => &unchanged,
     _ => return None,
   };
+  let value = if let Some(value) = retained_value(test, yes, no) {
+    value
+  } else if keeps_dst {
+    return None;
+  } else if let Some(value) = boolean_choice(test, yes, no) {
+    value
+  } else if !matches!((yes, no), (Bool(_), Bool(_))) && yes.truth(constants) == Some(true) {
+    binary("or", binary("and", test.clone(), yes.clone()), no.clone())
+  } else {
+    return None;
+  };
+  Some(Stmt::Set(vec![Reg(dst)], vec![value]))
+}
+
+fn retained_value(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
   // TESTSET can copy the tested register into the result on one edge.
   // A Lua short-circuit expression returns that exact value on the same edge.
   let (tested, truthy, falsy) = match test {
     Unary("not", e) => (&**e, no, yes),
     _ => (test, yes, no),
   };
-  if let Reg(r) = tested {
-    let choice = if matches!(truthy, Reg(i) if i == r) {
-      Some(("or", falsy))
-    } else if matches!(falsy, Reg(i) if i == r) {
-      Some(("and", truthy))
-    } else {
-      None
-    };
-    if let Some((op, rhs)) = choice {
-      return Some(Stmt::Set(
-        vec![Reg(dst)],
-        vec![binary(op, Reg(*r), rhs.clone())],
-      ));
-    }
+  let Reg(r) = tested else { return None };
+  if matches!(truthy, Reg(i) if i == r) {
+    Some(binary("or", Reg(*r), falsy.clone()))
+  } else if matches!(falsy, Reg(i) if i == r) {
+    Some(binary("and", Reg(*r), truthy.clone()))
+  } else {
+    None
   }
-  if keeps_dst {
-    return None;
-  }
+}
+
+fn boolean_choice(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
   let condition = |positive| {
     boolean(if positive {
       test.clone()
@@ -736,21 +745,119 @@ fn value_choice(
     })
   };
   let choose = |op, positive, value: &Expr| binary(op, condition(positive), value.clone());
-  let value = match (yes, no) {
+  Some(match (yes, no) {
     (Bool(a), Bool(b)) if a != b => condition(*a),
     (Bool(_), Bool(_)) => return None,
     (Bool(true), rhs) => choose("or", true, rhs),
     (Bool(false), rhs) => choose("and", false, rhs),
     (rhs, Bool(true)) => choose("or", false, rhs),
     (rhs, Bool(false)) => choose("and", true, rhs),
-    (yes, no) if yes.truth(constants) == Some(true) => Binary(
-      "or",
-      Box::new(Binary("and", Box::new(test.clone()), Box::new(yes.clone()))),
-      Box::new(no.clone()),
-    ),
     _ => return None,
+  })
+}
+
+// Returning a call or varargs can expose zero, one, or many values. A Lua
+// logical operator always returns one. Only fold arms with fixed arity.
+fn returned_value(arm: &[Stmt]) -> Option<&Expr> {
+  let [Stmt::Return(values)] = arm else {
+    return None;
   };
-  Some(Stmt::Set(vec![Reg(dst)], vec![value]))
+  let [value] = &values[..] else { return None };
+  (!matches!(value, Spread(_))).then_some(value)
+}
+
+fn return_choice(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
+  if let Some(value) = retained_value(test, yes, no) {
+    return Some(value);
+  }
+  let value = boolean_choice(test, yes, no)?;
+  let Binary(op @ ("and" | "or"), left, right) = value else {
+    return Some(value);
+  };
+  // Keep a guard with a nonboolean result explicit. Combine short
+  // predicates, applying Lua's boolean conversion once to the result.
+  if !matches!(
+    &*right,
+    Unary("not", _) | Binary("==" | "~=" | "<" | "<=" | ">" | ">=", _, _)
+  ) {
+    return None;
+  }
+  fn uncoerce(e: &Expr) -> Option<&Expr> {
+    if let Unary("not", inner) = e {
+      if let Unary("not", v) = &**inner {
+        return Some(v);
+      }
+    }
+    None
+  }
+  match (uncoerce(&left), uncoerce(&right)) {
+    (None, None) => Some(Binary(op, left, right)),
+    (a, b) => Some(boolean(binary(
+      op,
+      a.unwrap_or(&left).clone(),
+      b.unwrap_or(&right).clone(),
+    ))),
+  }
+}
+
+fn fold_returns(body: &mut Vec<Stmt>) {
+  for stmt in body.iter_mut() {
+    match stmt {
+      Stmt::If(_, yes, no) => {
+        fold_returns(yes);
+        fold_returns(no);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (_, arm) in arms {
+          fold_returns(arm);
+        }
+        fold_returns(tail);
+      }
+      Stmt::While(_, _, b)
+      | Stmt::For(_, _, b)
+      | Stmt::Each(_, _, _, b)
+      | Stmt::Locals(_, b)
+      | Stmt::Repeat(b, _) => fold_returns(b),
+      _ => {}
+    }
+  }
+  // Only a terminal branch can become a return statement in Lua source.
+  // Keep a long dispatcher as separate arms so the expression stays readable.
+  let mut following = body.pop_if(|s| matches!(s, Stmt::Return(_)));
+  for _ in 0..2 {
+    let Some(stmt) = body.last_mut() else { break };
+    let (test, yes, no) = match stmt {
+      Stmt::If(test, yes, no) => (&*test, &*yes, &*no),
+      Stmt::ElseIf(arms, no) => {
+        let (test, yes) = arms.last().unwrap();
+        (test, yes, &*no)
+      }
+      _ => break,
+    };
+    let no = if no.is_empty() {
+      following.as_slice()
+    } else {
+      no
+    };
+    let (Some(yes), Some(no)) = (returned_value(yes), returned_value(no)) else {
+      break;
+    };
+    let Some(value) = return_choice(test, yes, no) else {
+      break;
+    };
+    let result = Stmt::Return(vec![value]);
+    if let Stmt::ElseIf(arms, tail) = stmt {
+      if arms.len() > 1 {
+        arms.pop();
+        *tail = vec![result];
+        // Earlier arms can still fall through to the following statement.
+        continue;
+      }
+    }
+    body.pop();
+    following = Some(result);
+  }
+  body.extend(following);
 }
 fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, constants: &[Constant]) {
   let mut live = exit;
