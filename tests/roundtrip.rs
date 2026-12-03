@@ -54,6 +54,155 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn closed_locals_keep_sibling_writes_and_separate_loop_iterations() -> Result<()> {
+  let fixture = include_str!("fixtures/captured_locals.lua");
+  check(
+    fixture,
+    r#"
+    local out = {}
+    local function check(get, put, last)
+      table.insert(out, tostring(get()))
+      put(false)
+      assert(get() == false)
+      put(nil)
+      assert(get() == nil)
+      table.insert(out, tostring(last()))
+    end
+    check(Straight(10))
+    check(Branch(true, 20))
+    check(Branch(false, 30))
+    local n, g, c = Numeric(), Generic({"a", "b", "c"}), Counters()
+    c[2][1](7)
+    c[1][1](-1)
+    for i = 1, 3 do
+      local value, index = c[i][2]()
+      table.insert(out, n[i]() .. g[i]() .. ":" .. value .. ":" .. index)
+    end
+    return table.concat(out, ",")
+  "#,
+    &[
+      "function Straight(",
+      "function Branch(",
+      " in ",
+      "return function(",
+    ],
+  )?;
+  let lua = Lua::new();
+  let chunk = Chunk::decode(&lua.load(fixture).into_function()?.dump(false))?;
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  let source = String::from_utf8(source)?;
+  let loops = source
+    .split_once("function Numeric(")
+    .unwrap()
+    .1
+    .split_once("function Counters(")
+    .unwrap()
+    .0;
+  assert!(!loops.contains("Cell"), "{loops}");
+  Ok(())
+}
+
+#[test]
+fn block_and_lexical_closures_can_write_the_same_closed_local() -> Result<()> {
+  let lua = Lua::new();
+  let original = lua
+    .load(
+      r#"
+    function shared()
+      local read, write
+      for i = 1, 1 do
+        local number = i + 6
+        read = function() return number end
+        write = function(x) number = x end
+      end
+      local nextNumber = 23
+      return read, write, function() return nextNumber end
+    end
+  "#,
+    )
+    .into_function()?
+    .dump(false);
+  let exercise = r#"
+    local read, write, last = shared()
+    assert(read() == 7)
+    write(false)
+    assert(read() == false)
+    write(31)
+    return tostring(read()) .. "/" .. tostring(last())
+  "#;
+  for child in 0..2 {
+    let mut chunk = Chunk::decode(&original)?;
+    // A wider register frame selects the basic-block backend for just
+    // this child, and leaves the bytecode and captures intact.
+    chunk.main.children[0].children[child].signature[3] = 101;
+    let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+    let mut bytes = Vec::new();
+    reconstruct(&chunk, &mut bytes)?;
+    let text = String::from_utf8(bytes)?;
+    assert!(
+      text.contains("function shared(") && text.contains("local code ="),
+      "{text}"
+    );
+    assert_eq!(run(text.as_bytes(), exercise)?, expected);
+  }
+  Ok(())
+}
+
+#[test]
+fn a_conditional_close_can_detach_a_captured_parameter() -> Result<()> {
+  let lua = Lua::new();
+  let original = lua
+    .load(
+      r#"
+    function example(p, close)
+      local old = function(x) if x then p = x end return p end
+      local token
+      if close then
+        local n = 3
+        token = function() return n end
+      end
+      p = p + 2
+      local now = function(x) if x then p = x end return p end
+      return old, now, token
+    end
+  "#,
+    )
+    .into_function()?
+    .dump(false);
+  let mut chunk = Chunk::decode(&original)?;
+  // Widen the compiler's CLOSE to include p on just the taken edge.
+  let close = chunk.main.children[0]
+    .code
+    .iter_mut()
+    .find(|w| **w & 63 == 35)
+    .unwrap();
+  *close = 35;
+  let raw = chunk.encode(chunk.layout)?;
+  let exercise = r#"
+    local function probe(flag)
+      local old, now, token = example(10, flag)
+      local a, b = old(), now()
+      old(30)
+      return table.concat({a, b, now(), token and token() or 0}, ',')
+    end
+    return probe(true) .. '/' .. probe(false)
+  "#;
+  let expected = run(&raw, exercise)?;
+  assert_eq!(expected, "10,12,12,3/12,12,30,0");
+  for strip in [false, true] {
+    if strip {
+      strip_debug(&mut chunk.main);
+    }
+    let mut source = Vec::new();
+    reconstruct(&chunk, &mut source)?;
+    assert!(String::from_utf8_lossy(&source).contains("function example("));
+    assert_eq!(run(&source, exercise)?, expected);
+  }
+  Ok(())
+}
+
+#[test]
 fn grouped_guards_keep_short_circuit_calls_in_bytecode_order() -> Result<()> {
   check(
     include_str!("fixtures/grouped_guards.lua"),

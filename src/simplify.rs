@@ -60,6 +60,7 @@ fn through(stmt: &Stmt, after: Live, on_break: Live) -> Live {
     Stmt::Return(_) => 0,
     Stmt::Break => on_break,
     Stmt::If(_, yes, no) => before(yes, after, on_break) | before(no, after, on_break),
+    Stmt::Locals(slots, b) => (after & slots) | (before(b, after & !slots, on_break) & !slots),
     Stmt::For(r, _, body) => loop_live(body, after, bit(*r)),
     Stmt::Each(r, n, _, body) => loop_live(body, after, (*r..r + n).fold(0, |m, i| m | bit(i))),
     Stmt::Repeat(body, cond) => {
@@ -103,7 +104,8 @@ fn live_in(stmt: &Stmt, after: Live, on_break: Live) -> Live {
       Stmt::Return(v) | Stmt::Each(_, _, v, _) | Stmt::For(_, v, _) => reads(v),
       Stmt::If(c, _, _) | Stmt::Call(c) => c.reads(),
       Stmt::List(r, _, v) => bit(*r) | reads(v),
-      Stmt::Break | Stmt::While(..) | Stmt::Repeat(..) => 0,
+      Stmt::Close(slots) => *slots,
+      Stmt::Break | Stmt::Locals(..) | Stmt::While(..) | Stmt::Repeat(..) => 0,
     }
 }
 fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
@@ -126,7 +128,7 @@ fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
       }
     }
     // Moving a definition into a repeated condition changes its frequency.
-    Stmt::Break | Stmt::While(..) | Stmt::Repeat(..) => {}
+    Stmt::Break | Stmt::Close(_) | Stmt::Locals(..) | Stmt::While(..) | Stmt::Repeat(..) => {}
   }
 }
 // Count reads in evaluation order. Stop inlining across earlier calls, global
@@ -332,26 +334,93 @@ fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) ->
 // CLOSURE. A slot used as a temporary before its first capture is still free
 // to inline. Within a conditional or loop, conservatively pin it on entry.
 fn new_captures(stmt: &Stmt) -> Live {
-  let captures = |b: &[Stmt]| b.iter().fold(0, |m, s| m | new_captures(s));
   match stmt {
     Stmt::Set(_, rhs) => rhs
       .iter()
       .filter(|x| matches!(x, Closure(..)))
       .fold(0, |m, x| m | x.reads()),
     Stmt::If(_, a, b) | Stmt::While(a, _, b) => captures(a) | captures(b),
+    Stmt::Locals(slots, b) => captures(b) & !slots,
     Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) => captures(b),
     _ => 0,
   }
 }
-pub fn block(body: &mut Vec<Stmt>, constants: &[Constant]) {
+fn captures(body: &[Stmt]) -> Live {
+  body.iter().fold(0, |m, s| m | new_captures(s))
+}
+// A physical register can be reused many times. Only close bindings that
+// might already be open on this path. Loop exits include early breaks.
+pub fn trim_closes(body: &mut Vec<Stmt>, mut open: Live, exit: Live) -> Live {
+  let mut live = exit;
+  let mut exits = Vec::with_capacity(body.len());
+  for stmt in body.iter().rev() {
+    exits.push(live);
+    live = live_in(stmt, live, !0);
+  }
+  for (stmt, after) in body.iter_mut().zip(exits.into_iter().rev()) {
+    match stmt {
+      Stmt::Close(slots) => {
+        *slots &= open;
+        open &= !*slots;
+      }
+      Stmt::If(_, yes, no) => {
+        let from_yes = trim_closes(yes, open, after);
+        let from_no = trim_closes(no, open, after);
+        scope_branch(yes, open, after);
+        scope_branch(no, open, after);
+        open = from_yes | from_no;
+      }
+      Stmt::While(setup, _, b) => {
+        open |= captures(setup) | captures(b);
+        trim_closes(setup, open, !0);
+        trim_closes(b, open, !0);
+      }
+      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) => {
+        open |= captures(b);
+        trim_closes(b, open, !0);
+      }
+      _ => open |= new_captures(stmt),
+    }
+  }
+  body.retain(|s| !matches!(s, Stmt::Close(0)));
+  open
+}
+
+fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
+  let Some((Stmt::Close(slots), prefix)) = body.split_last() else {
+    return;
+  };
+  // A branch-local binding starts unobserved, is assigned before use,
+  // and has no outgoing register value at the join.
+  let nested = prefix.iter().fold(0, |m, s| m | crate::ir::closed_slots(s));
+  let private = slots & !(open | after | nested | before(body, 0, !0));
+  if private == 0 || crate::ir::has_free_break(prefix) {
+    return;
+  }
+  let Some(Stmt::Close(slots)) = body.last_mut() else {
+    unreachable!()
+  };
+  *slots &= !private;
+  if *slots == 0 {
+    body.pop();
+  }
+  let scoped = std::mem::take(body);
+  body.push(Stmt::Locals(private, scoped));
+}
+pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
   let mut segments = Vec::new();
   let mut pins = 0;
+  let mut previous = None;
   for (i, stmt) in body.iter().enumerate() {
-    let next = pins | new_captures(stmt);
+    pins |= new_captures(stmt);
     // Split long table initializers into bounded optimization windows.
-    if next != pins || i % 2048 == 0 {
-      segments.push((i, next));
-      pins = next;
+    if previous != Some(pins) || i % 2048 == 0 {
+      segments.push((i, pins));
+      previous = Some(pins);
+    }
+    // Subsequent writes to this register can no longer affect the closure.
+    if let Stmt::Close(slots) = stmt {
+      pins &= !slots;
     }
   }
   let mut exit = pins;
@@ -363,6 +432,17 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant]) {
     optimized.push(part);
   }
   body.extend(optimized.into_iter().rev().flatten());
+  if body.iter().any(|s| matches!(s, Stmt::Close(_))) {
+    let mut later = cells;
+    for stmt in body.iter_mut().rev() {
+      if let Stmt::Close(slots) = stmt {
+        *slots &= later;
+      } else {
+        later |= stmt.free_registers();
+      }
+    }
+    body.retain(|s| !matches!(s, Stmt::Close(0)));
+  }
 }
 fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, constants: &[Constant]) {
   let mut live = exit;
@@ -372,6 +452,10 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
       Stmt::If(_, a, b) => {
         simplify(a, live, on_break, pins, constants);
         simplify(b, live, on_break, pins, constants)
+      }
+      Stmt::Locals(slots, b) => {
+        let scoped_pins = pins | captures(b);
+        simplify(b, live & !*slots, on_break, scoped_pins, constants);
       }
       Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) => simplify(b, across, live, pins, constants),
       Stmt::Repeat(b, c) => {
