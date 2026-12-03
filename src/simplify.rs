@@ -1,7 +1,7 @@
 //! Backwards register liveness and local expression propagation. An effectful
 //! expression can move into its immediate consumer only in VM evaluation order.
 use crate::func::Constant;
-use crate::ir::{Capture, Expr, Stmt};
+use crate::ir::{boolean, negate, Capture, Expr, Stmt};
 use Expr::*;
 type Live = u128;
 fn bit(r: usize) -> Live {
@@ -29,7 +29,7 @@ impl Expr {
     }
   }
   fn inert(&self) -> bool {
-    matches!(self, Reg(_) | K(_) | Bool(_) | Nil | Up(_))
+    matches!(self, Reg(_) | K(_) | Bool(_) | Nil | Up(_) | LegacyArgs)
   }
 }
 fn reads(values: &[Expr]) -> Live {
@@ -248,7 +248,7 @@ pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live)
 }
 // SELF caches the receiver before looking up a method. Colon syntax has
 // that same evaluation order when the receiver is an uncaptured local.
-fn methods(e: &mut Expr, pins: Live, constants: &[Constant]) -> bool {
+pub(super) fn methods(e: &mut Expr, pins: Live, constants: &[Constant]) -> bool {
   let mut changed = false;
   match e {
     Field(a, b) | Binary(_, a, b) => {
@@ -444,6 +444,44 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
     body.retain(|s| !matches!(s, Stmt::Close(0)));
   }
 }
+// When a branch supplies a literal boolean, the other arm can stay lazy
+// in a Lua expression. Only the condition is coerced, so a selected nil,
+// number or table survives unchanged.
+fn boolean_choice(test: &Expr, yes: &[Stmt], no: &[Stmt]) -> Option<Stmt> {
+  fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
+    let [Stmt::Set(to, values)] = arm else {
+      return None;
+    };
+    let ([Reg(dst)], [value]) = (&to[..], &values[..]) else {
+      return None;
+    };
+    Some((*dst, value))
+  }
+  let (dst, yes) = assignment(yes)?;
+  let (other, no) = assignment(no)?;
+  if dst != other {
+    return None;
+  }
+  let condition = |positive| {
+    boolean(if positive {
+      test.clone()
+    } else {
+      negate(test.clone())
+    })
+  };
+  let choose =
+    |op, positive, value: &Expr| Binary(op, Box::new(condition(positive)), Box::new(value.clone()));
+  let value = match (yes, no) {
+    (Bool(a), Bool(b)) if a != b => condition(*a),
+    (Bool(_), Bool(_)) => return None,
+    (Bool(true), rhs) => choose("or", true, rhs),
+    (Bool(false), rhs) => choose("and", false, rhs),
+    (rhs, Bool(true)) => choose("or", false, rhs),
+    (rhs, Bool(false)) => choose("and", true, rhs),
+    _ => return None,
+  };
+  Some(Stmt::Set(vec![Reg(dst)], vec![value]))
+}
 fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, constants: &[Constant]) {
   let mut live = exit;
   for s in body.iter_mut().rev() {
@@ -482,7 +520,9 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
       _ => {}
     }
     if let Stmt::If(test, yes, no) = s {
-      if let [Stmt::Set(to, val)] = &yes[..] {
+      if let Some(choice) = boolean_choice(test, yes, no) {
+        *s = choice;
+      } else if let [Stmt::Set(to, val)] = &yes[..] {
         if let ([Reg(dst)], [rhs]) = (&to[..], &val[..]) {
           let tested = match &*test {
             Reg(i) => Some((*i, "and")),

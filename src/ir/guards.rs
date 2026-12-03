@@ -64,7 +64,7 @@ impl Lift<'_> {
       };
       let jump = local_target(self.target(test + 1)?);
       let fallthrough = test + 2;
-      if jump <= fallthrough || jump > end {
+      if jump <= fallthrough || jump > end || self.crosses_loop_header(first, fallthrough) {
         break;
       }
       let Some(mut condition) = self.guard_operand(start, test, depth) else {
@@ -92,11 +92,11 @@ impl Lift<'_> {
 
   fn next_guard_test(&self, start: usize, end: usize) -> Option<usize> {
     for pc in start..end.saturating_sub(1).min(start + 32) {
-      let (op, _, b, c, _) = self.ins(pc)?;
+      let (op, _, _, _, _) = self.ins(pc)?;
       if matches!(op, 23..=26) {
         return (self.ins(pc + 1)?.0 == 22).then_some(pc);
       }
-      if !(matches!(op, 0|1|4..=6|11..=21) || op == 2 && c == 0 || op == 28 && b > 0 && c == 2) {
+      if !super::values::value_instruction(self.f.code[pc]) {
         break;
       }
     }
@@ -119,6 +119,7 @@ impl Lift<'_> {
     let setup = self.region(start, end, depth + 1, None)?;
     let mut consumer = Stmt::Return(vec![operand]);
     let mut written = 0;
+    let captured = self.captured_at(start);
     for stmt in setup.into_iter().rev() {
       let Stmt::Set(lhs, rhs) = stmt else {
         return None;
@@ -126,8 +127,16 @@ impl Lift<'_> {
       let ([Expr::Reg(r)], [value]) = (&lhs[..], &rhs[..]) else {
         return None;
       };
-      if !crate::simplify::substitute(&mut consumer, *r, value, self.captured_at(start)) {
+      if !crate::simplify::substitute(&mut consumer, *r, value, captured) {
         return None;
+      }
+      // SELF saved the receiver for both lookup and the first argument.
+      // Merge that pair before substituting the receiver's producer.
+      if matches!(value, Expr::Field(..)) {
+        let Stmt::Return(values) = &mut consumer else {
+          unreachable!()
+        };
+        crate::simplify::methods(&mut values[0], captured, &self.f.constants);
       }
       written |= slot(*r);
     }

@@ -54,6 +54,123 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn boolean_arms_method_receivers_and_legacy_varargs() -> Result<()> {
+  check(
+    include_str!("fixtures/boolean_branches.lua"),
+    r#"
+    local trace = {}
+    local function record(value) trace[#trace+1] = tostring(value) end
+    for _, gate in ipairs({false, 0, true, "yes"}) do
+      for _, answer in ipairs({false, 0, "nil", "text"}) do
+        local function get()
+          record("get")
+          if answer ~= "nil" then return answer end
+        end
+        local a, b, c, d = Choose(gate, get)
+        record(a) record(b) record(c) record(d)
+      end
+    end
+    for _, collected in ipairs({false, 0, true}) do
+      local entry = setmetatable({collected=collected}, {__index=function(_, key)
+        record(key)
+        return nil
+      end})
+      record(Uncollected(entry))
+    end
+    local visits, receivers = 0, 0
+    local function object()
+      receivers = receivers + 1
+      local obj = {}
+      return setmetatable(obj, {__index=function(_, name)
+        record(name)
+        return function(self, ...)
+          assert(self == obj and select('#', ...) == 3)
+          local first, hole, last = ...
+          assert(first == 3 and hole == nil and last == 5)
+          return visits < 2
+        end
+      end})
+    end
+    for _, enabled in ipairs({false, true}) do
+      local checks = 0
+      Visit(function() checks = checks + 1 return enabled end, object,
+        function() record("args") return 3, nil, 5 end,
+        function() visits = visits + 1 record(visits) end)
+      assert(checks == 1)
+    end
+    assert(receivers == 3 and visits == 2)
+    local label, args, update = LegacyArgs("a", nil, 2, nil)
+    assert(label == "a" and args.n == 3 and args[1] == nil and args[2] == 2)
+    assert(update(false) == args and args[2] == false)
+    local _, empty = LegacyArgs("b")
+    assert(empty.n == 0 and empty ~= args)
+    return table.concat(trace, ",")
+  "#,
+    &[" and ", " or ", ":ready(", "while ", "function LegacyArgs("],
+  )
+}
+
+#[test]
+fn boolean_literals_reached_through_jumps_return_a_strict_boolean() -> Result<()> {
+  let lua = Lua::new();
+  let original = lua
+    .load("function coerce(value) return not not value end")
+    .into_function()?
+    .dump(false);
+  let mut chunk = Chunk::decode(&original)?;
+  let f = &mut chunk.main.children[0];
+  strip_debug(f);
+  // Match the branch layout in the package's SetSkipSaveTip. One edge
+  // forwards to the true literal. The other jumps past it after loading false.
+  let jump = |delta: u32| 22 | ((131071 + delta) << 14);
+  let load = |value, skip| 2 | (1u32 << 6) | (value << 23) | (skip << 14);
+  f.code = vec![
+    26,
+    jump(1),
+    jump(3),
+    load(0u32, 0u32),
+    jump(2),
+    load(0, 1),
+    load(1, 0),
+    30 | (1 << 6) | (2 << 23), // RETURN R1, one value
+    30 | (1 << 23),
+  ];
+  let exercise = "local t = {}; local v = {nil, false, 0, '', true}; for i=1,5 do t[i]=tostring(coerce(v[i])) end; return table.concat(t, ',')";
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  let source = String::from_utf8(source)?;
+  assert!(source.contains("return not not "), "{source}");
+  let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+  assert_eq!(expected, "false,false,true,true,true");
+  assert_eq!(run(source.as_bytes(), exercise)?, expected);
+  Ok(())
+}
+
+#[test]
+fn loadbool_skips_an_observable_instruction() -> Result<()> {
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(
+    &lua
+      .load("function checkSkip() local result = false; marker = result; return result end")
+      .into_function()?
+      .dump(false),
+  )?;
+  let code = &mut chunk.main.children[0].code;
+  let pc = code
+    .windows(2)
+    .position(|w| w[0] & 63 == 2 && w[1] & 63 == 7)
+    .unwrap();
+  code[pc] |= 1 << 14; // LOADBOOL C=1 skips the following SETGLOBAL.
+  let exercise = "marker = 'untouched'; assert(checkSkip() == false); return marker";
+  assert_eq!(run(&chunk.encode(chunk.layout)?, exercise)?, "untouched");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert!(!String::from_utf8_lossy(&source).contains("local code ="));
+  assert_eq!(run(&source, exercise)?, "untouched");
+  Ok(())
+}
+
+#[test]
 fn closed_locals_keep_sibling_writes_and_separate_loop_iterations() -> Result<()> {
   let fixture = include_str!("fixtures/captured_locals.lua");
   check(

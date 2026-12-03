@@ -32,4 +32,6 @@ The closure sample exercises callbacks after their creating function or loop has
 
 The value-choice sample covers expressions such as `enabled and task.startTime or task.endTime`. The tests check which fields and functions Lua evaluates, which operand it returns, and how many values reach the caller. They also exercise all 224 ways to group five operands with `and` and `or` in both branch and return expressions. [Sample source](tests/fixtures/value_choices.lua)
 
+The boolean branch sample checks which paths return a strict boolean and which preserve a selected value, including nil. A guarded loop checks method lookup order, how often the receiver is evaluated, and how many arguments reach the method. The vararg case captures the Lua 5.1 implicit argument table and checks its identity, length and nil entries. [Sample source](tests/fixtures/boolean_branches.lua)
+
 To cover another reconstruction pattern, add a Lua sample, exercise both sides of its branches, and assert the source construct a reader should see.
