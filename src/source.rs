@@ -95,7 +95,6 @@ pub(super) fn lua_literal(k: &Constant, layout: Layout, encoding: TextEncoding) 
       "-inf" => "(-1/0)".into(),
       "NaN" => "(0/0)".into(),
       "-0" => "(-1/(1/0))".into(),
-      _ if value.starts_with('-') => format!("({value})"),
       _ => value,
     };
   }
