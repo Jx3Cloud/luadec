@@ -1,7 +1,7 @@
 //! Reconstruct short-circuit expressions that return the selected Lua value.
-use super::flow::slot;
 use super::guards::invert_guard;
 use super::{binary, boolean, negate, Expr, Lift, Stmt};
+use crate::registers::{slot, Registers};
 use crate::source::fields;
 
 pub(super) fn value_instruction(word: u32) -> bool {
@@ -118,8 +118,8 @@ impl Lift<'_> {
         (self.predicate(test)?, false)
       };
       let (value, writes) = self.inline_operand(start, test, operand, depth)?;
-      let on_jump = writes | if op == 27 { slot(a) } else { 0 };
-      if on_jump & self.captured_at(first) != 0 {
+      let on_jump = writes | if op == 27 { slot(a) } else { Registers::EMPTY };
+      if on_jump & self.captured_at(first) != Registers::EMPTY {
         return None;
       }
       work.push((test + 2, writes));
@@ -145,7 +145,7 @@ impl Lift<'_> {
       .merge(&mut groups);
     }
     let (value, writes) = self.inline_operand(start, join, Expr::Reg(dst), depth)?;
-    if writes & result == 0 || writes & self.captured_at(first) != 0 {
+    if writes & result == Registers::EMPTY || writes & self.captured_at(first) != Registers::EMPTY {
       return None;
     }
     ValueGroup {
@@ -206,7 +206,7 @@ impl Lift<'_> {
     let (value, written) = self.inline_operand(pc + 2, default - 2, Expr::Reg(tested), depth)?;
     // On the skipped path the VM has not written dst. Materializing the
     // choice there is safe only if the default cannot observe its old value.
-    if (written | slot(dst)) & self.captured_at(pc) != 0
+    if (written | slot(dst)) & self.captured_at(pc) != Registers::EMPTY
       || !self.dead_from(vec![
         (default, written | slot(dst)),
         (join, written & !slot(dst)),

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use mlua::Lua;
-use luadec::func::{Chunk, Function, Layout};
+use luadec::func::{Chunk, Constant, Function, Layout};
 use luadec::source::reconstruct;
 
 fn strip_debug(f: &mut Function) {
@@ -47,6 +47,198 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
       assert!(!source.contains("local code ="), "{source}");
       for needle in readable {
         assert!(source.contains(needle), "missing {needle} in {source}");
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn forward_joins_preserve_values_returns_and_each_loop_visit() -> Result<()> {
+  check(
+    include_str!("fixtures/forward_joins.lua"),
+    r#"
+    local trace = {}
+    local function log(v) trace[#trace+1] = tostring(v) end
+    local scores = {nil, false, 0, 100, 101}
+    for _, group in ipairs({0,99}) do
+      for i=1,5 do
+        local reads = 0
+        local entry = setmetatable({}, {__index=function(_,k)
+          log(k)
+          if k=='group' then return group end
+          reads=reads+1
+          return reads==1 and scores[i] or (reads==2 and 103 or scores[i])
+        end})
+        local result = Eligible(entry)
+        local expected = group == 99 and scores[i] and true
+        assert(result == expected)
+        log(result)
+      end
+    end
+    local bindings = {}
+    local frame = {GetBindings=function(self) log('bindings') return bindings end}
+    for i=1,4 do
+      local index = ({nil,false,0,4})[i]
+      Configure(frame,i,"image",index)
+      if index then assert(bindings[i].file=='image' and bindings[i].frame==index)
+      else assert(bindings[i]=='image') end
+      Configure(frame,i,nil,index)
+    end
+    local rows={{level=275},{level=275},{level=8},{level=275}}
+    assert(RemoveLevel(rows,log)==2 and #rows==1 and rows[1].level==8)
+    assert(RemoveLevel({},log)==1)
+    local settings=setmetatable({}, {__index=function(_,k) log(k) return 3 end})
+    for i=-8,9 do assert(Wrap(1,i,settings)==i%3+1) end
+    for _, initial in ipairs({false, true}) do
+      for _, total in ipairs({0, 3}) do
+        local obj={total=total, ready=initial}
+        local function dispatch(src) assert(src==obj); log("dispatch"); src.ready="yes" end
+        local selected=Selected(obj,dispatch)
+        if total==0 then assert(selected==nil) else assert(selected==(initial or "yes")) end
+      end
+    end
+    return table.concat(trace, ",")
+  "#,
+    &[" and ", " or ", ":GetBindings()", "while ", "table.remove("],
+  )
+}
+
+#[test]
+fn wide_registers_keep_captures_separate_across_the_128th_slot() -> Result<()> {
+  let params = (1..=126)
+    .map(|i| format!("p{i}"))
+    .collect::<Vec<_>>()
+    .join(",");
+  let sample = format!(
+    r#"
+    function Store({params})
+      local low = p126
+      local read, write
+      do
+        local high = p1
+        read = function() return low, high end
+        write = function(a,b) low, high = a,b end
+      end
+      local later = p2
+      return read, write, function() return later end
+    end
+  "#
+  );
+  check(
+    &sample,
+    r#"
+    local args = {[1]="first",[2]="second",[126]="last"}
+    local read, write, later = Store(unpack(args, 1, 126))
+    local a,b = read()
+    assert(a == "last" and b == "first")
+    write(false, nil)
+    a,b = read()
+    assert(a == false and b == nil and later() == "second")
+    return later()
+  "#,
+    &["function Store(", "function()"],
+  )
+}
+
+#[test]
+fn oversized_return_lists_still_compile_as_source() -> Result<()> {
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load("function many() end").into_function()?.dump(false))?;
+  let f = &mut chunk.main.children[0];
+  strip_debug(f);
+  f.signature[3] = 211;
+  f.code = vec![3 | (209 << 23), 30 | (211 << 23), 30 | (1 << 23)];
+  let exercise = "return tostring(select('#', many()))";
+  let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+  assert_eq!(expected, "210");
+  let mut recovered = Vec::new();
+  reconstruct(&chunk, &mut recovered)?;
+  assert_eq!(run(&recovered, exercise)?, expected);
+  Ok(())
+}
+
+#[test]
+fn a_large_initializer_with_a_branch_round_trips() -> Result<()> {
+  use std::fmt::Write;
+  let mut sample = String::from("Items = {}\n");
+  for i in 1..=4800 {
+    writeln!(sample, "Items[{i}] = {i}")?;
+  }
+  sample.push_str("if Items[4800] == 4800 then Items.ready = true end");
+  let lua = Lua::new();
+  let chunk = Chunk::decode(&lua.load(&sample).into_function()?.dump(false))?;
+  assert!(chunk.main.code.len() > 12000);
+  check(
+    &sample,
+    "assert(Items.ready and #Items==4800); return tostring(Items[3210])",
+    &["Items.ready = true"],
+  )
+}
+
+#[test]
+fn forward_edges_copy_testset_only_on_the_taken_path() -> Result<()> {
+  // The package compiler forwards jumps through both arms of TESTSET.
+  // Generate overlapping branch tails that the bundled compiler would
+  // otherwise rearrange when compiling an equivalent Lua expression.
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(
+    &lua
+      .load("function route(probe, seed) return seed end")
+      .into_function()?
+      .dump(false),
+  )?;
+  strip_debug(&mut chunk.main);
+  chunk.main.children[0].signature[3] = 4;
+  chunk.main.children[0].constants = (b'a'..=b'd')
+    .map(|key| Constant::String(vec![key, 0]))
+    .collect();
+  let exercise = r#"
+    local trace = {}
+    for mask = 0, 15 do
+      local visited = {}
+      local function probe(key)
+        visited[#visited+1] = key
+        local index = string.byte(key) - string.byte("a") + 1
+        if math.floor(mask / 2^(index-1)) % 2 == 1 then return index end
+        if index%2 == 0 then return false end
+      end
+      local selected = route(probe, "seed")
+      trace[#trace+1] = table.concat(visited) .. "/" .. tostring(selected)
+    end
+    return table.concat(trace, ",")
+  "#;
+  let abc = |op, a, b, c| op | a << 6 | b << 23 | c << 14;
+  let jump = |pc: u32, dest: u32| 22 | ((131071 + dest - pc - 1) << 14);
+  for first in 1..=4 {
+    for second in 2..=4 {
+      for third in 3..=4 {
+        for senses in [0u32, 5, 10, 15] {
+          let code = &mut chunk.main.children[0].code;
+          code.clear();
+          for (i, dest) in [first, second, third, 4].into_iter().enumerate() {
+            let i = i as u32;
+            code.extend([
+              abc(0u32, 2u32, 0u32, 0u32),      // MOVE R2, probe
+              1 | (3 << 6) | (i << 14),         // LOADK R3, node name
+              abc(28, 2, 2, 2),                 // CALL R2 with one result
+              abc(27, 1, 2, (senses >> i) & 1), // TESTSET seed, R2
+              jump(i * 6 + 4, dest * 6),
+              jump(i * 6 + 5, (i + 1) * 6),
+            ]);
+          }
+          code.extend([abc(30, 1, 2, 0), abc(30, 0, 1, 0)]);
+          let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+          let mut source = Vec::new();
+          reconstruct(&chunk, &mut source)?;
+          let source = String::from_utf8(source)?;
+          assert_eq!(
+            run(source.as_bytes(), exercise)?,
+            expected,
+            "targets {first}/{second}/{third}, senses {senses}: {source}"
+          );
+          assert!(!source.contains("local code ="), "{source}");
+        }
       }
     }
   }
@@ -250,9 +442,11 @@ fn block_and_lexical_closures_can_write_the_same_closed_local() -> Result<()> {
   "#;
   for child in 0..2 {
     let mut chunk = Chunk::decode(&original)?;
-    // A wider register frame selects the basic-block backend for just
-    // this child, and leaves the bytecode and captures intact.
-    chunk.main.children[0].children[child].signature[3] = 101;
+    // The VM accepts more fixed parameters than the source parser can
+    // declare. Unused trailing parameters select the block backend for
+    // this child while preserving its instructions and captures.
+    chunk.main.children[0].children[child].signature[1] = 201;
+    chunk.main.children[0].children[child].signature[3] = 202;
     let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
     let mut bytes = Vec::new();
     reconstruct(&chunk, &mut bytes)?;

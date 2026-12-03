@@ -1,8 +1,8 @@
 //! Recognize a sequence of predicates with common true and false successors.
 //! Operand preparation can move into a short-circuit expression only if its
 //! temporary writes cannot be observed after either edge.
-use super::flow::slot;
 use super::{binary, negate, rk, Expr, Lift, Stmt};
+use crate::registers::{slot, Registers};
 
 impl Lift<'_> {
   pub(super) fn predicate(&self, pc: usize) -> Option<Expr> {
@@ -115,10 +115,10 @@ impl Lift<'_> {
     end: usize,
     operand: Expr,
     depth: usize,
-  ) -> Option<(Expr, u128)> {
+  ) -> Option<(Expr, Registers)> {
     let setup = self.region(start, end, depth + 1, None)?;
     let mut consumer = Stmt::Return(vec![operand]);
-    let mut written = 0;
+    let mut written = Registers::EMPTY;
     let captured = self.captured_at(start);
     for stmt in setup.into_iter().rev() {
       let Stmt::Set(lhs, rhs) = stmt else {
@@ -136,7 +136,7 @@ impl Lift<'_> {
         let Stmt::Return(values) = &mut consumer else {
           unreachable!()
         };
-        crate::simplify::methods(&mut values[0], captured, &self.f.constants);
+        crate::simplify::simplify_expr(&mut values[0], captured, &self.f.constants);
       }
       written |= slot(*r);
     }
