@@ -2,6 +2,7 @@
 //! Registers remain explicit until the value/liveness pass can eliminate them.
 mod flow;
 mod guards;
+mod names;
 mod values;
 pub(crate) use guards::invert_guard;
 
@@ -88,6 +89,7 @@ pub(crate) struct Node<'a> {
   pub body: Option<Vec<Stmt>>,
   pub children: Vec<Node<'a>>,
   pub cells: Registers,
+  pub parameter_names: Vec<Option<&'a str>>,
   // A local in this function must leave these global accesses visible in
   // its own body and in every closure it encloses.
   pub globals: HashSet<&'a str>,
@@ -165,11 +167,17 @@ impl<'a> Node<'a> {
           .fold(Registers::EMPTY, |m, s| m | closed_slots(s));
       }
     }
+    // Record field stores while constructors still consist of individual writes.
+    let parameter_names = body
+      .as_deref()
+      .map(|b| names::parameter_names(f, b, lift.all_captures))
+      .unwrap_or_default();
     let mut node = Self {
       f,
       body,
       children,
       cells,
+      parameter_names,
       globals,
     };
     if let Some(body) = &mut node.body {

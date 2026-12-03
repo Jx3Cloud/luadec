@@ -153,11 +153,16 @@ impl Render {
           .and_then(|v| v.iter().next())
           .map(|s| s.to_string())
           .or_else(|| {
-            inferred
-              .get(&r)
-              .cloned()
-              .flatten()
-              .filter(|_| r >= f.signature[1] as usize)
+            if r < usize::from(f.signature[1]) {
+              node
+                .parameter_names
+                .get(r)
+                .copied()
+                .flatten()
+                .map(str::to_owned)
+            } else {
+              inferred.get(&r).cloned().flatten()
+            }
           })
           .unwrap_or_else(|| {
             if r < (f.signature[1] as usize) {
