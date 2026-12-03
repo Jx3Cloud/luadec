@@ -14,7 +14,7 @@ impl Expr {
   }
   pub fn reads(&self) -> Live {
     match self {
-      Reg(r) => bit(*r),
+      Reg(r) | MethodReceiver(r) => bit(*r),
       Field(a, b) | Binary(_, a, b) => a.reads() | b.reads(),
       Call(f, args) | Method(f, _, args) => f.reads() | reads(args),
       Unary(_, a) | Spread(a) => a.reads(),
@@ -32,7 +32,10 @@ impl Expr {
     }
   }
   fn inert(&self) -> bool {
-    matches!(self, Reg(_) | K(_) | Bool(_) | Nil | Up(_) | LegacyArgs)
+    matches!(
+      self,
+      Reg(_) | MethodReceiver(_) | K(_) | Bool(_) | Nil | Up(_) | LegacyArgs
+    )
   }
   fn truth(&self, constants: &[Constant]) -> Option<bool> {
     match self {
@@ -207,6 +210,12 @@ impl UseSite {
       self.count = 2;
       return;
     }
+    if matches!(e, MethodReceiver(r) if *r == self.reg) {
+      // Replacing this read would let the compiler reuse the receiver slot
+      // for the call base. Keep the producer as its own assignment.
+      self.count += 2;
+      return;
+    }
     if matches!(e,Reg(r) if *r==self.reg) {
       self.count += 1;
       self.ordered &= !self.earlier_effect;
@@ -250,7 +259,7 @@ impl UseSite {
       _ => {}
     }
     if matches!(e, Up(_))
-      || matches!(e,Reg(r) if self.captured&bit(*r)!=Live::EMPTY)
+      || matches!(e, Reg(r) | MethodReceiver(r) if self.captured.contains(*r))
       || (!e.inert() && !matches!(e, Spread(_) | Table { .. } | Closure(..) | Varargs))
     {
       self.earlier_effect = true

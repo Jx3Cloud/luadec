@@ -1124,6 +1124,81 @@ fn forward_edges_copy_testset_only_on_the_taken_path() -> Result<()> {
 }
 
 #[test]
+fn preserves_method_receiver_locals_and_inlines_temporary_receivers() -> Result<()> {
+  let sample = r#"
+    function LocalReceiver(panel, argument)
+      local detail = panel.detailsWindow
+      return detail:Echo(argument())
+    end
+    function InlineReceiver(panel, argument)
+      return panel.detailsWindow:Echo(argument())
+    end
+    function LocalFactoryReceiver(get, ...)
+      local detail = get()
+      return detail:Echo(...)
+    end
+    function InlineFactoryReceiver(get, ...)
+      return get():Echo(...)
+    end
+    function PassReceiver(panel)
+      local detail = panel.detailsWindow
+      return detail:Echo(detail)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function push(value) trace[#trace+1] = value end
+      local detail = setmetatable({}, {
+        __index = function(self, method)
+          assert(method == "Echo")
+          push("lookup")
+          return function(receiver, ...)
+            assert(receiver == self)
+            push("call")
+            return ...
+          end
+        end
+      })
+      local panel = setmetatable({}, {
+        __index = function(_, field)
+          assert(field == "detailsWindow")
+          push("detail")
+          return detail
+        end
+      })
+      local function argument() push("argument"); return 1, nil, 3 end
+      local function factory() push("factory"); return detail end
+      for _, fn in ipairs({LocalReceiver, InlineReceiver, LocalFactoryReceiver, InlineFactoryReceiver}) do
+        local first, hole, last
+        if fn == LocalReceiver or fn == InlineReceiver then
+          first, hole, last = fn(panel, argument)
+        else
+          first, hole, last = fn(factory, 1, nil, 3)
+        end
+        assert(first == 1 and hole == nil and last == 3)
+      end
+      assert(PassReceiver(panel) == detail)
+      return table.concat(trace, ",")
+    "#,
+    &["local ", ".detailsWindow:Echo(", "():Echo(...)"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+  }
+  Ok(())
+}
+
+#[test]
 fn boolean_arms_method_receivers_and_legacy_varargs() -> Result<()> {
   check(
     include_str!("fixtures/boolean_branches.lua"),

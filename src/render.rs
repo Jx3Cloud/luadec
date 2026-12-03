@@ -343,7 +343,7 @@ impl Render {
     use Expr::*;
     let mut sub = |v: &Expr| self.expr(v, n, s, id, level);
     Ok(match e {
-      Reg(r) => s.register(*r)?.read(),
+      Reg(r) | MethodReceiver(r) => s.register(*r)?.read(),
       Up(i) => s.up.get(*i).context("invalid IR upvalue")?.read(),
       K(k) => lua_literal(
         n.f.constants.get(*k).context("invalid constant")?,
@@ -916,6 +916,7 @@ fn prefix(e: &Expr, s: String) -> String {
     e,
     Expr::Global(_)
       | Expr::Reg(_)
+      | Expr::MethodReceiver(_)
       | Expr::Up(_)
       | Expr::Call(..)
       | Expr::Method(..)

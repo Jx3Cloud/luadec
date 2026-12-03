@@ -20,6 +20,7 @@ pub(crate) enum Capture {
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
   Reg(usize),
+  MethodReceiver(usize),
   Up(usize),
   Global(usize),
   K(usize),
@@ -579,7 +580,14 @@ impl<'a> Lift<'a> {
           })
         }
         11 => {
-          body.push(Stmt::Set(vec![Reg(a + 1)], vec![Reg(b)]));
+          // Lua releases a temporary receiver before reserving the call
+          // slots. A receiver below the call base retains its local slot.
+          let receiver = if b < a {
+            Expr::MethodReceiver(b)
+          } else {
+            Reg(b)
+          };
+          body.push(Stmt::Set(vec![Reg(a + 1)], vec![receiver]));
           assign(field(Reg(a + 1), rk(c)))
         }
         12..=17 => assign(binary(
