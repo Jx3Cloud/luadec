@@ -1,6 +1,8 @@
 //! Lift Lua 5.1 instructions into expressions, statements and single-entry regions.
 //! Registers remain explicit until the value/liveness pass can eliminate them.
+mod flow;
 mod guards;
+mod values;
 
 use crate::func::{Constant, Function};
 use crate::source::fields;
@@ -78,7 +80,8 @@ impl<'a> Node<'a> {
     let children = f.children.iter().map(Node::lift).collect();
     let mut lift = Lift {
       f,
-      all_captures: guards::captures(f),
+      all_captures: flow::captures(f),
+      open_at: std::cell::OnceCell::new(),
     };
     let mut body = if f.signature[1] <= f.signature[3]
       && f.signature[2] & 4 == 0
@@ -175,6 +178,7 @@ pub(super) fn has_free_break(body: &[Stmt]) -> bool {
 struct Lift<'a> {
   f: &'a Function,
   all_captures: u128,
+  open_at: std::cell::OnceCell<Vec<u128>>,
 }
 impl Lift<'_> {
   fn ins(&self, pc: usize) -> Option<(usize, usize, usize, usize, usize)> {
@@ -197,8 +201,8 @@ impl Lift<'_> {
     if let Some(Stmt::Close(slots)) = body.last() {
       let mut native = slots & bindings;
       if native != 0 && self.ins(latch - 1)?.0 == 35 && !has_free_break(&body) {
-        native &= !(guards::captures_in(self.f, 0..start)
-          | guards::captures_in(self.f, latch..self.f.code.len()));
+        native &= !(flow::captures_in(self.f, 0..start)
+          | flow::captures_in(self.f, latch..self.f.code.len()));
         for (pc, word) in self.f.code.iter().enumerate() {
           let (op, a, _, _, _) = fields(*word);
           if pc != latch - 1 && op == 35 && a < 128 {
@@ -345,6 +349,11 @@ impl Lift<'_> {
           if pc + 1 >= end || self.ins(pc + 1)?.0 != 22 {
             return None;
           }
+          if let Some((join, value)) = self.logical_value(pc, end, depth) {
+            body.push(value);
+            pc = join;
+            continue;
+          }
           let compound = if op == 27 {
             None
           } else {
@@ -411,27 +420,10 @@ impl Lift<'_> {
               continue;
             }
           }
-          // (object and object.field) or a literal default: both failed tests
-          // share one LOADK. Preserve the conditional evaluation of the field.
-          if !is_compound && op == 26 && c == 0 && dest == pc + 5 && dest < end {
-            let (get, result, obj, key, _) = self.ins(pc + 2)?;
-            let (test, tested, _, sense, _) = self.ins(pc + 3)?;
-            let (load, dst, _, _, k) = self.ins(dest)?;
-            if get == 6
-              && obj == a
-              && test == 26
-              && tested == result
-              && sense == 1
-              && self.ins(pc + 4)?.0 == 22
-              && self.target(pc + 4)? == dest + 1
-              && load == 1
-              && dst == result
-            {
-              let value = binary("or", binary("and", Reg(a), field(Reg(obj), rk(key))), K(k));
-              body.push(Stmt::Set(vec![Reg(dst)], vec![value]));
-              pc = dest + 1;
-              continue;
-            }
+          if let Some((join, value)) = self.guarded_value(pc, dest, end, depth, loop_exit, &cond) {
+            body.extend(value);
+            pc = join;
+            continue;
           }
           let jump = if dest > pc + 2 && self.ins(dest - 1)?.0 == 22 {
             Some(local_target(self.target(dest - 1)?))

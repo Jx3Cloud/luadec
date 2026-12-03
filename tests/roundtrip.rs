@@ -400,7 +400,7 @@ fn mixed_guards_preserve_truthiness_and_side_effect_order() -> Result<()> {
 }
 
 #[test]
-fn all_five_operand_branch_shapes_preserve_their_call_traces() -> Result<()> {
+fn all_five_operand_shapes_preserve_branches_values_and_call_order() -> Result<()> {
   fn expressions(start: u8, end: u8) -> Vec<String> {
     if end == start {
       return vec![format!("p({start})")];
@@ -418,7 +418,7 @@ fn all_five_operand_branch_shapes_preserve_their_call_traces() -> Result<()> {
     }
     shapes
   }
-  let exercise = r#"
+  let branch_exercise = r#"
     local result = {}
     for mask=0,31 do
       local calls = {}
@@ -430,20 +430,162 @@ fn all_five_operand_branch_shapes_preserve_their_call_traces() -> Result<()> {
     end
     return table.concat(result,"/")
   "#;
+  let value_exercise = r#"
+    local result = {}
+    local choices = {0, "", {}, 4, "last"}
+    for mask = 0, 31 do
+      for offset = 0, 1 do
+        local calls = {}
+        local function operand(i)
+          calls[#calls + 1] = i
+          if math.floor(mask / 2^(i-1)) % 2 == 1 then return choices[i], 99 end
+          if (i + offset) % 2 == 0 then return false, 99 end
+          return nil, 99
+        end
+        local function record(...)
+          assert(select('#', ...) == 1)
+          local value = ...
+          local label = tostring(value)
+          for i = 1, 5 do if rawequal(value, choices[i]) then label = "operand" .. i end end
+          result[#result + 1] = label .. "/" .. table.concat(calls)
+        end
+        record(choose(operand))
+      end
+    end
+    return table.concat(result, ",")
+  "#;
   let compiler = Lua::new();
   for expr in expressions(1, 5) {
-    let sample = format!("function choose(p) if {expr} then return 'T' else return 'F' end end");
-    let original = compiler.load(&sample).into_function()?.dump(false);
-    let mut source = Vec::new();
-    reconstruct(&Chunk::decode(&original)?, &mut source)?;
-    let text = std::str::from_utf8(&source)?;
-    assert!(!text.contains("local code ="), "{sample}\n{text}");
-    assert_eq!(
-      run(&source, exercise)?,
-      run(&original, exercise)?,
-      "{sample}\n{text}"
-    );
+    for (body, exercise) in [
+      (
+        format!("if {expr} then return 'T' else return 'F' end"),
+        branch_exercise,
+      ),
+      (format!("return {expr}"), value_exercise),
+    ] {
+      let sample = format!("function choose(p) {body} end");
+      let original = compiler.load(&sample).into_function()?.dump(false);
+      let mut source = Vec::new();
+      reconstruct(&Chunk::decode(&original)?, &mut source)?;
+      let text = std::str::from_utf8(&source)?;
+      assert!(!text.contains("local code ="), "{sample}\n{text}");
+      assert_eq!(
+        run(&source, exercise)?,
+        run(&original, exercise)?,
+        "{sample}\n{text}"
+      );
+    }
   }
+  Ok(())
+}
+
+#[test]
+fn value_choices_keep_lazy_lookups_and_return_one_value() -> Result<()> {
+  check(
+    include_str!("fixtures/value_choices.lua"),
+    r#"
+    local log = {}
+    local function get(name, value)
+      return function() log[#log + 1] = name; return value, "extra" end
+    end
+    for i = 1, 4 do
+      local value = ({false, 0, ""})[i]
+      local task = setmetatable({}, {__index = function(_, key)
+        log[#log + 1] = key
+        if key == "startTime" then return value end
+        return 42
+      end})
+      for _, flag in ipairs({true, false}) do
+        log[#log + 1] = tostring(PickTask(flag, task))
+        local chosen = PickOption(get("primary", flag), get("enabled", i%2==0),
+          get("candidate", value), get("backup", 42))
+        log[#log + 1] = tostring(chosen)
+        local result = PickFallback(flag, value, get("factory", 42))
+        log[#log + 1] = tostring(type(result) == "table" and result.entry or result)
+        local out = {}
+        StoreValue(out, flag, value, 42)
+        log[#log + 1] = tostring(out.selected)
+        assert(select('#', PickVararg(flag, value, 99, nil)) == 1)
+        log[#log + 1] = tostring(PickVararg(flag, value, 99, nil))
+      end
+    end
+    return table.concat(log, "/")
+  "#,
+    &[
+      "function PickTask(",
+      ".startTime or ",
+      " or { entry = ",
+      " and ... or 17",
+    ],
+  )
+}
+
+#[test]
+fn a_default_can_read_the_previous_candidate_register() -> Result<()> {
+  let vm = Lua::new();
+  let bytes = vm
+    .load("function pick(g, obj, alt) return g and obj.x or alt end")
+    .into_function()?
+    .dump(false);
+  let mut chunk = Chunk::decode(&bytes)?;
+  let code = &mut chunk.main.children[0].code;
+  let load = code.iter_mut().find(|w| **w & 63 == 0).unwrap();
+  let dst = (*load >> 6) & 255;
+  // The default now keeps the register's existing value. Skipping
+  // the candidate leaves nil there, even when the guard itself is false.
+  *load = (*load & !(511 << 23)) | (dst << 23);
+  let exercise = "return tostring(pick(false,{},9))..'/'..tostring(pick(true,{x=false},9))..'/'..pick(true,{x=0},9)";
+  let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+  assert_eq!(expected, "nil/false/0");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, expected);
+  Ok(())
+}
+
+#[test]
+fn later_loop_captures_can_observe_operand_preparation() -> Result<()> {
+  let vm = Lua::new();
+  let bytes = vm
+    .load(
+      r#"
+    function probe(g)
+      local out = {}
+      for i = 1, 2 do
+        local x = g and candidate(i) or default(i)
+        out[i] = x
+        remember(function() return g end)
+      end
+      return table.concat(out, ',')
+    end
+  "#,
+    )
+    .into_function()?
+    .dump(false);
+  let mut chunk = Chunk::decode(&bytes)?;
+  let code = &mut chunk.main.children[0].code;
+  let dst = (code
+    .iter()
+    .find(|w| **w & 63 == 26 && (**w >> 14) & 511 == 1)
+    .unwrap()
+    >> 6)
+    & 255;
+  let binding = code.iter().position(|w| w & 63 == 36).unwrap() + 1;
+  assert_eq!(code[binding] & 63, 0);
+  // Capture the choice's temporary without a CLOSE at the loop latch.
+  code[binding] = (code[binding] & !(511 << 23)) | (dst << 23);
+  let exercise = r#"
+    local get
+    function remember(f) get = f end
+    function candidate(i) if i == 1 then return "first" end end
+    function default() return get() == default and "open" or "lost" end
+    return probe(true)
+  "#;
+  let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+  assert_eq!(expected, "first,open");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, expected);
   Ok(())
 }
 
