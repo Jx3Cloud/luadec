@@ -89,6 +89,197 @@ fn list_constructors_keep_evaluation_order_and_open_results() -> Result<()> {
 }
 
 #[test]
+fn option_constructors_preserve_callbacks_and_nil_arguments() -> Result<()> {
+  check(
+    include_str!("fixtures/callback_options.lua"),
+    r#"
+      local trace = {}
+      local token = "first"
+      local labels = setmetatable({}, {__index = function(_, k)
+        trace[#trace + 1] = k
+        return k == "token" and token or k
+      end})
+      local actions = BuildActions(labels,
+        function(value, tag) return tag, value end,
+        function(value, tag) return value, tag end)
+      assert(actions.title == "title" and actions[1].text == "yes" and actions[2].text == "no")
+      assert(table.concat(trace, ",") == "title,yes,no")
+      token = "second"
+      local tag, value = actions[1].action(false)
+      assert(tag == "second" and value == false)
+      value, tag = actions[2].action(nil)
+      assert(value == nil and tag == "second")
+      local t = Bind(false, 4, nil, 6)
+      assert(t[1] == false and t[2] == nil and t[3] == nil and t[4] == 4 and t[5] == nil and t[6] == 6)
+      Reset(1, 2, 3, function(b, snapshot)
+        local a, c = snapshot()
+        assert(b == nil and a == nil and c == nil and select('#', snapshot()) == 2)
+        trace[#trace + 1] = "reset"
+      end)
+      return table.concat(trace, ",")
+    "#,
+    &["return {\n    title =", "nil, nil, ... }"],
+  )
+}
+
+#[test]
+fn mixed_record_fields_preserve_staged_values_and_list_flushes() -> Result<()> {
+  let mut sample = String::from(
+    r#"
+      function ResultValues(get)
+        return {
+          {49, 1, max=1, score=get("weekly"), stage=true},
+          {50, false, nil, "boss", score=get("boss"), stage=false}
+        }
+      end
+      function BeforeWrite(box, change)
+        return { box.value, score=change(), box.value }
+      end
+      function WithGaps(box, change, ...)
+        return { nil, nil, box.value, score=change(), box.value, ... }
+      end
+      function Pages(get)
+        return {
+    "#,
+  );
+  for i in 1..50 {
+    sample.push_str(&format!("{i},"));
+  }
+  sample.push_str("first=get(1), 50, second=get(2), nil, 52, third=get(3)} end");
+  check(
+    &sample,
+    r#"
+      local log = {}
+      local function get(k) log[#log+1] = k; return #log, "unused" end
+      local rows = ResultValues(get)
+      assert(rows[1].score == 1 and rows[1][1] == 49 and rows[1][2] == 1 and rows[1].stage)
+      assert(rows[2].score == 2 and rows[2][1] == 50 and rows[2][2] == false)
+      assert(rows[2][3] == nil and rows[2][4] == "boss" and rows[2].stage == false)
+      local box = {value="old"}
+      local mixed = BeforeWrite(box, function() box.value="new"; return false end)
+      assert(mixed[1]=="old" and mixed.score==false and mixed[2]=="new")
+      local gaps = WithGaps(box, function() box.value="last"; return 5 end, nil, false)
+      assert(gaps[1]==nil and gaps[2]==nil and gaps[3]=="new" and gaps[4]=="last")
+      assert(gaps.score==5 and gaps[5]==nil and gaps[6]==false)
+      local page = Pages(get)
+      for i=1,50 do assert(page[i]==i) end
+      assert(page.first==3 and page.second==4 and page.third==5 and page[51]==nil and page[52]==52)
+      return table.concat(log, ",")
+    "#,
+    &[
+      "{ 49, 1, max = 1",
+      "{ 50, false, nil, \"boss\"",
+      ".value, score = ",
+      "return { nil, nil,",
+    ],
+  )
+}
+
+#[test]
+fn staged_list_value_can_remain_live_after_the_flush() -> Result<()> {
+  let lua = Lua::new();
+  let sample = "function Fill(read) local t = {read(), kind=7}; return t end";
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let code = &mut chunk.main.children[0].code;
+  let ret = code
+    .iter_mut()
+    .find(|word| **word == abc(30, 1, 2, 0))
+    .unwrap();
+  *ret = abc(30, 1, 3, 0); // Return the table and its staged element.
+  let exercise = r#"
+    local calls, token = 0, {}
+    local row, element = Fill(function() calls=calls+1;return token end)
+    assert(calls==1 and row[1]==token and element==token)
+    return tostring(row.kind)
+  "#;
+  assert_eq!(run(&chunk.encode(chunk.layout)?, exercise)?, "7");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, "7");
+  Ok(())
+}
+
+#[test]
+fn record_metamethod_can_change_a_staged_list_entry() -> Result<()> {
+  let lua = Lua::new();
+  let sample = "function Fill(t) local x='pending'; local function change() x='changed' end; t.trigger=change; return t end";
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let fill = &mut chunk.main.children[0];
+  fill.code = vec![
+    abc(36, 2, 0, 0), // Capture R1 before loading the pending list entry.
+    abc(0, 0, 1, 0),
+    abc(1, 1, 0, 0),   // R1 = "pending".
+    abc(9, 0, 257, 2), // t.trigger = change.
+    abc(34, 0, 1, 1),
+    abc(30, 0, 2, 0),
+    abc(30, 0, 1, 0),
+  ];
+  let exercise = "return Fill(setmetatable({}, {__newindex=function(_,k,change) assert(k=='trigger'); change() end}))[1]";
+  assert_eq!(run(&chunk.encode(chunk.layout)?, exercise)?, "changed");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, "changed");
+  Ok(())
+}
+
+#[test]
+fn keyed_constructors_preserve_hash_iteration_and_later_writes() -> Result<()> {
+  use std::fmt::Write;
+  let mut sample = String::from("function ResultValues() return {\n");
+  for i in 1..=350 {
+    writeln!(sample, "[{}] = {i},", i * 3)?;
+  }
+  sample.push_str("[false] = 'flag', [-4] = 'negative' } end\n");
+  sample.push_str("function Incremental() local t = {}\n");
+  for i in 1..=25 {
+    writeln!(sample, "t[{}] = {i}", i * 3)?;
+  }
+  sample.push_str("return t end\nfunction Overlap() local t = {'list',");
+  // The rounded hash allocation leaves room for an extra record, but the
+  // following numeric assignment runs after the final partial list flush.
+  for i in 1..=17 {
+    write!(sample, "k{i}={i},")?;
+  }
+  sample.push_str("} t[1]='later' return t end");
+  sample.push_str(r#"
+    function DialogMap(keys, read)
+      return { [keys.yes] = read("first"), [keys.no] = read("second"), [read("key")] = read("third") }
+    end
+  "#);
+  check(
+    &sample,
+    r#"
+      local trace = {}
+      local function visit(t)
+        for k, v in pairs(t) do trace[#trace+1] = tostring(k).."="..tostring(v) end
+      end
+      local t = ResultValues()
+      assert(t[1050]==350 and t[false]=="flag" and t[-4]=="negative")
+      visit(t)
+      visit(Incremental())
+      t = Overlap()
+      assert(t[1]=="later" and t.k17==17)
+      visit(t)
+      local keys = setmetatable({}, {__index=function(_, k)
+        trace[#trace+1] = k
+        return k=="yes" and 0 or 1
+      end})
+      t = DialogMap(keys, function(k) trace[#trace+1]=k; return k=="key" and 0 or k end)
+      assert(t[0]=="third" and t[1]=="second")
+      visit(t)
+      return table.concat(trace, ",")
+    "#,
+    &[
+      "return {\n    [3] = 1,",
+      "[1050] = 350,",
+      "[false] = \"flag\"",
+    ],
+  )
+}
+
+#[test]
 fn large_array_constructors_preserve_native_iteration_across_optimization_windows() -> Result<()> {
   use std::fmt::Write;
   let mut sample = String::from("function Records(read) return {\n");

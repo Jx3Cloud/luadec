@@ -11,7 +11,7 @@ impl Expr {
       Field(a, b) | Binary(_, a, b) => a.reads() | b.reads(),
       Call(f, args) | Method(f, _, args) => f.reads() | reads(args),
       Unary(_, a) | Spread(a) => a.reads(),
-      Table(fields) => fields.iter().fold(Live::EMPTY, |m, (k, v)| {
+      Table { fields, .. } => fields.iter().fold(Live::EMPTY, |m, (k, v)| {
         m | k.as_ref().map_or(Live::EMPTY, Expr::reads) | v.reads()
       }),
       Closure(_, u) => u.iter().fold(Live::EMPTY, |m, c| {
@@ -29,7 +29,7 @@ impl Expr {
   }
   fn truth(&self, constants: &[Constant]) -> Option<bool> {
     match self {
-      Table(_) | Closure(..) | LegacyArgs => Some(true),
+      Table { .. } | Closure(..) | LegacyArgs => Some(true),
       Nil => Some(false),
       Bool(b) => Some(*b),
       K(i) => Some(!matches!(
@@ -204,7 +204,7 @@ impl UseSite {
           self.visit(v, level + 1)
         }
       }
-      Table(fields) => {
+      Table { fields, .. } => {
         for (k, v) in fields {
           if let Some(k) = k {
             self.visit(k, level + 1)
@@ -216,7 +216,7 @@ impl UseSite {
     }
     if matches!(e, Up(_))
       || matches!(e,Reg(r) if self.captured&bit(*r)!=Live::EMPTY)
-      || (!e.inert() && !matches!(e, Spread(_) | Table(_) | Closure(..) | Varargs))
+      || (!e.inert() && !matches!(e, Spread(_) | Table { .. } | Closure(..) | Varargs))
     {
       self.earlier_effect = true
     }
@@ -250,7 +250,7 @@ pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live)
       Field(a, b) | Binary(_, a, b) => 1 + depth(a).max(depth(b)),
       Unary(_, x) | Spread(x) => 1 + depth(x),
       Call(f, v) | Method(f, _, v) => 1 + depth(f).max(v.iter().map(depth).max().unwrap_or(0)),
-      Table(fields) => {
+      Table { fields, .. } => {
         1 + fields
           .iter()
           .map(|(k, v)| k.as_ref().map_or(0, depth).max(depth(v)))
@@ -281,7 +281,9 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
         changed |= simplify_expr(v, pins, constants)
       }
     }
-    Table(entries) => {
+    Table {
+      fields: entries, ..
+    } => {
       for (k, v) in entries {
         if let Some(k) = k {
           changed |= simplify_expr(k, pins, constants)
@@ -316,26 +318,81 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
   }
   changed
 }
+// Lua stages list entries in registers while it writes named fields of the
+// same table. SETLIST flushes the entries together. Recover literal operands
+// across those writes and let liveness remove only the unused register loads.
+fn list_literals(body: &mut [Stmt], captured: Live) -> bool {
+  let mut changed = false;
+  for i in 0..body.len() {
+    let (setup, tail) = body.split_at_mut(i);
+    let Stmt::List(owner, _, values) = &mut tail[0] else {
+      continue;
+    };
+    let writes = setup
+      .iter()
+      .rev()
+      .take_while(|stmt| {
+        let Stmt::Set(to, _) = stmt else { return false };
+        matches!(to.as_slice(), [Field(base, _)] if matches!(**base, Reg(r) if r == *owner))
+      })
+      .count();
+    if writes == 0 {
+      continue;
+    }
+    for stmt in setup[..setup.len() - writes].iter().rev() {
+      let Stmt::Set(to, from) = stmt else { break };
+      let ([Reg(r)], [literal @ (K(_) | Nil | Bool(_))]) = (to.as_slice(), from.as_slice()) else {
+        break;
+      };
+      if !captured.contains(*r) {
+        for value in values.iter_mut() {
+          if matches!(value, Reg(slot) if slot == r) {
+            *value = literal.clone();
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  changed
+}
+
 fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) -> bool {
   let mut merged = Vec::with_capacity(body.len());
   let mut list_length = None;
   let mut changed = false;
   for mut stmt in body.drain(..) {
     if let Some(Stmt::Set(lhs, values)) = merged.last_mut() {
-      if let ([Reg(r)], [Table(fields)]) = (&lhs[..], &mut values[..]) {
+      if let (
+        [Reg(r)],
+        [Table {
+          fields,
+          remaining_records,
+        }],
+      ) = (&lhs[..], &mut values[..])
+      {
         if captured & bit(*r) == Live::EMPTY && !matches!(fields.last(), Some((None, Spread(_)))) {
           match &mut stmt {
             Stmt::Set(to, values) => {
-              if let ([Field(table, key)], [value]) = (&to[..], &values[..]) {
+              if let ([Field(table, key)], [value]) = (&to[..], &mut values[..]) {
                 let same_table = matches!(**table, Reg(slot) if slot==*r);
-                let string_key =
-                  matches!(**key, K(i) if matches!(constants.get(i),Some(Constant::String(_))));
+                // A record after a partial list flush would be written before
+                // those list entries by Lua's constructor. An overlapping
+                // key (including a computed one) must keep its write order.
+                let non_numeric = matches!(**key, Bool(_))
+                  || matches!(**key, K(i)
+                  if matches!(constants.get(i), Some(Constant::String(_) | Constant::Bool(_))));
                 if same_table
-                  && fields.len() < 256
-                  && string_key
+                  && *remaining_records > 0
                   && (key.reads() | value.reads()) & bit(*r) == Live::EMPTY
+                  && (non_numeric
+                    || *list_length
+                      .get_or_insert_with(|| fields.iter().filter(|(k, _)| k.is_none()).count())
+                      % 50
+                      == 0)
                 {
-                  fields.push((Some(*key.clone()), value.clone()));
+                  *remaining_records -= 1;
+                  fields.push((Some(*key.clone()), std::mem::replace(value, Nil)));
                   changed = true;
                   continue;
                 }
@@ -364,6 +421,107 @@ fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) ->
   *body = merged;
   changed
 }
+
+// Within a constructor, Lua evaluates each positional expression into the
+// next register, but delays the writes until SETLIST. Record writes happen
+// immediately. Put both kinds of field back in their evaluation order.
+fn staged_constructor(stmt: &mut Stmt, tail: &mut Vec<(Stmt, Live)>, pins: Live) -> Option<Live> {
+  let Stmt::Set(to, from) = stmt else {
+    return None;
+  };
+  let (
+    [Reg(owner)],
+    [Table {
+      fields,
+      remaining_records,
+    }],
+  ) = (to.as_slice(), from.as_mut_slice())
+  else {
+    return None;
+  };
+  if pins.contains(*owner)
+    || *remaining_records == 0
+    || matches!(fields.last(), Some((None, Spread(_))))
+  {
+    return None;
+  }
+  let mut staged = Live::EMPTY;
+  let mut used = Live::EMPTY;
+  let mut entries = 0;
+  let mut records = 0;
+  let mut scan = tail.iter().rev();
+  let after = loop {
+    let (next, after) = scan.next()?;
+    match next {
+      Stmt::Set(to, from) => match (to.as_slice(), from.as_slice()) {
+        (slots, [value])
+          if !slots.is_empty()
+            && (slots.len() == 1 || matches!(value, Nil))
+            && entries + slots.len() <= 50
+            && slots
+              .iter()
+              .enumerate()
+              .all(|(i, slot)| matches!(slot, Reg(r) if *r == *owner + 1 + entries + i)) =>
+        {
+          let first = *owner + 1 + entries;
+          staged |= crate::registers::range(first, first + slots.len());
+          entries += slots.len();
+          used |= value.reads();
+        }
+        ([Field(base, key)], [value])
+          if matches!(**base, Reg(r) if r == *owner)
+            && entries < 50
+            && records < *remaining_records =>
+        {
+          records += 1;
+          used |= key.reads() | value.reads();
+        }
+        _ => return None,
+      },
+      Stmt::List(r, offset, values)
+        if r == owner
+          && entries > 0
+          && records > 0
+          && values.len() <= 50
+          && values.len() >= entries
+          && values[..entries]
+            .iter()
+            .enumerate()
+            .all(|(i, v)| matches!(v, Reg(r) if *r == *owner + 1 + i))
+          && *offset == fields.iter().filter(|(k, _)| k.is_none()).count()
+          && offset % 50 == 0 =>
+      {
+        used |= reads(&values[entries..]);
+        if used.contains(*owner) || (used | *after | pins) & staged != Live::EMPTY {
+          return None;
+        }
+        break *after;
+      }
+      _ => return None,
+    }
+  };
+  *remaining_records -= records;
+  while let Some((next, _)) = tail.pop() {
+    match next {
+      Stmt::Set(mut to, mut from) => {
+        let key = match to.pop().unwrap() {
+          Reg(_) => None,
+          Field(_, key) => Some(*key),
+          _ => unreachable!(),
+        };
+        fields.push((key, from.pop().unwrap()));
+        fields.extend(to.into_iter().map(|_| (None, Nil)));
+      }
+      Stmt::List(_, _, values) => {
+        fields.extend(values.into_iter().skip(entries).map(|v| (None, v)));
+        break;
+      }
+      _ => unreachable!(),
+    }
+  }
+  Some(after)
+}
+
 // Before propagation the only expression that captures slots is the RHS of
 // CLOSURE. A slot used as a temporary before its first capture is still free
 // to inline. Within a conditional or loop, conservatively pin it on entry.
@@ -490,7 +648,24 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
     exit = before(&part, exit, Live::EMPTY) | pins;
     optimized.push((pins, after, part));
   }
-  body.extend(optimized.into_iter().rev().flat_map(|(_, _, part)| part));
+  // A callback's first capture can split a table constructor or an argument
+  // list. Finish simplifying each lifetime separately before joining them,
+  // then protect all the captured slots while folding across the boundary.
+  let mut windows = optimized.into_iter().rev().peekable();
+  while let Some((initial_pins, mut exit, mut part)) = windows.next() {
+    let mut pins = initial_pins;
+    while let Some((more_pins, after, mut tail)) = windows.next_if(|(next, _, tail)| {
+      *next != pins && pins & !*next == Live::EMPTY && part.len() + tail.len() <= 2048
+    }) {
+      part.append(&mut tail);
+      pins = more_pins;
+      exit = after;
+    }
+    if pins != initial_pins {
+      simplify(&mut part, exit, Live::EMPTY, pins, constants);
+    }
+    body.append(&mut part);
+  }
   if body.iter().any(|s| matches!(s, Stmt::Close(_))) {
     let mut later = cells;
     for stmt in body.iter_mut().rev() {
@@ -624,11 +799,16 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
     live = live_in(s, live, on_break) | pins;
   }
   for _ in 0..12 {
-    let mut changed = constructors(body, pins, constants);
+    let mut changed = list_literals(body, pins);
+    changed |= constructors(body, pins, constants);
     let mut rev: Vec<(Stmt, Live)> = Vec::with_capacity(body.len());
     let mut live = exit;
     for mut s in body.drain(..).rev() {
       operands(&mut s, |e| changed |= simplify_expr(e, pins, constants));
+      if let Some(after) = staged_constructor(&mut s, &mut rev, pins) {
+        live = after;
+        changed = true;
+      }
       if let (Stmt::Set(to, from), Some((Stmt::Each(i, _, iter, b), after))) = (&s, rev.last_mut())
       {
         let base = *i - 3;
@@ -645,11 +825,32 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
           continue;
         }
       }
+      // LOADNIL can fill several arguments or list fields in one instruction.
+      // Keep any slots that are captured or still needed after this consumer.
+      if let (Stmt::Set(slots, values), Some((next, after))) = (&mut s, rev.last_mut()) {
+        if slots.len() > 1 && matches!(values.as_slice(), [Nil]) {
+          let across = through(next, *after, on_break) | pins;
+          let count = slots.len();
+          slots.retain(|slot| match slot {
+            Reg(r) => {
+              across.contains(*r) || (live.contains(*r) && !substitute(next, *r, &Nil, pins))
+            }
+            _ => true,
+          });
+          if slots.len() != count {
+            changed = true;
+            live = live_in(next, *after, on_break) | pins;
+            if slots.is_empty() {
+              continue;
+            }
+          }
+        }
+      }
       if let Stmt::Set(lhs, rhs) = &s {
         if let ([Reg(r)], [value]) = (&lhs[..], &rhs[..]) {
           if pins & bit(*r) == Live::EMPTY {
             if live & bit(*r) == Live::EMPTY {
-              if value.inert() || matches!(value,Table(v) if v.is_empty()) {
+              if value.inert() || matches!(value, Table { fields, .. } if fields.is_empty()) {
                 changed = true;
                 continue;
               }
