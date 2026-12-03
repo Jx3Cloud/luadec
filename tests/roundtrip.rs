@@ -3,6 +3,10 @@ use mlua::Lua;
 use luadec::func::{Chunk, Constant, Function, Layout};
 use luadec::source::reconstruct;
 
+fn abc(op: u32, a: u32, b: u32, c: u32) -> u32 {
+  op | (a << 6) | (b << 23) | (c << 14)
+}
+
 fn strip_debug(f: &mut Function) {
   f.source.clear();
   f.locals.clear();
@@ -50,6 +54,65 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
       }
     }
   }
+  Ok(())
+}
+
+#[test]
+fn list_constructors_keep_evaluation_order_and_open_results() -> Result<()> {
+  check(
+    r#"
+      function Pair(arg1, arg2) return {arg1, arg2} end
+      function Targets(arg1, arg2) return { arg1, arg2[1].peer, arg2[2].peer } end
+      function Snapshot(value, entries)
+        local function change() value = "new"; return "tail", nil, false end
+        return { value, entries.first, change(), value, change() }
+      end
+    "#,
+    r#"
+      local obj = {}
+      local pair = Pair(false, obj)
+      assert(pair[1] == false and pair[2] == obj)
+      local seen = {}
+      local function row(i) return setmetatable({}, {__index=function(_, key)
+        seen[#seen+1] = i..key
+        return i == 1 and obj or 42
+      end}) end
+      local targets = Targets(false, {row(1), row(2)})
+      assert(targets[1] == false and targets[2] == obj and targets[3] == 42)
+      local values = Snapshot("old", {first=true})
+      assert(values[1]=="old" and values[2] and values[3]=="tail" and values[4]=="new")
+      assert(values[5]=="tail" and values[6]==nil and values[7]==false and values[8]==nil)
+      return table.concat(seen, ",")
+    "#,
+    &["{ arg1, arg2 }", "{ arg1, arg2[1].peer, arg2[2].peer }"],
+  )
+}
+
+#[test]
+fn list_write_uses_the_destination_left_by_the_element_call() -> Result<()> {
+  let lua = Lua::new();
+  let sample = "function Fill() local t={}; return function() t={}; return 'written' end end";
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let fill = &mut chunk.main.children[0];
+  fill.signature[3] = 5;
+  fill.code = vec![
+    abc(10, 0, 0, 0), // R0 is the destination.
+    abc(0, 2, 0, 0),  // Keep the original table.
+    abc(36, 1, 0, 0), // The element producer captures R0.
+    abc(0, 0, 0, 0),
+    abc(28, 1, 1, 2), // Replace R0 and leave one result in R1.
+    abc(34, 0, 1, 1),
+    abc(0, 3, 2, 0),
+    abc(0, 4, 0, 0),
+    abc(30, 3, 3, 0),
+    abc(30, 0, 1, 0),
+  ];
+  let exercise = "local old,new=Fill(); assert(old~=new and old[1]==nil); return new[1]";
+  assert_eq!(run(&chunk.encode(chunk.layout)?, exercise)?, "written");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, "written");
   Ok(())
 }
 
@@ -306,7 +369,6 @@ fn forward_edges_copy_testset_only_on_the_taken_path() -> Result<()> {
     end
     return table.concat(trace, ",")
   "#;
-  let abc = |op, a, b, c| op | a << 6 | b << 23 | c << 14;
   let jump = |pc: u32, dest: u32| 22 | ((131071 + dest - pc - 1) << 14);
   for first in 1..=4 {
     for second in 2..=4 {
@@ -317,7 +379,7 @@ fn forward_edges_copy_testset_only_on_the_taken_path() -> Result<()> {
           for (i, dest) in [first, second, third, 4].into_iter().enumerate() {
             let i = i as u32;
             code.extend([
-              abc(0u32, 2u32, 0u32, 0u32),      // MOVE R2, probe
+              abc(0, 2, 0, 0),                  // MOVE R2, probe
               1 | (3 << 6) | (i << 14),         // LOADK R3, node name
               abc(28, 2, 2, 2),                 // CALL R2 with one result
               abc(27, 1, 2, (senses >> i) & 1), // TESTSET seed, R2

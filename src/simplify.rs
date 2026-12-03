@@ -223,17 +223,13 @@ impl UseSite {
   }
 }
 pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live) -> bool {
-  fn literal_value(v: &Expr) -> bool {
-    match v {
-      K(_) | Nil | Bool(_) => true,
-      Table(fields) => fields
-        .iter()
-        .all(|(k, v)| k.as_ref().is_none_or(literal_value) && literal_value(v)),
-      _ => false,
+  if let Stmt::List(table, ..) = s {
+    // SETLIST reads the destination after the VM has evaluated its elements.
+    // The Lua helper takes the table as its first argument. Keep that order
+    // observable when an element could replace a captured destination.
+    if *table == reg || (captured & bit(*table) != Live::EMPTY && !value.inert()) {
+      return false;
     }
-  }
-  if matches!(s,Stmt::List(r,..) if *r==reg || !literal_value(value)) {
-    return false;
   }
   let mut site = UseSite {
     reg,
