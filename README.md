@@ -39,3 +39,5 @@ To cover another reconstruction pattern, add a Lua sample, exercise both sides o
 The forward-join sample follows guards whose paths return different Lua values, build a table, or return early. Its loops remove adjacent rows and wrap indices across multiple iterations. The harness checks which field reads and callbacks occur on each path. [Sample source](tests/fixtures/forward_joins.lua)
 
 The harness also generates functions that capture locals on both sides of register 128 and a table initializer with over 12,000 instructions. These exercise the register tracking and branch analysis on the same alternate serialized layouts as the smaller samples.
+
+The loop-exit sample checks which rows an iterator visits before a forwarded `break` and which code runs after the loop. A generated 300-event dispatcher checks the first, middle, last and unmatched cases, including callbacks that return `nil` or `false`. [Loop-exit sample](tests/fixtures/loop_exits.lua)

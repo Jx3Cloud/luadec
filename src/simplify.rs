@@ -68,6 +68,16 @@ fn through(stmt: &Stmt, after: Live, on_break: Live) -> Live {
     Stmt::Return(_) => Live::EMPTY,
     Stmt::Break => on_break,
     Stmt::If(_, yes, no) => before(yes, after, on_break) | before(no, after, on_break),
+    Stmt::ElseIf(arms, tail) => {
+      let mut live = before(tail, after, on_break);
+      for (i, (test, body)) in arms.iter().enumerate() {
+        live |= before(body, after, on_break);
+        if i != 0 {
+          live |= test.reads();
+        }
+      }
+      live
+    }
     Stmt::Locals(slots, b) => (after & *slots) | (before(b, after & !*slots, on_break) & !*slots),
     Stmt::For(r, _, body) => loop_live(body, after, bit(*r)),
     Stmt::Each(r, n, _, body) => loop_live(
@@ -115,6 +125,7 @@ fn live_in(stmt: &Stmt, after: Live, on_break: Live) -> Live {
       }
       Stmt::Return(v) | Stmt::Each(_, _, v, _) | Stmt::For(_, v, _) => reads(v),
       Stmt::If(c, _, _) | Stmt::Call(c) => c.reads(),
+      Stmt::ElseIf(arms, _) => arms[0].0.reads(),
       Stmt::List(r, _, v) => bit(*r) | reads(v),
       Stmt::Close(slots) => *slots,
       Stmt::Break | Stmt::Locals(..) | Stmt::While(..) | Stmt::Repeat(..) => Live::EMPTY,
@@ -134,6 +145,8 @@ fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
       }
     }
     Stmt::Call(e) | Stmt::If(e, _, _) => visit(e),
+    // Only the first test runs on every entry into the ladder.
+    Stmt::ElseIf(arms, _) => visit(&mut arms[0].0),
     Stmt::Return(v) | Stmt::List(_, _, v) | Stmt::For(_, v, _) | Stmt::Each(_, _, v, _) => {
       for e in v {
         visit(e)
@@ -362,6 +375,9 @@ fn new_captures(stmt: &Stmt) -> Live {
       .filter(|x| matches!(x, Closure(..)))
       .fold(Live::EMPTY, |m, x| m | x.reads()),
     Stmt::If(_, a, b) | Stmt::While(a, _, b) => captures(a) | captures(b),
+    Stmt::ElseIf(arms, tail) => arms
+      .iter()
+      .fold(captures(tail), |m, (_, b)| m | captures(b)),
     Stmt::Locals(slots, b) => captures(b) & !*slots,
     Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) => captures(b),
     _ => Live::EMPTY,
@@ -391,6 +407,14 @@ pub fn trim_closes(body: &mut Vec<Stmt>, mut open: Live, exit: Live) -> Live {
         scope_branch(yes, open, after);
         scope_branch(no, open, after);
         open = from_yes | from_no;
+      }
+      Stmt::ElseIf(arms, tail) => {
+        let mut joined = Live::EMPTY;
+        for b in arms.iter_mut().map(|(_, b)| b).chain(std::iter::once(tail)) {
+          joined |= trim_closes(b, open, after);
+          scope_branch(b, open, after);
+        }
+        open = joined;
       }
       Stmt::While(setup, _, b) => {
         open |= captures(setup) | captures(b);
@@ -518,6 +542,13 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
       Stmt::If(_, a, b) => {
         simplify(a, live, on_break, pins, constants);
         simplify(b, live, on_break, pins, constants)
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (test, b) in arms {
+          simplify_expr(test, pins, constants);
+          simplify(b, live, on_break, pins, constants);
+        }
+        simplify(tail, live, on_break, pins, constants);
       }
       Stmt::Locals(slots, b) => {
         let scoped_pins = pins | captures(b);

@@ -5,6 +5,59 @@ use super::{binary, negate, rk, Expr, Lift, Stmt};
 use crate::registers::{slot, Registers};
 
 impl Lift<'_> {
+  // An elseif ladder is a sequence of sibling arms. The compiler ends each
+  // successful arm with a jump to one continuation. Lift them at a common
+  // nesting depth, even for an event handler with hundreds of clauses.
+  pub(super) fn elseif_chain(
+    &mut self,
+    first: usize,
+    end: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+  ) -> Option<(usize, Stmt)> {
+    let next_arm = |this: &Self, test| {
+      let next = this.target(test + 1)?;
+      if next <= test + 2 || next >= end || this.ins(next - 1)?.0 != 22 {
+        return None;
+      }
+      Some((next, this.target(next - 1)?))
+    };
+    let (_, join) = next_arm(self, first)?;
+    if join > end {
+      return None;
+    }
+    let mut clauses = Vec::new();
+    let mut start = first;
+    while let Some(test) = self.next_guard_test(start, join) {
+      let Some((next, exit)) = next_arm(self, test) else {
+        break;
+      };
+      if next >= join || exit != join || self.crosses_loop_header(start, test + 2) {
+        break;
+      }
+      let Some(cond) = (if test == start {
+        self.predicate(test)
+      } else {
+        self.guard_operand(start, test, depth)
+      }) else {
+        break;
+      };
+      clauses.push((cond, test + 2, next - 1));
+      start = next;
+    }
+    if clauses.len() < 2 {
+      return None;
+    }
+    let mut arms = Vec::with_capacity(clauses.len());
+    for (cond, begin, stop) in clauses {
+      arms.push((cond, self.region(begin, stop, depth + 1, loop_exit)?));
+    }
+    Some((
+      join,
+      Stmt::ElseIf(arms, self.region(start, join, depth + 1, loop_exit)?),
+    ))
+  }
+
   pub(super) fn predicate(&self, pc: usize) -> Option<Expr> {
     let (op, a, b, c, _) = self.ins(pc)?;
     let operand = |r: usize| {
