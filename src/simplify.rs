@@ -1,7 +1,7 @@
 //! Backwards register liveness and local expression propagation. An effectful
 //! expression can move into its immediate consumer only in VM evaluation order.
 use crate::func::Constant;
-use crate::ir::{boolean, negate, Capture, Expr, Stmt};
+use crate::ir::{binary, boolean, negate, Capture, Expr, Stmt};
 use crate::registers::{slot as bit, Registers as Live};
 use Expr::*;
 impl Expr {
@@ -680,7 +680,13 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
 }
 // A known boolean or a truthy then-arm can express a branch as a lazy
 // Lua expression. Preserve the selected operand, including nil.
-fn value_choice(test: &Expr, yes: &[Stmt], no: &[Stmt], constants: &[Constant]) -> Option<Stmt> {
+fn value_choice(
+  test: &Expr,
+  yes: &[Stmt],
+  no: &[Stmt],
+  pins: Live,
+  constants: &[Constant],
+) -> Option<Stmt> {
   fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
     let [Stmt::Set(to, values)] = arm else {
       return None;
@@ -691,8 +697,35 @@ fn value_choice(test: &Expr, yes: &[Stmt], no: &[Stmt], constants: &[Constant]) 
     Some((*dst, value))
   }
   let (dst, yes) = assignment(yes)?;
-  let (other, no) = assignment(no)?;
-  if dst != other {
+  let unchanged = Reg(dst);
+  let keeps_dst = no.is_empty();
+  let no = match assignment(no) {
+    Some((other, value)) if other == dst => value,
+    None if keeps_dst && pins & bit(dst) == Live::EMPTY => &unchanged,
+    _ => return None,
+  };
+  // TESTSET can copy the tested register into the result on one edge.
+  // A Lua short-circuit expression returns that exact value on the same edge.
+  let (tested, truthy, falsy) = match test {
+    Unary("not", e) => (&**e, no, yes),
+    _ => (test, yes, no),
+  };
+  if let Reg(r) = tested {
+    let choice = if matches!(truthy, Reg(i) if i == r) {
+      Some(("or", falsy))
+    } else if matches!(falsy, Reg(i) if i == r) {
+      Some(("and", truthy))
+    } else {
+      None
+    };
+    if let Some((op, rhs)) = choice {
+      return Some(Stmt::Set(
+        vec![Reg(dst)],
+        vec![binary(op, Reg(*r), rhs.clone())],
+      ));
+    }
+  }
+  if keeps_dst {
     return None;
   }
   let condition = |positive| {
@@ -702,8 +735,7 @@ fn value_choice(test: &Expr, yes: &[Stmt], no: &[Stmt], constants: &[Constant]) 
       negate(test.clone())
     })
   };
-  let choose =
-    |op, positive, value: &Expr| Binary(op, Box::new(condition(positive)), Box::new(value.clone()));
+  let choose = |op, positive, value: &Expr| binary(op, condition(positive), value.clone());
   let value = match (yes, no) {
     (Bool(a), Bool(b)) if a != b => condition(*a),
     (Bool(_), Bool(_)) => return None,
@@ -765,35 +797,8 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
       _ => {}
     }
     if let Stmt::If(test, yes, no) = s {
-      if let Some(choice) = value_choice(test, yes, no, constants) {
+      if let Some(choice) = value_choice(test, yes, no, pins, constants) {
         *s = choice;
-      } else if let [Stmt::Set(to, val)] = &yes[..] {
-        if let ([Reg(dst)], [rhs]) = (&to[..], &val[..]) {
-          let tested = match &*test {
-            Reg(i) => Some((*i, "and")),
-            Unary("not", e) => {
-              if let Reg(i) = **e {
-                Some((i, "or"))
-              } else {
-                None
-              }
-            }
-            _ => None,
-          };
-          if let Some((src, op)) = tested {
-            let retains = if no.is_empty() {
-              src == *dst
-            } else {
-              matches!(&no[..],[Stmt::Set(to,from)] if matches!((&to[..],&from[..]),([Reg(a)],[Reg(b)]) if a==dst && *b==src))
-            };
-            if retains && pins & bit(*dst) == Live::EMPTY {
-              *s = Stmt::Set(
-                vec![Reg(*dst)],
-                vec![Binary(op, Box::new(Reg(src)), Box::new(rhs.clone()))],
-              )
-            }
-          }
-        }
       }
     }
     live = live_in(s, live, on_break) | pins;

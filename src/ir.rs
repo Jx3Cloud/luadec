@@ -242,7 +242,7 @@ fn rk(x: usize) -> Expr {
 fn regs(start: usize, n: usize) -> Vec<Expr> {
   (start..start + n).map(Reg).collect()
 }
-fn binary(op: &'static str, a: Expr, b: Expr) -> Expr {
+pub(crate) fn binary(op: &'static str, a: Expr, b: Expr) -> Expr {
   Expr::Binary(op, Box::new(a), Box::new(b))
 }
 fn field(t: Expr, k: Expr) -> Expr {
