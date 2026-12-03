@@ -58,6 +58,31 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn function_declarations_keep_recursive_bindings_and_table_lookup_order() -> Result<()> {
+  check(
+    include_str!("fixtures/function_declarations.lua"),
+    r#"
+      local trace, installed = {}, {}
+      local callbacks = setmetatable({}, {
+        __newindex=function(_, k, fn) trace[#trace+1]="store."..k; installed[k]=fn end,
+        __index=installed
+      })
+      local api = setmetatable({}, {__index=function(_, k)
+        trace[#trace+1]="get."..k
+        if k == "callbacks" then return callbacks end
+      end})
+      local sum = Install(api, function() trace[#trace+1]="key"; return "chosen" end)
+      assert(table.concat(trace,",")=="get.callbacks,store.total,key")
+      assert(sum(5)==15 and installed.total(8)==36 and api["end"]()==installed.total)
+      assert(select('#', api.chosen(9))==3 and select(3,api.chosen(9))==false)
+      assert(Replace()()()=="second")
+      return table.concat(trace, ",")
+    "#,
+    &["local function ", ".callbacks.total(", "[\"end\"] = "],
+  )
+}
+
+#[test]
 fn list_constructors_keep_evaluation_order_and_open_results() -> Result<()> {
   check(
     r#"

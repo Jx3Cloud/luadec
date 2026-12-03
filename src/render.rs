@@ -69,6 +69,12 @@ fn allocate(base: String, names: &mut HashSet<String>) -> String {
 fn id_for(parent: &str, i: usize) -> String {
   format!("{parent}.{i}")
 }
+fn can_declare(child: &Node, captures: &[Capture], scope: &Scope) -> bool {
+  child.body.is_some()
+    && !captures
+      .iter()
+      .any(|c| matches!(c, Capture::Local(r) if scope.cells.contains_key(r)))
+}
 impl Render {
   fn scope(&self, node: &Node, up: Vec<Binding>) -> Scope {
     let mut used = self.globals.clone();
@@ -372,7 +378,11 @@ impl Render {
           && lhs
             .iter()
             .all(|v| matches!(v,Expr::Reg(i) if needed.contains(*i)))
-          && rhs.iter().all(|v| v.reads() & needed == Registers::EMPTY)
+          && (rhs.iter().all(|v| v.reads() & needed == Registers::EMPTY)
+            // A local function declaration introduces its name before the
+            // body captures it, including a recursive call to the same slot.
+            || matches!((&lhs[..], &rhs[..]), ([Expr::Reg(_)], [Expr::Closure(i, up)])
+              if can_declare(&n.children[*i], up, s)))
       } else {
         false
       };
@@ -459,24 +469,26 @@ impl Render {
     use Expr::*;
     let text = match stmt {
       Stmt::Set(lhs, rhs) => {
-        if let ([Global(k)], [Closure(i, up)]) = (&lhs[..], &rhs[..]) {
-          if let Some(name) = global_name(n.f, *k).filter(|x| !RESERVED.contains(x)) {
-            if n.children[*i].body.is_some()
-              && !up
-                .iter()
-                .any(|c| matches!(c,Capture::Local(r) if s.cells.contains_key(r)))
-            {
-              let function =
-                self.closure(&n.children[*i], s, &id_for(id, *i), up, d, Some(name))?;
-              if !self.out.is_empty() && !self.out.ends_with("\n\n") {
-                self.out.push('\n')
-              }
-              self.line(d, &function);
-              return Ok(());
+        let lhs_text = self.values(lhs, n, s, id, d, true)?.join(", ");
+        if let [Closure(i, up)] = &rhs[..] {
+          // Lua's function declaration grammar accepts only a name or a
+          // dotted name. Dynamic keys and cell accesses stay assignments.
+          if can_declare(&n.children[*i], up, s)
+            && lhs_text.split('.').all(crate::source::valid_identifier)
+          {
+            let function =
+              self.closure(&n.children[*i], s, &id_for(id, *i), up, d, Some(&lhs_text))?;
+            if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+              self.out.push('\n')
             }
+            if local {
+              self.line(d, &format!("local {function}"));
+            } else {
+              self.line(d, &function);
+            }
+            return Ok(());
           }
         }
-        let lhs_text = self.values(lhs, n, s, id, d, true)?.join(", ");
         let rhs_text = self.values(rhs, n, s, id, d, true)?.join(", ");
         format!(
           "{}{lhs_text} = {rhs_text}",
