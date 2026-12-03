@@ -660,10 +660,10 @@ fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
   body.push(Stmt::Locals(private, scoped));
 }
 
-// An initializer can introduce a fresh lexical local on each iteration when
-// it writes before any use and the slot is private to the loop body. Captured
-// slots and values used by the parent or a loop control remain in their scope.
-pub(super) fn scope_loop_initializers(body: &mut [Stmt], mut earlier: Live) {
+// An initializer can introduce a lexical local inside a branch or an
+// iteration when it writes before any use and the slot is private to the body.
+// Keep captured slots and values used outside that body in their scope.
+pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, explicit_nil: Live) {
   let mut later = Live::EMPTY;
   let mut later_values = Live::EMPTY;
   let suffix: Vec<_> = body
@@ -680,15 +680,15 @@ pub(super) fn scope_loop_initializers(body: &mut [Stmt], mut earlier: Live) {
     })
     .collect();
 
-  fn scope_iteration(body: &mut Vec<Stmt>, outside: Live) {
-    scope_loop_initializers(body, outside);
+  let scope_body = |body: &mut Vec<Stmt>, outside: Live, reserved: Live| {
+    scope_initializers(body, outside, explicit_nil);
     if let Some(slots) = body.first().and_then(Stmt::local_initializer) {
-      if slots & outside == Live::EMPTY {
+      if slots & (outside | reserved) == Live::EMPTY {
         let statements = std::mem::take(body);
         body.push(Stmt::Locals(slots, statements));
       }
     }
-  }
+  };
 
   fn registers(body: &[Stmt]) -> Live {
     body
@@ -701,24 +701,31 @@ pub(super) fn scope_loop_initializers(body: &mut [Stmt], mut earlier: Live) {
     let outside = earlier | later;
     match stmt {
       // Lua allocates new iteration locals above the loop variables.
-      Stmt::For(r, bounds, body) => scope_iteration(
+      Stmt::For(r, bounds, body) => scope_body(
         body,
         earlier | later_values | reads(bounds) | Live::below(*r + 1),
+        Live::EMPTY,
       ),
-      Stmt::Each(r, count, iter, body) => scope_iteration(
+      Stmt::Each(r, count, iter, body) => scope_body(
         body,
         earlier | later_values | reads(iter) | Live::below(*r + *count),
+        Live::EMPTY,
       ),
-      Stmt::Locals(slots, body) => scope_loop_initializers(body, outside | *slots),
+      Stmt::Locals(slots, body) => scope_initializers(body, outside | *slots, explicit_nil),
       Stmt::If(test, yes, no) => {
         let outside = outside | test.reads();
-        scope_loop_initializers(yes, outside | registers(no));
-        scope_loop_initializers(no, outside | registers(yes));
+        let yes_slots = registers(yes);
+        scope_body(yes, outside | registers(no), explicit_nil);
+        scope_body(no, outside | yes_slots, explicit_nil);
       }
       Stmt::While(setup, test, body) => {
-        scope_loop_initializers(body, outside | registers(setup) | test.reads());
+        scope_initializers(
+          body,
+          outside | registers(setup) | test.reads(),
+          explicit_nil,
+        );
       }
-      Stmt::Repeat(body, test) => scope_loop_initializers(body, outside | test.reads()),
+      Stmt::Repeat(body, test) => scope_initializers(body, outside | test.reads(), explicit_nil),
       _ => {}
     }
     earlier |= used;

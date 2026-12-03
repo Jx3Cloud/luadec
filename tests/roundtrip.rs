@@ -113,6 +113,86 @@ fn restores_nil_locals_before_the_first_temporary() -> Result<()> {
 }
 
 #[test]
+fn localizes_branch_initializers_without_shadowing_shared_slots() -> Result<()> {
+  let sample = r#"
+    function CheckMap()
+      local member = GetActiveMember()
+      if member then
+        local areaId = member.GetAreaId()
+        return HasArea(areaId)
+      end
+    end
+    function ReadAfterBranch(selected)
+      local value
+      if selected then value = MakeValue() end
+      return value
+    end
+    function ReadCaptured(selected, watch)
+      local value
+      watch(function() return value end)
+      if selected then
+        value = MakeValue()
+        return ReadBack()
+      end
+    end
+    function KeepOuterNil(key)
+      local chosen = FindFirst(key)
+      local fallback
+      if not chosen then
+        fallback = FindSecond(key)
+        if not fallback then return end
+        chosen = fallback.GetNext()
+      end
+      return Finish(chosen)
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local current, get
+      function GetActiveMember() return current end
+      function HasArea(areaId) return areaId, "checked" end
+      function MakeValue() return 0 end
+      function ReadBack() return get() end
+      assert(select("#", CheckMap()) == 0)
+      current = { GetAreaId = function() return 42 end }
+      local areaId, result = CheckMap()
+      assert(areaId == 42 and result == "checked")
+      assert(ReadAfterBranch(true) == 0 and ReadAfterBranch(false) == nil)
+      local function watch(fn) get = fn; assert(get() == nil) end
+      assert(ReadCaptured(true, watch) == 0 and get() == 0)
+      assert(select("#", ReadCaptured(false, watch)) == 0 and get() == nil)
+      function FindFirst(key) if key == 1 then return "first" end end
+      function FindSecond(key) if key == 2 then return { GetNext = function() return "second" end } end end
+      function Finish(value) return value end
+      assert(KeepOuterNil(1) == "first" and KeepOuterNil(2) == "second")
+      assert(select("#", KeepOuterNil(3)) == 0)
+      return "checked"
+    "##,
+    &["    local areaId = "],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  for index in [0, 3] {
+    let (before, after) = (
+      &original.main.children[index],
+      &compiled.main.children[index],
+    );
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+    assert!(
+      before.constants == after.constants,
+      "constant order changed"
+    );
+  }
+  Ok(())
+}
+
+#[test]
 fn localizes_iteration_initializers_without_moving_live_or_captured_values() -> Result<()> {
   let sample = include_str!("fixtures/iteration_locals.lua");
   check(

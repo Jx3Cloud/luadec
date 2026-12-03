@@ -197,9 +197,19 @@ impl<'a> Node<'a> {
         body,
         range(incoming, f.signature[3] as usize) & !lift.all_captures,
       );
-      crate::simplify::scope_loop_initializers(
+      // A LOADNIL can mark an outer local even when its initial value is dead.
+      let explicit_nil = f.code.iter().fold(Registers::EMPTY, |slots, word| {
+        let (op, a, b, _, _) = fields(*word);
+        if op == 3 {
+          slots | range(a, b + 1)
+        } else {
+          slots
+        }
+      });
+      crate::simplify::scope_initializers(
         body,
         Registers::below(incoming) | lift.all_captures | cells,
+        explicit_nil,
       );
       if f.signature[3] > 100 && !fits_wide_frame(f, body, cells) {
         node.body = None;
