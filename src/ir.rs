@@ -30,7 +30,10 @@ pub(crate) enum Expr {
   Varargs,
   LegacyArgs,
   Spread(Box<Expr>),
-  Table(Vec<(Option<Expr>, Expr)>),
+  Table {
+    fields: Vec<(Option<Expr>, Expr)>,
+    remaining_records: u64,
+  },
   Closure(usize, Vec<Capture>),
 }
 
@@ -489,7 +492,18 @@ impl Lift<'_> {
         7 => Stmt::Set(vec![Expr::Global(bx)], vec![Reg(a)]),
         8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
         9 => Stmt::Set(vec![field(Reg(a), rk(b))], vec![rk(c)]),
-        10 => assign(Expr::Table(Vec::new())),
+        10 => {
+          // NEWTABLE's C operand is Lua's floating-byte hash capacity. The
+          // compiler leaves it zero when source code assigns fields later.
+          let remaining_records = match c >> 3 {
+            0 => c as u64,
+            exponent => (1u64 << (exponent - 1)).saturating_mul((8 + (c & 7)) as u64),
+          };
+          assign(Expr::Table {
+            fields: Vec::new(),
+            remaining_records,
+          })
+        }
         11 => {
           body.push(Stmt::Set(vec![Reg(a + 1)], vec![Reg(b)]));
           assign(field(Reg(a + 1), rk(c)))

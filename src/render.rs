@@ -284,7 +284,9 @@ impl Render {
           self.values(args, n, s, id, level, false)?.join(", ")
         )
       }
-      Table(entries) => {
+      Table {
+        fields: entries, ..
+      } => {
         let mut items = Vec::new();
         for (k, v) in entries {
           let key = match k {

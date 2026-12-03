@@ -11,7 +11,7 @@ impl Expr {
       Field(a, b) | Binary(_, a, b) => a.reads() | b.reads(),
       Call(f, args) | Method(f, _, args) => f.reads() | reads(args),
       Unary(_, a) | Spread(a) => a.reads(),
-      Table(fields) => fields.iter().fold(Live::EMPTY, |m, (k, v)| {
+      Table { fields, .. } => fields.iter().fold(Live::EMPTY, |m, (k, v)| {
         m | k.as_ref().map_or(Live::EMPTY, Expr::reads) | v.reads()
       }),
       Closure(_, u) => u.iter().fold(Live::EMPTY, |m, c| {
@@ -29,7 +29,7 @@ impl Expr {
   }
   fn truth(&self, constants: &[Constant]) -> Option<bool> {
     match self {
-      Table(_) | Closure(..) | LegacyArgs => Some(true),
+      Table { .. } | Closure(..) | LegacyArgs => Some(true),
       Nil => Some(false),
       Bool(b) => Some(*b),
       K(i) => Some(!matches!(
@@ -204,7 +204,7 @@ impl UseSite {
           self.visit(v, level + 1)
         }
       }
-      Table(fields) => {
+      Table { fields, .. } => {
         for (k, v) in fields {
           if let Some(k) = k {
             self.visit(k, level + 1)
@@ -216,7 +216,7 @@ impl UseSite {
     }
     if matches!(e, Up(_))
       || matches!(e,Reg(r) if self.captured&bit(*r)!=Live::EMPTY)
-      || (!e.inert() && !matches!(e, Spread(_) | Table(_) | Closure(..) | Varargs))
+      || (!e.inert() && !matches!(e, Spread(_) | Table { .. } | Closure(..) | Varargs))
     {
       self.earlier_effect = true
     }
@@ -250,7 +250,7 @@ pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live)
       Field(a, b) | Binary(_, a, b) => 1 + depth(a).max(depth(b)),
       Unary(_, x) | Spread(x) => 1 + depth(x),
       Call(f, v) | Method(f, _, v) => 1 + depth(f).max(v.iter().map(depth).max().unwrap_or(0)),
-      Table(fields) => {
+      Table { fields, .. } => {
         1 + fields
           .iter()
           .map(|(k, v)| k.as_ref().map_or(0, depth).max(depth(v)))
@@ -281,7 +281,9 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
         changed |= simplify_expr(v, pins, constants)
       }
     }
-    Table(entries) => {
+    Table {
+      fields: entries, ..
+    } => {
       for (k, v) in entries {
         if let Some(k) = k {
           changed |= simplify_expr(k, pins, constants)
@@ -361,20 +363,36 @@ fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) ->
   let mut changed = false;
   for mut stmt in body.drain(..) {
     if let Some(Stmt::Set(lhs, values)) = merged.last_mut() {
-      if let ([Reg(r)], [Table(fields)]) = (&lhs[..], &mut values[..]) {
+      if let (
+        [Reg(r)],
+        [Table {
+          fields,
+          remaining_records,
+        }],
+      ) = (&lhs[..], &mut values[..])
+      {
         if captured & bit(*r) == Live::EMPTY && !matches!(fields.last(), Some((None, Spread(_)))) {
           match &mut stmt {
             Stmt::Set(to, values) => {
-              if let ([Field(table, key)], [value]) = (&to[..], &values[..]) {
+              if let ([Field(table, key)], [value]) = (&to[..], &mut values[..]) {
                 let same_table = matches!(**table, Reg(slot) if slot==*r);
-                let string_key =
-                  matches!(**key, K(i) if matches!(constants.get(i),Some(Constant::String(_))));
+                // A record after a partial list flush would be written before
+                // those list entries by Lua's constructor. An overlapping
+                // key (including a computed one) must keep its write order.
+                let non_numeric = matches!(**key, Bool(_))
+                  || matches!(**key, K(i)
+                  if matches!(constants.get(i), Some(Constant::String(_) | Constant::Bool(_))));
                 if same_table
-                  && fields.len() < 256
-                  && string_key
+                  && *remaining_records > 0
                   && (key.reads() | value.reads()) & bit(*r) == Live::EMPTY
+                  && (non_numeric
+                    || *list_length
+                      .get_or_insert_with(|| fields.iter().filter(|(k, _)| k.is_none()).count())
+                      % 50
+                      == 0)
                 {
-                  fields.push((Some(*key.clone()), value.clone()));
+                  *remaining_records -= 1;
+                  fields.push((Some(*key.clone()), std::mem::replace(value, Nil)));
                   changed = true;
                   continue;
                 }
@@ -727,7 +745,7 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, consta
         if let ([Reg(r)], [value]) = (&lhs[..], &rhs[..]) {
           if pins & bit(*r) == Live::EMPTY {
             if live & bit(*r) == Live::EMPTY {
-              if value.inert() || matches!(value,Table(v) if v.is_empty()) {
+              if value.inert() || matches!(value, Table { fields, .. } if fields.is_empty()) {
                 changed = true;
                 continue;
               }

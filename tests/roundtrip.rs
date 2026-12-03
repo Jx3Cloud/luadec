@@ -189,6 +189,61 @@ fn record_metamethod_can_change_a_staged_list_entry() -> Result<()> {
 }
 
 #[test]
+fn keyed_constructors_preserve_hash_iteration_and_later_writes() -> Result<()> {
+  use std::fmt::Write;
+  let mut sample = String::from("function ResultValues() return {\n");
+  for i in 1..=350 {
+    writeln!(sample, "[{}] = {i},", i * 3)?;
+  }
+  sample.push_str("[false] = 'flag', [-4] = 'negative' } end\n");
+  sample.push_str("function Incremental() local t = {}\n");
+  for i in 1..=25 {
+    writeln!(sample, "t[{}] = {i}", i * 3)?;
+  }
+  sample.push_str("return t end\nfunction Overlap() local t = {'list',");
+  // The rounded hash allocation leaves room for an extra record, but the
+  // following numeric assignment runs after the final partial list flush.
+  for i in 1..=17 {
+    write!(sample, "k{i}={i},")?;
+  }
+  sample.push_str("} t[1]='later' return t end");
+  sample.push_str(r#"
+    function DialogMap(keys, read)
+      return { [keys.yes] = read("first"), [keys.no] = read("second"), [read("key")] = read("third") }
+    end
+  "#);
+  check(
+    &sample,
+    r#"
+      local trace = {}
+      local function visit(t)
+        for k, v in pairs(t) do trace[#trace+1] = tostring(k).."="..tostring(v) end
+      end
+      local t = ResultValues()
+      assert(t[1050]==350 and t[false]=="flag" and t[-4]=="negative")
+      visit(t)
+      visit(Incremental())
+      t = Overlap()
+      assert(t[1]=="later" and t.k17==17)
+      visit(t)
+      local keys = setmetatable({}, {__index=function(_, k)
+        trace[#trace+1] = k
+        return k=="yes" and 0 or 1
+      end})
+      t = DialogMap(keys, function(k) trace[#trace+1]=k; return k=="key" and 0 or k end)
+      assert(t[0]=="third" and t[1]=="second")
+      visit(t)
+      return table.concat(trace, ",")
+    "#,
+    &[
+      "return {\n    [3] = 1,",
+      "[1050] = 350,",
+      "[false] = \"flag\"",
+    ],
+  )
+}
+
+#[test]
 fn large_array_constructors_preserve_native_iteration_across_optimization_windows() -> Result<()> {
   use std::fmt::Write;
   let mut sample = String::from("function Records(read) return {\n");
