@@ -58,6 +58,105 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn single_precision_constants_keep_their_values_in_reconstructed_source() -> Result<()> {
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load("return 1").into_function()?.dump(false))?;
+  let equals = lua
+    .load(
+      r#"
+    local recovered, expected = ...
+    local value = recovered()
+    if expected ~= expected then return value ~= value end
+    return value == expected and (value ~= 0 or 1/value == 1/expected)
+  "#,
+    )
+    .into_function()?;
+  chunk.layout = Layout {
+    int: 2,
+    size_t: 8,
+    instruction: 8,
+    number: 4,
+    integral: false,
+    ..chunk.layout
+  };
+  for little_endian in [false, true] {
+    chunk.layout.little_endian = little_endian;
+    for number in [
+      0.1_f32,
+      -0.1,
+      f32::from_bits(1),
+      f32::MAX,
+      -0.0,
+      f32::INFINITY,
+      f32::NAN,
+    ] {
+      chunk.main.constants[0] = Constant::Number(u64::from(number.to_bits()));
+      let bytes = chunk.encode(chunk.layout)?;
+      let mut source = Vec::new();
+      reconstruct(&Chunk::decode(&bytes)?, &mut source)?;
+      assert!(
+        equals.call::<_, bool>((lua.load(&source).into_function()?, f64::from(number)))?,
+        "{}",
+        String::from_utf8_lossy(&source)
+      );
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn function_declarations_keep_recursive_bindings_and_table_lookup_order() -> Result<()> {
+  check(
+    include_str!("fixtures/function_declarations.lua"),
+    r#"
+      local trace, installed = {}, {}
+      local callbacks = setmetatable({}, {
+        __newindex=function(_, k, fn) trace[#trace+1]="store."..k; installed[k]=fn end,
+        __index=installed
+      })
+      local api = setmetatable({}, {__index=function(_, k)
+        trace[#trace+1]="get."..k
+        if k == "callbacks" then return callbacks end
+      end})
+      local sum = Install(api, function() trace[#trace+1]="key"; return "chosen" end)
+      assert(table.concat(trace,",")=="get.callbacks,store.total,key")
+      assert(sum(5)==15 and installed.total(8)==36 and api["end"]()==installed.total)
+      assert(select('#', api.chosen(9))==3 and select(3,api.chosen(9))==false)
+      assert(Replace()()()=="second")
+      return table.concat(trace, ",")
+    "#,
+    &["local function ", ".callbacks.total(", "[\"end\"] = "],
+  )
+}
+
+#[test]
+fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()> {
+  check(
+    include_str!("fixtures/return_guards.lua"),
+    r#"
+      local trace={}
+      local function log(x) trace[#trace+1]=x end
+      local function get() log("get"); return nil,false,17 end
+      for i=1,5 do
+        local x=({false,0,"",true})[i]
+        local row=setmetatable({}, {__index=function(_,k) log(k); return x end})
+        assert(HasFlag(row)==(not not x) and Default(x, 23)==(x or 23))
+        assert(select('#',First(x,get))==1)
+        if x then assert(First(x,get)==nil and select('#',All(x,get))==3)
+        else assert(First(x,get)==false and All(x,get)==false) end
+        assert(select('#',Maybe(x,nil,false,nil))==(x and 3 or 0))
+        log(tostring(Route(i, log))); log(tostring(Fallback(i,log)))
+      end
+      local meta={__lt=function(a,b) log(a.id..b.id); return "yes" end}
+      local a,b=setmetatable({id="a"},meta),setmetatable({id="b"},meta)
+      assert(NotBefore(a,b)==false and NotBefore(0/0,1)==true)
+      return table.concat(trace,",")
+    "#,
+    &["return not not ", "return not (", "return arg1 or arg2"],
+  )
+}
+
+#[test]
 fn list_constructors_keep_evaluation_order_and_open_results() -> Result<()> {
   check(
     r#"

@@ -71,7 +71,9 @@ pub(crate) fn literal(k: &Constant, layout: Layout) -> String {
       let shift = 64 - 8 * layout.number;
       (((n << shift) as i64) >> shift).to_string()
     }
-    Constant::Number(n) if layout.number == 4 => f32::from_bits(*n as u32).to_string(),
+    // A decimal that round-trips to f32 can denote a different value when
+    // the recovered source is parsed by a double-precision Lua VM.
+    Constant::Number(n) if layout.number == 4 => f64::from(f32::from_bits(*n as u32)).to_string(),
     Constant::Number(n) => f64::from_bits(*n).to_string(),
   }
 }
