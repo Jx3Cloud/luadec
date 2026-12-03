@@ -58,6 +58,43 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn discovers_the_names_actually_exported_by_a_package_module() -> Result<()> {
+  let sample = include_str!("fixtures/module_exports.lua");
+  check(
+    sample,
+    r#"
+    assert(PAGE_HOME==1 and PAGE_SETTINGS==9 and rawget(_G,"DISABLED")==false)
+    local index, disabled=OpenPage("SETTINGS")
+    assert(OnlyInCallback==nil and page_options.OnlyInCallback==14 and index==9 and disabled==false)
+    return "ok"
+  "#,
+    &[" in pairs(", "_G["],
+  )?;
+  let compiler = Lua::new();
+  let mut chunk = Chunk::decode(&compiler.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let alternate = Layout {
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    little_endian: !chunk.layout.little_endian,
+    ..chunk.layout
+  };
+  let foreign = Chunk::decode(&chunk.encode(alternate)?)?;
+  let mut source = Vec::new();
+  reconstruct(&foreign, &mut source)?;
+  let recompiled = Chunk::decode(&compiler.load(&source).into_function()?.dump(false))?;
+  for script in [&foreign, &recompiled] {
+    let names = luadec::exports::published_names(&script.main, "page_options");
+    assert_eq!(
+      names.into_iter().collect::<Vec<_>>(),
+      ["DISABLED", "OpenPage", "PAGE", "PAGE_HOME", "PAGE_SETTINGS"]
+    );
+  }
+  Ok(())
+}
+
+#[test]
 fn iterator_names_preserve_scopes_captures_and_result_positions() -> Result<()> {
   let sample = include_str!("fixtures/iterator_bindings.lua");
   check(
