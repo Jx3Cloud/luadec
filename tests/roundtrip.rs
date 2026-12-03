@@ -1685,6 +1685,14 @@ fn local_names_follow_getters_and_lexically_visible_globals() -> Result<()> {
       assert(ChangingSlot(object, false) == 1 and ChangingSlot(object, true) == 81)
       local captured, current, event = listen()
       assert(captured == 13 and current == 23 and event == "event")
+      function IsServiceReady() return 1 end
+      function UI_IsDrawerOpen() return false end
+      function object:HasFocus() return self.count end
+      function Panel.CanOpen() return nil end
+      local a,b,c,d,e,f,g,h = ReadActivity(object)
+      assert(a==1 and b==false and c==1 and d==nil and a==e and b==f and c==g and d==h)
+      object.count = 0
+      assert(ChangeActivity(object, false)==1 and ChangeActivity(object, true)==0)
       return table.concat({EventArguments()}, "/")
     "#,
     &[
@@ -1693,6 +1701,10 @@ fn local_names_follow_getters_and_lexically_visible_globals() -> Result<()> {
       "local zoom = Panel.GetZoom()",
       "local id = GetID()",
       "function ListenForItem(arg1_2)",
+      "local isServiceReady = IsServiceReady()",
+      "local uiIsDrawerOpen = UI_IsDrawerOpen()",
+      "local hasFocus = ",
+      "local canOpen = Panel.CanOpen()",
     ],
   )
 }
