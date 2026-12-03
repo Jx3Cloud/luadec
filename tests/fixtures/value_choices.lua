@@ -17,3 +17,18 @@ end
 function PickVararg(enabled, ...)
   return enabled and ... or 17
 end
+
+function SendDefaults(send, arg2, arg3)
+  return send(arg2 or 0, arg3 or "label")
+end
+
+function PickOptional(arg1, read)
+  local value
+  if arg1 then value = arg1 else value = read() end
+  return value
+end
+
+function ReadAgain(row)
+  if row.value then return row.value end
+  return 0
+end

@@ -1188,6 +1188,21 @@ fn value_choices_keep_lazy_lookups_and_return_one_value() -> Result<()> {
     end
     for i = 1, 4 do
       local value = ({false, 0, ""})[i]
+      local function send(a, b)
+        log[#log + 1] = type(a)..tostring(a)..type(b)..tostring(b)
+        return a, nil, b
+      end
+      assert(select('#', SendDefaults(send, value, value)) == 3)
+      local read = get("fallback", value)
+      assert(select('#', PickOptional(value, read)) == 1)
+      log[#log + 1] = tostring(PickOptional(value, read))
+      local reads = 0
+      local row = setmetatable({}, {__index=function()
+        reads = reads + 1
+        if reads == 1 then return value end
+        return 27
+      end})
+      log[#log + 1] = tostring(ReadAgain(row)).."/"..reads
       local task = setmetatable({}, {__index = function(_, key)
         log[#log + 1] = key
         if key == "startTime" then return value end
@@ -1214,6 +1229,7 @@ fn value_choices_keep_lazy_lookups_and_return_one_value() -> Result<()> {
       ".startTime or ",
       " or { entry = ",
       " and ... or 17",
+      "arg2 or 0, arg3 or \"label\"",
     ],
   )
 }
