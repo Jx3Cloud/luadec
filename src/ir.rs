@@ -44,6 +44,7 @@ pub(crate) enum Stmt {
   Locals(Registers, Vec<Stmt>),
   List(usize, usize, Vec<Expr>),
   If(Expr, Vec<Stmt>, Vec<Stmt>),
+  ElseIf(Vec<(Expr, Vec<Stmt>)>, Vec<Stmt>),
   For(usize, Vec<Expr>, Vec<Stmt>),
   Each(usize, usize, Vec<Expr>, Vec<Stmt>),
   While(Vec<Stmt>, Expr, Vec<Stmt>),
@@ -66,6 +67,9 @@ impl Stmt {
       Stmt::Locals(slots, b) => block(b) & !*slots,
       Stmt::List(i, _, v) => slot(*i) | all(v),
       Stmt::If(c, a, b) => c.reads() | block(a) | block(b),
+      Stmt::ElseIf(arms, tail) => arms
+        .iter()
+        .fold(block(tail), |m, (c, b)| m | c.reads() | block(b)),
       Stmt::For(i, v, b) => all(v) | (block(b) & !slot(*i)),
       Stmt::Each(i, n, v, b) => all(v) | (block(b) & !range(*i, *i + *n)),
       Stmt::While(a, c, b) => block(a) | c.reads() | block(b),
@@ -88,6 +92,8 @@ impl<'a> Node<'a> {
       all_captures: flow::captures(f),
       open_at: std::cell::OnceCell::new(),
       loop_headers: std::cell::OnceCell::new(),
+      next_control: std::cell::OnceCell::new(),
+      live_before: std::cell::OnceCell::new(),
       graph_budget: None,
     };
     let mut body = if f.signature[1] <= f.signature[3]
@@ -176,6 +182,9 @@ fn fits_wide_frame(f: &Function, body: &[Stmt], cells: Registers) -> bool {
         Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
           scoped_locals(a, cells).max(scoped_locals(b, cells))
         }
+        Stmt::ElseIf(arms, tail) => arms.iter().fold(scoped_locals(tail, cells), |n, (_, b)| {
+          n.max(scoped_locals(b, cells))
+        }),
         Stmt::Repeat(b, _) => scoped_locals(b, cells),
         _ => 0,
       };
@@ -213,6 +222,7 @@ pub(super) fn closed_slots(stmt: &Stmt) -> Registers {
     Stmt::Close(bits) => *bits,
     Stmt::Locals(slots, b) => block(b) & !*slots,
     Stmt::If(_, a, b) | Stmt::While(a, _, b) => block(a) | block(b),
+    Stmt::ElseIf(arms, tail) => arms.iter().fold(block(tail), |m, (_, b)| m | block(b)),
     Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) => block(b),
     _ => Registers::EMPTY,
   }
@@ -256,6 +266,7 @@ pub(super) fn has_free_break(body: &[Stmt]) -> bool {
   body.iter().any(|stmt| match stmt {
     Stmt::Break => true,
     Stmt::If(_, yes, no) => has_free_break(yes) || has_free_break(no),
+    Stmt::ElseIf(arms, tail) => has_free_break(tail) || arms.iter().any(|(_, b)| has_free_break(b)),
     Stmt::Locals(_, b) => has_free_break(b),
     _ => false,
   })
@@ -297,6 +308,8 @@ struct Lift<'a> {
   all_captures: Registers,
   open_at: std::cell::OnceCell<Vec<Registers>>,
   loop_headers: std::cell::OnceCell<std::collections::BTreeMap<usize, usize>>,
+  next_control: std::cell::OnceCell<Vec<usize>>,
+  live_before: std::cell::OnceCell<Vec<Registers>>,
   graph_budget: Option<usize>,
 }
 impl Lift<'_> {
@@ -370,7 +383,14 @@ impl Lift<'_> {
         Some((self.unconditional_back_edge(latch)?, latch))
       })
       .filter(|_| self.graph_budget.is_some());
+    let exit_targets = loop_exit
+      .filter(|_| self.graph_budget.is_some())
+      .map(|exit| self.exit_targets(exit))
+      .unwrap_or_default();
     let local_target = |target| {
+      if exit_targets.contains(&target) {
+        return exit_targets[0];
+      }
       if Some(target) == join {
         return end;
       }
@@ -387,11 +407,22 @@ impl Lift<'_> {
       if let Some(remaining) = &mut self.graph_budget {
         *remaining = remaining.checked_sub(1)?;
         if let Some(&latch) = self.loop_headers().get(&pc) {
-          if open.is_none() && latch < end && self.unconditional_back_edge(latch) == Some(pc) {
-            let inner = self.region(pc, latch, depth + 1, Some(latch + 1))?;
-            body.push(while_loop(inner));
-            pc = latch + 1;
-            continue;
+          if open.is_none() && latch < end && self.ins(latch)?.0 == 22 {
+            let repeated = if self.unconditional_back_edge(latch) == Some(pc) {
+              let inner = self.region(pc, latch, depth + 1, Some(latch + 1))?;
+              Some(while_loop(inner))
+            } else if latch > pc && matches!(self.ins(latch - 1)?.0, 23..=26) {
+              let condition = self.predicate(latch - 1)?;
+              let inner = self.region(pc, latch - 1, depth + 1, Some(latch + 1))?;
+              Some(Stmt::Repeat(inner, condition))
+            } else {
+              None
+            };
+            if let Some(stmt) = repeated {
+              body.push(stmt);
+              pc = latch + 1;
+              continue;
+            }
           }
         }
       }
@@ -476,7 +507,9 @@ impl Lift<'_> {
           }
           assign(e)
         }
-        22 if self.target(pc) == loop_exit && loop_exit.is_some() => Stmt::Break,
+        22 if loop_exit.is_some_and(|exit| self.target(pc).map(local_target) == Some(exit)) => {
+          Stmt::Break
+        }
         22 => {
           let iter = local_target(self.target(pc)?);
           if iter == end {
@@ -506,6 +539,13 @@ impl Lift<'_> {
         23..=27 => {
           if pc + 1 >= end || self.ins(pc + 1)?.0 != 22 {
             return None;
+          }
+          if self.graph_budget.is_some() && op != 27 {
+            if let Some((join, chain)) = self.elseif_chain(pc, end, depth, loop_exit) {
+              body.push(chain);
+              pc = join;
+              continue;
+            }
           }
           if let Some((join, value)) = self.logical_value(pc, end, depth) {
             body.push(value);
@@ -561,7 +601,7 @@ impl Lift<'_> {
           if self.graph_budget.is_some() {
             if let Some(join) = self
               .forward_join(pc + 2, dest, end, loop_exit, local_target)
-              .filter(|&join| !self.crosses_loop_header(pc, join))
+              .filter(|&join| !self.cuts_loop(pc, join))
             {
               let yes = self.region(pc + 2, join, depth + 1, loop_exit)?;
               let mut no = self.region(dest, join, depth + 1, loop_exit)?;

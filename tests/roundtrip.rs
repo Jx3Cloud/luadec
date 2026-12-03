@@ -105,6 +105,104 @@ fn forward_joins_preserve_values_returns_and_each_loop_visit() -> Result<()> {
 }
 
 #[test]
+fn forwarded_breaks_preserve_iterator_visits_and_the_shared_continuation() -> Result<()> {
+  check(
+    include_str!("fixtures/loop_exits.lua"),
+    r#"
+    local log = {}
+    local function visit(key) log[#log+1] = tostring(key) end
+    local rows = {{take=true,value=false},{take=false},{take=true}}
+    assert(Pick("keys", rows, visit) == false)
+    assert(Pick("reverse", rows, visit) == nil)
+    rows[1].take, rows[3].take = false, false
+    assert(Pick("keys", rows, visit) == "missing")
+    assert(Pick("reverse", {}, visit) == "missing")
+    assert(Pick("unused", rows, visit) == "missing")
+    local trace = table.concat(log, ",")
+    assert(trace == "1,done,3,done,1,2,3,done,done,0,done", trace)
+    return trace
+    "#,
+    &[" in ipairs(", "for ", "break", "elseif "],
+  )
+}
+
+#[test]
+fn long_event_dispatch_keeps_later_conditions_lazy() -> Result<()> {
+  use std::fmt::Write;
+  let mut program = String::from("function Dispatch(key, match, action)\nlocal result\n");
+  for i in 1..=300 {
+    let keyword = if i == 1 { "if" } else { "elseif" };
+    writeln!(
+      program,
+      "{keyword} match(key, {i}) then result = action({i})"
+    )?;
+  }
+  program.push_str("else result = action(0) end\nreturn result\nend");
+  check(
+    &program,
+    r#"
+    local summary = {}
+    for _, wanted in ipairs({1, 39, 150, 255, 300, 301}) do
+      local visited, called = 0, 0
+      local function match(key, index)
+        visited = visited + 1
+        assert(index == visited)
+        return key == index
+      end
+      local function action(index)
+        called = called + 1
+        assert(index == (wanted > 300 and 0 or wanted))
+        if index == 300 then return nil end
+        return false
+      end
+      local value = Dispatch(wanted, match, action)
+      assert(visited == math.min(wanted, 300) and called == 1)
+      if wanted == 300 then assert(value == nil) else assert(value == false) end
+      summary[#summary+1] = tostring(visited)
+    end
+    return table.concat(summary, ",")
+    "#,
+    &["elseif ", "300)"],
+  )
+}
+
+#[test]
+fn nested_task_guard_keeps_lookup_order_and_wraps_its_alternatives() -> Result<()> {
+  let alternatives = (1..=16)
+    .map(|i| format!("member() and member().task({i})"))
+    .collect::<Vec<_>>()
+    .join(" or ");
+  let sample = format!(
+    "function Open(kind, member) if kind == 'panel' and ({alternatives}) then return 'open' end end"
+  );
+  check(
+    &sample,
+    r#"
+    local result = {}
+    for hit=0,17 do
+      local visits, reads = 0, 0
+      local function member()
+        visits = visits + 1
+        return {task=function(index)
+          reads = reads + 1
+          assert(index == reads)
+          if index == hit then return 0 end
+        end}
+      end
+      assert(Open("other", member) == nil and visits == 0)
+      local open = Open("panel", member)
+      if hit >= 1 and hit <= 16 then assert(open == "open" and reads == hit)
+      else assert(open == nil and reads == 16) end
+      assert(visits == 2 * reads)
+      result[#result+1] = tostring(visits)
+    end
+    return table.concat(result, ",")
+    "#,
+    &["\n          or "],
+  )
+}
+
+#[test]
 fn wide_registers_keep_captures_separate_across_the_128th_slot() -> Result<()> {
   let params = (1..=126)
     .map(|i| format!("p{i}"))

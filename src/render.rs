@@ -430,7 +430,7 @@ impl Render {
       .map(|term| {
         Ok(operand(
           term,
-          self.expr(term, n, s, id, d)?,
+          self.condition(term, n, s, id, d + 2)?,
           precedence(e),
           false,
         ))
@@ -516,16 +516,29 @@ impl Render {
           s.register(*r)?.read()
         )
       }
-      Stmt::If(cond, yes, no) => {
-        let c = self.condition(cond, n, s, id, d)?;
-        self.line(d, &format!("if {c} then"));
-        self.block(yes, n, s, id, d + 1)?;
-        let mut tail = no.as_slice();
-        while let [Stmt::If(next, branch, rest)] = tail {
-          let c = self.condition(next, n, s, id, d)?;
-          self.line(d, &format!("elseif {c} then"));
-          self.block(branch, n, s, id, d + 1)?;
-          tail = rest;
+      Stmt::If(..) | Stmt::ElseIf(..) => {
+        let mut keyword = "if";
+        let mut arm = |test: &Expr, branch: &[Stmt]| -> Result<()> {
+          let c = self.condition(test, n, s, id, d)?;
+          self.line(d, &format!("{keyword} {c} then"));
+          keyword = "elseif";
+          self.block(branch, n, s, id, d + 1)
+        };
+        let mut tail = std::slice::from_ref(stmt);
+        loop {
+          match tail {
+            [Stmt::If(test, branch, rest)] => {
+              arm(test, branch)?;
+              tail = rest;
+            }
+            [Stmt::ElseIf(arms, rest)] => {
+              for (test, branch) in arms {
+                arm(test, branch)?;
+              }
+              tail = rest;
+            }
+            _ => break,
+          }
         }
         if !tail.is_empty() {
           self.line(d, "else");
@@ -709,6 +722,12 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
       Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
         infer_names(n, a, hints);
         infer_names(n, b, hints)
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (_, b) in arms {
+          infer_names(n, b, hints);
+        }
+        infer_names(n, tail, hints);
       }
       _ => {}
     }
