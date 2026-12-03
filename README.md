@@ -28,6 +28,8 @@ The tests compile small Lua programs with the bundled Lua 5.1 compiler and execu
 
 The grouped guard sample uses callbacks that read the same state more than once. Its tests vary the values returned by successive getter calls. The harness also compares the call trace for every way to group five predicates with `and` and `or`, and checks the operand order seen by Lua comparison metamethods. [Sample source](tests/fixtures/grouped_guards.lua)
 
+The return guard sample distinguishes truth tests from expressions whose callers observe the result type. For example, `a < b and b < c` already returns a boolean. A field lookup can return a string or nil, so a function returning its truth value can still need `not not row.flag`. [Sample source](tests/fixtures/return_guards.lua)
+
 The closure sample exercises callbacks after their creating function or loop has finished. It checks that sibling callbacks see each other's writes, including `false` and `nil`, and that separate iterations retain independent values. The decompiler uses lexical locals for proven branch and loop lifetimes. Where a close can change the binding on just one control-flow path, a one-element Lua table tracks the shared value. [Sample source](tests/fixtures/captured_locals.lua)
 
 The value-choice sample covers expressions such as `enabled and task.startTime or task.endTime`. The tests check which fields and functions Lua evaluates, which operand it returns, and how many values reach the caller. They also exercise all 224 ways to group five operands with `and` and `or` in both branch and return expressions. [Sample source](tests/fixtures/value_choices.lua)

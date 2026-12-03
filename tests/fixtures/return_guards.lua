@@ -41,3 +41,21 @@ function Fallback(n, log)
   elseif n == 3 then return false end
   return true
 end
+
+function Between(arg1, arg2, arg3)
+  return not not (arg1 < arg2 and arg2 < arg3)
+end
+
+function LookupOrCompare(arg1, arg2, arg3)
+  return not not (arg1.entry or arg2 < arg3)
+end
+
+function Guarded(arg1, arg2)
+  if not not arg1() and arg2(not not arg1()) then return "match" end
+  return "miss"
+end
+
+function TestEquality(get)
+  if (not not get()) == get() then return "equal" end
+  return "different"
+end
