@@ -35,13 +35,16 @@ impl Expr {
 fn reads(values: &[Expr]) -> Live {
   values.iter().fold(0, |m, x| m | x.reads())
 }
-fn before(body: &[Stmt], after: Live) -> Live {
-  body.iter().rev().fold(after, |live, s| live_in(s, live))
+fn before(body: &[Stmt], after: Live, on_break: Live) -> Live {
+  body
+    .iter()
+    .rev()
+    .fold(after, |live, s| live_in(s, live, on_break))
 }
 fn loop_live(body: &[Stmt], exit: Live, defs: Live) -> Live {
   let mut live = exit;
   loop {
-    let next = live | (before(body, live) & !defs);
+    let next = live | (before(body, live, exit) & !defs);
     if next == live {
       return live;
     }
@@ -49,19 +52,20 @@ fn loop_live(body: &[Stmt], exit: Live, defs: Live) -> Live {
   }
 }
 // Values that must still exist after evaluating a statement's operands.
-fn through(stmt: &Stmt, after: Live) -> Live {
+fn through(stmt: &Stmt, after: Live, on_break: Live) -> Live {
   match stmt {
     Stmt::Set(lhs, _) => lhs
       .iter()
       .fold(after, |m, v| if let Reg(r) = v { m & !bit(*r) } else { m }),
     Stmt::Return(_) => 0,
-    Stmt::If(_, yes, no) => before(yes, after) | before(no, after),
+    Stmt::Break => on_break,
+    Stmt::If(_, yes, no) => before(yes, after, on_break) | before(no, after, on_break),
     Stmt::For(r, _, body) => loop_live(body, after, bit(*r)),
     Stmt::Each(r, n, _, body) => loop_live(body, after, (*r..r + n).fold(0, |m, i| m | bit(i))),
     Stmt::Repeat(body, cond) => {
       let mut head = 0;
       loop {
-        let next = head | before(body, cond.reads() | after | head);
+        let next = head | before(body, cond.reads() | after | head, after);
         if next == head {
           return head;
         }
@@ -71,7 +75,12 @@ fn through(stmt: &Stmt, after: Live) -> Live {
     Stmt::While(setup, cond, body) => {
       let mut head = after;
       loop {
-        let next = head | before(setup, cond.reads() | after | before(body, head));
+        let next = head
+          | before(
+            setup,
+            cond.reads() | after | before(body, head, after),
+            after,
+          );
         if head == next {
           return head;
         }
@@ -81,8 +90,8 @@ fn through(stmt: &Stmt, after: Live) -> Live {
     _ => after,
   }
 }
-fn live_in(stmt: &Stmt, after: Live) -> Live {
-  through(stmt, after)
+fn live_in(stmt: &Stmt, after: Live, on_break: Live) -> Live {
+  through(stmt, after, on_break)
     | match stmt {
       Stmt::Set(lhs, v) => {
         reads(v)
@@ -94,7 +103,7 @@ fn live_in(stmt: &Stmt, after: Live) -> Live {
       Stmt::Return(v) | Stmt::Each(_, _, v, _) | Stmt::For(_, v, _) => reads(v),
       Stmt::If(c, _, _) | Stmt::Call(c) => c.reads(),
       Stmt::List(r, _, v) => bit(*r) | reads(v),
-      Stmt::While(..) | Stmt::Repeat(..) => 0,
+      Stmt::Break | Stmt::While(..) | Stmt::Repeat(..) => 0,
     }
 }
 fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
@@ -117,7 +126,7 @@ fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
       }
     }
     // Moving a definition into a repeated condition changes its frequency.
-    Stmt::While(..) | Stmt::Repeat(..) => {}
+    Stmt::Break | Stmt::While(..) | Stmt::Repeat(..) => {}
   }
 }
 // Count reads in evaluation order. Stop inlining across earlier calls, global
@@ -186,7 +195,7 @@ impl UseSite {
     }
   }
 }
-fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live) -> bool {
+pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live) -> bool {
   fn literal_value(v: &Expr) -> bool {
     match v {
       K(_) | Nil | Bool(_) => true,
@@ -349,37 +358,37 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant]) {
   let mut optimized = Vec::new();
   for (start, pins) in segments.into_iter().rev() {
     let mut part = body.split_off(start);
-    simplify(&mut part, exit, pins, constants);
-    exit = before(&part, exit) | pins;
+    simplify(&mut part, exit, 0, pins, constants);
+    exit = before(&part, exit, 0) | pins;
     optimized.push(part);
   }
   body.extend(optimized.into_iter().rev().flatten());
 }
-fn simplify(body: &mut Vec<Stmt>, exit: Live, pins: Live, constants: &[Constant]) {
+fn simplify(body: &mut Vec<Stmt>, exit: Live, on_break: Live, pins: Live, constants: &[Constant]) {
   let mut live = exit;
   for s in body.iter_mut().rev() {
-    let across = through(s, live);
+    let across = through(s, live, on_break);
     match s {
       Stmt::If(_, a, b) => {
-        simplify(a, live, pins, constants);
-        simplify(b, live, pins, constants)
+        simplify(a, live, on_break, pins, constants);
+        simplify(b, live, on_break, pins, constants)
       }
-      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) => simplify(b, across, pins, constants),
+      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) => simplify(b, across, live, pins, constants),
       Stmt::Repeat(b, c) => {
         b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
-        simplify(b, across | live, pins, constants);
+        simplify(b, across | live, live, pins, constants);
         let Some(Stmt::If(value, _, _)) = b.pop() else {
           unreachable!()
         };
         *c = value;
       }
       Stmt::While(setup, c, b) => {
-        simplify(b, across, pins, constants);
+        simplify(b, across, live, pins, constants);
         // Optimize the operand and its setup together. The temporary return
         // represents one condition evaluation each time around the loop.
-        let tail = before(b, across) | live;
+        let tail = before(b, across, live) | live;
         setup.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
-        simplify(setup, tail, pins, constants);
+        simplify(setup, tail, live, pins, constants);
         if let Some(Stmt::If(value, _, _)) = setup.pop() {
           *c = value
         } else {
@@ -418,7 +427,7 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, pins: Live, constants: &[Constant]
         }
       }
     }
-    live = live_in(s, live) | pins;
+    live = live_in(s, live, on_break) | pins;
   }
   for _ in 0..12 {
     let mut changed = constructors(body, pins, constants);
@@ -433,11 +442,11 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, pins: Live, constants: &[Constant]
         if matches!(&to[..],[Reg(a),Reg(b),Reg(c)] if *a==base && *b==base+1 && *c==base+2)
           && matches!(&iter[..],[Reg(a),Reg(b),Reg(c)] if *a==base && *b==base+1 && *c==base+2)
           && matches!(&from[..], [Call(..) | Method(..) | Varargs])
-          && (before(b, *after) | pins) & hidden == 0
+          && (before(b, *after, *after) | pins) & hidden == 0
         {
           *iter = vec![Spread(Box::new(from[0].clone()))];
           let (next, after) = rev.last().unwrap();
-          live = live_in(next, *after) | pins;
+          live = live_in(next, *after, on_break) | pins;
           changed = true;
           continue;
         }
@@ -455,8 +464,9 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, pins: Live, constants: &[Constant]
                 changed = true
               }
             } else if let Some((next, after)) = rev.last_mut() {
-              if through(next, *after) & bit(*r) == 0 && substitute(next, *r, value, pins) {
-                live = live_in(next, *after) | pins;
+              if through(next, *after, on_break) & bit(*r) == 0 && substitute(next, *r, value, pins)
+              {
+                live = live_in(next, *after, on_break) | pins;
                 changed = true;
                 continue;
               }
@@ -465,7 +475,7 @@ fn simplify(body: &mut Vec<Stmt>, exit: Live, pins: Live, constants: &[Constant]
         }
       }
       let after = live;
-      live = live_in(&s, after) | pins;
+      live = live_in(&s, after, on_break) | pins;
       rev.push((s, after));
     }
     body.extend(rev.into_iter().rev().map(|(s, _)| s));

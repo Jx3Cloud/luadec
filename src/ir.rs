@@ -1,5 +1,7 @@
 //! Lift Lua 5.1 instructions into expressions, statements and single-entry regions.
 //! Registers remain explicit until the value/liveness pass can eliminate them.
+mod guards;
+
 use crate::func::{Constant, Function};
 use crate::source::fields;
 
@@ -33,6 +35,7 @@ pub(crate) enum Stmt {
   Set(Vec<Expr>, Vec<Expr>),
   Call(Expr),
   Return(Vec<Expr>),
+  Break,
   List(usize, usize, Vec<Expr>),
   If(Expr, Vec<Stmt>, Vec<Stmt>),
   For(usize, Vec<Expr>, Vec<Stmt>),
@@ -51,8 +54,7 @@ impl<'a> Node<'a> {
     let children = f.children.iter().map(Node::lift).collect();
     let mut lift = Lift {
       f,
-      captured: vec![false; usize::from(f.signature[3])],
-      closes: Vec::new(),
+      all_captures: guards::captures(f),
     };
     let body = if f.signature[1] <= f.signature[3]
       && f.signature[2] & 4 == 0
@@ -63,12 +65,7 @@ impl<'a> Node<'a> {
           .iter()
           .all(|word| !matches!(word & 63,22..=27|31..=33)))
     {
-      lift.region(0, f.code.len(), 0).filter(|_| {
-        !lift
-          .closes
-          .iter()
-          .any(|&a| lift.captured[a..].contains(&true))
-      })
+      lift.region(0, f.code.len(), 0, None)
     } else {
       None
     };
@@ -105,10 +102,17 @@ pub(crate) fn negate(e: Expr) -> Expr {
     e => Expr::Unary("not", Box::new(e)),
   }
 }
+// A backwards branch can wrap statements already lifted in the outer loop.
+fn has_free_break(body: &[Stmt]) -> bool {
+  body.iter().any(|stmt| match stmt {
+    Stmt::Break => true,
+    Stmt::If(_, yes, no) => has_free_break(yes) || has_free_break(no),
+    _ => false,
+  })
+}
 struct Lift<'a> {
   f: &'a Function,
-  captured: Vec<bool>,
-  closes: Vec<usize>,
+  all_captures: u128,
 }
 impl Lift<'_> {
   fn ins(&self, pc: usize) -> Option<(usize, usize, usize, usize, usize)> {
@@ -117,7 +121,13 @@ impl Lift<'_> {
   fn target(&self, pc: usize) -> Option<usize> {
     (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)
   }
-  fn region(&mut self, start: usize, end: usize, depth: usize) -> Option<Vec<Stmt>> {
+  fn region(
+    &mut self,
+    start: usize,
+    end: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+  ) -> Option<Vec<Stmt>> {
     if depth > 38 || end > self.f.code.len() || end < start {
       return None;
     }
@@ -203,6 +213,7 @@ impl Lift<'_> {
           }
           assign(e)
         }
+        22 if self.target(pc) == loop_exit && loop_exit.is_some() => Stmt::Break,
         22 => {
           let iter = self.target(pc)?;
           if iter <= pc || iter + 2 > end {
@@ -217,7 +228,7 @@ impl Lift<'_> {
           {
             return None;
           }
-          let loop_body = self.region(pc + 1, iter, depth + 1)?;
+          let loop_body = self.region(pc + 1, iter, depth + 1, Some(iter + 2))?;
           next = iter + 2;
           Stmt::Each(base + 3, count, regs(base, 3), loop_body)
         }
@@ -225,21 +236,33 @@ impl Lift<'_> {
           if pc + 1 >= end || self.ins(pc + 1)?.0 != 22 {
             return None;
           }
+          let compound = if op == 27 {
+            None
+          } else {
+            self.compound_guard(pc, end, depth)
+          };
+          let is_compound = compound.is_some();
+          let cond = if let Some((last, cond)) = compound {
+            pc = last;
+            cond
+          } else {
+            self.predicate(pc)?
+          };
           let dest = self.target(pc + 1)?;
           if dest > end {
+            if op != 27 && Some(dest) == loop_exit {
+              body.push(Stmt::If(negate(cond), vec![Stmt::Break], vec![]));
+              pc += 2;
+              continue;
+            }
             return None;
-          }
-          let mut cond = if op >= 26 {
-            Reg(if op == 27 { b } else { a })
-          } else {
-            binary(["==", "<", "<="][op - 23], rk(b), rk(c))
-          };
-          if (op >= 26 && c != 0) || (op < 26 && a != 0) {
-            cond = negate(cond)
           }
           if dest <= pc && op != 27 {
             let repeated = body.split_off(*offsets.get(&dest)?);
             offsets.retain(|&offset, _| offset < dest);
+            if has_free_break(&repeated) {
+              return None;
+            }
             body.push(Stmt::Repeat(repeated, cond));
             pc += 2;
             continue;
@@ -250,7 +273,7 @@ impl Lift<'_> {
           if op == 27 {
             body.push(Stmt::If(
               cond,
-              self.region(pc + 2, dest, depth + 1)?,
+              self.region(pc + 2, dest, depth + 1, loop_exit)?,
               vec![assign(Reg(b))],
             ));
             pc = dest;
@@ -269,7 +292,7 @@ impl Lift<'_> {
             {
               let boolean = if on_fall != 0 { cond } else { negate(cond) };
               // TEST can hold arbitrary truthy values. LOADBOOL always produces a boolean.
-              let e = if op == 26 {
+              let e = if op == 26 || is_compound {
                 Expr::Unary("not", Box::new(Expr::Unary("not", Box::new(boolean))))
               } else {
                 boolean
@@ -281,7 +304,7 @@ impl Lift<'_> {
           }
           // (object and object.field) or a literal default: both failed tests
           // share one LOADK. Preserve the conditional evaluation of the field.
-          if op == 26 && c == 0 && dest == pc + 5 && dest < end {
+          if !is_compound && op == 26 && c == 0 && dest == pc + 5 && dest < end {
             let (get, result, obj, key, _) = self.ins(pc + 2)?;
             let (test, tested, _, sense, _) = self.ins(pc + 3)?;
             let (load, dst, _, _, k) = self.ins(dest)?;
@@ -311,17 +334,28 @@ impl Lift<'_> {
             Some(head) if head <= pc => {
               let setup = body.split_off(*offsets.get(&head)?);
               offsets.retain(|&offset, _| offset < head);
-              Stmt::While(setup, cond, self.region(pc + 2, dest - 1, depth + 1)?)
+              if has_free_break(&setup) {
+                return None;
+              }
+              Stmt::While(
+                setup,
+                cond,
+                self.region(pc + 2, dest - 1, depth + 1, Some(dest))?,
+              )
             }
-            Some(exit) if exit > dest && exit <= end => {
+            Some(exit) if exit > dest && exit <= end && Some(exit) != loop_exit => {
               next = exit;
               Stmt::If(
                 cond,
-                self.region(pc + 2, dest - 1, depth + 1)?,
-                self.region(dest, exit, depth + 1)?,
+                self.region(pc + 2, dest - 1, depth + 1, loop_exit)?,
+                self.region(dest, exit, depth + 1, loop_exit)?,
               )
             }
-            _ => Stmt::If(cond, self.region(pc + 2, dest, depth + 1)?, Vec::new()),
+            _ => Stmt::If(
+              cond,
+              self.region(pc + 2, dest, depth + 1, loop_exit)?,
+              Vec::new(),
+            ),
           }
         }
         28 | 29 => {
@@ -349,7 +383,11 @@ impl Lift<'_> {
             return None;
           }
           next = latch + 1;
-          Stmt::For(a + 3, regs(a, 3), self.region(pc + 1, latch, depth + 1)?)
+          Stmt::For(
+            a + 3,
+            regs(a, 3),
+            self.region(pc + 1, latch, depth + 1, Some(latch + 1))?,
+          )
         }
         34 => {
           let block = if c == 0 {
@@ -369,10 +407,9 @@ impl Lift<'_> {
           )
         }
         35 => {
-          if a >= self.captured.len() {
+          if self.all_captures >> a != 0 {
             return None;
           }
-          self.closes.push(a);
           pc = next;
           continue;
         }
@@ -382,11 +419,8 @@ impl Lift<'_> {
           for _ in 0..child.signature[0] {
             let (op, _, index, _, _) = self.ins(next)?;
             up.push(match op {
-              0 => {
-                *self.captured.get_mut(index)? = true;
-                Capture::Local(index)
-              }
-              4 => Capture::Up(index),
+              0 if r(index) => Capture::Local(index),
+              4 if index < self.f.signature[0] as usize => Capture::Up(index),
               _ => return None,
             });
             next += 1;
@@ -408,10 +442,10 @@ impl Lift<'_> {
       if next > end {
         return None;
       }
-      let returned = matches!(stmt, Stmt::Return(_));
+      let terminates = matches!(stmt, Stmt::Return(_) | Stmt::Break);
       body.push(stmt);
       pc = next;
-      if returned {
+      if terminates {
         if !(pc..end).all(|i| self.ins(i).is_some_and(|v| v.0 == 30)) {
           return None;
         }

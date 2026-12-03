@@ -13,3 +13,6 @@ encoding_rs = "0.8"
 [[bin]]
 name = "luadec"
 path = "src/main.rs"
+
+[dev-dependencies]
+mlua = { version = "0.9.9", features = ["lua51", "vendored"] }

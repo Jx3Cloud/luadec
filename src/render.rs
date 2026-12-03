@@ -183,7 +183,12 @@ impl Render {
         let prec = precedence(e);
         let right_assoc = matches!(*op, ".." | "^");
         let left = operand(l, sub(l)?, prec, right_assoc || prec == 3);
-        let right = operand(r, sub(r)?, prec, !right_assoc || prec == 3);
+        let right = operand(
+          r,
+          sub(r)?,
+          prec,
+          !right_assoc && !matches!(*op, "and" | "or"),
+        );
         format!("{left} {op} {right}")
       }
       Field(t, k) => {
@@ -344,6 +349,7 @@ impl Render {
         )
       }
       Stmt::Call(e) => self.expr(e, n, s, id, d)?,
+      Stmt::Break => "break".into(),
       Stmt::Return(v) => {
         if v.is_empty() {
           "return".into()
@@ -360,9 +366,16 @@ impl Render {
         let c = self.expr(cond, n, s, id, d)?;
         self.line(d, &format!("if {c} then"));
         self.block(yes, n, s, id, d + 1)?;
-        if !no.is_empty() {
+        let mut tail = no.as_slice();
+        while let [Stmt::If(next, branch, rest)] = tail {
+          let c = self.expr(next, n, s, id, d)?;
+          self.line(d, &format!("elseif {c} then"));
+          self.block(branch, n, s, id, d + 1)?;
+          tail = rest;
+        }
+        if !tail.is_empty() {
           self.line(d, "else");
-          self.block(no, n, s, id, d + 1)?
+          self.block(tail, n, s, id, d + 1)?
         }
         "end".into()
       }
@@ -553,6 +566,7 @@ fn used(s: &Stmt) -> u128 {
     Stmt::Set(l, r) => all(l) | all(r),
     Stmt::Call(c) => c.reads(),
     Stmt::Return(v) => all(v),
+    Stmt::Break => 0,
     Stmt::List(i, _, v) => (1 << i) | all(v),
     Stmt::If(c, a, b) => c.reads() | block(a) | block(b),
     Stmt::For(i, v, b) => all(v) | (block(b) & !(1 << i)),
