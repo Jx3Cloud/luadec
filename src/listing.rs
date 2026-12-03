@@ -44,18 +44,34 @@ const OPCODES: [&str; 38] = [
 ];
 
 pub(crate) fn quoted(bytes: &[u8]) -> String {
+  let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+  quote_chars(bytes.iter().copied().map(char::from), false)
+}
+
+pub(crate) fn quoted_text(text: &str) -> String {
+  quote_chars(text.chars(), true)
+}
+
+fn quote_chars(chars: impl Iterator<Item = char>, unicode: bool) -> String {
   let mut out = String::from("\"");
-  for &b in bytes.strip_suffix(&[0]).unwrap_or(bytes) {
-    match b {
-      b'"' | b'\\' => {
+  for c in chars {
+    match c {
+      '\x07' => out.push_str(r"\a"),
+      '\x08' => out.push_str(r"\b"),
+      '\t' => out.push_str(r"\t"),
+      '\n' => out.push_str(r"\n"),
+      '\x0b' => out.push_str(r"\v"),
+      '\x0c' => out.push_str(r"\f"),
+      '\r' => out.push_str(r"\r"),
+      '"' | '\\' => {
         out.push('\\');
-        out.push(b as char);
+        out.push(c);
       }
-      32..=126 => out.push(b as char),
-      _ => {
+      c if c.is_ascii_control() || (!unicode && !c.is_ascii()) => {
         use std::fmt::Write;
-        write!(out, "\\{b:03}").unwrap();
+        write!(out, "\\{:03}", u32::from(c)).unwrap();
       }
+      _ => out.push(c),
     }
   }
   out.push('"');

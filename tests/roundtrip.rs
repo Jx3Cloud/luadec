@@ -1513,3 +1513,30 @@ fn localized_labels_keep_their_bytes_and_use_chunk_wide_encoding_hints() -> Resu
   )?;
   Ok(())
 }
+
+#[test]
+fn string_literals_preserve_whitespace_binary_data_and_comment_delimiters() -> Result<()> {
+  let exercise = r#"
+    local values = {labels()}
+    for i, text in ipairs(values) do
+      values[i] = text:gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    end
+    return table.concat(values, "|")
+  "#;
+  check(
+    include_str!("fixtures/string_literals.lua"),
+    exercise,
+    &[
+      r"中文\t一\r\n十",
+      "中文]=",
+      "中文]=] and ]==] and ]===",
+      r#"\a\b\t\n\v\f\r\0009\\\""#,
+      r"\255\000\n7\000",
+    ],
+  )?;
+  check(
+    r#"function labels() return "页", "UTF-8\t中文\n\"字\"\\路径\r\n" end"#,
+    exercise,
+    &[r#"UTF-8\t中文\n\"字\"\\路径\r\n"#],
+  )
+}
