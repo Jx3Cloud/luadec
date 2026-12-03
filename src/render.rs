@@ -52,6 +52,59 @@ impl Scope {
       ))
     }
   }
+
+  fn iterator_bindings(
+    &self,
+    n: &Node,
+    slots: std::ops::Range<usize>,
+    iter: &[Expr],
+    body: &[Stmt],
+  ) -> Result<(String, Scope)> {
+    let mut names = self
+      .regs
+      .get(slots.clone())
+      .context("invalid iterator registers")?
+      .to_vec();
+    let mut inner = self.clone();
+    if n.f.locals.is_empty() {
+      let mut taken = reserved_names(n);
+      taken.extend(self.regs.iter().chain(self.cells.values()).cloned());
+      taken.extend(self.up.iter().map(|u| u.name().to_owned()));
+      let discard = !taken.contains("_");
+      let used = body
+        .iter()
+        .fold(Registers::EMPTY, |r, stmt| r | stmt.free_registers());
+      let roles = iterator_roles(n, iter);
+      for (i, (slot, name)) in slots.zip(&mut names).enumerate() {
+        if discard && !used.contains(slot) && !self.cells.contains_key(&slot) {
+          // Only the loop header discards this value. A nested local can
+          // reuse the same register and still needs its own binding.
+          *name = "_".into();
+        } else if let Some(role) = roles.get(i) {
+          *name = allocate((*role).to_owned(), &mut taken);
+          inner.regs[slot] = name.clone();
+        }
+      }
+    }
+    Ok((names.join(", "), inner))
+  }
+}
+
+fn iterator_roles(n: &Node, iter: &[Expr]) -> &'static [&'static str] {
+  let [Expr::Spread(call)] = iter else {
+    return &[];
+  };
+  let Expr::Call(func, _) = call.as_ref() else {
+    return &[];
+  };
+  let Expr::Global(k) = func.as_ref() else {
+    return &[];
+  };
+  match global_name(n.f, *k) {
+    Some("ipairs") => &["index", "item"],
+    Some("pairs") => &["key", "value"],
+    _ => &[],
+  }
 }
 fn allocate(base: String, names: &mut HashSet<String>) -> String {
   if names.insert(base.clone()) {
@@ -572,19 +625,15 @@ impl Render {
         "end".into()
       }
       Stmt::Each(r, count, iter, body) => {
-        let vars = s
-          .regs
-          .get(*r..r + count)
-          .context("invalid iterator registers")?
-          .join(", ");
+        let (vars, inner) = s.iterator_bindings(n, *r..r + count, iter, body)?;
         let vals = self.values(iter, n, s, id, d, true)?.join(", ");
         self.line(d, &format!("for {vars} in {vals} do"));
         for i in *r..r + count {
-          if let Some(cell) = s.cells.get(&i) {
-            self.line(d + 1, &format!("{cell}[1] = {}", s.regs[i]));
+          if let Some(cell) = inner.cells.get(&i) {
+            self.line(d + 1, &format!("{cell}[1] = {}", inner.regs[i]));
           }
         }
-        self.block(body, n, s, id, d + 1)?;
+        self.block(body, n, &inner, id, d + 1)?;
         "end".into()
       }
       Stmt::Repeat(b, cond) => {

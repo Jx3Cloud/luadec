@@ -58,6 +58,53 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn iterator_names_preserve_scopes_captures_and_result_positions() -> Result<()> {
+  let sample = include_str!("fixtures/iterator_bindings.lua");
+  check(
+    sample,
+    r#"
+    local results = {}
+    Items({14, 19}, function(v) results[#results+1] = v end)
+    assert(table.concat(results, ",") == "14,19")
+    Keys({large=8}, function(k,v) assert(k=="large" and v==8) end)
+    local f = {}
+    Callbacks({{5,6},{7}}, function(cb) f[#f+1]=cb end)
+    for i, expected in ipairs({5,6,7}) do
+      local index, item=f[i]()
+      assert(index == (i==3 and 2 or 1) and item==expected)
+    end
+    Three(function(_, last) if not last then return 9, false, "third" end end,
+      function(v) assert(v=="third"); results[#results+1]=v end)
+    _, item = "global", "another global"
+    Globals({42}, function(cb)
+      local a,b,c=cb()
+      assert(a==_ and b==item and c==42)
+    end)
+    return table.concat(results, ",")
+  "#,
+    &[" in ipairs(", " in pairs("],
+  )?;
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  let mut debug = Vec::new();
+  reconstruct(&chunk, &mut debug)?;
+  assert!(String::from_utf8(debug)?.contains("for position, entry in ipairs("));
+  strip_debug(&mut chunk.main);
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  let source = String::from_utf8(source)?;
+  for expected in [
+    "for _, item in ipairs(",
+    "for key, value in pairs(",
+    "for _, _, ",
+    "for index, item_2 in ipairs(",
+  ] {
+    assert!(source.contains(expected), "missing {expected} in {source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn numeric_literals_preserve_power_precedence_and_signs() -> Result<()> {
   check(
     include_str!("fixtures/numeric_literals.lua"),
