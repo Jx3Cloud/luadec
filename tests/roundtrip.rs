@@ -58,6 +58,53 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn single_precision_constants_keep_their_values_in_reconstructed_source() -> Result<()> {
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load("return 1").into_function()?.dump(false))?;
+  let equals = lua
+    .load(
+      r#"
+    local recovered, expected = ...
+    local value = recovered()
+    if expected ~= expected then return value ~= value end
+    return value == expected and (value ~= 0 or 1/value == 1/expected)
+  "#,
+    )
+    .into_function()?;
+  chunk.layout = Layout {
+    int: 2,
+    size_t: 8,
+    instruction: 8,
+    number: 4,
+    integral: false,
+    ..chunk.layout
+  };
+  for little_endian in [false, true] {
+    chunk.layout.little_endian = little_endian;
+    for number in [
+      0.1_f32,
+      -0.1,
+      f32::from_bits(1),
+      f32::MAX,
+      -0.0,
+      f32::INFINITY,
+      f32::NAN,
+    ] {
+      chunk.main.constants[0] = Constant::Number(u64::from(number.to_bits()));
+      let bytes = chunk.encode(chunk.layout)?;
+      let mut source = Vec::new();
+      reconstruct(&Chunk::decode(&bytes)?, &mut source)?;
+      assert!(
+        equals.call::<_, bool>((lua.load(&source).into_function()?, f64::from(number)))?,
+        "{}",
+        String::from_utf8_lossy(&source)
+      );
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn function_declarations_keep_recursive_bindings_and_table_lookup_order() -> Result<()> {
   check(
     include_str!("fixtures/function_declarations.lua"),
