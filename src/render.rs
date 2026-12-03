@@ -319,6 +319,42 @@ impl Render {
     }
     Ok(())
   }
+  fn condition(&mut self, e: &Expr, n: &Node, s: &Scope, id: &str, d: usize) -> Result<String> {
+    let Expr::Binary(op @ ("and" | "or"), _, _) = e else {
+      return self.expr(e, n, s, id, d);
+    };
+    fn terms<'a>(e: &'a Expr, op: &str, out: &mut Vec<&'a Expr>) {
+      if let Expr::Binary(inner, a, b) = e {
+        if *inner == op {
+          terms(a, op, out);
+          terms(b, op, out);
+          return;
+        }
+      }
+      out.push(e);
+    }
+    let mut operands = Vec::new();
+    terms(e, op, &mut operands);
+    let parts = operands
+      .into_iter()
+      .map(|term| {
+        Ok(operand(
+          term,
+          self.expr(term, n, s, id, d)?,
+          precedence(e),
+          false,
+        ))
+      })
+      .collect::<Result<Vec<_>>>()?;
+    let width =
+      2 * d + 8 + parts.iter().map(String::len).sum::<usize>() + (parts.len() - 1) * (op.len() + 2);
+    let separator = if width > 100 {
+      format!("\n{}{op} ", "  ".repeat(d + 2))
+    } else {
+      format!(" {op} ")
+    };
+    Ok(parts.join(&separator))
+  }
   fn statement(
     &mut self,
     stmt: &Stmt,
@@ -366,12 +402,12 @@ impl Render {
         format!("__lua_setlist({}, {offset}, {args})", s.regs[*r])
       }
       Stmt::If(cond, yes, no) => {
-        let c = self.expr(cond, n, s, id, d)?;
+        let c = self.condition(cond, n, s, id, d)?;
         self.line(d, &format!("if {c} then"));
         self.block(yes, n, s, id, d + 1)?;
         let mut tail = no.as_slice();
         while let [Stmt::If(next, branch, rest)] = tail {
-          let c = self.expr(next, n, s, id, d)?;
+          let c = self.condition(next, n, s, id, d)?;
           self.line(d, &format!("elseif {c} then"));
           self.block(branch, n, s, id, d + 1)?;
           tail = rest;
@@ -405,10 +441,10 @@ impl Render {
       Stmt::Repeat(b, cond) => {
         self.line(d, "repeat");
         self.block(b, n, s, id, d + 1)?;
-        format!("until {}", self.expr(cond, n, s, id, d)?)
+        format!("until {}", self.condition(cond, n, s, id, d)?)
       }
       Stmt::While(setup, cond, b) => {
-        let c = self.expr(cond, n, s, id, d)?;
+        let c = self.condition(cond, n, s, id, d + usize::from(!setup.is_empty()))?;
         if setup.is_empty() {
           self.line(d, &format!("while {c} do"))
         } else {
@@ -486,7 +522,7 @@ fn precedence(e: &Expr) -> u8 {
     Expr::Binary(op, _, _) => match *op {
       "or" => 1,
       "and" => 2,
-      "==" | "~=" | "<" | "<=" => 3,
+      "==" | "~=" | "<" | "<=" | ">" | ">=" => 3,
       ".." => 4,
       "+" | "-" => 5,
       "*" | "/" | "%" => 6,
