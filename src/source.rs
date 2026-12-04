@@ -57,6 +57,15 @@ fn gb18030(bytes: &[u8]) -> Option<Cow<'_, str>> {
     .filter(|s| readable_text(s))
 }
 
+/// A valid Unicode filename can also represent legacy bytes read as UTF-8.
+/// Callers should use this spelling only when a real file or index entry matches it.
+pub fn legacy_path_alternative(path: &str) -> Option<Cow<'_, str>> {
+  if path.is_ascii() {
+    return None;
+  }
+  gb18030(path.as_bytes()).filter(|legacy| legacy != path)
+}
+
 impl TextEncoding {
   pub fn infer(f: &Function) -> Self {
     fn count(f: &Function, utf: &mut usize, gb: &mut usize) {
