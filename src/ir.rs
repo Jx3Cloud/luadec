@@ -775,6 +775,18 @@ impl<'a> Lift<'a> {
     let first = self.first_constant_references();
     first.get(argument) == Some(&(pc - 2)) && first.get(target) == Some(&pc)
   }
+  fn retains_assigned_field_receiver(&self, pc: usize, table: usize, result: usize) -> bool {
+    // The first call assigns its result to an existing local. The next
+    // call reuses the temporary for the field value.
+    table < result
+      && result < 256
+      && pc >= 4
+      && matches!(self.ins(pc - 4), Some((28, slot, _, 2, _)) if slot == result)
+      && matches!(self.ins(pc - 3), Some((0, dst, src, ..)) if dst == table && src == result)
+      && matches!(self.ins(pc - 2), Some((4 | 5, slot, ..)) if slot == result)
+      && matches!(self.ins(pc - 1), Some((28, slot, 1, 2, _)) if slot == result)
+  }
+
   fn retain_call_before_direct_field_store(
     &self,
     pc: usize,
@@ -1023,6 +1035,11 @@ impl<'a> Lift<'a> {
         }
         8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
         9 => {
+          let receiver = if self.retains_assigned_field_receiver(pc, a, c) {
+            Expr::RetainedLocal(a)
+          } else {
+            Reg(a)
+          };
           let key = if self.retains_key_before_next_store(pc, a, b, c) {
             Expr::RetainedLocal(b)
           } else {
@@ -1033,7 +1050,7 @@ impl<'a> Lift<'a> {
           } else {
             retain_local_operand(c, a)
           };
-          Stmt::Set(vec![field(Reg(a), key)], vec![value])
+          Stmt::Set(vec![field(receiver, key)], vec![value])
         }
         10 => {
           // NEWTABLE's C operand is Lua's floating-byte hash capacity. The

@@ -4568,6 +4568,45 @@ fn folds_report_lookup_arguments_before_scoping_the_captured_label() -> Result<(
 }
 
 #[test]
+fn keeps_an_assigned_receiver_for_a_field_written_by_a_later_call() -> Result<()> {
+  let sample = r#"
+    function UpdateMarker(member, id)
+      local marker = member.GetMarker(id)
+      if not marker then
+        member.AddMarker(id)
+        marker = member.GetMarker(id)
+        marker.timestamp = CurrentTime()
+        return
+      end
+      AuditMarker(marker.timestamp)
+    end
+    function UpdateInline(member, id)
+      member.GetMarker(id).timestamp = CurrentTime()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local marker, trace = nil, {}
+      local member = {
+        GetMarker = function(id) assert(id == 17); trace[#trace + 1] = "get"; return marker end,
+        AddMarker = function(id) assert(id == 17); trace[#trace + 1] = "add"; marker = {} end,
+      }
+      function CurrentTime() trace[#trace + 1] = "time"; return 47 end
+      function AuditMarker(value) assert(value == 47); trace[#trace + 1] = "audit" end
+      UpdateMarker(member, 17)
+      UpdateMarker(member, 17)
+      UpdateInline(member, 17)
+      assert(marker.timestamp == 47)
+      assert(table.concat(trace, ",") == "get,add,get,time,get,audit,get,time")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_the_lookup_local_reassigned_in_nested_arms() -> Result<()> {
   let sample = r#"
     function EnsureLoaded(host, home)
