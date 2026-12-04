@@ -289,6 +289,53 @@ fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
 }
 
 #[test]
+fn keeps_explicit_boolean_writes_distinct_from_a_boolean_expression() -> Result<()> {
+  let sample = r#"
+    function Eligible(member, limit, allowed)
+      if not allowed and limit then
+        local score = member.GetScore()
+        if score and score >= limit then
+          allowed = true
+        else
+          allowed = false
+        end
+      end
+      return allowed
+    end
+
+    function AlreadyFolded(member, limit, allowed)
+      if not allowed and limit then
+        local score = member.GetScore()
+        allowed = not not (score and score >= limit)
+      end
+      return allowed
+    end
+  "#;
+  let exercise = r#"
+    local trace, score = {}, false
+    local member = {GetScore = function()
+      trace[#trace + 1] = tostring(score)
+      return score
+    end}
+    for _, evaluate in ipairs{Eligible, AlreadyFolded} do
+      score = false
+      assert(evaluate(member, 4, nil) == false)
+      score = 3
+      assert(evaluate(member, 4, false) == false)
+      score = 4
+      assert(evaluate(member, 4, false) == true)
+      assert(evaluate(member, 4, true) == true)
+      assert(evaluate(member, nil, nil) == nil)
+    end
+    local result = table.concat(trace, ",")
+    assert(result == "false,3,4,false,3,4")
+    return result
+  "#;
+  check(sample, exercise, &[" = false", " = not not ("])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_tested_call_local_after_a_write_to_an_older_local() -> Result<()> {
   let sample = r#"
     function Evaluate(member, task, points)

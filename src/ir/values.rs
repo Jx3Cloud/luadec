@@ -1,6 +1,6 @@
 //! Reconstruct short-circuit expressions that return the selected Lua value.
 use super::guards::invert_guard;
-use super::{binary, boolean, negate, Expr, Lift, Stmt};
+use super::{binary, boolean, negate, Expr, Lift, OptimizationLevel, Stmt};
 use crate::registers::{slot, Registers};
 use crate::source::fields;
 
@@ -15,7 +15,7 @@ pub(super) fn value_instruction(word: u32) -> bool {
 impl Lift<'_> {
   // Different edges can reach a boolean literal through forwarding jumps.
   // LOADBOOL can itself skip the literal for the opposite result.
-  fn bool_arm(&self, start: usize, end: usize) -> Option<(usize, bool, usize)> {
+  fn bool_arm(&self, start: usize, end: usize) -> Option<(usize, bool, usize, bool)> {
     let forward = |mut pc: usize| -> Option<usize> {
       for _ in 0..8 {
         if pc >= end || self.ins(pc)?.0 != 22 {
@@ -38,7 +38,7 @@ impl Lift<'_> {
       return None;
     }
     let join = forward(pc + 1 + usize::from(skip != 0))?;
-    (join <= end).then_some((reg, value != 0, join))
+    (join <= end).then_some((reg, value != 0, join, skip != 0))
   }
 
   pub(super) fn boolean_value(
@@ -49,9 +49,14 @@ impl Lift<'_> {
     cond: &Expr,
     test: Option<usize>,
   ) -> Option<(usize, Stmt)> {
-    let (reg, on_fall, join) = self.bool_arm(fall, end)?;
-    let (other, on_jump, exit) = self.bool_arm(jump, end)?;
+    let (reg, on_fall, join, fall_skips) = self.bool_arm(fall, end)?;
+    let (other, on_jump, exit, jump_skips) = self.bool_arm(jump, end)?;
     if reg != other || join != exit || on_fall == on_jump {
+      return None;
+    }
+    // Lua's boolean expression uses a LOADBOOL that skips its counterpart.
+    // Two ordinary writes joined by a jump can retain their explicit arms.
+    if self.optimization == OptimizationLevel::Roundtrip && !fall_skips && !jump_skips {
       return None;
     }
     // A separate result slot can sit above locals used by a single test.

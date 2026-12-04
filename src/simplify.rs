@@ -1111,7 +1111,9 @@ fn value_choice(
   };
   let value = if let Some(value) = retained_value(test, yes, no) {
     value
-  } else if keeps_dst {
+  } else if keeps_dst
+    || optimization == OptimizationLevel::Roundtrip && matches!((yes, no), (Bool(_), Bool(_)))
+  {
     return None;
   } else if let Some(value) = boolean_choice(test, yes, no) {
     value
