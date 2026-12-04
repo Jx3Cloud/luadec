@@ -3161,7 +3161,7 @@ fn a_large_initializer_with_a_branch_round_trips() -> Result<()> {
 }
 
 #[test]
-fn preserves_scalar_slots_before_call_reassignment() -> Result<()> {
+fn preserves_initialized_slots_before_call_reassignment() -> Result<()> {
   let sample = r#"
     function Estimate(input)
       if input then
@@ -3172,6 +3172,12 @@ fn preserves_scalar_slots_before_call_reassignment() -> Result<()> {
       else
         return 0
       end
+    end
+    function Refresh(input)
+      Begin(input)
+      local previous = nil
+      previous = Prepare(input)
+      return Display(previous, input)
     end
   "#;
   check(
@@ -3189,9 +3195,26 @@ fn preserves_scalar_slots_before_call_reassignment() -> Result<()> {
       end
       assert(Estimate(nil) == 0 and #calls == 0)
       assert(Estimate(20) == 66 and table.concat(calls, ",") == "cofactor,modifier")
+
+      function Begin(input)
+        calls[#calls+1] = "begin"
+      end
+      function Prepare(input)
+        calls[#calls+1] = "prepare"
+        return input.result
+      end
+      function Display(value, input)
+        calls[#calls+1] = "display"
+        assert(value == input.result)
+        return value, "shown"
+      end
+      local missing, first = Refresh({})
+      local inactive, second = Refresh({result = false})
+      assert(missing == nil and inactive == false and first == "shown" and second == "shown")
+      assert(table.concat(calls, ",") == "cofactor,modifier,begin,prepare,display,begin,prepare,display")
       return table.concat(calls, ",")
     "#,
-    &[" = 1", " = cofactor("],
+    &[" = 1", " = cofactor(", " = nil", " = Prepare("],
   )?;
   check_executable_roundtrip(sample)
 }

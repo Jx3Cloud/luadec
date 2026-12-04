@@ -1503,9 +1503,9 @@ fn simplify(
                 && matches!(rev.last(), Some((Stmt::Set(to, from), _))
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(next)], [K(_) | Bool(_) | Table { .. }]) if *next == *r + 1));
-              // A scalar declaration makes the call write to a temporary
+              // The declaration makes the call write to a temporary
               // before assigning its result back to the existing local.
-              let initialized_before_call = matches!(value, K(_) | Bool(_))
+              let initialized_before_call = matches!(value, K(_) | Bool(_) | Nil)
                 && matches!(rev.last(), Some((Stmt::Set(to, from), _))
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(next)], [Call(..) | Method(..)]) if next == r));
