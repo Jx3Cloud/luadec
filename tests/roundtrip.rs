@@ -1341,6 +1341,44 @@ fn keeps_guard_locals_before_list_and_record_call_arguments() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_call_result_when_a_later_guard_uses_its_flag() -> Result<()> {
+  let sample = r#"
+    function CheckVisible(view)
+      local found = false
+      local entry = view.Fetch()
+      if entry then
+        found = true
+      end
+      if found == false then
+        Notify()
+        return "missing"
+      end
+      return "visible"
+    end
+  "#;
+  let exercise = r#"
+    local result, trace = nil, {}
+    local view = {Fetch = function()
+      trace[#trace + 1] = "fetch"
+      return result
+    end}
+    function Notify() trace[#trace + 1] = "notify" end
+    assert(CheckVisible(view) == "missing")
+    result = false
+    assert(CheckVisible(view) == "missing")
+    result = 0
+    assert(CheckVisible(view) == "visible")
+    result = {}
+    assert(CheckVisible(view) == "visible")
+    local events = table.concat(trace, ",")
+    assert(events == "fetch,notify,fetch,notify,fetch,fetch")
+    return events
+  "#;
+  check(sample, exercise, &[".Fetch()", "Notify()"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_guard_result_below_the_next_table_local() -> Result<()> {
   let sample = r#"
     function FillRecords(member, entries, result)

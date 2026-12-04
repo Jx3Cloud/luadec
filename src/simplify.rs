@@ -2113,7 +2113,25 @@ fn simplify(
                     let returning_guard = (yes.is_empty()
                       && matches!(no.as_slice(), [Stmt::Return { .. }]))
                       || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return { .. }]));
+                    // A guard that writes a flag can keep the result slot
+                    // reserved for the later branch that reads the flag.
+                    let before_flag_guard = if let Stmt::If(later, left, right) = stmt {
+                      let adjacent_call = [left, right].iter().any(|arm| {
+                        matches!(arm.first(), Some(Stmt::Call { base, .. }) if *base == *r + 1)
+                      });
+                      adjacent_call
+                        && [yes, no].iter().any(|arm| {
+                          let [Stmt::Set(to, from)] = arm.as_slice() else {
+                            return false;
+                          };
+                          matches!((to.as_slice(), from.as_slice()),
+                          ([Reg(flag)], [Bool(_)]) if *flag < *r && later.reads().contains(*flag))
+                        })
+                    } else {
+                      false
+                    };
                     adjacent_table
+                      || before_flag_guard
                       || returning_guard
                         && (matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
                           || matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1)
