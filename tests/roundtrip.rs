@@ -3788,6 +3788,41 @@ fn keeps_a_nil_declaration_below_a_branch_local_call_result() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
+  let sample = r#"
+    function Choose(actor)
+      local target = actor.getTarget()
+      local kind
+      if not target then return end
+      if IsMember(target.entryId) then
+        kind = TARGET.MEMBER
+      else
+        kind = TARGET.PEER
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local seen = {}
+      TARGET = setmetatable({}, {__index = function(_, key)
+        seen[#seen + 1] = key
+        return #seen
+      end})
+      function IsMember(id) return id == 2 end
+      Choose({getTarget = function() end})
+      Choose({getTarget = function() return {entryId = 2} end})
+      Choose({getTarget = function() return {entryId = 3} end})
+      local result = table.concat(seen, ",")
+      assert(result == "MEMBER,PEER")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
   let sample = r#"
     function Read(useSample)

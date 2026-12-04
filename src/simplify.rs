@@ -1599,6 +1599,18 @@ fn simplify(
                   }
                   _ => false,
                 };
+              // A returning guard can leave a slot unread until both
+              // branches of the next test assign a field into it.
+              let before_returning_guard = keep_unused_initializers
+                && matches!(value, Nil)
+                && matches!(rev.as_slice(),
+                  [.., (Stmt::If(_, left, right), _), (Stmt::If(test, yes, no), _)]
+                    if !test.reads().contains(*r)
+                      && ((yes.is_empty() && matches!(no.as_slice(), [Stmt::Return(_)]))
+                        || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return(_)])))
+                      && [left, right].into_iter().all(|arm| matches!(arm.as_slice(),
+                        [Stmt::Set(to, from)] if matches!((to.as_slice(), from.as_slice()),
+                          ([Reg(dst)], [Field(..)]) if dst == r))));
               if !overwritten_in_branches
                 && !initialized_before_call
                 && !assigned_call
@@ -1607,6 +1619,7 @@ fn simplify(
                 && !initialized_before_effect
                 && !before_iterator_or_results
                 && !before_guard_results
+                && !before_returning_guard
                 && (value.inert() || empty_table)
               {
                 changed = true;
