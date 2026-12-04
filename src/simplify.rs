@@ -623,21 +623,30 @@ pub(super) fn scope_returning_captures(body: &mut [Stmt], mut used: Live) -> Liv
     if !matches!(arm.last(), Some(Stmt::Return { .. })) {
       return Live::EMPTY;
     }
-    let Some(Stmt::Set(lhs, rhs)) = arm.first() else {
-      return Live::EMPTY;
-    };
-    let [Reg(slot)] = lhs.as_slice() else {
-      return Live::EMPTY;
-    };
-    if (incoming | reads(rhs) | before(arm, Live::EMPTY, Live::ALL)).contains(*slot)
-      || !captures(arm).contains(*slot)
-    {
+    let captured = captures(arm);
+    if captured == Live::EMPTY {
       return Live::EMPTY;
     }
-    let local = bit(*slot);
-    let scoped = std::mem::take(arm);
-    arm.push(Stmt::Locals(local, scoped));
-    local
+    let mut seen = incoming | before(arm, Live::EMPTY, Live::ALL);
+    let initializers: Vec<_> = arm
+      .iter()
+      .enumerate()
+      .filter_map(|(index, stmt)| {
+        let fresh = stmt
+          .local_initializer()
+          .filter(|slots| *slots & seen == Live::EMPTY && *slots & captured != Live::EMPTY);
+        seen |= stmt.free_registers();
+        fresh.map(|slots| (index, slots))
+      })
+      .collect();
+    let mut scoped = Live::EMPTY;
+    // Keep the whole initializer together, including any uncaptured results.
+    for (index, slots) in initializers.into_iter().rev() {
+      let suffix = arm.split_off(index);
+      arm.push(Stmt::Locals(slots, suffix));
+      scoped |= slots;
+    }
+    scoped
   }
 
   let mut scoped = Live::EMPTY;

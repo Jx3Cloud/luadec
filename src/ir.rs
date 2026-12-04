@@ -212,6 +212,20 @@ impl<'a> Node<'a> {
     };
     if let Some(body) = &mut node.body {
       let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
+      if let Some(length) = entry_method_setup(f, incoming)
+        .filter(|&length| length <= body.len() && lift.all_captures.contains(incoming + 1))
+      {
+        // Fold the receiver copy before scoping branches that reuse its slot.
+        let mut setup = body.drain(..length).collect();
+        crate::simplify::block(
+          &mut setup,
+          &f.constants,
+          cells,
+          Registers::below(incoming),
+          optimization,
+        );
+        body.splice(..0, setup);
+      }
       let branch_captures =
         crate::simplify::scope_returning_captures(body, Registers::below(incoming));
       let count = unused_entry_locals(f, body, incoming);
@@ -471,6 +485,30 @@ fn retain_literal_return(f: &Function, body: &mut Vec<Stmt>) {
     body.push(Stmt::Locals(Registers::EMPTY, reachable));
     body.push(Stmt::Return { base: None, values });
   }
+}
+
+fn entry_method_setup(f: &Function, incoming: usize) -> Option<usize> {
+  if f.signature[2] & 4 != 0 {
+    return None;
+  }
+  let (op, dest, ..) = fields(*f.code.first()?);
+  let loads_receiver = matches!(op, 4..=6) && dest == incoming;
+  let start = usize::from(loads_receiver);
+  let [method, call] = f.code.get(start..start + 2)? else {
+    return None;
+  };
+  let (11, base, receiver, ..) = fields(*method) else {
+    return None;
+  };
+  let (28, called, 2, 2, _) = fields(*call) else {
+    return None;
+  };
+  let receiver_ready = if loads_receiver {
+    receiver == base
+  } else {
+    receiver < base
+  };
+  (base == incoming && called == base && receiver_ready).then_some(start + 3)
 }
 
 // Consecutive entry assignments may reserve low local slots even when only

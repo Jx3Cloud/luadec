@@ -289,6 +289,66 @@ fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
 }
 
 #[test]
+fn releases_the_entry_method_receiver_copy_before_branch_captures() -> Result<()> {
+  let template = r#"
+    function ShowMenu(PARAMETER)
+      local name = RECEIVER:GetName()
+      if name == "friend" then
+        local info = FetchAccount()
+        local note = FetchNote(info)
+        Remember(function() return info, note end)
+        return true
+      elseif name == "self" then
+        local menu = {
+          onClose = function() return not IsOpen() end,
+          {optionName = Labels.copy, fnAction = CopyAccount(Current.info)},
+        }
+        Popup(menu)
+        return true
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, alias, captured, menu = {}
+    local function record(value) trace[#trace + 1] = value end
+    local name = "friend"
+    Current = setmetatable({info = "self"}, {__index = function(_, key)
+      assert(key == "GetName")
+      record("lookup")
+      return function(self)
+        assert(self == Current)
+        record("name:" .. name)
+        return name
+      end
+    end})
+    alias = Current
+    function FetchAccount() record("fetch"); return "friend" end
+    function FetchNote(info) record("note:" .. info); return "remembered" end
+    function Remember(fn) record("remember"); captured = fn end
+    function IsOpen() record("open"); return true end
+    function CopyAccount(info) record(info); return function() return info end end
+    function Popup(value) record("popup"); menu = value end
+    Labels = {copy = "Copy"}
+    assert(ShowMenu(alias) and captured() == "friend")
+    assert(select(2, captured()) == "remembered")
+    name = "self"
+    assert(ShowMenu(alias) and captured() == "friend")
+    assert(menu[1].optionName == "Copy" and menu[1].fnAction() == "self" and not menu.onClose())
+    local result = table.concat(trace, ",")
+    assert(result == "lookup,name:friend,fetch,note:friend,remember,lookup,name:self,self,popup,open")
+    return result
+  "#;
+  for (parameter, receiver) in [("", "Current"), ("window", "window")] {
+    let sample = template
+      .replace("PARAMETER", parameter)
+      .replace("RECEIVER", receiver);
+    check(&sample, exercise, &["onClose = function("])?;
+    check_executable_roundtrip(&sample)?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_captured_locals_inside_their_returning_arms() -> Result<()> {
   let sample = r#"
     function ShowMenu(name)
