@@ -1,7 +1,7 @@
 //! Recognize a sequence of predicates with common true and false successors.
 //! Operand preparation can move into a short-circuit expression only if its
 //! temporary writes cannot be observed after either edge.
-use super::{binary, negate, rk, Expr, Lift, Stmt};
+use super::{binary, negate, rk, Expr, Lift, OptimizationLevel, Stmt};
 use crate::registers::{slot, Registers};
 
 impl Lift<'_> {
@@ -68,19 +68,28 @@ impl Lift<'_> {
 
   // Expressions prepared for a call, return or store use free slots. If
   // the fallthrough starts above a tested register, it can still be a local.
-  fn branch_value_base(&self, test: usize) -> Option<usize> {
-    let start = test + 2;
-    let jump = self.target(test + 1)?;
-    // An immediate return has no operands to inspect. The continuing path
-    // can still show which slots were reserved when the guard ran.
-    if jump == start + 1 && matches!(self.ins(start), Some((30, _, 1, ..))) {
-      // An explicit nil declaration starts above locals already in scope.
-      if let Some((3, base, ..)) = self.ins(jump) {
-        return Some(base);
+  fn branch_value_base(&self, mut test: usize) -> Option<usize> {
+    for _ in 0..8 {
+      let start = test + 2;
+      let jump = self.target(test + 1)?;
+      if jump != start + 1 || !matches!(self.ins(start), Some((30, _, 1, ..))) {
+        return self.prepared_value_base(start, jump);
       }
-      return self.prepared_value_base(jump, self.f.code.len());
+
+      // A bare return has no operands to inspect. Follow the continuing
+      // path to find the first instruction that reveals the free slots.
+      match self.ins(jump)? {
+        (3, base, ..) => return Some(base),
+        (23..=26, ..)
+          if self.optimization == OptimizationLevel::Roundtrip
+            && matches!(self.ins(jump + 1), Some((22, ..))) =>
+        {
+          test = jump;
+        }
+        _ => return self.prepared_value_base(jump, self.f.code.len()),
+      }
     }
-    self.prepared_value_base(start, jump)
+    None
   }
 
   fn prepared_value_base(&self, start: usize, end: usize) -> Option<usize> {

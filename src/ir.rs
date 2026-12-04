@@ -134,7 +134,7 @@ impl<'a> Node<'a> {
         globals.extend(global_name(f, k));
       }
     }
-    let mut lift = Lift::new(f);
+    let mut lift = Lift::new(f, optimization);
     let mut body = if f.signature[1] <= f.signature[3]
       && (f.signature[2] & 4 == 0 || (f.signature[2] & 7 == 7 && f.signature[1] < f.signature[3]))
       && f.signature[1] <= 200
@@ -642,6 +642,7 @@ fn while_loop(mut body: Vec<Stmt>) -> Stmt {
 }
 struct Lift<'a> {
   f: &'a Function,
+  optimization: OptimizationLevel,
   all_captures: Registers,
   open_at: std::cell::OnceCell<Vec<Registers>>,
   loop_headers: std::cell::OnceCell<std::collections::BTreeMap<usize, usize>>,
@@ -650,9 +651,10 @@ struct Lift<'a> {
   graph_budget: Option<usize>,
 }
 impl<'a> Lift<'a> {
-  fn new(f: &'a Function) -> Self {
+  fn new(f: &'a Function, optimization: OptimizationLevel) -> Self {
     Self {
       f,
+      optimization,
       all_captures: flow::captures(f),
       open_at: std::cell::OnceCell::new(),
       loop_headers: std::cell::OnceCell::new(),

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Check that all executed instructions and their data words lie in the
 /// identical prefix of two instruction streams.
 pub(crate) fn code_stays_in_prefix(f: &crate::func::Function, length: usize) -> bool {
-  let lift = Lift::new(f);
+  let lift = Lift::new(f, super::OptimizationLevel::default());
   let mut seen = vec![false; length];
   let mut pending = vec![0];
   while let Some(pc) = pending.pop() {

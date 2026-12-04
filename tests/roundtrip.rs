@@ -2639,6 +2639,42 @@ fn keeps_explicit_guard_returns_followed_by_boolean_expressions() -> Result<()> 
 }
 
 #[test]
+fn keeps_a_local_through_consecutive_bare_return_guards() -> Result<()> {
+  let sample = r#"
+    function Visit(enabled, ready)
+      local room = FindRoom()
+      if not room then return end
+      if not enabled then return end
+      if not ready then return end
+      Touch(ready)
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local calls, current = {}, nil
+      function FindRoom()
+        calls[#calls + 1] = "room"
+        return current, "unused"
+      end
+      function Touch(value) calls[#calls + 1] = value end
+      assert(select("#", Visit(true, "absent")) == 0)
+      current = false
+      assert(select("#", Visit(true, "false")) == 0)
+      current = 0
+      assert(select("#", Visit(false, "disabled")) == 0)
+      assert(select("#", Visit(true, nil)) == 0)
+      assert(select("#", Visit(true, "opened")) == 0)
+      local trace = table.concat(calls, ",")
+      assert(trace == "room,room,room,room,room,opened")
+      return trace
+    "##,
+    &[" = FindRoom()\n  if not "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()> {
   let sample = include_str!("fixtures/return_guards.lua");
   check(
