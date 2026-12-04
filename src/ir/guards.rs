@@ -357,13 +357,7 @@ impl Lift<'_> {
   ) -> Option<(usize, Expr)> {
     // A while loop can also jump directly to its exit from its header.
     // The iterator instructions identify a break inside a for loop.
-    let latch = exit.checked_sub(1)?;
-    let iterator = match self.ins(latch)?.0 {
-      31 => true,
-      22 => matches!(self.ins(latch.checked_sub(1)?), Some((33, ..))),
-      _ => false,
-    };
-    if !iterator || local_target(self.target(first + 1)?) != exit {
+    if self.iterator_latch(exit).is_none() || local_target(self.target(first + 1)?) != exit {
       return None;
     }
     let mut condition = self.branch_predicate(first)?;
@@ -390,6 +384,48 @@ impl Lift<'_> {
       }
     }
     None
+  }
+
+  fn iterator_latch(&self, exit: usize) -> Option<usize> {
+    let last = exit.checked_sub(1)?;
+    match self.ins(last)?.0 {
+      31 => Some(last),
+      22 => {
+        let iter = last.checked_sub(1)?;
+        matches!(self.ins(iter), Some((33, ..))).then_some(iter)
+      }
+      _ => None,
+    }
+  }
+
+  pub(super) fn terminal_else_break(
+    &mut self,
+    start: usize,
+    end: usize,
+    exit: usize,
+    depth: usize,
+  ) -> Option<Vec<Stmt>> {
+    let then_end = end.checked_sub(2)?;
+    let jump_to =
+      |pc, target| matches!(self.ins(pc), Some((22, ..))) && self.target(pc) == Some(target);
+    // Lua can send the test straight to the exit while leaving the
+    // skipped else-break and the jump over it before the iterator.
+    if self.iterator_latch(exit) != Some(end)
+      || start >= then_end
+      || !jump_to(then_end, end)
+      || !jump_to(end - 1, exit)
+      || (start..then_end)
+        .any(|pc| matches!(self.ins(pc), Some((23..=27, ..))) && jump_to(pc + 1, exit))
+    {
+      return None;
+    }
+    // Leave a later guard that also jumps to the exit to claim the arm.
+    let budget = self.graph_budget;
+    let body = self.region(start, then_end, depth, Some(exit));
+    if body.is_none() {
+      self.graph_budget = budget;
+    }
+    body
   }
 
   fn next_guard_test(&self, start: usize, end: usize) -> Option<usize> {

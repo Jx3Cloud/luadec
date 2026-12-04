@@ -6498,6 +6498,64 @@ fn reconstructs_a_short_circuit_break_in_iterator_loops() -> Result<()> {
 }
 
 #[test]
+fn recovers_an_else_break_after_the_last_guard_in_a_for_loop() -> Result<()> {
+  let sample = r#"
+    function CountRecent(records, now, age)
+      local total = 0
+      for index = #records, 1, -1 do
+        if not (records[index] and records[index].kind and records[index].time) then
+          break
+        end
+        if now - records[index].time < age then
+          if records[index].kind == "queued" then total = total + 1 end
+        else
+          break
+        end
+      end
+      return total
+    end
+
+    function CountRecentEntries(records, now, age)
+      local total = 0
+      for _, record in ipairs(records) do
+        if not (record and record.kind and record.time) then
+          break
+        end
+        if now - record.time < age then
+          if record.kind == "queued" then total = total + 1 end
+        else
+          break
+        end
+      end
+      return total
+    end
+  "#;
+  let exercise = r#"
+    local reads = {}
+    local function record(kind, time)
+      local values = {kind = kind, time = time}
+      return setmetatable({}, {__index = function(_, field)
+        reads[#reads + 1] = kind .. "." .. field
+        return values[field]
+      end})
+    end
+    local queued = record("queued", 99)
+    local ignored = record("ignored", 90)
+    local stale = record("stale", 50)
+    local unread = setmetatable({}, {__index = function() error("read after loop exit") end})
+    assert(CountRecent({unread, stale, queued, ignored}, 100, 35) == 1)
+    assert(CountRecentEntries({ignored, queued, stale, unread}, 100, 35) == 1)
+    assert(CountRecentEntries({record("missing"), unread}, 100, 35) == 0)
+    local trace = table.concat(reads, ",")
+    local oneLoop = "ignored.kind,ignored.time,ignored.time,ignored.kind,queued.kind,queued.time,queued.time,queued.kind,stale.kind,stale.time,stale.time"
+    assert(trace == oneLoop .. "," .. oneLoop .. ",missing.kind,missing.time")
+    return trace
+  "#;
+  check(sample, exercise, &["break"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn breaks_exit_their_own_loops_with_live_values() -> Result<()> {
   check(
     include_str!("fixtures/break.lua"),

@@ -1173,6 +1173,11 @@ impl<'a> Lift<'a> {
           let dest = local_target(self.target(pc + 1)?);
           if dest > end {
             if op != 27 && Some(dest) == loop_exit {
+              if let Some(yes) = self.terminal_else_break(pc + 2, end, dest, depth + 1) {
+                body.push(Stmt::If(cond, yes, vec![Stmt::Break]));
+                pc = end;
+                continue;
+              }
               body.push(Stmt::If(negate(cond), vec![Stmt::Break], vec![]));
               pc += 2;
               continue;
