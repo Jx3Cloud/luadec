@@ -754,7 +754,9 @@ impl<'a> Lift<'a> {
             return None;
           }
           if op != 27 {
-            if let Some((join, value)) = self.boolean_value(pc + 2, dest, end, &cond) {
+            if let Some((join, value)) =
+              self.boolean_value(pc + 2, dest, end, &cond, single_test.then_some(pc))
+            {
               body.push(value);
               pc = join;
               continue;

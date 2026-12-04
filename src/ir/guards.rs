@@ -99,7 +99,7 @@ impl Lift<'_> {
     None
   }
 
-  fn predicate_with_base(&self, pc: usize, branch_base: usize) -> Option<Expr> {
+  pub(super) fn predicate_with_base(&self, pc: usize, branch_base: usize) -> Option<Expr> {
     let (op, a, b, c, _) = self.ins(pc)?;
     let operand_expr = |r: usize| {
       if (self.f.signature[1] as usize..branch_base).contains(&r) {

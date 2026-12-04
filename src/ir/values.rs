@@ -47,17 +47,20 @@ impl Lift<'_> {
     jump: usize,
     end: usize,
     cond: &Expr,
+    test: Option<usize>,
   ) -> Option<(usize, Stmt)> {
     let (reg, on_fall, join) = self.bool_arm(fall, end)?;
     let (other, on_jump, exit) = self.bool_arm(jump, end)?;
     if reg != other || join != exit || on_fall == on_jump {
       return None;
     }
-    let value = if on_fall {
-      cond.clone()
+    // A separate result slot can sit above locals used by a single test.
+    let cond = if let Some(test) = test {
+      self.predicate_with_base(test, reg)?
     } else {
-      negate(cond.clone())
+      cond.clone()
     };
+    let value = if on_fall { cond } else { negate(cond) };
     Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![boolean(value)])))
   }
 

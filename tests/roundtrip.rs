@@ -185,6 +185,13 @@ fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
       if not api.ready() then return end
       api.act(7)
     end
+    function CompareBoolean(api, expected)
+      local rank = api.rank()
+      return rank == expected
+    end
+    function CompareInlineBoolean(api, expected)
+      return api.rank() == expected
+    end
   "#;
   check(
     sample,
@@ -231,6 +238,8 @@ fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
       ContinueAfterReturn(api)
       ContinueAfterInlineReturn(api)
       assert(#trace == before)
+      assert(CompareBoolean(api, 3) and CompareInlineBoolean(api, 3))
+      assert(not CompareBoolean(api, 2) and not CompareInlineBoolean(api, 2))
       return table.concat(trace, ",")
     "#,
     &[".rank()", ".ready() then", "act(5)"],
