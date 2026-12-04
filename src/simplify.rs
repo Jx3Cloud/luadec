@@ -1483,11 +1483,14 @@ fn simplify(
                 changed = true;
                 continue;
               }
+              let empty_table = matches!(value, Table { fields, .. } if fields.is_empty());
+              let preserve_slot =
+                matches!(value, K(_) | Bool(_) | Nil) || (keep_unused_initializers && empty_table);
               // A call assignment requests a result even when the local is
               // unread. Keep it distinct from a zero-result call statement.
               // Keep the declaration when the branches overwrite its value
               // and the code after them still uses the slot.
-              let overwritten_in_branches = matches!(value, K(_) | Bool(_) | Nil)
+              let overwritten_in_branches = preserve_slot
                 && matches!(rev.last(), Some((Stmt::If(..) | Stmt::ElseIf(..), after)) if after.contains(*r));
               // A call's temporary result can still be assigned to an existing local.
               let assigned_call = match (value, remaining.last()) {
@@ -1497,8 +1500,8 @@ fn simplify(
                 }
                 _ => false,
               };
-              // An adjacent initializer can reserve the earlier scalar's local slot.
-              let adjacent_local = matches!(value, K(_) | Bool(_) | Nil)
+              // An adjacent initializer can still depend on the earlier slot being reserved.
+              let adjacent_local = preserve_slot
                 && match rev.as_slice() {
                   // The receiver copy from SELF remains until the method call is folded.
                   [.., (Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]
@@ -1516,7 +1519,7 @@ fn simplify(
                 };
               // The declaration makes the call write to a temporary
               // before assigning its result back to the existing local.
-              let initialized_before_call = matches!(value, K(_) | Bool(_) | Nil)
+              let initialized_before_call = preserve_slot
                 && matches!(rev.last(), Some((Stmt::Set(to, from), _))
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(next)], [Call(..) | Method(..)]) if next == r));
@@ -1524,7 +1527,7 @@ fn simplify(
                 && !initialized_before_call
                 && !assigned_call
                 && !adjacent_local
-                && (value.inert() || matches!(value, Table { fields, .. } if fields.is_empty()))
+                && (value.inert() || empty_table)
               {
                 changed = true;
                 continue;
@@ -1535,7 +1538,19 @@ fn simplify(
               let returned_early = returns_slot(next)
                 && matches!(remaining.last(), Some(Stmt::If(_, yes, no))
                   if [yes, no].into_iter().any(|arm| matches!(arm.as_slice(), [stmt] if returns_slot(stmt))));
+              // A call can overwrite a table local just before returning it.
+              // Keep that assignment so the compiler reserves the original slot.
+              let returns_reassigned_table = keep_unused_initializers
+                && returns_slot(next)
+                && (matches!(value, Call(..) | Method(..))
+                  || matches!((value, remaining.last()), (Reg(src), Some(Stmt::Set(to, from)))
+                    if *src == *r + 1 && matches!((to.as_slice(), from.as_slice()),
+                      ([Reg(dst)], [Call(..) | Method(..)]) if dst == src)))
+                && matches!(remaining.iter().rfind(|stmt| stmt.free_registers().contains(*r)),
+                  Some(Stmt::Set(to, from)) if matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(dst)], [Table { fields, .. }]) if dst == r && fields.is_empty()));
               if !returned_early
+                && !returns_reassigned_table
                 && through(next, *after, on_break) & bit(*r) == Live::EMPTY
                 && (store_field_function(next, *r, value, cells)
                   || substitute(next, *r, value, pins))

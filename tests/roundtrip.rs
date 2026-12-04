@@ -3388,6 +3388,62 @@ fn preserves_declarations_before_adjacent_expression_results() -> Result<()> {
 }
 
 #[test]
+fn preserves_empty_table_declarations_before_reassignment() -> Result<()> {
+  let sample = r#"
+    function Read(present)
+      Begin()
+      local report = {}
+      if present then
+        report = First()
+      else
+        report = Default()
+      end
+      return report
+    end
+    function Refresh()
+      Begin()
+      local report = {}
+      report = First()
+      return report
+    end
+    function ReadMode(input, present)
+      Begin()
+      local report = {}
+      local mode = input.mode
+      if present then
+        report = First()
+      else
+        report = Default()
+      end
+      return report, mode
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls, expected = {}, {score = 12}
+      function Begin() calls[#calls+1] = "begin" end
+      function First() calls[#calls+1] = "first"; return expected end
+      function Default() calls[#calls+1] = "default" end
+      assert(Read(true) == expected and Read(false) == nil and Refresh() == expected)
+      local input = setmetatable({}, {__index = function(_, key)
+        assert(key == "mode")
+        calls[#calls+1] = "mode"
+        return false
+      end})
+      local report, mode = ReadMode(input, true)
+      assert(report == expected and mode == false)
+      report, mode = ReadMode(input, false)
+      assert(report == nil and mode == false)
+      assert(table.concat(calls, ",") == "begin,first,begin,default,begin,first,begin,mode,first,begin,mode,default")
+      return "checked"
+    "#,
+    &[" = {}"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_initialized_slots_before_call_reassignment() -> Result<()> {
   let sample = r#"
     function Estimate(input)
