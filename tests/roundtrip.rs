@@ -58,6 +58,67 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn scopes_repeated_branch_locals_and_locals_before_a_loop_break() -> Result<()> {
+  let sample = r#"
+    function ShowChanges(frame, info)
+      if info.image and info.image ~= "" then
+        local image = frame.Image
+        image:Show(info.image)
+      end
+      if info.cover and info.cover ~= "" then
+        local cover = frame.Cover
+        cover:Show(info.cover)
+        cover:Play()
+      end
+    end
+    function FindLast(items, emit)
+      for _, item in ipairs(items) do
+        if item.active then
+          local row = item:Read()
+          emit(row.id)
+        end
+        if item.last then break end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+    local seen = {}
+    local function emit(item) seen[#seen + 1] = item end
+    local frame = {
+      Image = {Show = function(_, image) emit(image) end},
+      Cover = {Show = function(_, cover) emit(cover) end, Play = function() emit("play") end},
+    }
+    ShowChanges(frame, {image = "one", cover = "two"})
+    ShowChanges(frame, {image = ""})
+    FindLast({
+      {active = true, Read = function() return {id = "first"} end},
+      {last = true},
+      {active = true, Read = function() error("passed stop item") end},
+    }, emit)
+    assert(table.concat(seen, ",") == "one,two,play,first")
+    return "checked"
+  "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_guard_local_when_the_next_guard_uses_a_higher_slot() -> Result<()> {
   let sample = r#"
     function LocalGuard(read)

@@ -680,16 +680,19 @@ pub(super) fn scope_initializers(
 ) {
   let mut later = Live::EMPTY;
   let mut later_values = Live::EMPTY;
+  let mut live_after = Live::EMPTY;
   let suffix: Vec<_> = body
     .iter()
     .rev()
     .map(|stmt| {
-      let after = (later, later_values);
+      let after = (later, later_values, live_after);
       let uses = stmt.free_registers();
       later |= uses;
       // The old value cannot escape through a later assignment that
       // unconditionally overwrites the register before reading it.
       later_values = (later_values | uses) & !stmt.local_initializer().unwrap_or(Live::EMPTY);
+      // The caller already reserves registers used outside this block.
+      live_after = live_in(stmt, live_after, Live::EMPTY);
       after
     })
     .collect();
@@ -730,8 +733,7 @@ pub(super) fn scope_initializers(
   let sibling_inputs =
     |body: &[Stmt]| before(body, Live::EMPTY, Live::EMPTY) | (registers(body) & reserved_moves);
 
-  for (stmt, (later, later_values)) in body.iter_mut().zip(suffix.into_iter().rev()) {
-    let used = stmt.free_registers();
+  for (stmt, (later, later_values, live_after)) in body.iter_mut().zip(suffix.into_iter().rev()) {
     let outside = earlier | later;
     match stmt {
       // Lua allocates new iteration locals above the loop variables.
@@ -749,7 +751,7 @@ pub(super) fn scope_initializers(
         scope_initializers(body, outside | *slots, reserved_nil, reserved_moves)
       }
       Stmt::If(test, yes, no) => {
-        let outside = earlier | later_values | test.reads();
+        let outside = earlier | live_after | test.reads();
         // Sibling arms can reuse the same local slot. Protect incoming
         // reads and temporary slots reserved by the original allocation.
         let yes_inputs = sibling_inputs(yes);
@@ -758,7 +760,7 @@ pub(super) fn scope_initializers(
       }
       Stmt::ElseIf(arms, tail) => {
         let mut later = sibling_inputs(tail);
-        let mut earlier = earlier | later_values;
+        let mut earlier = earlier | live_after;
         let mut siblings = Vec::with_capacity(arms.len());
         for (test, arm) in arms.iter().rev() {
           siblings.push(later);
@@ -799,7 +801,8 @@ pub(super) fn scope_initializers(
       }
       _ => {}
     }
-    earlier |= used;
+    // Recovered block locals no longer reserve slots in later statements.
+    earlier |= stmt.free_registers();
   }
 }
 
