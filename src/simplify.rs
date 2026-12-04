@@ -2067,18 +2067,26 @@ fn simplify(
                   matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
                     || uses_next_slot(stmt)
                 })));
-              // The next statement after an early return can also use
-              // registers above the guard slot in the enclosing block.
+              // An adjacent table local keeps its slot above the guard result.
+              // After a returning guard, other adjacent uses can also need it.
               let before_following_slot = keep_unused_initializers
                 && matches!(value, Call(..) | Method(..))
-                && matches!((&*next, following.last()),
-                  (Stmt::If(test, yes, no), Some((stmt, _)))
-                    if test.reads().contains(*r)
-                      && ((yes.is_empty() && matches!(no.as_slice(), [Stmt::Return { .. }]))
-                        || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return { .. }])))
-                      && (matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
-                        || matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1)
-                        || uses_next_slot(stmt)));
+                && match (&*next, following.last()) {
+                  (Stmt::If(test, yes, no), Some((stmt, _))) if test.reads().contains(*r) => {
+                    let adjacent_table = matches!(stmt, Stmt::Set(to, from)
+                      if matches!((to.as_slice(), from.as_slice()),
+                        ([Reg(dst)], [Table { fields, .. }]) if *dst == *r + 1 && fields.is_empty()));
+                    let returning_guard = (yes.is_empty()
+                      && matches!(no.as_slice(), [Stmt::Return { .. }]))
+                      || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return { .. }]));
+                    adjacent_table
+                      || returning_guard
+                        && (matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
+                          || matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1)
+                          || uses_next_slot(stmt))
+                  }
+                  _ => false,
+                };
               // Field stores can precede a call without declaring a local.
               // Use the original call base to keep the guard's slot reserved.
               let before_branch_call = keep_unused_initializers

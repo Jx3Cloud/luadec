@@ -1235,6 +1235,59 @@ fn keeps_assignments_to_outer_locals_before_returning_from_loops() -> Result<()>
 }
 
 #[test]
+fn keeps_a_guard_result_below_the_next_table_local() -> Result<()> {
+  let sample = r#"
+    function FillRecords(member, entries, result)
+      for _, entry in pairs(entries) do
+        local selected = false
+        local chosen = member.Get(entry.key)
+        if chosen == entry.expected then selected = true end
+        local samples = {}
+        for _, rule in ipairs(entry.rules) do
+          if rule.include then
+            local amount = member.Read(rule.id)
+            table.insert(samples, amount)
+          end
+        end
+        table.insert(result, {selected = selected, values = samples})
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local member = {
+      Get = function(key)
+        trace[#trace + 1] = "get:" .. key
+        return key == "owned" and 7 or 0
+      end,
+      Read = function(id)
+        trace[#trace + 1] = "read:" .. id
+        return id * 3
+      end,
+    }
+    local entries = {
+      {key = "owned", expected = 7, rules = {
+        {include = true, id = 5},
+        setmetatable({include = false}, {__index = function() error("excluded rule read") end}),
+      }},
+      {key = "missing", expected = 7, rules = {}},
+    }
+    local result = {}
+    FillRecords(member, {}, result)
+    assert(#result == 0 and #trace == 0)
+    FillRecords(member, entries, result)
+    assert(result[1].selected and #result[1].values == 1 and result[1].values[1] == 15)
+    assert(result[2].selected == false and #result[2].values == 0)
+    assert(result[1].values ~= result[2].values)
+    local calls = table.concat(trace, ",")
+    assert(calls == "get:owned,read:5,get:missing")
+    return calls
+  "#;
+  check(sample, exercise, &[".Get(", " = {}"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_scalar_local_reassigned_by_a_returned_call() -> Result<()> {
   let sample = r#"
     function ReplaceDefault(subject)
