@@ -267,6 +267,63 @@ fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
 }
 
 #[test]
+fn keeps_nested_guard_locals_and_inline_tests() -> Result<()> {
+  let sample = r#"
+    function Nested(get)
+      local actor = get()
+      if actor then
+        local view = actor.GetView()
+        if view then actor.Notify(4) end
+      end
+    end
+    function Inline(get)
+      local actor = get()
+      if actor and actor.GetView() then actor.Notify(6) end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, view = {}, nil
+      local actor = {
+        GetView = function() trace[#trace+1] = "view"; return view end,
+        Notify = function(n) trace[#trace+1] = n end,
+      }
+      local function get() return actor end
+      Nested(function() end)
+      Inline(function() end)
+      Nested(get)
+      Inline(get)
+      view = {}
+      Nested(get)
+      Inline(get)
+      assert(table.concat(trace, ',') == 'view,view,view,4,view,6')
+      return 'checked'
+    "#,
+    &["    local view = ", ".GetView() then"],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(
+    original.main.children.len(),
+    compiled.main.children.len(),
+    "{source}"
+  );
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn restores_nil_locals_before_the_first_temporary() -> Result<()> {
   let sample = r#"
     function ReadSlots(kind)

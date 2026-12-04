@@ -209,7 +209,8 @@ impl Lift<'_> {
   }
 
   fn guard_operand(&mut self, start: usize, test: usize, depth: usize) -> Option<Expr> {
-    let predicate = self.predicate(test)?;
+    // A later test can use a local introduced inside the preceding arm.
+    let predicate = self.branch_predicate(test)?;
     let (cond, written) = self.inline_operand(start, test, predicate, depth)?;
     self.dead_on_edges(test, written).then_some(cond)
   }
