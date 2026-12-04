@@ -1644,13 +1644,19 @@ fn simplify(
                     ([Reg(dst)], [Table { fields, .. }]) if dst == r && fields.is_empty()));
               // Inlining a guard call can move the first local in its branch
               // down a register. Keep the original slot reserved at -O0.
+              let loop_uses_slot = |stmt: &Stmt| {
+                matches!(stmt, Stmt::For(index, ..) | Stmt::Each(index, ..)
+                  if index.checked_sub(3) == Some(*r + 1))
+              };
               let before_branch_local = keep_unused_initializers
                 && matches!(value, Call(..) | Method(..))
                 && matches!(&*next, Stmt::If(test, yes, no) if test.reads().contains(*r)
-                  && [yes, no].into_iter().any(|arm| matches!(arm.first(), Some(Stmt::Set(to, _))
-                    if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))));
-              // An early return can precede a declaration or call above the
-              // guard's original call-result slot in the enclosing block.
+                && [yes, no].into_iter().any(|arm| arm.first().is_some_and(|stmt| {
+                  matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
+                    || loop_uses_slot(stmt)
+                })));
+              // A declaration, call, or loop after an early return can also
+              // start above the original guard result in the enclosing block.
               let before_following_local_or_call = keep_unused_initializers
                 && matches!(value, Call(..) | Method(..))
                 && matches!((&*next, following.last()),
@@ -1659,7 +1665,8 @@ fn simplify(
                       && ((yes.is_empty() && matches!(no.as_slice(), [Stmt::Return(_)]))
                         || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return(_)])))
                       && (matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
-                        || matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1)));
+                        || matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1)
+                        || loop_uses_slot(stmt)));
               // Field stores can precede a call without declaring a local.
               // Use the original call base to keep the guard's slot reserved.
               let before_branch_call = keep_unused_initializers

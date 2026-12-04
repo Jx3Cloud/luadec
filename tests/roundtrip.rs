@@ -3941,6 +3941,50 @@ fn keeps_a_guard_slot_before_an_effectful_branch_call() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_guard_slot_below_loop_control_registers() -> Result<()> {
+  let sample = r#"
+    function Visit(frame, items)
+      local ready = frame:IsReady()
+      if ready then
+        for i, item in ipairs(items) do
+          frame:Track(i, item)
+        end
+      end
+    end
+
+    function After(frame, items)
+      local ready = frame:IsReady()
+      if not ready then return end
+      for index = 1, #items do
+        frame:Track(index, items[index])
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      for _, visit in ipairs({Visit, After}) do
+        local events = {}
+        local frame = {ready = false}
+        function frame:IsReady() return self.ready end
+        function frame:Track(index, item)
+          assert(index == #events + 1)
+          events[index] = item
+        end
+        visit(frame, {"one", "two"})
+        assert(#events == 0)
+        frame.ready = true
+        visit(frame, {"one", "two"})
+        assert(table.concat(events, ",") == "one,two")
+      end
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
   let sample = r#"
     function Read(useSample)
