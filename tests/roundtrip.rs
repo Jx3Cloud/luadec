@@ -4510,6 +4510,66 @@ fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
 }
 
 #[test]
+fn folds_a_method_receiver_before_scoping_a_captured_entry() -> Result<()> {
+  let sample = r#"
+    function BuildEntry(handle, box, kind, id, name)
+      if kind > 0 and id > 0 then
+        local info = ReadEntryInfo(kind, id)
+        local appended = handle:AppendEntry(box)
+        function appended.Activate()
+          local selected = appended:Lookup(name)
+          if selected then
+            RecordItem(selected.ID)
+          end
+        end
+        local item = appended:Lookup(name)
+        function item.Refresh()
+          PlayAnnouncement(this:GetParent())
+        end
+        UpdateBox(item, nil, kind, id)
+        return appended
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(label, id) trace[#trace + 1] = label .. id end
+      function ReadEntryInfo(kind, id) assert(kind == 17); record("info", id) end
+      function RecordItem(id) record("select", id) end
+      function PlayAnnouncement(appended) record("refresh", appended.ID) end
+      function UpdateBox(item, pad, kind, id)
+        assert(item.ID == id and pad == nil and kind == 17)
+        record("update", id)
+      end
+      local handle = {}
+      function handle:AppendEntry(box)
+        assert(self == handle)
+        local appended = {ID = box.ID}
+        function appended:Lookup(name) assert(name == box.name); return box end
+        function box:GetParent() return appended end
+        record("append", box.ID)
+        return appended
+      end
+      local one = {ID = 1, name = "first"}
+      local two = {ID = 2, name = "second"}
+      assert(BuildEntry(handle, one, 17, 0, one.name) == nil)
+      local a = BuildEntry(handle, one, 17, one.ID, one.name)
+      local b = BuildEntry(handle, two, 17, two.ID, two.name)
+      b.Activate()
+      a.Activate()
+      this = one
+      one.Refresh()
+      assert(table.concat(trace, ",") == "info1,append1,update1,info2,append2,update2,select2,select1,refresh1")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_comparison_local_before_updating_an_older_slot() -> Result<()> {
   let sample = r#"
     function Update(member, zone, total)

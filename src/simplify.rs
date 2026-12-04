@@ -653,14 +653,8 @@ fn method_result_slots(setup: &[Stmt]) -> Option<Live> {
   Some(crate::registers::range(*base, *base + results.len()))
 }
 
-fn call_argument_setup(body: &[Stmt], captured: Live, used: Live) -> Option<usize> {
-  let Stmt::Set(dst, source) = body.first()? else {
-    return None;
-  };
-  let ([Reg(base)], [Up(_) | Global(_)]) = (dst.as_slice(), source.as_slice()) else {
-    return None;
-  };
-  for (index, statement) in body.iter().enumerate().skip(1).take(8) {
+fn fixed_call_setup(body: &[Stmt], base: usize) -> Option<(usize, Live)> {
+  for (index, statement) in body.iter().take(8).enumerate() {
     let Stmt::Set(dst, source) = statement else {
       return None;
     };
@@ -668,24 +662,60 @@ fn call_argument_setup(body: &[Stmt], captured: Live, used: Live) -> Option<usiz
       return None;
     };
     if let Call(callee, args) = source {
-      if dst != base || !matches!(callee.as_ref(), Reg(slot) if slot == base) {
+      if *dst != base || !matches!(callee.as_ref(), Reg(slot) if *slot == base) {
         return None;
       }
       if !args
         .iter()
         .enumerate()
-        .all(|(i, arg)| matches!(arg, Reg(r) if *r == *base + i + 1))
+        .all(|(i, arg)| matches!(arg, Reg(r) if *r == base + i + 1))
       {
         return None;
       }
-      let arguments = crate::registers::range(*base + 1, *base + args.len() + 1);
-      return (arguments & captured & !used != Live::EMPTY).then_some(index + 1);
+      let arguments = crate::registers::range(base + 1, base + args.len() + 1);
+      return Some((index + 1, arguments));
     }
-    if dst < base || matches!(source, Method(..) | Closure(..) | Spread(_)) {
+    if *dst < base || matches!(source, Method(..) | Closure(..) | Spread(_)) {
       return None;
     }
   }
   None
+}
+
+fn call_argument_setup(body: &[Stmt], captured: Live, used: Live) -> Option<usize> {
+  let [Stmt::Set(dst, source), tail @ ..] = body else {
+    return None;
+  };
+  let ([Reg(base)], [Up(_) | Global(_)]) = (dst.as_slice(), source.as_slice()) else {
+    return None;
+  };
+  let (length, arguments) = fixed_call_setup(tail, *base)?;
+  (arguments & captured & !used != Live::EMPTY).then_some(length + 1)
+}
+
+fn captured_method_setup(body: &[Stmt], captured: Live, used: Live) -> Option<usize> {
+  let [Stmt::Set(saved, object), Stmt::Set(callee, lookup), tail @ ..] = body else {
+    return None;
+  };
+  let ([Reg(saved)], [Reg(receiver) | RetainedLocal(receiver)], [Reg(base)], [Field(table, key)]) = (
+    saved.as_slice(),
+    object.as_slice(),
+    callee.as_slice(),
+    lookup.as_slice(),
+  ) else {
+    return None;
+  };
+  if *saved != *base + 1
+    || receiver >= base
+    || !matches!(table.as_ref(), Reg(slot) if slot == saved)
+    || !matches!(key.as_ref(), K(_))
+    || !captured.contains(*base)
+    || used.contains(*base)
+  {
+    return None;
+  }
+  let (length, arguments) = fixed_call_setup(tail, *base)?;
+  arguments.contains(*saved).then_some(length + 2)
 }
 
 // A private local captured by a returning arm cannot remain open in a sibling.
@@ -716,7 +746,9 @@ pub(super) fn scope_returning_captures(
         .and_then(method_result_slots)
         .filter(|&slots| slots & used == Live::EMPTY && slots & captured != Live::EMPTY)
         .map(|_| 4);
-      let length = method.or_else(|| call_argument_setup(&arm[index..], captured, used));
+      let length = method
+        .or_else(|| call_argument_setup(&arm[index..], captured, used))
+        .or_else(|| captured_method_setup(&arm[index..], captured, used));
       if let Some(length) = length {
         // Fold the call before scoping locals that reuse its receiver or
         // argument slots. Those temporaries precede the captured bindings.
