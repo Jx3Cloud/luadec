@@ -1625,7 +1625,7 @@ fn simplify(
                 changed = true;
                 continue;
               }
-            } else if let Some((next, after)) = rev.last_mut() {
+            } else if let Some(((next, after), following)) = rev.split_last_mut() {
               // Reuse a local already returned by the preceding guard.
               let returns_slot = |stmt: &Stmt| matches!(stmt, Stmt::Return(v) if matches!(v.as_slice(), [Reg(dst)] if dst == r));
               let returned_early = returns_slot(next)
@@ -1649,9 +1649,20 @@ fn simplify(
                 && matches!(&*next, Stmt::If(test, yes, no) if test.reads().contains(*r)
                   && [yes, no].into_iter().any(|arm| matches!(arm.first(), Some(Stmt::Set(to, _))
                     if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))));
+              // An early return can also precede a declaration above the
+              // guard's original call-result slot in the enclosing block.
+              let before_following_local = keep_unused_initializers
+                && matches!(value, Call(..) | Method(..))
+                && matches!((&*next, following.last()),
+                  (Stmt::If(test, yes, no), Some((Stmt::Set(to, _), _)))
+                    if test.reads().contains(*r)
+                      && ((yes.is_empty() && matches!(no.as_slice(), [Stmt::Return(_)]))
+                        || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return(_)])))
+                      && matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1));
               if !returned_early
                 && !returns_reassigned_table
                 && !before_branch_local
+                && !before_following_local
                 && through(next, *after, on_break) & bit(*r) == Live::EMPTY
                 && (store_field_function(next, *r, value, cells)
                   || substitute(next, *r, value, pins))

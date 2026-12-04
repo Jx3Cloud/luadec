@@ -3856,6 +3856,38 @@ fn keeps_a_guard_call_result_before_a_branch_local() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_returning_guard_result_before_the_next_local() -> Result<()> {
+  let sample = r#"
+    function UpdateLabel(window)
+      local member = GetActiveMember()
+      if not member then return end
+      local label = Text.WAITING
+      window:SetText(label)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local member, calls = nil, 0
+      Text = {WAITING = "Waiting"}
+      function GetActiveMember() return member end
+      local window = {}
+      function window:SetText(text)
+        assert(self == window and text == "Waiting")
+        calls = calls + 1
+      end
+      UpdateLabel(window)
+      member = {}
+      UpdateLabel(window)
+      assert(calls == 1)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
   let sample = r#"
     function Read(useSample)
