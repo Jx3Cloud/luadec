@@ -3823,6 +3823,39 @@ fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_guard_call_result_before_a_branch_local() -> Result<()> {
+  let sample = r#"
+    function Paint(window)
+      local name = window:GetName()
+      if name == "Label" then
+        local color = window.color
+        window:SetColor(color[1], color[2], color[3])
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local selected = "Label"
+      local window = {color = {64, 128, 255}}
+      function window:GetName() assert(self == window); return selected end
+      function window:SetColor(r, g, b)
+        assert(self == window and r == 64 and g == 128 and b == 255)
+        calls = calls + 1
+      end
+      Paint(window)
+      selected = "Other"
+      Paint(window)
+      assert(calls == 1)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
   let sample = r#"
     function Read(useSample)

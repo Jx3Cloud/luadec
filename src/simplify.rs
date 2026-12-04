@@ -1642,8 +1642,16 @@ fn simplify(
                 && matches!(remaining.iter().rfind(|stmt| stmt.free_registers().contains(*r)),
                   Some(Stmt::Set(to, from)) if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(dst)], [Table { fields, .. }]) if dst == r && fields.is_empty()));
+              // Inlining a guard call can move the first local in its branch
+              // down a register. Keep the original slot reserved at -O0.
+              let before_branch_local = keep_unused_initializers
+                && matches!(value, Call(..) | Method(..))
+                && matches!(&*next, Stmt::If(test, yes, no) if test.reads().contains(*r)
+                  && [yes, no].into_iter().any(|arm| matches!(arm.first(), Some(Stmt::Set(to, _))
+                    if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))));
               if !returned_early
                 && !returns_reassigned_table
+                && !before_branch_local
                 && through(next, *after, on_break) & bit(*r) == Live::EMPTY
                 && (store_field_function(next, *r, value, cells)
                   || substitute(next, *r, value, pins))
