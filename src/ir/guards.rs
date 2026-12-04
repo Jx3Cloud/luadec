@@ -70,12 +70,21 @@ impl Lift<'_> {
   // the fallthrough starts above a tested register, it can still be a local.
   fn branch_value_base(&self, test: usize) -> Option<usize> {
     let start = test + 2;
-    let end = self.target(test + 1)?.min(start + 32);
+    let jump = self.target(test + 1)?;
+    // An immediate return has no operands to inspect. The continuing path
+    // can still show which slots were reserved when the guard ran.
+    if jump == start + 1 && matches!(self.ins(start), Some((30, _, 1, ..))) {
+      return self.prepared_value_base(jump, self.f.code.len());
+    }
+    self.prepared_value_base(start, jump)
+  }
+
+  fn prepared_value_base(&self, start: usize, end: usize) -> Option<usize> {
     let (first, base, ..) = self.ins(start)?;
     if !super::values::value_instruction(self.f.code[start]) {
       return None;
     }
-    for pc in start + 1..end {
+    for pc in start + 1..end.min(start + 32) {
       let (op, dest, count, ..) = self.ins(pc)?;
       let call = matches!(first, 0 | 4..=6 | 11) && matches!(op, 28 | 29);
       let computed_return = op == 30 && count != 1;

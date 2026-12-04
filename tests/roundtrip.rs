@@ -176,6 +176,15 @@ fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
     function StoreInline(api)
       if api.name() == 'clear' then Panel.selected = true end
     end
+    function ContinueAfterReturn(api)
+      local ready = api.ready()
+      if not ready then return end
+      api.act(6)
+    end
+    function ContinueAfterInlineReturn(api)
+      if not api.ready() then return end
+      api.act(7)
+    end
   "#;
   check(
     sample,
@@ -214,6 +223,14 @@ fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
       StoreInline(api)
       assert(Selected == nil and not Panel.visible and Panel.selected)
       assert(StoreUpvalue(api) == 4)
+      ContinueAfterReturn(api)
+      ContinueAfterInlineReturn(api)
+      assert(table.concat(trace, ','):sub(-3) == '6,7')
+      api.ready = function() return false end
+      local before = #trace
+      ContinueAfterReturn(api)
+      ContinueAfterInlineReturn(api)
+      assert(#trace == before)
       return table.concat(trace, ",")
     "#,
     &[".rank()", ".ready() then", "act(5)"],
