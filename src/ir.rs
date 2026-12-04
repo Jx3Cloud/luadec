@@ -47,7 +47,8 @@ pub(crate) enum Expr {
 #[derive(Debug)]
 pub(crate) enum Stmt {
   Set(Vec<Expr>, Vec<Expr>),
-  Call(Expr),
+  // Operand folding can erase the register that held the original callable.
+  Call { base: usize, expression: Expr },
   Return(Vec<Expr>),
   Break,
   // Retains a branch that contains no executable statements.
@@ -88,7 +89,7 @@ impl Stmt {
     };
     match self {
       Stmt::Set(l, r) => all(l) | all(r),
-      Stmt::Call(c) => c.reads(),
+      Stmt::Call { expression, .. } => expression.reads(),
       Stmt::Return(v) => all(v),
       Stmt::Break | Stmt::Empty => Registers::EMPTY,
       Stmt::Close(slots) => *slots,
@@ -631,7 +632,7 @@ fn while_loop(mut body: Vec<Stmt>) -> Stmt {
   }
   if let Some(i) = body
     .iter()
-    .position(|stmt| !matches!(stmt, Stmt::Set(..) | Stmt::Call(_)))
+    .position(|stmt| !matches!(stmt, Stmt::Set(..) | Stmt::Call { .. }))
   {
     if let Some(guard) = break_guard(&body[i]) {
       let rest = body.split_off(i + 1);
@@ -1144,7 +1145,10 @@ impl<'a> Lift<'a> {
             pc = next;
             continue;
           } else if c == 1 {
-            Stmt::Call(call)
+            Stmt::Call {
+              base: a,
+              expression: call,
+            }
           } else {
             Stmt::Set(regs(a, c - 1), vec![call])
           }

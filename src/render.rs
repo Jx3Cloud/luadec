@@ -556,7 +556,7 @@ impl Render {
           if local { "local " } else { "" }
         )
       }
-      Stmt::Call(e) => self.expr(e, n, s, id, d)?,
+      Stmt::Call { expression, .. } => self.expr(expression, n, s, id, d)?,
       Stmt::Break => "break".into(),
       Stmt::Empty => return Ok(()),
       Stmt::Locals(..) => {

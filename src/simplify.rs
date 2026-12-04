@@ -171,7 +171,7 @@ fn live_in(stmt: &Stmt, after: Live, on_break: Live) -> Live {
             .fold(Live::EMPTY, |m, x| m | x.reads())
       }
       Stmt::Return(v) | Stmt::Each(_, _, v, _) | Stmt::For(_, v, _) => reads(v),
-      Stmt::If(c, _, _) | Stmt::Call(c) => c.reads(),
+      Stmt::If(c, _, _) | Stmt::Call { expression: c, .. } => c.reads(),
       Stmt::ElseIf(arms, _) => arms[0].0.reads(),
       Stmt::List(r, _, v) => bit(*r) | reads(v),
       Stmt::Close(slots) => *slots,
@@ -193,7 +193,7 @@ fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
         visit(e)
       }
     }
-    Stmt::Call(e) | Stmt::If(e, _, _) => visit(e),
+    Stmt::Call { expression: e, .. } | Stmt::If(e, _, _) => visit(e),
     // Only the first test runs on every entry into the ladder.
     Stmt::ElseIf(arms, _) => visit(&mut arms[0].0),
     Stmt::Return(v) | Stmt::List(_, _, v) | Stmt::For(_, v, _) | Stmt::Each(_, _, v, _) => {
@@ -1557,7 +1557,7 @@ fn simplify(
               // calls use the original temporary range above the local.
               let initialized_before_effect = keep_unused_initializers
                 && matches!(value, Nil)
-                && matches!(rev.as_slice(), [.., (Stmt::Set(to, from), _), (Stmt::Call(_), _)]
+                && matches!(rev.as_slice(), [.., (Stmt::Set(to, from), _), (Stmt::Call { .. }, _)]
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(dst)], [Call(..) | Method(..)]) if dst == r));
               // A nil declaration can reserve the slot below a call's
@@ -1649,20 +1649,33 @@ fn simplify(
                 && matches!(&*next, Stmt::If(test, yes, no) if test.reads().contains(*r)
                   && [yes, no].into_iter().any(|arm| matches!(arm.first(), Some(Stmt::Set(to, _))
                     if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))));
-              // An early return can also precede a declaration above the
+              // An early return can precede a declaration or call above the
               // guard's original call-result slot in the enclosing block.
-              let before_following_local = keep_unused_initializers
+              let before_following_local_or_call = keep_unused_initializers
                 && matches!(value, Call(..) | Method(..))
                 && matches!((&*next, following.last()),
-                  (Stmt::If(test, yes, no), Some((Stmt::Set(to, _), _)))
+                  (Stmt::If(test, yes, no), Some((stmt, _)))
                     if test.reads().contains(*r)
                       && ((yes.is_empty() && matches!(no.as_slice(), [Stmt::Return(_)]))
                         || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return(_)])))
-                      && matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1));
+                      && (matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
+                        || matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1)));
+              // Field stores can precede a call without declaring a local.
+              // Use the original call base to keep the guard's slot reserved.
+              let before_branch_call = keep_unused_initializers
+                && matches!(value, Call(..) | Method(..))
+                && matches!(&*next, Stmt::If(test, yes, no) if test.reads().contains(*r)
+                && [yes, no].into_iter().any(|arm| {
+                  let first = arm.iter().find(|stmt| !matches!(stmt, Stmt::Set(to, _)
+                    if to.iter().all(|target| matches!(target, Field(..)))
+                      && !stmt.free_registers().contains(*r)));
+                  matches!(first, Some(Stmt::Call { base, .. }) if *base == *r + 1)
+                }));
               if !returned_early
                 && !returns_reassigned_table
                 && !before_branch_local
-                && !before_following_local
+                && !before_following_local_or_call
+                && !before_branch_call
                 && through(next, *after, on_break) & bit(*r) == Live::EMPTY
                 && (store_field_function(next, *r, value, cells)
                   || substitute(next, *r, value, pins))

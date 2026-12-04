@@ -3888,6 +3888,59 @@ fn keeps_a_returning_guard_result_before_the_next_local() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_guard_slot_before_an_effectful_branch_call() -> Result<()> {
+  let sample = r#"
+    local callbacks = {}
+    function callbacks.refresh(window)
+      assert(window.active or window.allowRefresh)
+      window.calls = window.calls + 1
+    end
+    function Hover(window)
+      local name = window:GetName()
+      if name == "ResultValue" then
+        window.active = true
+        callbacks.refresh(window)
+      end
+    end
+    function Inline(window)
+      if window:GetName() == "ResultValue" then
+        window.active = true
+        callbacks.refresh(window)
+      end
+    end
+    function After(window)
+      local name = window:GetName()
+      if not name then return end
+      callbacks.refresh(window)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      for _, check in ipairs({Hover, Inline}) do
+        local window = {calls = 0, name = "Other"}
+        function window:GetName() return self.name end
+        check(window)
+        assert(window.active == nil and window.calls == 0)
+        window.name = "ResultValue"
+        check(window)
+        assert(window.active == true and window.calls == 1)
+      end
+      local window = {calls = 0, allowRefresh = true}
+      function window:GetName() return self.name end
+      After(window)
+      assert(window.calls == 0)
+      window.name = "ResultValue"
+      After(window)
+      assert(window.calls == 1)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
   let sample = r#"
     function Read(useSample)
