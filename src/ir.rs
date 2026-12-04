@@ -38,6 +38,7 @@ pub(crate) enum Expr {
   LegacyArgs,
   Spread(Box<Expr>),
   Table {
+    base: usize,
     fields: Vec<(Option<Expr>, Expr)>,
     remaining_records: u64,
   },
@@ -938,6 +939,7 @@ impl<'a> Lift<'a> {
             exponent => (1u64 << (exponent - 1)).saturating_mul((8 + (c & 7)) as u64),
           };
           assign(Expr::Table {
+            base: a,
             fields: Vec::new(),
             remaining_records,
           })

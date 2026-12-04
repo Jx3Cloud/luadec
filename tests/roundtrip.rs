@@ -93,6 +93,54 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn keeps_explicit_table_choices_and_short_circuit_expressions() -> Result<()> {
+  let sample = r#"
+    function BuildExplicit(mark, suffix)
+      local parts
+      if mark == "" then
+        parts = { "label", suffix }
+      else
+        parts = { "label", mark, suffix }
+      end
+      local result = table.concat(parts, "_")
+      return result
+    end
+    function BuildInline(mark, suffix)
+      local parts = mark == "" and { "label", suffix } or { "label", mark, suffix }
+      local result = table.concat(parts, "_")
+      return result
+    end
+  "#;
+  let exercise = r#"
+    assert(BuildExplicit("", "end") == "label_end")
+    assert(BuildExplicit("mid", "end") == "label_mid_end")
+    assert(BuildInline("", "end") == "label_end")
+    return BuildInline("mid", "end")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_an_unused_table_before_an_iterator() -> Result<()> {
+  let sample = r#"
+    function Visit(rows, save)
+      local unused = {}
+      for index, value in pairs(rows) do
+        save(index, value)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local seen = 0
+    Visit({ alpha = 7 }, function(key, value) assert(key == "alpha"); seen = value end)
+    return tostring(seen)
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_locals_used_as_table_assignment_operands() -> Result<()> {
   let sample = r#"
     function SetCached(readKey, readValue)

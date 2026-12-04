@@ -443,6 +443,7 @@ fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) ->
         [Table {
           fields,
           remaining_records,
+          ..
         }],
       ) = (&lhs[..], &mut values[..])
       {
@@ -509,6 +510,7 @@ fn staged_constructor(stmt: &mut Stmt, tail: &mut Vec<(Stmt, Live)>, pins: Live)
     [Table {
       fields,
       remaining_records,
+      ..
     }],
   ) = (to.as_slice(), from.as_mut_slice())
   else {
@@ -947,7 +949,13 @@ pub fn block(
   fold_returns(body, optimization == OptimizationLevel::Readable);
 }
 // Recover lazy value expressions while retaining explicit scalar assignments.
-fn value_choice(test: &Expr, yes: &[Stmt], no: &[Stmt], pins: Live) -> Option<Stmt> {
+fn value_choice(
+  test: &Expr,
+  yes: &[Stmt],
+  no: &[Stmt],
+  pins: Live,
+  optimization: OptimizationLevel,
+) -> Option<Stmt> {
   fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
     let [Stmt::Set(to, values)] = arm else {
       return None;
@@ -974,6 +982,14 @@ fn value_choice(test: &Expr, yes: &[Stmt], no: &[Stmt], pins: Live) -> Option<St
   } else if let Some(value) = boolean_choice(test, yes, no) {
     value
   } else if matches!(yes, Table { .. } | Closure(..)) {
+    if optimization == OptimizationLevel::Roundtrip
+      && matches!((yes, no), (Table { base: left, .. }, Table { base: right, .. })
+        if *left > dst && *right > dst)
+    {
+      // Folding the two assignments inserts a truth test for the first
+      // constructor and compiles it into the destination instead of a temporary.
+      return None;
+    }
     // Constructors can reach this pass before they form a single operand.
     binary("or", binary("and", test.clone(), yes.clone()), no.clone())
   } else {
@@ -1426,7 +1442,7 @@ fn simplify(
       _ => {}
     }
     if let Stmt::If(test, yes, no) = s {
-      if let Some(choice) = value_choice(test, yes, no, pins) {
+      if let Some(choice) = value_choice(test, yes, no, pins, optimization) {
         *s = choice;
       }
     }
@@ -1566,16 +1582,16 @@ fn simplify(
                 && matches!(rev.as_slice(), [.., (Stmt::Set(to, from), _), (Stmt::Call { .. }, _)]
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(dst)], [Call(..) | Method(..)]) if dst == r));
-              // A nil declaration can reserve the slot below a call's
-              // results or below the three hidden loop control registers.
+              // A declaration can reserve the slot below the hidden loop
+              // controls or below a call's multiple results.
               let before_iterator_or_results = keep_unused_initializers
-                && matches!(value, Nil)
                 && match rev.last() {
                   Some((Stmt::For(index, ..) | Stmt::Each(index, ..), _)) => {
-                    index.checked_sub(3) == Some(*r + 1)
+                    (matches!(value, Nil) || empty_table) && index.checked_sub(3) == Some(*r + 1)
                   }
                   Some((Stmt::Set(to, from), _)) if to.len() > 1 => {
-                    matches!(to.first(), Some(Reg(next)) if *next == *r + 1)
+                    matches!(value, Nil)
+                      && matches!(to.first(), Some(Reg(next)) if *next == *r + 1)
                       && matches!(from.as_slice(), [Call(..) | Method(..)])
                   }
                   _ => false,
