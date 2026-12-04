@@ -324,6 +324,55 @@ fn keeps_nested_guard_locals_and_inline_tests() -> Result<()> {
 }
 
 #[test]
+fn keeps_assignments_to_parameter_slots() -> Result<()> {
+  let sample = r#"
+    function ResetUnused(options)
+      if not options then options = {} end
+    end
+    function ReportCount(count, emit)
+      count = 60
+      emit('count ' .. count)
+    end
+    function Defaults(a, b)
+      a, b = a or 4, b or 7
+      return a, b
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local output
+      ResetUnused(nil)
+      ResetUnused({})
+      ReportCount(3, function(text) output = text end)
+      assert(output == 'count 60')
+      local a, b = Defaults(nil, 2)
+      assert(a == 4 and b == 2)
+      return output
+    "#,
+    &[" or {}", " = 60"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(
+    original.main.children.len(),
+    compiled.main.children.len(),
+    "{source}"
+  );
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn restores_nil_locals_before_the_first_temporary() -> Result<()> {
   let sample = r#"
     function ReadSlots(kind)

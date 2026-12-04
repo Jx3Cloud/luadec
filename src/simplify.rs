@@ -803,7 +803,7 @@ pub(super) fn scope_initializers(
   }
 }
 
-pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
+pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live, parameters: Live) {
   let mut segments = Vec::new();
   let mut pins = Live::EMPTY;
   let mut previous = None;
@@ -823,13 +823,29 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
   let mut optimized: Vec<(Live, Live, Vec<Stmt>)> = Vec::new();
   for (start, pins) in segments.into_iter().rev() {
     let mut part = body.split_off(start);
-    simplify(&mut part, exit, Live::EMPTY, pins, cells, constants);
+    simplify(
+      &mut part,
+      exit,
+      Live::EMPTY,
+      pins,
+      cells,
+      constants,
+      parameters,
+    );
     // A window can end halfway through a list element. Rejoin neighboring
     // windows once they are small enough to recover a single Lua constructor.
     if let Some((right_pins, right_exit, right)) = optimized.last_mut() {
       if pins == *right_pins && part.len() + right.len() <= 2048 {
         part.append(right);
-        simplify(&mut part, *right_exit, Live::EMPTY, pins, cells, constants);
+        simplify(
+          &mut part,
+          *right_exit,
+          Live::EMPTY,
+          pins,
+          cells,
+          constants,
+          parameters,
+        );
         exit = before(&part, *right_exit, Live::EMPTY) | pins;
         *right = part;
         continue;
@@ -853,7 +869,15 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
       exit = after;
     }
     if pins != initial_pins {
-      simplify(&mut part, exit, Live::EMPTY, pins, cells, constants);
+      simplify(
+        &mut part,
+        exit,
+        Live::EMPTY,
+        pins,
+        cells,
+        constants,
+        parameters,
+      );
     }
     body.append(&mut part);
   }
@@ -1175,44 +1199,53 @@ fn simplify(
   pins: Live,
   cells: Live,
   constants: &[Constant],
+  parameters: Live,
 ) {
   let mut live = exit;
   for s in body.iter_mut().rev() {
     let across = through(s, live, on_break);
     match s {
       Stmt::If(_, a, b) => {
-        simplify(a, live, on_break, pins, cells, constants);
-        simplify(b, live, on_break, pins, cells, constants)
+        simplify(a, live, on_break, pins, cells, constants, parameters);
+        simplify(b, live, on_break, pins, cells, constants, parameters)
       }
       Stmt::ElseIf(arms, tail) => {
         for (test, b) in arms {
           simplify_expr(test, pins, constants);
-          simplify(b, live, on_break, pins, cells, constants);
+          simplify(b, live, on_break, pins, cells, constants, parameters);
         }
-        simplify(tail, live, on_break, pins, cells, constants);
+        simplify(tail, live, on_break, pins, cells, constants, parameters);
       }
       Stmt::Locals(slots, b) => {
         let scoped_pins = pins | captures(b);
-        simplify(b, live & !*slots, on_break, scoped_pins, cells, constants);
+        simplify(
+          b,
+          live & !*slots,
+          on_break,
+          scoped_pins,
+          cells,
+          constants,
+          parameters,
+        );
       }
       Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) => {
-        simplify(b, across, live, pins, cells, constants)
+        simplify(b, across, live, pins, cells, constants, parameters)
       }
       Stmt::Repeat(b, c) => {
         b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
-        simplify(b, across | live, live, pins, cells, constants);
+        simplify(b, across | live, live, pins, cells, constants, parameters);
         let Some(Stmt::If(value, _, _)) = b.pop() else {
           unreachable!()
         };
         *c = value;
       }
       Stmt::While(setup, c, b) => {
-        simplify(b, across, live, pins, cells, constants);
+        simplify(b, across, live, pins, cells, constants, parameters);
         // Optimize the operand and its setup together. The temporary return
         // represents one condition evaluation each time around the loop.
         let tail = before(b, across, live) | live;
         setup.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
-        simplify(setup, tail, live, pins, cells, constants);
+        simplify(setup, tail, live, pins, cells, constants, parameters);
         if let Some(Stmt::If(value, _, _)) = setup.pop() {
           *c = value
         } else {
@@ -1267,7 +1300,7 @@ fn simplify(
       // Keep any slots that are captured or still needed after this consumer.
       if let (Stmt::Set(slots, values), Some((next, after))) = (&mut s, rev.last_mut()) {
         if slots.len() > 1 && matches!(values.as_slice(), [Nil]) {
-          let across = through(next, *after, on_break) | pins;
+          let across = through(next, *after, on_break) | pins | parameters;
           let count = slots.len();
           slots.retain(|slot| match slot {
             Reg(r) => {
@@ -1286,7 +1319,8 @@ fn simplify(
       }
       if let Stmt::Set(lhs, rhs) = &s {
         if let ([Reg(r)], [value]) = (&lhs[..], &rhs[..]) {
-          if pins & bit(*r) == Live::EMPTY {
+          // Parameter slots remain lexical locals for the function's lifetime.
+          if (pins | parameters) & bit(*r) == Live::EMPTY {
             if live & bit(*r) == Live::EMPTY {
               // A call assignment requests a result even when the local is
               // unread. Keep it distinct from a zero-result call statement.

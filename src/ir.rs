@@ -193,7 +193,12 @@ impl<'a> Node<'a> {
     if let Some(body) = &mut node.body {
       let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
       let initial = unused_entry_local(f, body, incoming).then(|| body.remove(0));
-      crate::simplify::block(body, &f.constants, cells);
+      crate::simplify::block(
+        body,
+        &f.constants,
+        cells,
+        Registers::below(f.signature[1] as usize),
+      );
       if let Some(initial) = initial {
         body.insert(0, initial);
       }
