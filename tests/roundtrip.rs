@@ -109,6 +109,73 @@ fn keeps_entry_literals_that_reserve_a_local_slot() -> Result<()> {
 }
 
 #[test]
+fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
+  let sample = r#"
+    function Compare(api)
+      local rank = api.rank()
+      if rank == 1 then api.act(1) end
+    end
+    function CompareWithCall(api)
+      local rank = api.rank()
+      if rank == api.limit() then api.act(2) end
+    end
+    function Test(api)
+      local ready = api.ready()
+      if not ready then api.act(3) end
+    end
+    function Inline(api)
+      if not api.ready() then api.act(4) end
+    end
+    function Compound(api)
+      local ready = api.ready()
+      if ready and api.rank() == 1 then api.act(5) end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local api = {
+        rank = function() trace[#trace+1] = "rank"; return 1 end,
+        limit = function() trace[#trace+1] = "limit"; return 1 end,
+        ready = function() trace[#trace+1] = "ready"; return false end,
+        act = function(i) trace[#trace+1] = i end,
+      }
+      Compare(api)
+      CompareWithCall(api)
+      Test(api)
+      Inline(api)
+      Compound(api)
+      assert(table.concat(trace, ",") == "rank,1,rank,limit,2,ready,3,ready,4,ready")
+      api.ready = function() return true end
+      Compound(api)
+      return table.concat(trace, ",")
+    "#,
+    &[".rank()", ".ready() then", "act(5)"],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (index, (before, after)) in original
+    .main
+    .children
+    .iter()
+    .zip(&compiled.main.children)
+    .enumerate()
+  {
+    assert_eq!(before.signature, after.signature, "prototype {index}");
+    assert_eq!(before.code, after.code, "prototype {index}");
+    assert!(before.constants == after.constants, "prototype {index}");
+  }
+  Ok(())
+}
+
+#[test]
 fn restores_nil_locals_before_the_first_temporary() -> Result<()> {
   let sample = r#"
     function ReadSlots(kind)

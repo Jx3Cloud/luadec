@@ -14,7 +14,7 @@ impl Expr {
   }
   pub fn reads(&self) -> Live {
     match self {
-      Reg(r) | LookupLocal(r) => bit(*r),
+      Reg(r) | RetainedLocal(r) => bit(*r),
       Field(a, b) | Binary(_, a, b) => a.reads() | b.reads(),
       Call(f, args) | Method(f, _, args) => f.reads() | reads(args),
       Unary(_, a) | Spread(a) => a.reads(),
@@ -34,7 +34,7 @@ impl Expr {
   fn inert(&self) -> bool {
     matches!(
       self,
-      Reg(_) | LookupLocal(_) | K(_) | Bool(_) | Nil | Up(_) | LegacyArgs
+      Reg(_) | RetainedLocal(_) | K(_) | Bool(_) | Nil | Up(_) | LegacyArgs
     )
   }
   fn truth(&self, constants: &[Constant]) -> Option<bool> {
@@ -210,9 +210,9 @@ impl UseSite {
       self.count = 2;
       return;
     }
-    if matches!(e, LookupLocal(r) if *r == self.reg) {
-      // Replacing this read would let the compiler reuse the operand slot
-      // for the lookup result. Keep the producer as its own assignment.
+    if matches!(e, RetainedLocal(r) if *r == self.reg) {
+      // Replacing this read would free a slot that the original compiler
+      // kept reserved. Keep the producer as its own assignment.
       self.count += 2;
       return;
     }
@@ -259,7 +259,7 @@ impl UseSite {
       _ => {}
     }
     if matches!(e, Up(_))
-      || matches!(e, Reg(r) | LookupLocal(r) if self.captured.contains(*r))
+      || matches!(e, Reg(r) | RetainedLocal(r) if self.captured.contains(*r))
       || (!e.inert() && !matches!(e, Spread(_) | Table { .. } | Closure(..) | Varargs))
     {
       self.earlier_effect = true

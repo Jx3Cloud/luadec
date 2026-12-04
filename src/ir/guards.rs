@@ -36,7 +36,7 @@ impl Lift<'_> {
         break;
       }
       let Some(cond) = (if test == start {
-        self.predicate(test)
+        self.branch_predicate(test)
       } else {
         self.guard_operand(start, test, depth)
       }) else {
@@ -59,7 +59,43 @@ impl Lift<'_> {
   }
 
   pub(super) fn predicate(&self, pc: usize) -> Option<Expr> {
+    self.predicate_with_base(pc, 0)
+  }
+
+  pub(super) fn branch_predicate(&self, pc: usize) -> Option<Expr> {
+    self.predicate_with_base(pc, self.branch_call_base(pc).unwrap_or(0))
+  }
+
+  // Calls begin at the first free slot. If the fallthrough arm allocates
+  // its first call above a tested register, that register is still a local.
+  fn branch_call_base(&self, test: usize) -> Option<usize> {
+    let start = test + 2;
+    let end = self.target(test + 1)?.min(start + 32);
+    let (op, base, ..) = self.ins(start)?;
+    if !matches!(op, 0 | 4..=6 | 11) {
+      return None;
+    }
+    for pc in start + 1..end {
+      let (op, dest, ..) = self.ins(pc)?;
+      if matches!(op, 28 | 29) && dest == base {
+        return Some(base);
+      }
+      if dest < base || !super::values::value_instruction(self.f.code[pc]) {
+        break;
+      }
+    }
+    None
+  }
+
+  fn predicate_with_base(&self, pc: usize, branch_base: usize) -> Option<Expr> {
     let (op, a, b, c, _) = self.ins(pc)?;
+    let operand_expr = |r: usize| {
+      if (self.f.signature[1] as usize..branch_base).contains(&r) {
+        Expr::RetainedLocal(r)
+      } else {
+        rk(r)
+      }
+    };
     let operand = |r: usize| {
       if r < 256 {
         r < self.f.signature[3] as usize
@@ -73,17 +109,21 @@ impl Lift<'_> {
         // are already values. Try the lower register first, which matches
         // the compiler's usual order of temporary allocation. Substitution
         // separately checks whether each producer can move into that order.
-        (binary([">", ">="][op - 24], rk(c), rk(b)), a != 0)
+        (
+          binary([">", ">="][op - 24], operand_expr(c), operand_expr(b)),
+          a != 0,
+        )
       }
-      23..=25 if operand(b) && operand(c) => {
-        (binary(["==", "<", "<="][op - 23], rk(b), rk(c)), a != 0)
-      }
+      23..=25 if operand(b) && operand(c) => (
+        binary(["==", "<", "<="][op - 23], operand_expr(b), operand_expr(c)),
+        a != 0,
+      ),
       26 | 27 => {
         let r = if op == 26 { a } else { b };
         if r >= self.f.signature[3] as usize {
           return None;
         }
-        (Expr::Reg(r), c != 0)
+        (operand_expr(r), c != 0)
       }
       _ => return None,
     };
@@ -106,7 +146,7 @@ impl Lift<'_> {
       return None;
     }
     let mut groups = vec![Guard {
-      condition: self.predicate(first)?,
+      condition: self.branch_predicate(first)?,
       jump: first_jump,
     }];
     let mut start = first + 2;

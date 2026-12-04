@@ -111,7 +111,7 @@ pub fn published_names(f: &Function, module: &str) -> BTreeSet<String> {
         Some(Expr::Table { fields, .. }) if writes_global_key(f, body, *key) => {
           public.extend(Record::from_table(f, fields).keys);
         }
-        Some(Expr::Reg(r) | Expr::LookupLocal(r)) if writes_global_key(f, body, *key) => {
+        Some(Expr::Reg(r) | Expr::RetainedLocal(r)) if writes_global_key(f, body, *key) => {
           if let Some(record) = records.get(r) {
             public.extend(record.keys.iter().cloned());
           }
@@ -122,7 +122,7 @@ pub fn published_names(f: &Function, module: &str) -> BTreeSet<String> {
           public.extend(globals.iter().cloned());
         }
         Some(Expr::Field(table, field)) => {
-          let (Expr::Reg(r) | Expr::LookupLocal(r)) = table.as_ref() else {
+          let (Expr::Reg(r) | Expr::RetainedLocal(r)) = table.as_ref() else {
             continue;
           };
           let Some(record) = records.get_mut(r) else {

@@ -20,8 +20,8 @@ pub(crate) enum Capture {
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
   Reg(usize),
-  // A table or index whose register is below the original lookup result.
-  LookupLocal(usize),
+  // This operand occupies a local slot in the original register allocation.
+  RetainedLocal(usize),
   Up(usize),
   Global(usize),
   K(usize),
@@ -340,7 +340,7 @@ fn rk(x: usize) -> Expr {
 }
 fn lookup_operand(operand: usize, dest: usize) -> Expr {
   if operand < dest {
-    Expr::LookupLocal(operand)
+    Expr::RetainedLocal(operand)
   } else {
     rk(operand)
   }
@@ -701,7 +701,8 @@ impl<'a> Lift<'a> {
           } else {
             self.compound_guard(pc, end, depth, local_target)
           };
-          let cond = if let Some((last, cond)) = compound {
+          let single_test = compound.is_none();
+          let mut cond = if let Some((last, cond)) = compound {
             pc = last;
             cond
           } else {
@@ -741,6 +742,9 @@ impl<'a> Lift<'a> {
               pc = join;
               continue;
             }
+          }
+          if op != 27 && single_test {
+            cond = self.branch_predicate(pc)?;
           }
           if self.graph_budget.is_some() {
             if let Some(join) = self
