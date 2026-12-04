@@ -1182,8 +1182,17 @@ impl<'a> Lift<'a> {
         }
         35 => {
           let closes = self.all_captures & !Registers::below(a);
-          // RETURN only copies register values and closes every open upvalue.
-          if closes == Registers::EMPTY || self.ins(next).is_some_and(|i| i.0 == 30) {
+          // A branch-local capture can retain its explicit close before the
+          // function's implicit return. Other returns already close upvalues.
+          let ends_lexical_arm = self.optimization == OptimizationLevel::Roundtrip
+            && next == end
+            && matches!(self.ins(next), Some((30, _, 1, _, _)))
+            && next + 1 == self.f.code.len()
+            && closes == slot(a)
+            && body.first().and_then(Stmt::local_initializer) == Some(slot(a));
+          if closes == Registers::EMPTY
+            || (self.ins(next).is_some_and(|i| i.0 == 30) && !ends_lexical_arm)
+          {
             pc = next;
             continue;
           }

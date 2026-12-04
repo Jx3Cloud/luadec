@@ -1544,10 +1544,20 @@ fn simplify(
                 && matches!(rev.last(), Some((Stmt::Set(to, from), _))
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(next)], [Call(..) | Method(..)]) if next == r));
+              // A nil write can clear a local already used by this block.
+              // A preceding write alone can instead be a reused temporary.
+              let clears_local = keep_unused_initializers
+                && matches!(value, Nil)
+                && remaining
+                  .iter()
+                  .rev()
+                  .find(|stmt| stmt.free_registers().contains(*r))
+                  .is_some_and(|stmt| live_in(stmt, Live::EMPTY, Live::EMPTY).contains(*r));
               if !overwritten_in_branches
                 && !initialized_before_call
                 && !assigned_call
                 && !adjacent_local
+                && !clears_local
                 && (value.inert() || empty_table)
               {
                 changed = true;

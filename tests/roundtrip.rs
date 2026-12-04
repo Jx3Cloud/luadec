@@ -1716,6 +1716,80 @@ fn keeps_a_single_nil_declaration_inside_its_branch() -> Result<()> {
 }
 
 #[test]
+fn retains_a_nil_clear_after_using_the_local_in_a_branch() -> Result<()> {
+  let sample = r#"
+    function HidePopup()
+      local frame = FindPopup()
+      if frame then
+        frame:FadeIn(0)
+        frame:Hide()
+        frame = nil
+        PopupState.fading = false
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls, frame = {}, nil
+      function FindPopup() return frame end
+      PopupState = {fading = true}
+      HidePopup()
+      assert(PopupState.fading and #calls == 0)
+      frame = {
+        FadeIn = function(self, time)
+          assert(self == frame and time == 0)
+          calls[#calls + 1] = "fade"
+        end,
+        Hide = function(self)
+          assert(self == frame)
+          calls[#calls + 1] = "hide"
+        end,
+      }
+      HidePopup()
+      assert(not PopupState.fading and table.concat(calls, ",") == "fade,hide")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_captured_branch_local_before_implicit_return() -> Result<()> {
+  let sample = r#"
+    function Schedule()
+      if Pending() <= 0 then
+        local owner = CurrentFrame
+        FrameCall(function() return owner end)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local pending, callbacks = 1, {}
+      function Pending() return pending end
+      function FrameCall(callback) callbacks[#callbacks + 1] = callback end
+      CurrentFrame = {}
+      Schedule()
+      assert(#callbacks == 0)
+      pending = 0
+      local first = CurrentFrame
+      Schedule()
+      local second = {}
+      CurrentFrame = second
+      Schedule()
+      CurrentFrame = nil
+      assert(#callbacks == 2 and callbacks[1]() == first and callbacks[2]() == second)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_nil_locals_inside_conditional_loops() -> Result<()> {
   let sample = r#"
     function Walk(read, show)
