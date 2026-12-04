@@ -3161,6 +3161,63 @@ fn a_large_initializer_with_a_branch_round_trips() -> Result<()> {
 }
 
 #[test]
+fn keeps_adjacent_scalar_and_nil_declarations_before_branches() -> Result<()> {
+  let sample = r#"
+    function Read(panel, mode)
+      local token = panel.token
+      local active = 0
+      local deadline
+      if mode == 1 then
+        active = FirstActive(token)
+        deadline = FirstDeadline(token)
+      elseif mode == 2 then
+        active = SecondActive(token)
+        deadline = SecondDeadline(token)
+      elseif mode == 3 then
+        active = ThirdActive(token)
+        deadline = ThirdDeadline(token)
+      else
+        return false, 0
+      end
+      local isActive = active > 0
+      local left = 0
+      if type(deadline) == "number" and deadline >= 0 then
+        left = deadline
+      end
+      return isActive, left, active
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function result(label, value)
+        return function(token)
+          assert(token == 7)
+          trace[#trace+1] = label
+          return value
+        end
+      end
+      FirstActive, FirstDeadline = result("first", 1), result("deadline1", 9)
+      SecondActive, SecondDeadline = result("second", 0), result("deadline2", -1)
+      ThirdActive, ThirdDeadline = result("third", 2), result("deadline3", nil)
+      local panel = {token = 7}
+      local active, left, count = Read(panel, 1)
+      assert(active and left == 9 and count == 1)
+      active, left, count = Read(panel, 2)
+      assert(not active and left == 0 and count == 0)
+      active, left, count = Read(panel, 3)
+      assert(active and left == 0 and count == 2)
+      active, left, count = Read(panel, 4)
+      assert(not active and left == 0 and count == nil)
+      return table.concat(trace, ",")
+    "#,
+    &["elseif "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_initialized_slots_before_call_reassignment() -> Result<()> {
   let sample = r#"
     function Estimate(input)

@@ -1488,7 +1488,7 @@ fn simplify(
               // unread. Keep it distinct from a zero-result call statement.
               // Keep the declaration when the branches overwrite its value
               // and the code after them still uses the slot.
-              let overwritten_in_branches = matches!(value, K(_) | Bool(_))
+              let overwritten_in_branches = matches!(value, K(_) | Bool(_) | Nil)
                 && matches!(rev.last(), Some((Stmt::If(..) | Stmt::ElseIf(..), after)) if after.contains(*r));
               // A call's temporary result can still be assigned to an existing local.
               let assigned_call = match (value, remaining.last()) {
@@ -1502,7 +1502,7 @@ fn simplify(
               let adjacent_local = matches!(value, K(_) | Bool(_))
                 && matches!(rev.last(), Some((Stmt::Set(to, from), _))
                   if matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(next)], [K(_) | Bool(_) | Table { .. }]) if *next == *r + 1));
+                    ([Reg(next)], [K(_) | Bool(_) | Nil | Table { .. }]) if *next == *r + 1));
               // The declaration makes the call write to a temporary
               // before assigning its result back to the existing local.
               let initialized_before_call = matches!(value, K(_) | Bool(_) | Nil)
