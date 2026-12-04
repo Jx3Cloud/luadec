@@ -136,6 +136,36 @@ fn keeps_a_computed_store_key_below_the_next_assignment() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_call_before_the_first_reference_to_a_direct_field_key() -> Result<()> {
+  let sample = r#"
+    function UpdateBody(result, index)
+      if index <= 0 then return end
+      local body = GetBody(index)
+      result.payload = body
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function GetBody(index)
+      trace[#trace + 1] = "fetch:" .. index
+      return 13
+    end
+    local result = setmetatable({}, {__newindex = function(target, key, value)
+      trace[#trace + 1] = "store:" .. key .. "=" .. value
+      rawset(target, key, value)
+    end})
+    UpdateBody(result, 0)
+    UpdateBody(result, 7)
+    assert(result.payload == 13)
+    local calls = table.concat(trace, ",")
+    assert(calls == "fetch:7,store:payload=13")
+    return calls
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn completes_a_constructor_before_its_first_capture() -> Result<()> {
   let sample = r#"
     local function report(x) return x * 2 end

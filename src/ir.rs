@@ -731,6 +731,34 @@ impl<'a> Lift<'a> {
     let first = self.first_constant_references();
     first.get(argument) == Some(&(pc - 2)) && first.get(target) == Some(&pc)
   }
+  fn retain_call_before_direct_field_store(
+    &self,
+    pc: usize,
+    table: usize,
+    key: usize,
+    result: usize,
+  ) -> bool {
+    if self.optimization != OptimizationLevel::Roundtrip
+      || key < 256
+      || result <= table
+      || result >= 256
+      || pc < 3
+      || !matches!(self.ins(pc - 1), Some((28, a, 2, 2, _)) if a == result)
+      || !matches!(self.ins(pc - 2), Some((0, a, b, _, _)) if a == result + 1 && b < result)
+    {
+      return false;
+    }
+    let Some((5, function, _, _, callee)) = self.ins(pc - 3) else {
+      return false;
+    };
+    // Parsing an inline assignment would intern the field before the callee.
+    let key = key - 256;
+    let first = self.first_constant_references();
+    function == result
+      && callee < key
+      && first.get(callee) == Some(&(pc - 3))
+      && first.get(key) == Some(&pc)
+  }
   fn retains_key_before_next_store(
     &self,
     pc: usize,
@@ -956,7 +984,12 @@ impl<'a> Lift<'a> {
           } else {
             retain_local_operand(b, a)
           };
-          Stmt::Set(vec![field(Reg(a), key)], vec![retain_local_operand(c, a)])
+          let value = if self.retain_call_before_direct_field_store(pc, a, b, c) {
+            Expr::RetainedLocal(c)
+          } else {
+            retain_local_operand(c, a)
+          };
+          Stmt::Set(vec![field(Reg(a), key)], vec![value])
         }
         10 => {
           // NEWTABLE's C operand is Lua's floating-byte hash capacity. The
