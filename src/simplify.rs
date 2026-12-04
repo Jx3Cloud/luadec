@@ -919,11 +919,18 @@ pub(super) fn scope_initializers(
   let mut later = Live::EMPTY;
   let mut later_values = Live::EMPTY;
   let mut live_after = Live::EMPTY;
+  let mut next_nil_group = Live::EMPTY;
   let suffix: Vec<_> = body
     .iter()
     .rev()
     .map(|stmt| {
-      let after = (later, later_values, live_after);
+      let after = (later, later_values, live_after, next_nil_group);
+      next_nil_group = match stmt {
+        Stmt::Set(targets, values) if targets.len() > 1 && matches!(values.as_slice(), [Nil]) => {
+          stmt.local_initializer().unwrap_or(Live::EMPTY)
+        }
+        _ => Live::EMPTY,
+      };
       let uses = stmt.free_registers();
       later |= uses;
       // The old value cannot escape through a later assignment that
@@ -992,12 +999,12 @@ pub(super) fn scope_initializers(
       .fold(Live::EMPTY, |slots, initialized| slots | initialized)
   }
 
-  let scope_arm = |body: &mut Vec<Stmt>, outside, sibling_nil: Live| {
+  let scope_arm = |body: &mut Vec<Stmt>, outside, sibling_nil: Live, reusable: Live| {
     // An exclusive sibling can reuse a slot for its own nil initializer.
     // The outside registers still protect live and captured outer locals.
     let sibling_only = sibling_nil & !nil_initializers(body);
     let reservations = ScopeReservations {
-      nil: reservations.nil & !sibling_only,
+      nil: reservations.nil & !(sibling_only | reusable),
       ..reservations
     };
     scope_suffix(body, outside, Block::Arm, reservations);
@@ -1011,7 +1018,9 @@ pub(super) fn scope_initializers(
   let sibling_inputs =
     |body: &[Stmt]| before(body, Live::EMPTY, Live::EMPTY) | (registers(body) & reservations.moves);
 
-  for (stmt, (later, later_values, live_after)) in body.iter_mut().zip(suffix.into_iter().rev()) {
+  for (stmt, (later, later_values, live_after, next_nil_group)) in
+    body.iter_mut().zip(suffix.into_iter().rev())
+  {
     let outside = earlier | later;
     match stmt {
       // Lua allocates iteration locals above the loop variables. A later
@@ -1035,8 +1044,25 @@ pub(super) fn scope_initializers(
         // reads and temporary slots reserved by the original allocation.
         let yes_inputs = sibling_inputs(yes);
         let yes_nil = nil_initializers(yes);
-        scope_arm(yes, outside | sibling_inputs(no), nil_initializers(no));
-        scope_arm(no, outside | yes_inputs, yes_nil);
+        // An unused field read can produce a branch-local value in a
+        // slot that the following declaration initializes again.
+        let reusable = |arm: &[Stmt], other: &[Stmt]| match arm {
+          [stmt @ Stmt::Set(_, values)]
+            if other.is_empty() && matches!(values.as_slice(), [Field(..)]) =>
+          {
+            stmt.local_initializer().unwrap_or(Live::EMPTY) & next_nil_group
+          }
+          _ => Live::EMPTY,
+        };
+        let yes_reusable = reusable(yes, no);
+        let no_reusable = reusable(no, yes);
+        scope_arm(
+          yes,
+          outside | sibling_inputs(no),
+          nil_initializers(no),
+          yes_reusable,
+        );
+        scope_arm(no, outside | yes_inputs, yes_nil, no_reusable);
       }
       Stmt::ElseIf(arms, tail) => {
         let mut later = sibling_inputs(tail);
@@ -1051,10 +1077,10 @@ pub(super) fn scope_initializers(
         }
         for ((_, arm), later) in arms.iter_mut().zip(siblings.into_iter().rev()) {
           let used = sibling_inputs(arm);
-          scope_arm(arm, earlier | later, sibling_nil);
+          scope_arm(arm, earlier | later, sibling_nil, Live::EMPTY);
           earlier |= used;
         }
-        scope_arm(tail, earlier, sibling_nil);
+        scope_arm(tail, earlier, sibling_nil, Live::EMPTY);
       }
       Stmt::While(setup, test, body) => {
         scope_suffix(
@@ -1085,6 +1111,39 @@ pub(super) fn scope_initializers(
     }
     // Recovered block locals no longer reserve slots in later statements.
     earlier |= stmt.free_registers();
+  }
+}
+
+pub(super) fn count_scoped_nil(body: &[Stmt], counts: &mut [usize; 256]) {
+  for stmt in body {
+    match stmt {
+      Stmt::Locals(slots, scope) => {
+        if let Some(init @ Stmt::Set(targets, values)) = scope.first() {
+          if matches!(values.as_slice(), [Nil]) && init.local_initializer() == Some(*slots) {
+            for target in targets {
+              if let Reg(reg) = target {
+                counts[*reg] += 1;
+              }
+            }
+          }
+        }
+        count_scoped_nil(scope, counts);
+      }
+      Stmt::If(_, yes, no) | Stmt::While(yes, _, no) => {
+        count_scoped_nil(yes, counts);
+        count_scoped_nil(no, counts);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (_, arm) in arms {
+          count_scoped_nil(arm, counts);
+        }
+        count_scoped_nil(tail, counts);
+      }
+      Stmt::For(_, _, block, _) | Stmt::Each(_, _, _, block, _) | Stmt::Repeat(block, _) => {
+        count_scoped_nil(block, counts);
+      }
+      _ => {}
+    }
   }
 }
 

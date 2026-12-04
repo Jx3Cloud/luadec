@@ -273,11 +273,13 @@ impl<'a> Node<'a> {
           .iter()
           .fold(entry_nil, |missing, stmt| missing & !stmt.free_registers())
       };
-      let reserved_nil = f
+      let mut implicit_nil = entry_nil;
+      let mut nil_writes = [0; 256];
+      let explicit_nil = f
         .code
         .iter()
         .enumerate()
-        .fold(entry_nil, |slots, (pc, word)| {
+        .fold(Registers::EMPTY, |slots, (pc, word)| {
           let (op, a, b, _, _) = fields(*word);
           match op {
             3 if a == b && lift.nil_expression_operand(pc, a) => slots,
@@ -295,12 +297,21 @@ impl<'a> Node<'a> {
             {
               slots
             }
-            3 => slots | range(a, b + 1),
+            3 => {
+              if let Some(writes) = nil_writes.get_mut(a..=b.min(255)) {
+                writes.iter_mut().for_each(|count| *count += 1);
+              }
+              slots | range(a, b + 1)
+            }
             // A propagated move can leave only its source register in the IR.
-            0 if missing_entry.contains(a) => slots | slot(b),
+            0 if missing_entry.contains(a) => {
+              implicit_nil |= slot(b);
+              slots
+            }
             _ => slots,
           }
         });
+      let reserved_nil = explicit_nil | implicit_nil;
       // A move into a nil-initialized local can be removed if no code reads
       // the assignment. The adjacent producer still used the higher slot.
       let reserved_moves = f.code.iter().fold(Registers::EMPTY, |slots, word| {
@@ -340,16 +351,40 @@ impl<'a> Node<'a> {
             slots
           }
         });
-      crate::simplify::scope_initializers(
-        body,
-        Registers::below(incoming) | (unscoped_captures & !branch_captures) | cells,
-        crate::simplify::ScopeReservations {
-          nil: reserved_nil,
-          moves: reserved_moves,
-          copied_results,
-          keep_nil_declarations: optimization == OptimizationLevel::Roundtrip,
-        },
-      );
+      let outer = Registers::below(incoming) | (unscoped_captures & !branch_captures) | cells;
+      let reservations = crate::simplify::ScopeReservations {
+        nil: reserved_nil,
+        moves: reserved_moves,
+        copied_results,
+        keep_nil_declarations: optimization == OptimizationLevel::Roundtrip,
+      };
+      crate::simplify::scope_initializers(body, outer, reservations);
+      if explicit_nil & !implicit_nil != Registers::EMPTY {
+        // A slot whose nil writes all became lexical declarations can
+        // be reused outside those scopes. Keep any implicit entry slots.
+        let mut scoped_nil = [0; 256];
+        crate::simplify::count_scoped_nil(body, &mut scoped_nil);
+        let reusable = nil_writes.iter().zip(scoped_nil).enumerate().fold(
+          Registers::EMPTY,
+          |slots, (reg, (writes, scoped))| {
+            if *writes > 0 && *writes == scoped && !implicit_nil.contains(reg) {
+              slots | slot(reg)
+            } else {
+              slots
+            }
+          },
+        );
+        if reusable != Registers::EMPTY {
+          crate::simplify::scope_initializers(
+            body,
+            outer,
+            crate::simplify::ScopeReservations {
+              nil: reserved_nil & !reusable,
+              ..reservations
+            },
+          );
+        }
+      }
     }
     if let Some(body) = &node.body {
       node.entry_locals = node.entry_nil_slots(body, returned_local, optimization);

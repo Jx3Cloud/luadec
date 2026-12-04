@@ -3850,6 +3850,56 @@ fn copied_varargs_keep_their_pre_loop_local_slots() -> Result<()> {
 }
 
 #[test]
+fn releases_nested_nil_declarations_before_a_cleanup_branch() -> Result<()> {
+  let sample = r#"
+    function Reuse(active, entry, cleanup)
+      if active then
+        if entry then
+          local unused = entry.kind
+        end
+        local actor, kind
+        if Select() then
+          actor = LoadMember()
+          kind = "member"
+        else
+          actor = LoadAlternate()
+          kind = "alternate"
+        end
+        if actor then Publish(actor, kind) end
+      end
+      if cleanup then
+        local first = Remove(1)
+        if first then Record(first) end
+        local second = Remove(2)
+        if second then Record(second) end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, selectMember = {}, true
+      function Record(value) trace[#trace + 1] = tostring(value) end
+      function Select() return selectMember end
+      function LoadMember() return 'Ari' end
+      function LoadAlternate() return 'Bo' end
+      function Publish(actor, kind) Record(actor .. '-' .. kind) end
+      function Remove(index) Record(index); if index == 2 then return 'removed' end end
+      local entry = setmetatable({}, {__index = function(_, key) Record(key) end})
+      Reuse(false, entry, true)
+      Reuse(true, entry, false)
+      selectMember = false
+      Reuse(true, nil, true)
+      local outcome = table.concat(trace, ',')
+      assert(outcome == '1,2,removed,kind,Ari-member,Bo-alternate,1,2,removed')
+      return outcome
+    "#,
+    &["then\n      local ", "then\n    local "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_short_circuit_nil_operand_inside_its_branch() -> Result<()> {
   let sample = r#"
     function Resolve(canRead, key)
