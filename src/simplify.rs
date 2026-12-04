@@ -1207,17 +1207,28 @@ fn simplify(
   let mut live = exit;
   for s in body.iter_mut().rev() {
     let across = through(s, live, on_break);
+    let simplify_arm = |arm: &mut Vec<Stmt>| {
+      // A single unused scalar has no consumer to inline into. Keep the
+      // local declaration that gives this arm its original instruction.
+      if matches!(arm.as_slice(), [Stmt::Set(to, from)]
+        if matches!((to.as_slice(), from.as_slice()), ([Reg(slot)], [K(_) | Bool(_)])
+          if !(live | pins | parameters).contains(*slot)))
+      {
+        return;
+      }
+      simplify(arm, live, on_break, pins, cells, constants, parameters);
+    };
     match s {
       Stmt::If(_, a, b) => {
-        simplify(a, live, on_break, pins, cells, constants, parameters);
-        simplify(b, live, on_break, pins, cells, constants, parameters)
+        simplify_arm(a);
+        simplify_arm(b);
       }
       Stmt::ElseIf(arms, tail) => {
         for (test, b) in arms {
           simplify_expr(test, pins, constants);
-          simplify(b, live, on_break, pins, cells, constants, parameters);
+          simplify_arm(b);
         }
-        simplify(tail, live, on_break, pins, cells, constants, parameters);
+        simplify_arm(tail);
       }
       Stmt::Locals(slots, b) => {
         let scoped_pins = pins | captures(b);

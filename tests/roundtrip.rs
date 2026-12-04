@@ -58,6 +58,48 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn keeps_a_scalar_declared_in_a_single_statement_branch() -> Result<()> {
+  let sample = r#"
+    function Guard(read)
+      if read() > 0 then
+        local unused = 1
+      end
+    end
+    function Choose(read)
+      if read() then return true end
+      return false
+    end
+  "#;
+  check(
+    sample,
+    r#"
+    local calls = 0
+    Guard(function() calls = calls + 1; return 1 end)
+    Guard(function() calls = calls + 1; return 0 end)
+    assert(Choose(function() return 0 end))
+    assert(not Choose(function() return nil end))
+    assert(calls == 2)
+    return 'checked'
+  "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn scopes_repeated_branch_locals_and_locals_before_a_loop_break() -> Result<()> {
   let sample = r#"
     function ShowChanges(frame, info)
