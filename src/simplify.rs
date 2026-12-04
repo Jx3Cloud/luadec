@@ -934,6 +934,20 @@ pub fn block(
     while let Some((more_pins, after, mut tail)) = windows.next_if(|(next, _, tail)| {
       *next != pins && pins & !*next == Live::EMPTY && part.len() + tail.len() <= 2048
     }) {
+      // Finish earlier record stores before treating their destination as
+      // captured. Liveness still includes the later closure's read of it.
+      let fresh = more_pins & !pins;
+      if optimization == OptimizationLevel::Roundtrip
+        && pins != initial_pins
+        && part.iter().any(|stmt| {
+          matches!(stmt, Stmt::Set(to, values)
+          if matches!((to.as_slice(), values.as_slice()),
+            ([Reg(owner)], [Table {remaining_records, ..}])
+              if fresh.contains(*owner) && *remaining_records > 0))
+        })
+      {
+        simplify(&mut part, exit, Live::EMPTY, pins, &settings);
+      }
       part.append(&mut tail);
       pins = more_pins;
       exit = after;

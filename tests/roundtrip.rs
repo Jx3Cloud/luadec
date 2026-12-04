@@ -93,6 +93,52 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn completes_a_constructor_before_its_first_capture() -> Result<()> {
+  let sample = r#"
+    local function report(x) return x * 2 end
+    local scale = 5
+    local definitions = {
+      make = function(n) return report(n) end,
+      default = function() return scale end,
+      empty = function() return 0 end,
+    }
+    function LookupDefinition(key) return definitions[key] end
+  "#;
+  let exercise = r#"
+    assert(LookupDefinition("make")(9) == 18)
+    assert(LookupDefinition("default")() == 5)
+    return tostring(LookupDefinition("empty")())
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_the_old_binding_while_an_already_captured_table_is_replaced() -> Result<()> {
+  let sample = r#"
+    function ReplaceTable(remember, observe)
+      local binding = { old = true }
+      remember(function() return binding end)
+      binding = {
+        observed = observe(),
+        read = function() return binding end,
+      }
+      return binding
+    end
+  "#;
+  let exercise = r#"
+    local saved
+    local result = ReplaceTable(function(read) saved = read end, function()
+      assert(saved().old)
+      return 12
+    end)
+    assert(result.read() == result and saved() == result)
+    return tostring(result.observed)
+  "#;
+  check(sample, exercise, &[])
+}
+
+#[test]
 fn recovers_table_fields_before_a_loop_reuses_the_closure_slot() -> Result<()> {
   let sample = r#"
     local name
