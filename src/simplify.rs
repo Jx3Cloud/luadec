@@ -1511,7 +1511,7 @@ fn simplify(
                     true
                   }
                   [.., (Stmt::Set(to, from), _)] => matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(next)], [K(_) | Bool(_) | Nil | Table { .. } | Call(..) | Method(..)]) if *next == *r + 1),
+                    ([Reg(next)], [K(_) | Bool(_) | Nil | Table { .. } | Call(..) | Method(..) | Field(..) | Unary(..) | Binary(..)]) if *next == *r + 1),
                   _ => false,
                 };
               // The declaration makes the call write to a temporary

@@ -3331,6 +3331,63 @@ fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
 }
 
 #[test]
+fn preserves_declarations_before_adjacent_expression_results() -> Result<()> {
+  for (expression, operation) in [
+    ("input.estimate", "field"),
+    ("-input", "negate"),
+    ("input + 3", "add"),
+  ] {
+    let sample = format!(
+      r#"
+      function Read(input, present)
+        local choice = 0
+        local estimate = {expression}
+        if present then
+          choice = First(estimate)
+        else
+          choice = Default(estimate)
+        end
+        return choice, estimate
+      end
+    "#
+    );
+    let exercise = format!(
+      r#"
+      local calls = {{}}
+      local function read(kind)
+        calls[#calls+1] = kind
+        return 7
+      end
+      local input = {{}}
+      setmetatable(input, {{
+        __index = function(_, key) assert(key == "estimate"); return read("field") end,
+        __unm = function(value) assert(value == input); return read("negate") end,
+        __add = function(left, right) assert(left == input and right == 3); return read("add") end,
+      }})
+      function First(value)
+        assert(value == 7)
+        calls[#calls+1] = "first"
+        return 31
+      end
+      function Default(value)
+        assert(value == 7)
+        calls[#calls+1] = "default"
+      end
+      local choice, estimate = Read(input, true)
+      assert(choice == 31 and estimate == 7)
+      choice, estimate = Read(input, false)
+      assert(choice == nil and estimate == 7)
+      assert(table.concat(calls, ",") == "{operation},first,{operation},default")
+      return "checked"
+    "#
+    );
+    check(&sample, &exercise, &[])?;
+    check_executable_roundtrip(&sample)?;
+  }
+  Ok(())
+}
+
+#[test]
 fn preserves_initialized_slots_before_call_reassignment() -> Result<()> {
   let sample = r#"
     function Estimate(input)
