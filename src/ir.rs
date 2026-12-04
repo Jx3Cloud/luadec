@@ -220,19 +220,43 @@ impl<'a> Node<'a> {
           .iter()
           .fold(entry_nil, |missing, stmt| missing & !stmt.free_registers())
       };
-      let reserved_nil = f.code.iter().fold(entry_nil, |slots, word| {
-        let (op, a, b, _, _) = fields(*word);
-        match op {
-          3 => slots | range(a, b + 1),
-          // A propagated move can leave only its source register in the IR.
-          0 if missing_entry.contains(a) => slots | slot(b),
-          _ => slots,
+      let reserved_nil = f
+        .code
+        .iter()
+        .enumerate()
+        .fold(entry_nil, |slots, (pc, word)| {
+          let (op, a, b, _, _) = fields(*word);
+          match op {
+            // A single nil loaded for an immediate return is local to that exit.
+            3 if a == b
+              && f.code.get(pc + 1).is_some_and(|next| {
+                let (op, start, count, ..) = fields(*next);
+                op == 30 && start == a && count == 2
+              }) =>
+            {
+              slots
+            }
+            3 => slots | range(a, b + 1),
+            // A propagated move can leave only its source register in the IR.
+            0 if missing_entry.contains(a) => slots | slot(b),
+            _ => slots,
+          }
+        });
+      // A move into a nil-initialized local can be removed if no code reads
+      // the assignment. The adjacent producer still used the higher slot.
+      let reserved_moves = f.code.iter().fold(Registers::EMPTY, |slots, word| {
+        let (op, dst, src, ..) = fields(*word);
+        if op == 0 && src == dst + 1 && reserved_nil.contains(dst) {
+          slots | slot(src)
+        } else {
+          slots
         }
       });
       crate::simplify::scope_initializers(
         body,
         Registers::below(incoming) | lift.all_captures | cells,
         reserved_nil,
+        reserved_moves,
       );
       if f.signature[3] > 100 && !fits_wide_frame(f, body, cells) {
         node.body = None;

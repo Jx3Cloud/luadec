@@ -672,7 +672,12 @@ fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
 // An initializer can introduce a lexical local inside a branch or an
 // iteration when it writes before any use and the slot is private to the body.
 // Keep captured slots and values used outside that body in their scope.
-pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_nil: Live) {
+pub(super) fn scope_initializers(
+  body: &mut [Stmt],
+  mut earlier: Live,
+  reserved_nil: Live,
+  reserved_moves: Live,
+) {
   let mut later = Live::EMPTY;
   let mut later_values = Live::EMPTY;
   let suffix: Vec<_> = body
@@ -690,7 +695,7 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_
     .collect();
 
   let scope_suffix = |body: &mut Vec<Stmt>, outside: Live, reserved: Live, late_groups: bool| {
-    scope_initializers(body, outside, reserved_nil);
+    scope_initializers(body, outside, reserved_nil, reserved_moves);
     let mut seen = outside | reserved;
     let locals: Vec<_> = body
       .iter()
@@ -722,6 +727,8 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_
       .iter()
       .fold(Live::EMPTY, |regs, stmt| regs | stmt.free_registers())
   }
+  let sibling_inputs =
+    |body: &[Stmt]| before(body, Live::EMPTY, Live::EMPTY) | (registers(body) & reserved_moves);
 
   for (stmt, (later, later_values)) in body.iter_mut().zip(suffix.into_iter().rev()) {
     let used = stmt.free_registers();
@@ -738,24 +745,28 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_
         earlier | later_values | reads(iter) | Live::below(*r + *count),
         Live::EMPTY,
       ),
-      Stmt::Locals(slots, body) => scope_initializers(body, outside | *slots, reserved_nil),
+      Stmt::Locals(slots, body) => {
+        scope_initializers(body, outside | *slots, reserved_nil, reserved_moves)
+      }
       Stmt::If(test, yes, no) => {
         let outside = outside | test.reads();
-        let yes_slots = registers(yes);
-        scope_arm(yes, outside | registers(no));
-        scope_arm(no, outside | yes_slots);
+        // Sibling arms can reuse the same local slot. Protect incoming
+        // reads and temporary slots reserved by the original allocation.
+        let yes_inputs = sibling_inputs(yes);
+        scope_arm(yes, outside | sibling_inputs(no));
+        scope_arm(no, outside | yes_inputs);
       }
       Stmt::ElseIf(arms, tail) => {
-        let mut later = registers(tail);
+        let mut later = sibling_inputs(tail);
         let mut earlier = outside;
         let mut siblings = Vec::with_capacity(arms.len());
         for (test, arm) in arms.iter().rev() {
           siblings.push(later);
-          later |= registers(arm);
+          later |= sibling_inputs(arm);
           earlier |= test.reads();
         }
         for ((_, arm), later) in arms.iter_mut().zip(siblings.into_iter().rev()) {
-          let used = registers(arm);
+          let used = sibling_inputs(arm);
           scope_arm(arm, earlier | later);
           earlier |= used;
         }
@@ -769,6 +780,7 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_
           body,
           outside | registers(setup) | test.reads(),
           reserved_nil,
+          reserved_moves,
         );
         if let Some(slots) = setup.first().and_then(Stmt::local_initializer) {
           if slots & (earlier | later_values | reserved_nil) == Live::EMPTY {
@@ -782,7 +794,9 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_
           }
         }
       }
-      Stmt::Repeat(body, test) => scope_initializers(body, outside | test.reads(), reserved_nil),
+      Stmt::Repeat(body, test) => {
+        scope_initializers(body, outside | test.reads(), reserved_nil, reserved_moves)
+      }
       _ => {}
     }
     earlier |= used;

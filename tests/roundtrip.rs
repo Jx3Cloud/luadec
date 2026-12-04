@@ -447,6 +447,81 @@ fn localizes_initializers_after_earlier_branch_statements() -> Result<()> {
 }
 
 #[test]
+fn keeps_sibling_branch_locals_in_their_own_scopes() -> Result<()> {
+  let sample = r#"
+    function ShowChoice(frame)
+      local name = frame:GetName()
+      if name == "left" then
+        local item = frame:Lookup("first")
+        item:Show()
+      elseif name == "right" then
+        local item = frame:Lookup("second")
+        item:Show()
+      end
+    end
+    function ReadActors(id, owner, alternate)
+      local actor = GetMember(owner)
+      local first
+      if IsMember(id) then first = GetMember(id) else first = GetPeer(id) end
+      local second
+      if IsMember(alternate) then second = GetMember(alternate) else second = GetPeer(alternate) end
+    end
+    function FindLinkedPeer(member)
+      local marker = member.GetMarker(2)
+      if marker then
+        local link = GetPeer(marker.id)
+        if link and (link.kind == 3 or link.kind == 4) then return link end
+      end
+      return nil
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function log(value) trace[#trace+1] = value end
+      local frame = {
+        GetName = function(self) return self.name end,
+        Lookup = function(_, item) return {Show = function() log(item) end} end,
+      }
+      for _, name in ipairs({"left", "right", "other"}) do
+        frame.name = name
+        ShowChoice(frame)
+      end
+      function IsMember(id) log("is"..id); return id == 1 end
+      function GetMember(id) log("member"..id); return id end
+      function GetPeer(id) log("peer"..id); return id end
+      ReadActors(1, 9, 2)
+      assert(table.concat(trace, ',') == 'first,second,member9,is1,member1,is2,peer2')
+      function GetPeer(id) if id == 2 then return {kind = 4} end end
+      assert(FindLinkedPeer({GetMarker = function() return {id = 2} end}).kind == 4)
+      assert(select('#', FindLinkedPeer({GetMarker = function() return {id = 0} end})) == 1)
+      assert(FindLinkedPeer({GetMarker = function() end}) == nil)
+      return 'checked'
+    "#,
+    &[":Lookup(\"first\")", ":Lookup(\"second\")"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(
+    original.main.children.len(),
+    compiled.main.children.len(),
+    "{source}"
+  );
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_later_initializers_inside_their_loop() -> Result<()> {
   let sample = r#"
     function CopyLimits(entries, limits, result)
