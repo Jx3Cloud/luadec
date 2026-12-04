@@ -3161,6 +3161,45 @@ fn a_large_initializer_with_a_branch_round_trips() -> Result<()> {
 }
 
 #[test]
+fn short_circuit_updates_keep_the_old_value_on_the_rejected_edge() -> Result<()> {
+  let sample = r#"
+    function Select(current, available, fetch)
+      if available then
+        current = fetch(current) or current
+      end
+      return current
+    end
+    function Keep(current, fetch)
+      current = fetch(current) and current
+      return current
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local function fetch(result)
+        return function(old)
+          assert(old == "old")
+          calls = calls + 1
+          return result, "discarded"
+        end
+      end
+      assert(Select("old", false, fetch("new")) == "old" and calls == 0)
+      assert(Select("old", true, fetch(false)) == "old" and calls == 1)
+      assert(Select("old", true, fetch(nil)) == "old" and calls == 2)
+      assert(Select("old", true, fetch(0)) == 0 and calls == 3)
+      assert(Keep("old", fetch(false)) == false and calls == 4)
+      assert(Keep("old", fetch(nil)) == nil and calls == 5)
+      assert(Keep("old", fetch(0)) == "old" and calls == 6)
+      return calls
+    "#,
+    &[" or ", " and "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn forward_edges_copy_testset_only_on_the_taken_path() -> Result<()> {
   // The package compiler forwards jumps through both arms of TESTSET.
   // Generate overlapping branch tails that the bundled compiler would

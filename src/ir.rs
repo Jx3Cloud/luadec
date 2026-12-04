@@ -823,6 +823,14 @@ impl<'a> Lift<'a> {
           if dest < pc + 2 {
             return None;
           }
+          if op == 27 && dest == pc + 2 {
+            // Both edges rejoin here. TESTSET copies the selected operand
+            // only on its jump edge, and otherwise keeps the destination.
+            let operator = if c != 0 { "or" } else { "and" };
+            body.push(assign(binary(operator, Reg(b), Reg(a))));
+            pc = dest;
+            continue;
+          }
           if op != 27 {
             if let Some((join, value)) =
               self.boolean_value(pc + 2, dest, end, &cond, single_test.then_some(pc))
