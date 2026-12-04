@@ -368,7 +368,7 @@ fn rk(x: usize) -> Expr {
     K(x - 256)
   }
 }
-fn lookup_operand(operand: usize, dest: usize) -> Expr {
+fn retain_local_operand(operand: usize, dest: usize) -> Expr {
   if operand < dest {
     Expr::RetainedLocal(operand)
   } else {
@@ -649,7 +649,7 @@ impl<'a> Lift<'a> {
           assign(if list_slot {
             Reg(b)
           } else {
-            lookup_operand(b, a)
+            retain_local_operand(b, a)
           })
         }
         1 => assign(K(bx)),
@@ -660,7 +660,10 @@ impl<'a> Lift<'a> {
         3 => Stmt::Set(regs(a, b.checked_sub(a)? + 1), vec![Expr::Nil]),
         4 => assign(Expr::Up(b)),
         5 => assign(Expr::Global(bx)),
-        6 => assign(field(lookup_operand(b, a), lookup_operand(c, a))),
+        6 => assign(field(
+          retain_local_operand(b, a),
+          retain_local_operand(c, a),
+        )),
         7 => Stmt::Set(vec![Expr::Global(bx)], vec![Reg(a)]),
         8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
         9 => Stmt::Set(vec![field(Reg(a), rk(b))], vec![rk(c)]),
@@ -679,16 +682,19 @@ impl<'a> Lift<'a> {
         11 => {
           // Lua releases a temporary receiver before reserving the call
           // slots. A receiver below the call base retains its local slot.
-          let receiver = lookup_operand(b, a);
+          let receiver = retain_local_operand(b, a);
           body.push(Stmt::Set(vec![Reg(a + 1)], vec![receiver]));
           assign(field(Reg(a + 1), rk(c)))
         }
         12..=17 => assign(binary(
           ["+", "-", "*", "/", "%", "^"][op - 12],
-          rk(b),
-          rk(c),
+          retain_local_operand(b, a),
+          retain_local_operand(c, a),
         )),
-        18..=20 => assign(Expr::Unary(["-", "not", "#"][op - 18], Box::new(Reg(b)))),
+        18..=20 => assign(Expr::Unary(
+          ["-", "not", "#"][op - 18],
+          Box::new(retain_local_operand(b, a)),
+        )),
         21 if c > b => {
           let mut e = Reg(c);
           for i in (b..c).rev() {

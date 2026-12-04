@@ -427,6 +427,70 @@ fn preserves_local_call_arguments_and_parallel_list_values() -> Result<()> {
 }
 
 #[test]
+fn preserves_arithmetic_locals_and_inline_operands() -> Result<()> {
+  let sample = r#"
+    function SubtractLocal(read)
+      local count = read()
+      return count - 1
+    end
+    function SubtractInline(read)
+      return read() - 1
+    end
+    function NegateLocal(read)
+      local amount = read()
+      return -amount
+    end
+    function NegateInline(read)
+      return -read()
+    end
+    function LengthLocal(read)
+      local entries = read()
+      return #entries
+    end
+    function LengthInline(read)
+      return #read()
+    end
+    function NotLocal(read)
+      local flag = read()
+      return not flag
+    end
+    function NotInline(read)
+      return not read()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local reads = 0
+      local function read(value)
+        return function() reads = reads + 1; return value end
+      end
+      assert(SubtractLocal(read(8)) == 7 and SubtractInline(read(8)) == 7)
+      assert(NegateLocal(read(6)) == -6 and NegateInline(read(6)) == -6)
+      assert(LengthLocal(read({1, 2})) == 2 and LengthInline(read({1, 2})) == 2)
+      assert(NotLocal(read(nil)) and not NotInline(read(0)))
+      assert(reads == 8)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn restores_nil_locals_before_the_first_temporary() -> Result<()> {
   let sample = r#"
     function ReadSlots(kind)
