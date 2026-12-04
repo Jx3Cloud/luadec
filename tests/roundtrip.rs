@@ -1832,6 +1832,46 @@ fn late_call_results_can_be_declared_in_the_for_body() -> Result<()> {
 }
 
 #[test]
+fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
+  let sample = r#"
+    local last
+    function Choose()
+      local kind, id = Current()
+      if kind == "member" then
+        kind, id = Target()
+      end
+      local active
+      if kind == "unit" then active = id end
+      if active ~= last then
+        last = active
+        Report(active)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local current, target, calls = "unit", "unit", 0
+      local reports = {}
+      function Current() return current, 37 end
+      function Target() calls = calls + 1; return target, 59 end
+      function Report(value) reports[#reports + 1] = tostring(value) end
+      Choose()
+      Choose()
+      assert(calls == 0 and #reports == 1)
+      current = "member"
+      Choose()
+      target = "none"
+      Choose()
+      assert(calls == 2 and table.concat(reports, ",") == "37,59,nil")
+      return table.concat(reports, ",")
+    "#,
+    &[" = Target()", " == \"member\" then"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_multiple_result_initializers_inside_the_while_body() -> Result<()> {
   let sample = r#"
     function Collect()

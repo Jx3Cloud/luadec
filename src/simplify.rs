@@ -1166,6 +1166,19 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
     return None;
   }
   let before_copies = &body[..body.len() - copied];
+  if let Some(Stmt::Set(results, values)) = before_copies.last() {
+    if copied > 1
+      && results.len() == copied
+      && results
+        .iter()
+        .enumerate()
+        .all(|(i, item)| matches!(item, Reg(r) if *r == *base + i))
+      && matches!(values.as_slice(), [Call(..) | Method(..) | Varargs])
+      && reads(values) & temps == Live::EMPTY
+    {
+      return Some((before_copies.len() - 1, Stmt::Set(targets, values.clone())));
+    }
+  }
   let staged_values = |statements: &[Stmt]| {
     statements
       .iter()
