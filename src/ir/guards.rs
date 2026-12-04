@@ -66,8 +66,8 @@ impl Lift<'_> {
     self.predicate_with_base(pc, self.branch_value_base(pc).unwrap_or(0))
   }
 
-  // A call or a computed return starts at the first free slot. If the
-  // fallthrough uses a higher slot, the tested register can still be a local.
+  // Expressions prepared for a call, return or store use free slots. If
+  // the fallthrough starts above a tested register, it can still be a local.
   fn branch_value_base(&self, test: usize) -> Option<usize> {
     let start = test + 2;
     let end = self.target(test + 1)?.min(start + 32);
@@ -79,7 +79,8 @@ impl Lift<'_> {
       let (op, dest, count, ..) = self.ins(pc)?;
       let call = matches!(first, 0 | 4..=6 | 11) && matches!(op, 28 | 29);
       let computed_return = op == 30 && count != 1;
-      if dest == base && (call || computed_return) {
+      let store = matches!(op, 7..=9);
+      if dest == base && (call || computed_return || store) {
         return Some(base);
       }
       if dest < base || !super::values::value_instruction(self.f.code[pc]) {

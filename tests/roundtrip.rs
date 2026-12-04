@@ -159,6 +159,23 @@ fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
     function ReturnExisting(api)
       if api.ready() then return api end
     end
+    function ClearGlobal(api)
+      local name = api.name()
+      if name == 'clear' then Selected = nil end
+    end
+    local saved
+    function StoreUpvalue(api)
+      local ready = api.ready()
+      if ready then saved = 4 end
+      return saved
+    end
+    function StoreField(api)
+      local name = api.name()
+      if name == 'clear' then Panel.visible = false end
+    end
+    function StoreInline(api)
+      if api.name() == 'clear' then Panel.selected = true end
+    end
   "#;
   check(
     sample,
@@ -185,6 +202,18 @@ fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
       assert(ReturnField(api, "unused") == "ok")
       api.rank = function() return 3 end
       assert(ReturnField(api, "fallback") == "fallback")
+      Selected, Panel = 11, {visible = true}
+      api.name = function() return 'other' end
+      ClearGlobal(api)
+      StoreField(api)
+      StoreInline(api)
+      assert(Selected == 11 and Panel.visible and not Panel.selected)
+      api.name = function() return 'clear' end
+      ClearGlobal(api)
+      StoreField(api)
+      StoreInline(api)
+      assert(Selected == nil and not Panel.visible and Panel.selected)
+      assert(StoreUpvalue(api) == 4)
       return table.concat(trace, ",")
     "#,
     &[".rank()", ".ready() then", "act(5)"],
