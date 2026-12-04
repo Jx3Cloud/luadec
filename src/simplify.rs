@@ -1040,6 +1040,7 @@ struct Simplification<'a> {
   constants: &'a [Constant],
   cells: Live,
   parameters: Live,
+  loop_outer_slots: Live,
   optimization: OptimizationLevel,
 }
 
@@ -1142,6 +1143,7 @@ pub fn block(
     constants,
     cells,
     parameters,
+    loop_outer_slots: Live::EMPTY,
     optimization,
   };
   let mut segments: Vec<(usize, Live, Live)> = Vec::new();
@@ -1708,6 +1710,7 @@ fn simplify(
     cells,
     constants,
     parameters,
+    loop_outer_slots,
     optimization,
   } = *settings;
   let keep_unused_initializers = optimization == OptimizationLevel::Roundtrip;
@@ -1766,13 +1769,19 @@ fn simplify(
         }
         simplify(b, exit, on_break, scoped_pins, settings);
       }
-      Stmt::For(_, _, b, local) | Stmt::Each(_, _, _, b, local) => {
+      Stmt::For(index, _, b, local) | Stmt::Each(index, _, _, b, local) => {
         let pins = if keep_unused_initializers {
           pins | *local
         } else {
           pins
         };
-        simplify(b, across, live, pins, settings);
+        // The three loop controls sit above the enclosing locals and
+        // immediately below the first visible loop variable.
+        let inner = Simplification {
+          loop_outer_slots: loop_outer_slots | Live::below(index.saturating_sub(3)),
+          ..*settings
+        };
+        simplify(b, across, live, pins, &inner);
       }
       Stmt::Repeat(b, c) => {
         b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
@@ -2021,16 +2030,19 @@ fn simplify(
                   if [yes, no].into_iter().any(|arm| matches!(arm.as_slice(), [stmt] if returns_slot(stmt))));
               // A call can overwrite a local just before returning it.
               // Keep that assignment so the compiler reserves the original slot.
+              let outer_slot = loop_outer_slots.contains(*r);
               let returns_reassigned_local = keep_unused_initializers
                 && returns_slot(next)
                 && (matches!(value, Call(..) | Method(..))
                   || matches!((value, remaining.last()), (Reg(src), Some(Stmt::Set(to, from)))
-                    if *src == *r + 1 && matches!((to.as_slice(), from.as_slice()),
-                      ([Reg(dst)], [Call(..) | Method(..)]) if dst == src)))
-                && matches!(remaining.iter().rfind(|stmt| stmt.free_registers().contains(*r)),
-                  Some(Stmt::Set(to, from)) if matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(dst)], [initial]) if dst == r && (matches!(initial, K(_) | Bool(_))
-                      || matches!(initial, Table { fields, .. } if fields.is_empty()))));
+                    if (*src == *r + 1 || outer_slot && *src > *r)
+                      && matches!((to.as_slice(), from.as_slice()),
+                        ([Reg(dst)], [Call(..) | Method(..)]) if dst == src)))
+                && (outer_slot
+                  || matches!(remaining.iter().rfind(|stmt| stmt.free_registers().contains(*r)),
+                    Some(Stmt::Set(to, from)) if matches!((to.as_slice(), from.as_slice()),
+                      ([Reg(dst)], [initial]) if dst == r && (matches!(initial, K(_) | Bool(_))
+                        || matches!(initial, Table { fields, .. } if fields.is_empty())))));
               let uses_next_slot = |stmt: &Stmt| match stmt {
                 Stmt::For(index, ..) | Stmt::Each(index, ..) => {
                   index.checked_sub(3) == Some(*r + 1)

@@ -1180,6 +1180,61 @@ fn recovers_boolean_returns_with_a_false_fallback() -> Result<()> {
 }
 
 #[test]
+fn keeps_assignments_to_outer_locals_before_returning_from_loops() -> Result<()> {
+  let sample = r#"
+    function ReadSlot(remote, kind)
+      local value = 0
+      if not remote.Ready() then
+        remote.Request()
+        return value
+      end
+      for _, entry in pairs(Slots) do
+        if entry.kind == kind then
+          value = remote.Read(entry.index)
+          return value
+        end
+      end
+      return value
+    end
+    function ReadFirstOdd(remote, limit)
+      local value = 0
+      for index = 2, limit do
+        if index % 2 == 1 then
+          value = remote.Read(index)
+          return value
+        end
+      end
+      return value
+    end
+  "#;
+  let exercise = r##"
+    local requests, reads, ready = 0, {}, false
+    local remote = {
+      Ready = function() return ready end,
+      Request = function() requests = requests + 1 end,
+      Read = function(index)
+        table.insert(reads, index)
+        return nil, "only the first result should escape"
+      end,
+    }
+    local function checkSingleNil(...)
+      assert(select("#", ...) == 1 and (...) == nil)
+    end
+    Slots = {{kind = "main", index = 7}}
+    assert(ReadSlot(remote, "main") == 0 and requests == 1 and #reads == 0)
+    ready = true
+    assert(ReadSlot(remote, "missing") == 0 and #reads == 0)
+    checkSingleNil(ReadSlot(remote, "main"))
+    assert(ReadFirstOdd(remote, 2) == 0 and #reads == 1)
+    checkSingleNil(ReadFirstOdd(remote, 4))
+    assert(table.concat(reads, ",") == "7,3")
+    return "one result"
+  "##;
+  check(sample, exercise, &[".Read("])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_scalar_local_reassigned_by_a_returned_call() -> Result<()> {
   let sample = r#"
     function ReplaceDefault(subject)
