@@ -77,6 +77,7 @@ impl Lift<'_> {
           .prepared_value_base(start, jump)
           .or_else(|| self.reassigned_guard_base(test, start, jump))
           .or_else(|| self.disjunction_value_base(test, start, jump))
+          .or_else(|| self.comparison_base_after_update(test, start, jump))
           .or_else(|| self.branch_base_after_writes(test, start, jump));
       }
 
@@ -151,6 +152,32 @@ impl Lift<'_> {
     self
       .prepared_value_base(arm, self.target(next_test + 1)?)
       .filter(|&base| base > result)
+  }
+
+  fn comparison_base_after_update(&self, test: usize, start: usize, end: usize) -> Option<usize> {
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let (6, tested, table, key, _) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    if table >= tested
+      || key < 256
+      || !((left == tested && right >= 256) || (right == tested && left >= 256))
+    {
+      return None;
+    }
+    let (12..=17, dest, source, value, _) = self.ins(start)? else {
+      return None;
+    };
+    if dest >= tested || source != dest || value < 256 {
+      return None;
+    }
+    // Updating an older local uses no new slot. The next expression shows
+    // whether the field value is still reserved as a local in the arm.
+    self
+      .prepared_value_base(start + 1, end)
+      .filter(|&base| base == tested + 1)
   }
 
   fn branch_base_after_writes(&self, test: usize, start: usize, end: usize) -> Option<usize> {

@@ -4510,6 +4510,68 @@ fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
 }
 
 #[test]
+fn retains_a_comparison_local_before_updating_an_older_slot() -> Result<()> {
+  let sample = r#"
+    function Update(member, zone, total)
+      local info = Slot.Fetch(zone)
+      local count = info.Count
+      if count > 0 then
+        total = total + 10
+        member.PublishNotice(ReadLabel(17, 97))
+        HomeAddPersonActive(member, 10)
+      end
+      return total
+    end
+    function UpdateInline(member, zone, total)
+      local info = Slot.Fetch(zone)
+      if info.Count > 0 then
+        total = total + 10
+        member.PublishNotice(ReadLabel(17, 97))
+        HomeAddPersonActive(member, 10)
+      end
+      return total
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, count = {}, 0
+      local function record(value) trace[#trace + 1] = value end
+      Slot = {Fetch = function(zone)
+        assert(zone == "hall")
+        record("fetch")
+        return setmetatable({}, {__index = function(_, key)
+          assert(key == "Count")
+          record("count")
+          return count
+        end})
+      end}
+      local member = {PublishNotice = function(text, extra)
+        assert(text == "activity" and extra == 97)
+        record("notice")
+      end}
+      function ReadLabel(group, id)
+        assert(group == 17 and id == 97)
+        record("editor")
+        return "activity", id
+      end
+      function HomeAddPersonActive(actor, amount)
+        assert(actor == member and amount == 10)
+        record("activity")
+      end
+      assert(Update(member, "hall", 7) == 7 and UpdateInline(member, "hall", 7) == 7)
+      assert(table.concat(trace, ",") == "fetch,count,fetch,count")
+      trace, count = {}, 1
+      assert(Update(member, "hall", 7) == 17 and UpdateInline(member, "hall", 20) == 30)
+      assert(table.concat(trace, ",") == "fetch,count,editor,notice,activity,fetch,count,editor,notice,activity")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn folds_report_lookup_arguments_before_scoping_the_captured_label() -> Result<()> {
   let sample = r#"
     function ConfigureReportMenu(state)
