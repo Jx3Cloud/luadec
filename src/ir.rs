@@ -731,6 +731,26 @@ impl<'a> Lift<'a> {
     let first = self.first_constant_references();
     first.get(argument) == Some(&(pc - 2)) && first.get(target) == Some(&pc)
   }
+  fn retains_key_before_next_store(
+    &self,
+    pc: usize,
+    table: usize,
+    key: usize,
+    value: usize,
+  ) -> bool {
+    // The second store still uses the slot above the first key after the
+    // first assignment has completed. Keep that key's slot reserved.
+    self.optimization == OptimizationLevel::Roundtrip
+      && key < 256
+      && key > table
+      && value == key + 1
+      && pc >= 2
+      && matches!(self.ins(pc - 2), Some((28, a, _, 2, _)) if a == key)
+      && matches!(self.ins(pc - 1), Some((6, a, _, _, _)) if a == value)
+      && matches!(self.ins(pc + 1), Some((5, a, _, _, _)) if a == value)
+      && matches!(self.ins(pc + 2), Some((6, a, b, _, _)) if a == value && b == value)
+      && matches!(self.ins(pc + 3), Some((9, a, b, _, _)) if a == table && b == value)
+  }
   fn target(&self, pc: usize) -> Option<usize> {
     (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)
   }
@@ -930,10 +950,14 @@ impl<'a> Lift<'a> {
           Stmt::Set(vec![Expr::Global(bx)], vec![value])
         }
         8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
-        9 => Stmt::Set(
-          vec![field(Reg(a), retain_local_operand(b, a))],
-          vec![retain_local_operand(c, a)],
-        ),
+        9 => {
+          let key = if self.retains_key_before_next_store(pc, a, b, c) {
+            Expr::RetainedLocal(b)
+          } else {
+            retain_local_operand(b, a)
+          };
+          Stmt::Set(vec![field(Reg(a), key)], vec![retain_local_operand(c, a)])
+        }
         10 => {
           // NEWTABLE's C operand is Lua's floating-byte hash capacity. The
           // compiler leaves it zero when source code assigns fields later.

@@ -93,6 +93,49 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn keeps_a_computed_store_key_below_the_next_assignment() -> Result<()> {
+  let sample = r#"
+    function Update(slots, owner)
+      local item = Fetch(owner)
+      local offset = GetOffset(item.kind, item.style)
+      slots[offset] = item.value
+      slots[Indices.sample] = 0
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local item = {kind = 5, style = 8, value = 13}
+    function Fetch(owner)
+      assert(owner == "Ari")
+      trace[#trace + 1] = "item"
+      return setmetatable({}, {__index = function(_, key)
+        trace[#trace + 1] = key
+        return item[key]
+      end})
+    end
+    function GetOffset(kind, style)
+      trace[#trace + 1] = "offset"
+      return kind + style
+    end
+    Indices = setmetatable({}, {__index = function(_, key)
+      assert(key == "sample")
+      trace[#trace + 1] = "index"
+      return 21
+    end})
+    local slots = setmetatable({}, {__newindex = function(target, key, value)
+      trace[#trace + 1] = "store" .. key
+      rawset(target, key, value)
+    end})
+    Update(slots, "Ari")
+    assert(slots[13] == 13 and slots[21] == 0)
+    assert(table.concat(trace, ",") == "item,kind,style,offset,value,store13,index,store21")
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn completes_a_constructor_before_its_first_capture() -> Result<()> {
   let sample = r#"
     local function report(x) return x * 2 end
