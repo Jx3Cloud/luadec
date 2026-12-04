@@ -1621,6 +1621,46 @@ fn implicit_nil_keeps_arguments_captures_and_multiple_results() -> Result<()> {
 }
 
 #[test]
+fn keeps_entry_slots_for_locals_assigned_after_a_guard() -> Result<()> {
+  let sample = r#"
+    function LinkSource(option, memberId)
+      local marker, source, member
+      if IsMember(memberId) then member = GetMember(memberId) end
+      if not member then return end
+      marker = member.GetMarker(option)
+      if marker then source = marker.owner end
+      Push(source, memberId)
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local calls = {}
+      local function log(value) calls[#calls + 1] = value end
+      local owner = {}
+      function IsMember(id) log("is:" .. id); return id ~= 3 end
+      function GetMember(id)
+        log("get:" .. id)
+        return { GetMarker = function(option)
+          log("marker:" .. option)
+          if id == 1 then return {owner = owner} end
+        end }
+      end
+      function Push(source, id)
+        if id == 1 then assert(source == owner) else assert(source == nil and id == 2) end
+        log("push:" .. id)
+      end
+      for id = 1, 3 do assert(select("#", LinkSource("option", id)) == 0) end
+      local trace = table.concat(calls, ",")
+      assert(trace == "is:1,get:1,marker:option,push:1,is:2,get:2,marker:option,push:2,is:3")
+      return trace
+    "##,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn iterator_names_preserve_scopes_captures_and_result_positions() -> Result<()> {
   let sample = include_str!("fixtures/iterator_bindings.lua");
   check(

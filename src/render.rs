@@ -121,61 +121,6 @@ fn allocate(base: String, names: &mut HashSet<String>) -> String {
 fn id_for(parent: &str, i: usize) -> String {
   format!("{parent}.{i}")
 }
-fn can_declare(child: &Node, captures: &[Capture], scope: &Scope) -> bool {
-  child.body.is_some()
-    && !captures
-      .iter()
-      .any(|c| matches!(c, Capture::Local(r) if scope.cells.contains_key(r)))
-}
-
-fn can_initialize(stmt: &Stmt, new: Registers, node: &Node, scope: &Scope) -> bool {
-  let Stmt::Set(lhs, rhs) = stmt else {
-    return false;
-  };
-  new != Registers::EMPTY
-    && lhs.len() == new.count()
-    && lhs
-      .iter()
-      .all(|v| matches!(v, Expr::Reg(i) if new.contains(*i)))
-    && (rhs.iter().all(|v| v.reads() & new == Registers::EMPTY)
-      // A local function can capture its own name from its declaration.
-      || matches!((&lhs[..], &rhs[..]), ([Expr::Reg(_)], [Expr::Closure(i, up)])
-        if can_declare(&node.children[*i], up, scope)))
-}
-
-fn entry_nil_slots(
-  node: &Node,
-  scope: &Scope,
-  body: &[Stmt],
-  mut declared: Registers,
-) -> Registers {
-  let Some(end) = node.f.initial_write_base(0) else {
-    return Registers::EMPTY;
-  };
-  if !scope.cells.is_empty() {
-    return Registers::EMPTY;
-  }
-  let candidates = Registers::below(end) & !declared;
-  if candidates == Registers::EMPTY {
-    return candidates;
-  }
-  let mut bare = Registers::EMPTY;
-  for stmt in body {
-    let needed = stmt.free_registers() & !declared;
-    declared |= needed;
-    if !can_initialize(stmt, needed, node, scope) {
-      bare |= needed;
-    }
-  }
-  // Keep the entry layout only when every slot in the prefix is already
-  // represented by an uninitialized local in the lifted source.
-  if candidates & bare == candidates {
-    candidates
-  } else {
-    Registers::EMPTY
-  }
-}
-
 impl Render {
   fn scope(&self, node: &Node, up: Vec<Binding>) -> Scope {
     let mut used = reserved_names(node);
@@ -487,13 +432,12 @@ impl Render {
         render.line(level, &format!("local {}", vars.join(", ")));
       }
     };
-    let initial = entry_nil_slots(n, s, body, declared);
-    declare(self, initial);
-    declared |= initial;
+    declare(self, n.entry_locals);
+    declared |= n.entry_locals;
     for stmt in body {
       let needed = stmt.free_registers() & !declared;
       declared |= needed;
-      let inline = can_initialize(stmt, needed, n, s);
+      let inline = n.can_initialize(stmt, needed);
       if !inline {
         declare(self, needed);
       }
@@ -590,7 +534,7 @@ impl Render {
         if let [Closure(i, up)] = &rhs[..] {
           // Lua's function declaration grammar accepts only a name or a
           // dotted name. Dynamic keys and cell accesses stay assignments.
-          if can_declare(&n.children[*i], up, s)
+          if n.children[*i].can_declare(up, |r| s.cells.contains_key(&r))
             && lhs_text.split('.').all(crate::source::valid_identifier)
           {
             let function =

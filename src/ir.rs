@@ -111,6 +111,7 @@ pub(crate) struct Node<'a> {
   pub body: Option<Vec<Stmt>>,
   pub children: Vec<Node<'a>>,
   pub cells: Registers,
+  pub entry_locals: Registers,
   pub parameter_names: Vec<Option<&'a str>>,
   // A local in this function must leave these global accesses visible in
   // its own body and in every closure it encloses.
@@ -195,6 +196,7 @@ impl<'a> Node<'a> {
       body,
       children,
       cells,
+      entry_locals: Registers::EMPTY,
       parameter_names,
       globals,
     };
@@ -304,9 +306,15 @@ impl<'a> Node<'a> {
           copied_results,
         },
       );
-      if f.signature[3] > 100 && !fits_wide_frame(f, body, cells) {
+    }
+    if let Some(body) = &node.body {
+      node.entry_locals = node.entry_nil_slots(body, optimization);
+    }
+    if let Some(body) = &mut node.body {
+      if f.signature[3] > 100 && !fits_wide_frame(f, body, cells, node.entry_locals) {
         node.body = None;
         node.cells = Registers::EMPTY;
+        node.entry_locals = Registers::EMPTY;
       } else {
         trim_implicit_return(f, body, optimization);
         if optimization == OptimizationLevel::Roundtrip {
@@ -315,6 +323,58 @@ impl<'a> Node<'a> {
       }
     }
     node
+  }
+
+  pub fn can_declare(&self, captures: &[Capture], is_cell: impl Fn(usize) -> bool) -> bool {
+    self.body.is_some()
+      && !captures
+        .iter()
+        .any(|c| matches!(c, Capture::Local(r) if is_cell(*r)))
+  }
+
+  pub fn can_initialize(&self, stmt: &Stmt, slots: Registers) -> bool {
+    let Stmt::Set(lhs, rhs) = stmt else {
+      return false;
+    };
+    slots != Registers::EMPTY
+      && lhs.len() == slots.count()
+      && lhs
+        .iter()
+        .all(|v| matches!(v, Expr::Reg(r) if slots.contains(*r)))
+      && (rhs.iter().all(|v| v.reads() & slots == Registers::EMPTY)
+        // A local function can capture its own name from its declaration.
+        || matches!((&lhs[..], &rhs[..]), ([Expr::Reg(_)], [Expr::Closure(i, captures)])
+          if self.children[*i].can_declare(captures, |r| self.cells.contains(r))))
+  }
+
+  fn entry_nil_slots(&self, body: &[Stmt], optimization: OptimizationLevel) -> Registers {
+    let Some(end) = self.f.initial_write_base(0) else {
+      return Registers::EMPTY;
+    };
+    let mut declared = Registers::below(self.f.signature[1] as usize);
+    let candidates = Registers::below(end) & !declared;
+    if self.cells != Registers::EMPTY || candidates == Registers::EMPTY {
+      return Registers::EMPTY;
+    }
+    let mut bare = Registers::EMPTY;
+    for stmt in body {
+      let needed = stmt.free_registers() & !declared;
+      declared |= needed;
+      if !self.can_initialize(stmt, needed) {
+        bare |= needed;
+      }
+    }
+    // Lua clears entry locals implicitly. In a fixed-arity function, an
+    // earlier bare local can share this prefix with locals first assigned
+    // later in the body. Declare the whole prefix to keep the first write
+    // in its original register.
+    let bare = candidates & bare;
+    let preserve_prefix = optimization == OptimizationLevel::Roundtrip && self.f.signature[2] == 0;
+    if bare == candidates || (preserve_prefix && bare != Registers::EMPTY) {
+      candidates
+    } else {
+      Registers::EMPTY
+    }
   }
 }
 
@@ -426,7 +486,7 @@ fn unused_entry_locals(f: &Function, body: &[Stmt], incoming: usize) -> usize {
 
 // The VM can reuse stack slots that become distinct locals or temporary
 // argument lists in source. Check wide frames after eliminating temporaries.
-fn fits_wide_frame(f: &Function, body: &[Stmt], cells: Registers) -> bool {
+fn fits_wide_frame(f: &Function, body: &[Stmt], cells: Registers, entry_locals: Registers) -> bool {
   fn scoped_locals(body: &[Stmt], cells: Registers) -> usize {
     let mut shadows = 0;
     let mut peak = 0;
@@ -453,9 +513,9 @@ fn fits_wide_frame(f: &Function, body: &[Stmt], cells: Registers) -> bool {
     peak
   }
   let params = Registers::below(f.signature[1] as usize);
-  let declared = body
-    .iter()
-    .fold(params | cells, |set, s| set | s.free_registers());
+  let declared = body.iter().fold(params | cells | entry_locals, |set, s| {
+    set | s.free_registers()
+  });
   // A captured parameter can have both an incoming name and a cell.
   // Reserve three locals for the chunk prelude and one for implicit arg.
   let locals = declared.count() + (params & cells).count() + scoped_locals(body, cells) + 4;
