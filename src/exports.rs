@@ -3,6 +3,7 @@
 //! supplies the values, including computed constants and metatables.
 use crate::func::Function;
 use crate::ir::{global_name, Expr, Node, Stmt};
+use crate::source::OptimizationLevel;
 use std::collections::{BTreeSet, HashMap};
 
 fn literal_key<'a>(f: &'a Function, expr: &Expr) -> Option<&'a str> {
@@ -86,7 +87,7 @@ fn alias_prefix<'a>(f: &'a Function, dst: &Expr, record: usize, key: usize) -> O
 /// loops. Private nested constants and callback assignments stay private.
 pub fn published_names(f: &Function, module: &str) -> BTreeSet<String> {
   let mut public = BTreeSet::new();
-  let Some(body) = Node::lift(f).body else {
+  let Some(body) = Node::lift(f, OptimizationLevel::Roundtrip).body else {
     return public;
   };
   let mut records = HashMap::new();

@@ -3,7 +3,7 @@
 use crate::func::{Chunk, Constant, Layout};
 use crate::ir::{global_name, Capture, Expr, Node, Stmt};
 use crate::registers::Registers;
-use crate::source::{identifier, lua_literal, prototype, TextEncoding};
+use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -933,8 +933,8 @@ fn prefix(e: &Expr, s: String) -> String {
     format!("({s})")
   }
 }
-pub fn write_chunk(c: &Chunk, out: &mut impl Write) -> Result<()> {
-  let root = Node::lift(&c.main);
+pub fn write_chunk(c: &Chunk, out: &mut impl Write, optimization: OptimizationLevel) -> Result<()> {
+  let root = Node::lift(&c.main, optimization);
   let mut r = Render {
     layout: c.layout,
     encoding: TextEncoding::infer(&c.main),

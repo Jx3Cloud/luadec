@@ -8,7 +8,7 @@ pub(crate) use guards::invert_guard;
 
 use crate::func::{Constant, Function};
 use crate::registers::{range, slot, Registers};
-use crate::source::fields;
+use crate::source::{fields, OptimizationLevel};
 use std::collections::HashSet;
 
 const FIELDS_PER_SETLIST: usize = 50;
@@ -117,8 +117,12 @@ pub(crate) struct Node<'a> {
   pub globals: HashSet<&'a str>,
 }
 impl<'a> Node<'a> {
-  pub fn lift(f: &'a Function) -> Self {
-    let children: Vec<_> = f.children.iter().map(Node::lift).collect();
+  pub fn lift(f: &'a Function, optimization: OptimizationLevel) -> Self {
+    let children: Vec<_> = f
+      .children
+      .iter()
+      .map(|child| Self::lift(child, optimization))
+      .collect();
     let mut globals: HashSet<_> = children
       .iter()
       .flat_map(|child| child.globals.iter().copied())
@@ -203,6 +207,7 @@ impl<'a> Node<'a> {
         &f.constants,
         cells,
         Registers::below(f.signature[1] as usize),
+        optimization,
       );
       body.splice(..0, initial);
       // At entry Lua clears every non-argument stack slot. A captured slot

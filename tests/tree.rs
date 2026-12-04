@@ -17,6 +17,108 @@ fn recover(input: &Path, output: &Path) -> Result<Output> {
 }
 
 #[test]
+fn readability_optimization_removes_dead_initializers_and_preserves_bindings() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let input = dir.path().join("input");
+  let path = input.join("script.luac");
+  fs::create_dir(&input)?;
+  let lua = Lua::new();
+  let function = lua
+    .load(
+      r#"
+    function Read(flag, load)
+      local result = 23917
+      if flag then result = load("first") else result = load("second") end
+      return result
+    end
+    function Watch(load)
+      local value = load("outer")
+      local readOuter = function() return value end
+      local writeInner
+      do
+        local value = load("inner")
+        writeInner = function(replacement)
+          local previous = value
+          value = replacement
+          return previous
+        end
+      end
+      return readOuter, writeInner
+    end
+  "#,
+    )
+    .into_function()?;
+  let exercise = r#"
+    local calls = {}
+    local function load(key)
+      calls[#calls + 1] = key
+      return ({ first = 0, outer = 7, inner = false })[key]
+    end
+    assert(Read(true, load) == 0 and Read(false, load) == nil)
+    local readOuter, writeInner = Watch(load)
+    assert(readOuter() == 7 and writeInner(0) == false)
+    assert(writeInner(nil) == 0 and writeInner(99) == nil and readOuter() == 7)
+    return table.concat(calls, ",")
+  "#;
+  let run = |bytes: &[u8]| -> Result<String> {
+    let vm = Lua::new();
+    vm.load(bytes).exec()?;
+    Ok(vm.load(exercise).eval()?)
+  };
+  let binary = env!("CARGO_BIN_EXE_luadec");
+  for strip in [false, true] {
+    let bytes = function.dump(strip);
+    let original = Chunk::decode(&bytes)?;
+    let layout = Layout {
+      little_endian: !original.layout.little_endian,
+      int: 2,
+      size_t: 4,
+      instruction: 8,
+      ..original.layout
+    };
+    fs::write(&path, original.encode(layout)?)?;
+    let exact = Command::new(binary).arg("--source").arg(&path).output()?;
+    let readable = Command::new(binary)
+      .args(["--source", "-O3"])
+      .arg(&path)
+      .output()?;
+    assert!(exact.status.success(), "{:?}", exact.stderr);
+    assert!(readable.status.success(), "{:?}", readable.stderr);
+    assert!(String::from_utf8_lossy(&exact.stdout).contains("23917"));
+    assert!(!String::from_utf8_lossy(&readable.stdout).contains("23917"));
+    let expected = run(&bytes)?;
+    assert_eq!(expected, "first,second,outer,inner");
+    assert_eq!(run(&exact.stdout)?, expected);
+    assert_eq!(run(&readable.stdout)?, expected);
+
+    let tree = dir.path().join(format!("readable-{strip}"));
+    let export = Command::new(binary)
+      .args(["--source", "--opt-level", "3", "--output-dir"])
+      .arg(&tree)
+      .arg(&input)
+      .output()?;
+    assert!(export.status.success(), "{:?}", export.stderr);
+    assert_eq!(fs::read(tree.join("script.luac"))?, readable.stdout);
+
+    let output = Command::new(binary)
+      .args(["--roundtrip", "-O3"])
+      .arg(&path)
+      .output()?;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let row: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(row["binary_identical"], true);
+    assert_eq!(row["status"], "different");
+  }
+  assert!(!Command::new(binary)
+    .arg("-O3")
+    .arg(&path)
+    .output()?
+    .status
+    .success());
+  Ok(())
+}
+
+#[test]
 fn local_tree_discovers_chunks_by_signature_and_preserves_assets() -> Result<()> {
   let dir = tempfile::tempdir()?;
   let input = dir.path().join("scripts");

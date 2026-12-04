@@ -3,6 +3,7 @@
 use crate::func::Constant;
 use crate::ir::{binary, boolean, invert_guard, negate, Capture, Expr, Stmt};
 use crate::registers::{slot as bit, Registers as Live};
+use crate::source::OptimizationLevel;
 use Expr::*;
 impl Expr {
   fn can_invert_without_not(&self) -> bool {
@@ -838,7 +839,26 @@ pub(super) fn scope_initializers(
   }
 }
 
-pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live, parameters: Live) {
+struct Simplification<'a> {
+  constants: &'a [Constant],
+  cells: Live,
+  parameters: Live,
+  optimization: OptimizationLevel,
+}
+
+pub fn block(
+  body: &mut Vec<Stmt>,
+  constants: &[Constant],
+  cells: Live,
+  parameters: Live,
+  optimization: OptimizationLevel,
+) {
+  let settings = Simplification {
+    constants,
+    cells,
+    parameters,
+    optimization,
+  };
   let mut segments = Vec::new();
   let mut pins = Live::EMPTY;
   let mut previous = None;
@@ -873,29 +893,13 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live, paramete
   let mut optimized: Vec<(Live, Live, Vec<Stmt>)> = Vec::new();
   for (start, pins, entry_pins) in segments.into_iter().rev() {
     let mut part = body.split_off(start);
-    simplify(
-      &mut part,
-      exit,
-      Live::EMPTY,
-      pins,
-      cells,
-      constants,
-      parameters,
-    );
+    simplify(&mut part, exit, Live::EMPTY, pins, &settings);
     // A window can end halfway through a list element. Rejoin neighboring
     // windows once they are small enough to recover a single Lua constructor.
     if let Some((right_pins, right_exit, right)) = optimized.last_mut() {
       if pins == *right_pins && part.len() + right.len() <= 2048 {
         part.append(right);
-        simplify(
-          &mut part,
-          *right_exit,
-          Live::EMPTY,
-          pins,
-          cells,
-          constants,
-          parameters,
-        );
+        simplify(&mut part, *right_exit, Live::EMPTY, pins, &settings);
         exit = before(&part, *right_exit, Live::EMPTY) | entry_pins;
         *right = part;
         continue;
@@ -919,15 +923,7 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live, paramete
       exit = after;
     }
     if pins != initial_pins {
-      simplify(
-        &mut part,
-        exit,
-        Live::EMPTY,
-        pins,
-        cells,
-        constants,
-        parameters,
-      );
+      simplify(&mut part, exit, Live::EMPTY, pins, &settings);
     }
     body.append(&mut part);
   }
@@ -1338,23 +1334,29 @@ fn simplify(
   exit: Live,
   on_break: Live,
   pins: Live,
-  cells: Live,
-  constants: &[Constant],
-  parameters: Live,
+  settings: &Simplification<'_>,
 ) {
+  let Simplification {
+    cells,
+    constants,
+    parameters,
+    optimization,
+  } = *settings;
+  let keep_unused_initializers = optimization == OptimizationLevel::Roundtrip;
   let mut live = exit;
   for s in body.iter_mut().rev() {
     let across = through(s, live, on_break);
     let simplify_arm = |arm: &mut Vec<Stmt>| {
       // A single unused scalar has no consumer to inline into. Keep the
       // local declaration that gives this arm its original instruction.
-      if matches!(arm.as_slice(), [Stmt::Set(to, from)]
+      if keep_unused_initializers
+        && matches!(arm.as_slice(), [Stmt::Set(to, from)]
         if matches!((to.as_slice(), from.as_slice()), ([Reg(slot)], [K(_) | Bool(_)])
           if !(live | pins | parameters).contains(*slot)))
       {
         return;
       }
-      simplify(arm, live, on_break, pins, cells, constants, parameters);
+      simplify(arm, live, on_break, pins, settings);
     };
     match s {
       Stmt::If(_, a, b) => {
@@ -1370,34 +1372,24 @@ fn simplify(
       }
       Stmt::Locals(slots, b) => {
         let scoped_pins = pins | captures(b);
-        simplify(
-          b,
-          live & !*slots,
-          on_break,
-          scoped_pins,
-          cells,
-          constants,
-          parameters,
-        );
+        simplify(b, live & !*slots, on_break, scoped_pins, settings);
       }
-      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) => {
-        simplify(b, across, live, pins, cells, constants, parameters)
-      }
+      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) => simplify(b, across, live, pins, settings),
       Stmt::Repeat(b, c) => {
         b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
-        simplify(b, across | live, live, pins, cells, constants, parameters);
+        simplify(b, across | live, live, pins, settings);
         let Some(Stmt::If(value, _, _)) = b.pop() else {
           unreachable!()
         };
         *c = value;
       }
       Stmt::While(setup, c, b) => {
-        simplify(b, across, live, pins, cells, constants, parameters);
+        simplify(b, across, live, pins, settings);
         // Optimize the operand and its setup together. The temporary return
         // represents one condition evaluation each time around the loop.
         let tail = before(b, across, live) | live;
         setup.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
-        simplify(setup, tail, live, pins, cells, constants, parameters);
+        simplify(setup, tail, live, pins, settings);
         if let Some(Stmt::If(value, _, _)) = setup.pop() {
           *c = value
         } else {
@@ -1456,7 +1448,8 @@ fn simplify(
       if let (Stmt::Set(slots, values), Some((next, after))) = (&mut s, rev.last_mut()) {
         let nil_group = slots.len() > 1 && matches!(values.as_slice(), [Nil]);
         // Keep the declaration together if the following test uses none of its slots.
-        let branch_locals = nil_group
+        let branch_locals = keep_unused_initializers
+          && nil_group
           && matches!(&*next, Stmt::If(test, ..) if {
             let inputs = test.reads();
             slots.iter().all(|slot| matches!(slot, Reg(r) if !inputs.contains(*r)))
@@ -1484,6 +1477,12 @@ fn simplify(
           // Parameter slots remain lexical locals for the function's lifetime.
           if (pins | parameters) & bit(*r) == Live::EMPTY {
             if live & bit(*r) == Live::EMPTY {
+              // The readability mode can discard a dead scalar even when
+              // its declaration would keep the original register allocation.
+              if !keep_unused_initializers && matches!(value, K(_) | Bool(_) | Nil) {
+                changed = true;
+                continue;
+              }
               // A call assignment requests a result even when the local is
               // unread. Keep it distinct from a zero-result call statement.
               // Keep the declaration when the branches overwrite its value

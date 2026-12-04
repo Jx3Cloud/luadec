@@ -2,7 +2,7 @@ use anyhow::{ensure, Context, Result};
 use mlua::Lua;
 use luadec::{
   func::{Chunk, Function, LUA},
-  source::reconstruct,
+  source::{reconstruct_with_optimization, OptimizationLevel},
 };
 use serde_json::{json, Value};
 use std::{
@@ -88,11 +88,13 @@ fn compare(
   bytes: &[u8],
   details: bool,
   export: Option<&Path>,
+  optimization: OptimizationLevel,
 ) -> Result<Value> {
   let original = Chunk::decode(bytes).context("decode original chunk")?;
   let binary_identical = original.encode(original.layout)? == bytes;
   let mut source = Vec::new();
-  reconstruct(&original, &mut source).context("reconstruct Lua source")?;
+  reconstruct_with_optimization(&original, &mut source, optimization)
+    .context("reconstruct Lua source")?;
   let recompiled = lua
     .load(&source)
     .set_name(path.to_string_lossy())
@@ -153,6 +155,7 @@ pub fn run(
   dest: Option<&Path>,
   require_identical: bool,
   details: bool,
+  optimization: OptimizationLevel,
 ) -> Result<()> {
   let metadata = fs::symlink_metadata(input).with_context(|| input.display().to_string())?;
   let root = if metadata.is_dir() {
@@ -203,7 +206,7 @@ pub fn run(
         return Ok(None);
       }
       file.read_to_end(&mut bytes)?;
-      compare(&lua, name, &bytes, details, target.as_deref()).map(Some)
+      compare(&lua, name, &bytes, details, target.as_deref(), optimization).map(Some)
     })();
     let mut row = match result {
       Ok(Some(row)) => {

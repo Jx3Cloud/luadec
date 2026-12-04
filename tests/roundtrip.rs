@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use mlua::Lua;
 use luadec::func::{Chunk, Constant, Function, Layout};
-use luadec::source::reconstruct;
+use luadec::source::{reconstruct, reconstruct_with_optimization, OptimizationLevel};
 
 fn abc(op: u32, a: u32, b: u32, c: u32) -> u32 {
   op | (a << 6) | (b << 23) | (c << 14)
@@ -65,8 +65,9 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
       strip_debug(&mut chunk.main);
     }
     for layout in [chunk.layout, foreign] {
+      let chunk = Chunk::decode(&chunk.encode(layout)?)?;
       let mut bytes = Vec::new();
-      reconstruct(&Chunk::decode(&chunk.encode(layout)?)?, &mut bytes)?;
+      reconstruct(&chunk, &mut bytes)?;
       let source = String::from_utf8(bytes)?;
       assert_eq!(
         run(source.as_bytes(), exercise).with_context(|| source.clone())?,
@@ -77,6 +78,15 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
       for needle in readable {
         assert!(source.contains(needle), "missing {needle} in {source}");
       }
+
+      let mut optimized = Vec::new();
+      reconstruct_with_optimization(&chunk, &mut optimized, OptimizationLevel::Readable)?;
+      let source = String::from_utf8(optimized)?;
+      assert_eq!(
+        run(source.as_bytes(), exercise).with_context(|| source.clone())?,
+        expected,
+        "{source}"
+      );
     }
   }
   Ok(())

@@ -8,8 +8,25 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::Write;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OptimizationLevel {
+  /// Favor the original compiler's register allocation.
+  #[default]
+  Roundtrip,
+  /// Remove dead scalar initializers even when they reserve registers.
+  Readable,
+}
+
 pub fn reconstruct(chunk: &Chunk, out: &mut impl Write) -> Result<()> {
-  crate::render::write_chunk(chunk, out)
+  reconstruct_with_optimization(chunk, out, OptimizationLevel::default())
+}
+
+pub fn reconstruct_with_optimization(
+  chunk: &Chunk,
+  out: &mut impl Write,
+  optimization: OptimizationLevel,
+) -> Result<()> {
+  crate::render::write_chunk(chunk, out, optimization)
 }
 
 pub(super) fn identifier(s: &[u8]) -> Option<&str> {
