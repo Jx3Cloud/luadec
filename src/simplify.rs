@@ -920,19 +920,28 @@ pub(super) fn scope_initializers(
   let mut later_values = Live::EMPTY;
   let mut live_after = Live::EMPTY;
   let mut next_nil_group = Live::EMPTY;
+  let mut later_nil = Live::EMPTY;
   let suffix: Vec<_> = body
     .iter()
     .rev()
     .map(|stmt| {
-      let after = (later, later_values, live_after, next_nil_group);
-      next_nil_group = match stmt {
-        Stmt::Set(targets, values) if targets.len() > 1 && matches!(values.as_slice(), [Nil]) => {
+      let after = (later, later_values, live_after, next_nil_group, later_nil);
+      let nil_slots = match stmt {
+        Stmt::Set(_, values) if matches!(values.as_slice(), [Nil]) => {
           stmt.local_initializer().unwrap_or(Live::EMPTY)
         }
         _ => Live::EMPTY,
       };
+      next_nil_group = if nil_slots.count() > 1 {
+        nil_slots
+      } else {
+        Live::EMPTY
+      };
       let uses = stmt.free_registers();
       later |= uses;
+      // Include only slots whose next reference is an unconditional nil
+      // write. An intervening read or write blocks this reuse.
+      later_nil = (later_nil & !uses) | nil_slots;
       // The old value cannot escape through a later assignment that
       // unconditionally overwrites the register before reading it.
       later_values = (later_values | uses) & !stmt.local_initializer().unwrap_or(Live::EMPTY);
@@ -1018,7 +1027,7 @@ pub(super) fn scope_initializers(
   let sibling_inputs =
     |body: &[Stmt]| before(body, Live::EMPTY, Live::EMPTY) | (registers(body) & reservations.moves);
 
-  for (stmt, (later, later_values, live_after, next_nil_group)) in
+  for (stmt, (later, later_values, live_after, next_nil_group, later_nil)) in
     body.iter_mut().zip(suffix.into_iter().rev())
   {
     let outside = earlier | later;
@@ -1054,8 +1063,8 @@ pub(super) fn scope_initializers(
           }
           _ => Live::EMPTY,
         };
-        let yes_reusable = reusable(yes, no);
-        let no_reusable = reusable(no, yes);
+        let yes_reusable = reusable(yes, no) | later_nil;
+        let no_reusable = reusable(no, yes) | later_nil;
         scope_arm(
           yes,
           outside | sibling_inputs(no),

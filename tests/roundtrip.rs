@@ -3884,6 +3884,46 @@ fn keeps_a_scalar_update_below_the_preceding_call_base() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_later_nil_declaration_out_of_an_earlier_branch() -> Result<()> {
+  let sample = r#"
+    function Visit(actor, key)
+      if actor then
+        local pos = actor.column
+        Write(pos)
+      end
+      if key then Tick() end
+      local destination
+      if Pick(key) then
+        destination = GetA()
+      else
+        destination = GetB()
+      end
+      if destination then Report(destination) end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = tostring(value) end
+      Write, Report = record, record
+      function Tick() record("tick") end
+      function Pick(key) record(key or "no-key"); return key == "Ari" end
+      function GetA() return 12 end
+      function GetB() return 7 end
+      local actor = setmetatable({}, {__index = function(_, key) record(key); return 3 end})
+      Visit(actor, "Ari")
+      Visit(nil, nil)
+      local result = table.concat(trace, ",")
+      assert(result == "column,3,tick,Ari,12,no-key,7")
+      return result
+    "#,
+    &["then\n    local "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn releases_nested_nil_declarations_before_a_cleanup_branch() -> Result<()> {
   let sample = r#"
     function Reuse(active, entry, cleanup)
