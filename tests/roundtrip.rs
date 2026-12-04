@@ -289,6 +289,62 @@ fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_tested_call_local_after_a_write_to_an_older_local() -> Result<()> {
+  let sample = r#"
+    function Evaluate(member, task, points)
+      if task.task then
+        local eligible = IsEligible(member, task.task)
+        if eligible then
+          points = 1
+          if State(task.id) == 2 then points = Gain(task.id) end
+        else
+          points = 0
+        end
+      end
+      return points
+    end
+    function EvaluateInline(member, task, points)
+      if task.task then
+        if IsEligible(member, task.task) then
+          points = 1
+          if State(task.id) == 2 then points = Gain(task.id) end
+        else
+          points = 0
+        end
+      end
+      return points
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function IsEligible(member, task)
+      trace[#trace + 1] = "check:" .. member
+      return task == "task" and member == "Ari"
+    end
+    function State(id)
+      trace[#trace + 1] = "state:" .. id
+      return id
+    end
+    function Gain(id)
+      trace[#trace + 1] = "gain:" .. id
+      return 12
+    end
+    for _, evaluate in ipairs{Evaluate, EvaluateInline} do
+      assert(evaluate("Ari", {task = "task", id = 2}, 8) == 12)
+      assert(evaluate("Ari", {task = "task", id = 1}, 8) == 1)
+      assert(evaluate("Bo", {task = "task", id = 2}, 8) == 0)
+      assert(evaluate("Bo", {}, 8) == 8)
+    end
+    local result = table.concat(trace, ",")
+    local expected = "check:Ari,state:2,gain:2,check:Ari,state:1,check:Bo"
+    assert(result == expected .. "," .. expected)
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_reassigned_local_in_a_compound_loop_guard() -> Result<()> {
   let sample = r#"
     function Update(actor, party, shared)

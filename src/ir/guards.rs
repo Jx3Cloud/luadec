@@ -73,7 +73,9 @@ impl Lift<'_> {
       let start = test + 2;
       let jump = self.target(test + 1)?;
       if jump != start + 1 || !matches!(self.ins(start), Some((30, _, 1, ..))) {
-        return self.prepared_value_base(start, jump);
+        return self
+          .prepared_value_base(start, jump)
+          .or_else(|| self.branch_base_after_writes(test, start, jump));
       }
 
       // A bare return has no operands to inspect. Follow the continuing
@@ -90,6 +92,34 @@ impl Lift<'_> {
       }
     }
     None
+  }
+
+  fn branch_base_after_writes(&self, test: usize, start: usize, end: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (26, tested, ..) = self.ins(test)? else {
+      return None;
+    };
+    let (28, result, _, 2, _) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    if result != tested {
+      return None;
+    }
+
+    // A direct write below the call result can update an older local before
+    // the branch needs expressions again. Look for their allocation base.
+    let next = (start..end.min(start + 8)).find(|&pc| match self.ins(pc) {
+      Some((1, dest, ..) | (2, dest, _, 0, _) | (3, _, dest, ..)) => dest >= tested,
+      _ => true,
+    })?;
+    if next == start {
+      return None;
+    }
+    self
+      .prepared_value_base(next, end)
+      .filter(|&base| base > tested)
   }
 
   fn prepared_value_base(&self, start: usize, end: usize) -> Option<usize> {
