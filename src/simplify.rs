@@ -680,15 +680,28 @@ fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
   body.push(Stmt::Locals(private, scoped));
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ScopeReservations {
+  pub nil: Live,
+  pub moves: Live,
+  pub copied_results: Live,
+}
+
 // An initializer can introduce a lexical local inside a branch or an
 // iteration when it writes before any use and the slot is private to the body.
 // Keep captured slots and values used outside that body in their scope.
 pub(super) fn scope_initializers(
   body: &mut [Stmt],
   mut earlier: Live,
-  reserved_nil: Live,
-  reserved_moves: Live,
+  reservations: ScopeReservations,
 ) {
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  enum Block {
+    Arm,
+    For,
+    While,
+  }
+
   let mut later = Live::EMPTY;
   let mut later_values = Live::EMPTY;
   let mut live_after = Live::EMPTY;
@@ -708,8 +721,13 @@ pub(super) fn scope_initializers(
     })
     .collect();
 
-  let scope_suffix = |body: &mut Vec<Stmt>, outside: Live, reserved: Live, late_groups: bool| {
-    scope_initializers(body, outside, reserved_nil, reserved_moves);
+  let scope_suffix = |body: &mut Vec<Stmt>, outside: Live, kind: Block| {
+    scope_initializers(body, outside, reservations);
+    let reserved = if kind == Block::For {
+      Live::EMPTY
+    } else {
+      reservations.nil
+    };
     let mut seen = outside;
     let locals: Vec<_> = body
       .iter()
@@ -717,13 +735,16 @@ pub(super) fn scope_initializers(
       .filter_map(|(index, stmt)| {
         // A multi-slot nil write can be the declaration itself. The
         // reservation still protects these slots from other initializers.
-        let nil_declaration = late_groups
+        let nil_declaration = kind == Block::Arm
           && matches!(stmt, Stmt::Set(targets, values)
             if targets.len() > 1 && matches!(values.as_slice(), [Nil]));
         let local = stmt.local_initializer().filter(|slots| {
           *slots & seen == Live::EMPTY
             && (nil_declaration || *slots & reserved == Live::EMPTY)
-            && (late_groups || index == 0 || slots.count() == 1)
+            && (index == 0
+              || slots.count() == 1
+              || kind == Block::Arm
+              || (kind == Block::For && *slots & reservations.copied_results == Live::EMPTY))
         });
         seen |= stmt.free_registers();
         local.map(|slots| (index, slots))
@@ -736,11 +757,7 @@ pub(super) fn scope_initializers(
   };
 
   let scope_arm = |body: &mut Vec<Stmt>, outside| {
-    scope_suffix(body, outside, reserved_nil, true);
-  };
-  // A late multi-result write in a loop can reuse outer slots as a group.
-  let scope_iteration = |body: &mut Vec<Stmt>, outside, reserved| {
-    scope_suffix(body, outside, reserved, false);
+    scope_suffix(body, outside, Block::Arm);
   };
 
   fn registers(body: &[Stmt]) -> Live {
@@ -749,25 +766,23 @@ pub(super) fn scope_initializers(
       .fold(Live::EMPTY, |regs, stmt| regs | stmt.free_registers())
   }
   let sibling_inputs =
-    |body: &[Stmt]| before(body, Live::EMPTY, Live::EMPTY) | (registers(body) & reserved_moves);
+    |body: &[Stmt]| before(body, Live::EMPTY, Live::EMPTY) | (registers(body) & reservations.moves);
 
   for (stmt, (later, later_values, live_after)) in body.iter_mut().zip(suffix.into_iter().rev()) {
     let outside = earlier | later;
     match stmt {
       // Lua allocates new iteration locals above the loop variables.
-      Stmt::For(r, bounds, body) => scope_iteration(
+      Stmt::For(r, bounds, body) => scope_suffix(
         body,
         earlier | later_values | reads(bounds) | Live::below(*r + 1),
-        Live::EMPTY,
+        Block::For,
       ),
-      Stmt::Each(r, count, iter, body) => scope_iteration(
+      Stmt::Each(r, count, iter, body) => scope_suffix(
         body,
         earlier | later_values | reads(iter) | Live::below(*r + *count),
-        Live::EMPTY,
+        Block::For,
       ),
-      Stmt::Locals(slots, body) => {
-        scope_initializers(body, outside | *slots, reserved_nil, reserved_moves)
-      }
+      Stmt::Locals(slots, body) => scope_initializers(body, outside | *slots, reservations),
       Stmt::If(test, yes, no) => {
         let outside = earlier | live_after | test.reads();
         // Sibling arms can reuse the same local slot. Protect incoming
@@ -793,17 +808,16 @@ pub(super) fn scope_initializers(
         scope_arm(tail, earlier);
       }
       Stmt::While(setup, test, body) if setup.is_empty() => {
-        scope_iteration(body, outside | test.reads(), reserved_nil);
+        scope_suffix(body, outside | test.reads(), Block::While);
       }
       Stmt::While(setup, test, body) => {
         scope_initializers(
           body,
           outside | registers(setup) | test.reads(),
-          reserved_nil,
-          reserved_moves,
+          reservations,
         );
         if let Some(slots) = setup.first().and_then(Stmt::local_initializer) {
-          if slots & (earlier | later_values | reserved_nil) == Live::EMPTY {
+          if slots & (earlier | later_values | reservations.nil) == Live::EMPTY {
             // Lua's loop block must cover the initializer, the break
             // condition and the rest of the iteration.
             let mut iteration = std::mem::take(setup);
@@ -814,9 +828,7 @@ pub(super) fn scope_initializers(
           }
         }
       }
-      Stmt::Repeat(body, test) => {
-        scope_initializers(body, outside | test.reads(), reserved_nil, reserved_moves)
-      }
+      Stmt::Repeat(body, test) => scope_initializers(body, outside | test.reads(), reservations),
       _ => {}
     }
     // Recovered block locals no longer reserve slots in later statements.

@@ -261,11 +261,43 @@ impl<'a> Node<'a> {
           slots
         }
       });
+      // Parallel writes to outer locals take multiple results from a
+      // higher temporary range. Keep that range distinguishable from
+      // a declaration, even after simplification propagates the moves.
+      let copied_results = f
+        .code
+        .iter()
+        .enumerate()
+        .fold(Registers::EMPTY, |slots, (pc, word)| {
+          let (op, base, b, c, _) = fields(*word);
+          let results = match op {
+            28 if c > 2 => c - 1,
+            37 if b > 2 => b - 1,
+            _ => return slots,
+          };
+          let copied = f.code.get(pc + 1..pc + 1 + results).is_some_and(|moves| {
+            moves.iter().enumerate().all(|(index, word)| {
+              let (op, dst, src, _, _) = fields(*word);
+              op == 0
+                && dst < base
+                && reserved_nil.contains(dst)
+                && src == base + results - 1 - index
+            })
+          });
+          if copied {
+            slots | range(base, base + results)
+          } else {
+            slots
+          }
+        });
       crate::simplify::scope_initializers(
         body,
         Registers::below(incoming) | lift.all_captures | cells,
-        reserved_nil,
-        reserved_moves,
+        crate::simplify::ScopeReservations {
+          nil: reserved_nil,
+          moves: reserved_moves,
+          copied_results,
+        },
       );
       if f.signature[3] > 100 && !fits_wide_frame(f, body, cells) {
         node.body = None;

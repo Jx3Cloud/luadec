@@ -1801,6 +1801,96 @@ fn recovers_parallel_field_stores_without_reordering_writes() -> Result<()> {
 }
 
 #[test]
+fn late_call_results_can_be_declared_in_the_for_body() -> Result<()> {
+  let sample = r#"
+    function Collect(page)
+      local active = {}
+      for index = 1, ReportCount(page) do
+        local key = ReportKey(1, page)
+        local kind, id, extra1, extra2 = ReportValue(key, index)
+        if kind == OPTION then active[id] = true end
+      end
+      return active
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      OPTION = 1
+      function ReportCount(page) assert(page == 12); return 3 end
+      function ReportKey(prefix, page) return prefix + page end
+      function ReportValue(key, index)
+        return index % 2, key * index, nil, 99
+      end
+      local active = Collect(12)
+      assert(active[13] and not active[26] and active[39])
+      return tostring(active[39])
+    "#,
+    &["for index = 1, ReportCount(", " = ReportValue("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn copied_call_results_keep_their_pre_loop_local_slots() -> Result<()> {
+  let sample = r#"
+    local mapped
+    function Refresh(entries)
+      mapped = {}
+      local current, first, second, third
+      for key, entry in pairs(entries) do
+        current = ReadKey(key)
+        first, second, third = ReadProgress(key, entry, current)
+        mapped[RouteKey(key, entry, current)] = {first, second, third}
+      end
+    end
+    function ReadMapped() return mapped end
+  "#;
+  check(
+    sample,
+    r#"
+      function ReadKey(key) return key * 2 end
+      function ReadProgress(key, entry, current) return entry, current, key end
+      function RouteKey(key, entry, current) return current + entry end
+      Refresh({[5] = 11, [8] = 19})
+      local mapped = ReadMapped()
+      assert(table.concat(mapped[21], ",") == "11,10,5")
+      return table.concat(mapped[35], ",")
+    "#,
+    &[" in pairs(", " = ReadProgress("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn copied_varargs_keep_their_pre_loop_local_slots() -> Result<()> {
+  let sample = r#"
+    function Refresh(values, ...)
+      local mapped = {}
+      local first, second, third
+      for key, entry in pairs(values) do
+        local row = ReadKey(key, entry)
+        first, second, third = ...
+        mapped[row] = {first, second, third}
+      end
+      return mapped
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      function ReadKey(key, entry) return key + entry end
+      local mapped = Refresh({[7] = 2, [3] = 9}, 8, nil, 5)
+      assert(mapped[9][1] == 8 and mapped[9][2] == nil and mapped[9][3] == 5)
+      assert(mapped[12][1] == 8 and mapped[12][2] == nil and mapped[12][3] == 5)
+      return tostring(mapped[12][3])
+    "#,
+    &[" in pairs(", " = ..."],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn nil_store_temporaries_do_not_hoist_branch_local_initializers() -> Result<()> {
   let handle = r#"
     function Handle(actor)
