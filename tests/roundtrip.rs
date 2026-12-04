@@ -3850,6 +3850,85 @@ fn copied_varargs_keep_their_pre_loop_local_slots() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_short_circuit_nil_operand_inside_its_branch() -> Result<()> {
+  let sample = r#"
+    function Resolve(canRead, key)
+      if canRead then
+        local id = KeyFor(key)
+        local entry = Registry and Registry[id] or nil
+        Consume(entry)
+      else
+        Emit(key)
+      end
+      Record(key)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      function KeyFor(key) trace[#trace + 1] = key; return key * 2 end
+      function Consume(entry) trace[#trace + 1] = tostring(entry) end
+      function Emit(key) trace[#trace + 1] = 'skip-' .. key end
+      function Record(key) trace[#trace + 1] = 'end-' .. key end
+      Resolve(false, 2)
+      Resolve(true, 3)
+      Registry = {[6] = 'value', [8] = false}
+      Resolve(true, 3)
+      Resolve(true, 4)
+      assert(table.concat(trace, ',') == 'skip-2,end-2,3,nil,end-3,3,value,end-3,4,nil,end-4')
+      return table.concat(trace, ',')
+    "#,
+    &["then\n    local ", " or nil"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn reuses_a_parallel_nil_operand_in_the_following_branch() -> Result<()> {
+  let sample = r#"
+    function Update(root, key, choose)
+      local item = root.current
+      local row = root.record
+      if choose then
+        if item then
+          Stop(item)
+        end
+        item, row = nil, root.rows[key]
+      end
+      if not item then
+        local record = {}
+        record.state = row
+        Publish(record)
+      end
+      return item, row
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = tostring(value) end
+      local root = {current = 'active', record = 'previous'}
+      root.rows = setmetatable({}, {__index = function(_, key)
+        record(key)
+        return 'selected'
+      end})
+      function Stop(item) record(item) end
+      function Publish(row) record(row.state) end
+      local item, row = Update(root, 'row', false)
+      assert(item == 'active' and row == 'previous' and #trace == 0)
+      item, row = Update(root, 'row', true)
+      assert(item == nil and row == 'selected')
+      assert(table.concat(trace, ',') == 'active,row,selected')
+      return table.concat(trace, ',')
+    "#,
+    &[" = nil, ", "then\n    local "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn nil_store_temporaries_do_not_hoist_branch_local_initializers() -> Result<()> {
   let handle = r#"
     function Handle(actor)

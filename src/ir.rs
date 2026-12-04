@@ -280,6 +280,7 @@ impl<'a> Node<'a> {
         .fold(entry_nil, |slots, (pc, word)| {
           let (op, a, b, _, _) = fields(*word);
           match op {
+            3 if a == b && lift.nil_expression_operand(pc, a) => slots,
             // Nil values passed directly to a return or a single store
             // are temporary operands. Other branches can reuse their slots.
             3 if f.code.get(pc + 1).is_some_and(|next| {
@@ -896,6 +897,26 @@ impl<'a> Lift<'a> {
   }
   fn target(&self, pc: usize) -> Option<usize> {
     (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)
+  }
+  fn nil_expression_operand(&self, pc: usize, nil: usize) -> bool {
+    // The false operand of `value or nil` writes into the tested slot.
+    if pc >= 2
+      && matches!(self.ins(pc - 2), Some((26, test, _, 1, _)) if test == nil)
+      && matches!(self.ins(pc - 1), Some((22, ..)))
+      && self.target(pc - 1) == Some(pc + 1)
+    {
+      return true;
+    }
+    // The first operand of `x, y = nil, table.field[key]` stays in a
+    // temporary until the indexed second value has been stored into `y`.
+    matches!(
+      (self.ins(pc + 1), self.ins(pc + 2), self.ins(pc + 3)),
+      (Some((6, scratch, table, key, _)), Some((6, lookup, base, index, _)),
+        Some((0, clear, source, ..)))
+        if scratch == nil + 1 && base == scratch && source == nil
+          && clear < nil && lookup < nil && clear != lookup
+          && table != nil && key != nil && index != nil
+    )
   }
   fn for_body(
     &mut self,
