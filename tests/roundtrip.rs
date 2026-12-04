@@ -4510,6 +4510,64 @@ fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
 }
 
 #[test]
+fn folds_report_lookup_arguments_before_scoping_the_captured_label() -> Result<()> {
+  let sample = r#"
+    function ConfigureReportMenu(state)
+      function ShowReport(notification)
+        local item = state.list[notification.index]
+        if item.kind == "FOLLOW" then
+          local profile = state.ProfileFromDocument(item, notification.sender)
+          local author = Social.DisplayName(profile)
+          PopupMenu({{label = Labels.REPORT, callback = function()
+            ReportMember(author, "")
+          end}})
+          return
+        end
+        PopupMenu({{label = Labels.REPORT_COMMENT, callback = function()
+          ReportComment(state.CommentKey(item))
+        end}})
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local menus, trace = {}, {}
+      Labels = {REPORT = "member", REPORT_COMMENT = "comment"}
+      Social = {DisplayName = function(profile)
+        trace[#trace + 1] = "label"
+        return profile.display
+      end}
+      function PopupMenu(items) menus[#menus + 1] = items[1] end
+      function ReportMember(author, note)
+        assert(note == "")
+        trace[#trace + 1] = author
+      end
+      function ReportComment(key) trace[#trace + 1] = key end
+      local first, second = {kind = "FOLLOW"}, {kind = "COMMENT", key = "Bo's comment"}
+      ConfigureReportMenu({
+        list = {first, second},
+        ProfileFromDocument = function(item, sender)
+          assert(item == first and sender == "Ari")
+          trace[#trace + 1] = "profile"
+          return {display = sender}
+        end,
+        CommentKey = function(item) assert(item == second); return item.key end,
+      })
+      ShowReport({index = 1, sender = "Ari"})
+      ShowReport({index = 2, sender = "Bo"})
+      assert(menus[1].label == "member" and menus[2].label == "comment")
+      menus[2].callback()
+      menus[1].callback()
+      assert(table.concat(trace, ",") == "profile,label,Bo's comment,Ari")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_the_lookup_local_reassigned_in_nested_arms() -> Result<()> {
   let sample = r#"
     function EnsureLoaded(host, home)

@@ -653,6 +653,41 @@ fn method_result_slots(setup: &[Stmt]) -> Option<Live> {
   Some(crate::registers::range(*base, *base + results.len()))
 }
 
+fn call_argument_setup(body: &[Stmt], captured: Live, used: Live) -> Option<usize> {
+  let Stmt::Set(dst, source) = body.first()? else {
+    return None;
+  };
+  let ([Reg(base)], [Up(_) | Global(_)]) = (dst.as_slice(), source.as_slice()) else {
+    return None;
+  };
+  for (index, statement) in body.iter().enumerate().skip(1).take(8) {
+    let Stmt::Set(dst, source) = statement else {
+      return None;
+    };
+    let ([Reg(dst)], [source]) = (dst.as_slice(), source.as_slice()) else {
+      return None;
+    };
+    if let Call(callee, args) = source {
+      if dst != base || !matches!(callee.as_ref(), Reg(slot) if slot == base) {
+        return None;
+      }
+      if !args
+        .iter()
+        .enumerate()
+        .all(|(i, arg)| matches!(arg, Reg(r) if *r == *base + i + 1))
+      {
+        return None;
+      }
+      let arguments = crate::registers::range(*base + 1, *base + args.len() + 1);
+      return (arguments & captured & !used != Live::EMPTY).then_some(index + 1);
+    }
+    if dst < base || matches!(source, Method(..) | Closure(..) | Spread(_)) {
+      return None;
+    }
+  }
+  None
+}
+
 // A private local captured by a returning arm cannot remain open in a sibling.
 pub(super) fn scope_returning_captures(
   body: &mut [Stmt],
@@ -676,11 +711,16 @@ pub(super) fn scope_returning_captures(
     let mut used = incoming | before(arm, Live::EMPTY, Live::ALL);
     let mut index = 0;
     while index < arm.len() {
-      let slots = arm.get(index..index + 4).and_then(method_result_slots);
-      if slots.is_some_and(|slots| slots & used == Live::EMPTY && slots & captured != Live::EMPTY) {
-        // The receiver copy is overwritten by the second result. Fold the
-        // whole call before introducing locals for any of its captured results.
-        let mut setup = arm.drain(index..index + 4).collect();
+      let method = arm
+        .get(index..index + 4)
+        .and_then(method_result_slots)
+        .filter(|&slots| slots & used == Live::EMPTY && slots & captured != Live::EMPTY)
+        .map(|_| 4);
+      let length = method.or_else(|| call_argument_setup(&arm[index..], captured, used));
+      if let Some(length) = length {
+        // Fold the call before scoping locals that reuse its receiver or
+        // argument slots. Those temporaries precede the captured bindings.
+        let mut setup = arm.drain(index..index + length).collect();
         block(&mut setup, constants, Live::EMPTY, used, optimization);
         arm.splice(index..index, setup);
       }
