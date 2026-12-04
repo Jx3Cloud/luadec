@@ -38,7 +38,7 @@ impl Lift<'_> {
       return None;
     }
     let join = forward(pc + 1 + usize::from(skip != 0))?;
-    (join <= end).then_some((reg, value != 0, join, skip != 0))
+    (join <= end).then_some((reg, value != 0, join, pc == start && skip == 0))
   }
 
   pub(super) fn boolean_value(
@@ -49,14 +49,14 @@ impl Lift<'_> {
     cond: &Expr,
     test: Option<usize>,
   ) -> Option<(usize, Stmt)> {
-    let (reg, on_fall, join, fall_skips) = self.bool_arm(fall, end)?;
-    let (other, on_jump, exit, jump_skips) = self.bool_arm(jump, end)?;
+    let (reg, on_fall, join, direct_fall) = self.bool_arm(fall, end)?;
+    let (other, on_jump, exit, direct_jump) = self.bool_arm(jump, end)?;
     if reg != other || join != exit || on_fall == on_jump {
       return None;
     }
-    // Lua's boolean expression uses a LOADBOOL that skips its counterpart.
-    // Two ordinary writes joined by a jump can retain their explicit arms.
-    if self.optimization == OptimizationLevel::Roundtrip && !fall_skips && !jump_skips {
+    // The compiler emits two direct, non-skipping writes for explicit arms.
+    // Keep those arms when both edges enter their writes without forwarding.
+    if self.optimization == OptimizationLevel::Roundtrip && direct_fall && direct_jump {
       return None;
     }
     // A separate result slot can sit above locals used by a single test.
