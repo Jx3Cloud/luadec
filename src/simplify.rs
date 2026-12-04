@@ -699,7 +699,7 @@ pub(super) fn scope_initializers(
   enum Block {
     Arm,
     For,
-    While,
+    ConditionalLoop,
   }
 
   let mut later = Live::EMPTY;
@@ -812,7 +812,7 @@ pub(super) fn scope_initializers(
         scope_suffix(
           body,
           earlier | live_after | registers(setup) | test.reads(),
-          Block::While,
+          Block::ConditionalLoop,
         );
         if let Some(slots) = setup.first().and_then(Stmt::local_initializer) {
           if slots & (earlier | later_values | reservations.nil) == Live::EMPTY {
@@ -826,7 +826,11 @@ pub(super) fn scope_initializers(
           }
         }
       }
-      Stmt::Repeat(body, test) => scope_initializers(body, outside | test.reads(), reservations),
+      Stmt::Repeat(body, test) => scope_suffix(
+        body,
+        earlier | live_after | test.reads(),
+        Block::ConditionalLoop,
+      ),
       _ => {}
     }
     // Recovered block locals no longer reserve slots in later statements.

@@ -1234,6 +1234,22 @@ fn successive_loops_reuse_slots_without_sharing_locals() -> Result<()> {
         index = index + 1
       end
     end
+    function BuildRepeat()
+      maps = {}
+      local index = 1
+      repeat
+        local key = first[index]
+        maps[key] = index
+        index = index + 1
+      until index > MAP_COUNT
+      names = {}
+      index = 1
+      repeat
+        local key = second[index]
+        names[key] = index
+        index = index + 1
+      until index > NAME_COUNT
+    end
     function Lookup(map, name)
       return maps[map], names[name]
     end
@@ -1262,7 +1278,10 @@ fn successive_loops_reuse_slots_without_sharing_locals() -> Result<()> {
       BuildWhile()
       map, name = Lookup("map2", "name1")
       assert(map == 2 and name == 1)
-      assert(table.concat(calls, ",") == "m1,m2,n1,n2,m1,m2,n1,n2")
+      BuildRepeat()
+      map, name = Lookup("map1", "name2")
+      assert(map == 1 and name == 2 and replacement.map2 == 2)
+      assert(table.concat(calls, ",") == "m1,m2,n1,n2,m1,m2,n1,n2,m1,m2,n1,n2")
       SetSources({{key = "A"}, {key = "B"}}, {{key = "C"}})
       BuildGeneric()
       map, name = Lookup("B", "C")
@@ -1277,6 +1296,40 @@ fn successive_loops_reuse_slots_without_sharing_locals() -> Result<()> {
     ],
   )?;
   check_executable_roundtrip(sample)
+}
+
+#[test]
+fn repeat_predicate_reads_the_current_iteration_value() -> Result<()> {
+  check(
+    r#"
+      function Collect(fetch, accept)
+        local index, selected = 1, {}
+        repeat
+          local value = fetch(index)
+          if value then
+            local key = index + 10
+            selected[key] = value
+          end
+          index = index + 1
+        until accept(index, value)
+        return selected, index
+      end
+    "#,
+    r#"
+      local arguments = {}
+      local selected, nextIndex = Collect(function(index)
+        if index == 1 then return "first" end
+        if index == 3 then return "stop" end
+      end, function(nextIndex, value)
+        arguments[#arguments + 1] = nextIndex .. "/" .. tostring(value)
+        return value == "stop"
+      end)
+      assert(nextIndex == 4 and selected[11] == "first" and selected[12] == nil and selected[13] == "stop")
+      assert(table.concat(arguments, ",") == "2/first,3/nil,4/stop")
+      return nextIndex
+    "#,
+    &["repeat", "until "],
+  )
 }
 
 #[test]
