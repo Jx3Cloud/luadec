@@ -1574,8 +1574,8 @@ fn simplify(
                   }
                   _ => false,
                 };
-              // A branch can assign a call result to a local whose nil
-              // value is never read. The declaration still reserves its slot.
+              // Keep a nil local that reserves the destination for a
+              // conditional call or the slot below a branch-local result.
               let before_guard_results = keep_unused_initializers
                 && matches!(value, Nil)
                 && match rev.last() {
@@ -1585,6 +1585,16 @@ fn simplify(
                       matches!(first, Some(Stmt::Set(to, from))
                         if matches!((to.as_slice(), from.as_slice()),
                           ([Reg(dst)], [Call(..) | Method(..)]) if dst == r))
+                        || {
+                          let next = *r + 1;
+                          let first = arm.iter().find(|stmt| {
+                            let registers = stmt.free_registers();
+                            registers.contains(*r) || registers.contains(next)
+                          });
+                          matches!(first, Some(Stmt::Set(to, from))
+                            if matches!((to.as_slice(), from.as_slice()),
+                              ([Reg(dst)], [Call(..) | Method(..)]) if *dst == next))
+                        }
                     })
                   }
                   _ => false,

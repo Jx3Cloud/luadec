@@ -3751,6 +3751,43 @@ fn keeps_a_nil_declaration_before_a_conditional_call_result() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_nil_declaration_below_a_branch_local_call_result() -> Result<()> {
+  let sample = r#"
+    function Visit(request)
+      local allowed = request.canOpen()
+      local reserved
+      if allowed == 1 then
+        local frame = request.open()
+        if not frame then return "missing" end
+        request.track(frame.id)
+        return frame.id
+      end
+      return "denied"
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local request = {
+        canOpen = function() return 1 end,
+        open = function() return {id = 42} end,
+        track = function(id) assert(id == 42); calls = calls + 1 end,
+      }
+      assert(Visit(request) == 42 and calls == 1)
+      request.open = function() return nil end
+      assert(Visit(request) == "missing" and calls == 1)
+      request.canOpen = function() return 0 end
+      request.open = function() error("unexpected open") end
+      assert(Visit(request) == "denied" and calls == 1)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
   let sample = r#"
     function Read(useSample)
