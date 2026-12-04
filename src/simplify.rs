@@ -916,15 +916,8 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live, paramete
   }
   fold_returns(body);
 }
-// A known boolean or a truthy then-arm can express a branch as a lazy
-// Lua expression. Preserve the selected operand, including nil.
-fn value_choice(
-  test: &Expr,
-  yes: &[Stmt],
-  no: &[Stmt],
-  pins: Live,
-  constants: &[Constant],
-) -> Option<Stmt> {
+// Recover lazy value expressions while retaining explicit scalar assignments.
+fn value_choice(test: &Expr, yes: &[Stmt], no: &[Stmt], pins: Live) -> Option<Stmt> {
   fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
     let [Stmt::Set(to, values)] = arm else {
       return None;
@@ -948,7 +941,8 @@ fn value_choice(
     return None;
   } else if let Some(value) = boolean_choice(test, yes, no) {
     value
-  } else if !matches!((yes, no), (Bool(_), Bool(_))) && yes.truth(constants) == Some(true) {
+  } else if matches!(yes, Table { .. } | Closure(..)) {
+    // Constructors can reach this pass before they form a single operand.
     binary("or", binary("and", test.clone(), yes.clone()), no.clone())
   } else {
     return None;
@@ -1288,7 +1282,7 @@ fn simplify(
       _ => {}
     }
     if let Stmt::If(test, yes, no) = s {
-      if let Some(choice) = value_choice(test, yes, no, pins, constants) {
+      if let Some(choice) = value_choice(test, yes, no, pins) {
         *s = choice;
       }
     }

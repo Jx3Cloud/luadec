@@ -1680,6 +1680,47 @@ fn field_function_declarations_keep_captured_receivers_and_shared_handlers() -> 
 }
 
 #[test]
+fn preserves_scalar_branch_assignments_and_table_value_expressions() -> Result<()> {
+  let sample = r#"
+    function Wrap(x)
+      if x + 1 > 7 then
+        x = 1
+      else
+        x = x + 1
+      end
+      return x
+    end
+
+    function Shape(flag, input)
+      return flag and {shape = input} or input
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      assert(Wrap(5) == 6 and Wrap(6) == 7 and Wrap(7) == 1)
+      assert(Shape(true, false).shape == false and Shape(false, 7) == 7)
+      return tostring(Wrap(7))
+    "#,
+    &["if ", "else", "and { shape = "],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), rebuilt.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&rebuilt.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_guard_locals_before_explicit_nil_declarations() -> Result<()> {
   let sample = r#"
     function Named(id, target)
