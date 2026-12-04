@@ -808,13 +808,10 @@ pub(super) fn scope_initializers(
         }
         scope_arm(tail, earlier);
       }
-      Stmt::While(setup, test, body) if setup.is_empty() => {
-        scope_suffix(body, outside | test.reads(), Block::While);
-      }
       Stmt::While(setup, test, body) => {
         scope_suffix(
           body,
-          outside | registers(setup) | test.reads(),
+          earlier | live_after | registers(setup) | test.reads(),
           Block::While,
         );
         if let Some(slots) = setup.first().and_then(Stmt::local_initializer) {

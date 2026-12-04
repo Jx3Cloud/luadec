@@ -1218,6 +1218,22 @@ fn successive_loops_reuse_slots_without_sharing_locals() -> Result<()> {
         names[key] = index
       end
     end
+    function BuildWhile()
+      maps = {}
+      local index = 1
+      while index <= MAP_COUNT do
+        local key = first[index]
+        maps[key] = index
+        index = index + 1
+      end
+      names = {}
+      index = 1
+      while index <= NAME_COUNT do
+        local key = second[index]
+        names[key] = index
+        index = index + 1
+      end
+    end
     function Lookup(map, name)
       return maps[map], names[name]
     end
@@ -1243,13 +1259,22 @@ fn successive_loops_reuse_slots_without_sharing_locals() -> Result<()> {
       BuildNumeric()
       local map, name = Lookup("map1", "name2")
       assert(map == 1 and name == 2 and replacement.map1 == 1 and replacement.map2 == 2)
+      BuildWhile()
+      map, name = Lookup("map2", "name1")
+      assert(map == 2 and name == 1)
+      assert(table.concat(calls, ",") == "m1,m2,n1,n2,m1,m2,n1,n2")
       SetSources({{key = "A"}, {key = "B"}}, {{key = "C"}})
       BuildGeneric()
       map, name = Lookup("B", "C")
       assert(map == 2 and name == 1)
       return table.concat(calls, ",")
     "#,
-    &[" = 1, MAP_COUNT do", " in ipairs(", "local key"],
+    &[
+      " = 1, MAP_COUNT do",
+      " in ipairs(",
+      " <= NAME_COUNT do",
+      "local key",
+    ],
   )?;
   check_executable_roundtrip(sample)
 }
