@@ -98,12 +98,18 @@ impl Lift<'_> {
       return None;
     }
     for pc in start + 1..end.min(start + 32) {
-      let (op, dest, count, ..) = self.ins(pc)?;
+      let (op, dest, count, other, _) = self.ins(pc)?;
       let call = matches!(first, 0 | 4..=6 | 11) && matches!(op, 28 | 29);
       let computed_return = op == 30 && count != 1;
       let store = matches!(op, 7..=9);
-      let tested = matches!(first, 5 | 6) && op == 26 && matches!(self.ins(pc + 1), Some((22, ..)));
-      if dest == base && (call || computed_return || store || tested) {
+      let direct = |operand| operand < base || operand >= 256;
+      let nested_comparison = self.optimization == OptimizationLevel::Roundtrip
+        && matches!(op, 23..=25)
+        && (count == base && direct(other) || other == base && direct(count));
+      let tested = matches!(first, 5 | 6)
+        && (op == 26 && dest == base || nested_comparison)
+        && matches!(self.ins(pc + 1), Some((22, ..)));
+      if tested || dest == base && (call || computed_return || store) {
         return Some(base);
       }
       if dest < base || !super::values::value_instruction(self.f.code[pc]) {

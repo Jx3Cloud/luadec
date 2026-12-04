@@ -214,6 +214,81 @@ fn keeps_nested_records_in_a_large_table_constructor() -> Result<()> {
 }
 
 #[test]
+fn folds_the_field_receiver_before_a_later_capture_of_its_slot() -> Result<()> {
+  let sample = r#"
+    function Install()
+      local shared = Fetch()
+      function Directory.Read()
+        return shared
+      end
+      function Directory.Ping()
+        return 1
+      end
+      local later = FetchLater()
+      function ReadLater()
+        return later
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, receiver = {}, {}
+    setmetatable(_G, {__index = function(_, key)
+      assert(key == "Directory")
+      trace[#trace + 1] = key
+      return receiver
+    end})
+    function Fetch() trace[#trace + 1] = "shared"; return 7 end
+    function FetchLater() trace[#trace + 1] = "later"; return 11 end
+    Install()
+    assert(receiver.Read() == 7 and receiver.Ping() == 1 and ReadLater() == 11)
+    local result = table.concat(trace, ",")
+    assert(result == "shared,Directory,Directory,later")
+    return result
+  "#;
+  check(sample, exercise, &["function Directory.Read()"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
+  let sample = r#"
+    function Arrive(world, guest)
+      local flag = guest.ReadFlag()
+      if flag == 0 then
+        if guest.division ~= 214 then
+          world.Spawn("first")
+        else
+          world.Spawn("second")
+        end
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local flag, division = 1, 213
+    local guest = setmetatable({ReadFlag = function()
+      trace[#trace + 1] = "flag"
+      return flag
+    end}, {__index = function(_, key)
+      assert(key == "division")
+      trace[#trace + 1] = key
+      return division
+    end})
+    local world = {Spawn = function(name) trace[#trace + 1] = name end}
+    Arrive(world, guest)
+    flag = 0
+    Arrive(world, guest)
+    division = 214
+    Arrive(world, guest)
+    local result = table.concat(trace, ",")
+    assert(result == "flag,flag,division,first,flag,division,second")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn completes_a_constructor_before_its_first_capture() -> Result<()> {
   let sample = r#"
     local function report(x) return x * 2 end

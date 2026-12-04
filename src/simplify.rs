@@ -917,6 +917,31 @@ fn attach_exported_table(body: &mut Vec<Stmt>) {
   }
 }
 
+fn field_closure_receiver_start(body: &[Stmt], capture: usize, pins: Live) -> usize {
+  let Some(start) = capture.checked_sub(1) else {
+    return capture;
+  };
+  let Some([Stmt::Set(target, input), Stmt::Set(result, value), Stmt::Set(field, source)]) =
+    body.get(start..capture + 2)
+  else {
+    return capture;
+  };
+  if matches!(
+    (target.as_slice(), input.as_slice(), result.as_slice(), value.as_slice(), field.as_slice(), source.as_slice()),
+    ([Reg(receiver)], [Global(_)], [Reg(closure)], [Closure(..)], [Field(base, key)], [Reg(stored)])
+      if !pins.contains(*receiver)
+        && matches!(**base, Reg(slot) if slot == *receiver)
+        && matches!(**key, K(_))
+        && closure == stored
+  ) {
+    // Keep the global lookup with its closure store before a later capture
+    // can pin the same physical register for an unrelated local.
+    start
+  } else {
+    capture
+  }
+}
+
 pub fn block(
   body: &mut Vec<Stmt>,
   constants: &[Constant],
@@ -930,7 +955,7 @@ pub fn block(
     parameters,
     optimization,
   };
-  let mut segments = Vec::new();
+  let mut segments: Vec<(usize, Live, Live)> = Vec::new();
   let boundaries = window_boundaries(body);
   let split_long_block = !boundaries.is_empty();
   let mut boundaries = boundaries.into_iter().peekable();
@@ -949,7 +974,13 @@ pub fn block(
     pins |= new_captures(stmt) & !local_captures;
     // Split long table initializers into bounded optimization windows.
     let periodic = boundaries.next_if_eq(&i).is_some();
-    if previous != Some(pins) || periodic {
+    let captures_changed = previous != Some(pins);
+    if captures_changed || periodic {
+      let start = if captures_changed {
+        field_closure_receiver_start(body, i, pins)
+      } else {
+        i
+      };
       let mut starts_binding = Live::EMPTY;
       if let Stmt::Set(lhs, rhs) = stmt {
         starts_binding = closure_destination(lhs, rhs) & !prior_pins;
@@ -964,7 +995,10 @@ pub fn block(
           });
         }
       }
-      segments.push((i, pins, pins & !starts_binding));
+      if segments.last().is_some_and(|(index, ..)| *index == start) {
+        segments.pop();
+      }
+      segments.push((start, pins, pins & !starts_binding));
       previous = Some(pins);
     }
     // Subsequent writes to this register can no longer affect the closure.
