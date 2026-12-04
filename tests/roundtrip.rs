@@ -4510,6 +4510,62 @@ fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
 }
 
 #[test]
+fn keeps_the_lookup_local_reassigned_in_nested_arms() -> Result<()> {
+  let sample = r#"
+    function EnsureLoaded(host, home)
+      local child = host:Lookup("SidePanel")
+      if not child then
+        if home then
+          local temporary = Desktop.OpenPanelView("Home")
+          child = temporary:Lookup("SidePanel")
+          child:AttachTo(host)
+          Desktop.ClosePanelView("Home")
+        else
+          local temporary = Desktop.OpenPanelView("Talk")
+          child = temporary:Lookup("SidePanel")
+          child:AttachTo(host)
+          Desktop.ClosePanelView("Talk")
+        end
+      end
+      host:Show()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, host = {}, {}
+      function host:Lookup(name) assert(name == "SidePanel"); return self.child end
+      function host:Show() trace[#trace + 1] = "show" end
+      Desktop = {
+        OpenPanelView = function(name)
+          trace[#trace + 1] = "open " .. name
+          return {Lookup = function(_, key)
+            assert(key == "SidePanel")
+            return {AttachTo = function(self, target)
+              assert(target == host)
+              target.child = self
+              trace[#trace + 1] = "attach " .. name
+            end}
+          end}
+        end,
+        ClosePanelView = function(name)
+          assert(host.child)
+          trace[#trace + 1] = "close " .. name
+        end,
+      }
+      EnsureLoaded(host, true)
+      EnsureLoaded(host, false)
+      host.child = nil
+      EnsureLoaded(host, false)
+      assert(table.concat(trace, ",") == "open Home,attach Home,close Home,show,show,open Talk,attach Talk,close Talk,show")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_comparison_result_below_the_disjunction_arm() -> Result<()> {
   let sample = r#"
     function SetState(state)

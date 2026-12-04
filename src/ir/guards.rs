@@ -75,6 +75,7 @@ impl Lift<'_> {
       if jump != start + 1 || !matches!(self.ins(start), Some((30, _, 1, ..))) {
         return self
           .prepared_value_base(start, jump)
+          .or_else(|| self.reassigned_guard_base(test, start, jump))
           .or_else(|| self.disjunction_value_base(test, start, jump))
           .or_else(|| self.branch_base_after_writes(test, start, jump));
       }
@@ -93,6 +94,39 @@ impl Lift<'_> {
       }
     }
     None
+  }
+
+  fn reassigned_guard_base(&self, test: usize, start: usize, join: usize) -> Option<usize> {
+    let (26, tested, ..) = self.ins(test)? else {
+      return None;
+    };
+    let (28, result, _, 2, _) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    if result != tested {
+      return None;
+    }
+    let nested_test = self.next_guard_test(start, join)?;
+    let then_start = nested_test + 2;
+    let else_start = self.target(nested_test + 1)?;
+    if else_start <= then_start || else_start >= join {
+      return None;
+    }
+    let then_end = else_start - 1;
+    if !matches!(self.ins(then_end), Some((22, ..))) || self.target(then_end)? != join {
+      return None;
+    }
+    let base = tested + 1;
+    let reassigns = |first, end| {
+      self.prepared_value_base(first, end) == Some(base)
+        && (first + 1..end.min(first + 24)).any(|pc| {
+          matches!((self.ins(pc - 1), self.ins(pc)),
+            (Some((28, call, _, 2, _)), Some((0, to, from, ..)))
+              if to == tested && from == call && call >= base)
+        })
+    };
+    // Both nested arms assign later call results into the tested local.
+    (reassigns(then_start, then_end) && reassigns(else_start, join)).then_some(base)
   }
 
   fn disjunction_value_base(&self, test: usize, next_test: usize, arm: usize) -> Option<usize> {
