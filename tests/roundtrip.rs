@@ -3269,6 +3269,68 @@ fn preserves_nil_before_an_adjacent_scalar_initializer() -> Result<()> {
 }
 
 #[test]
+fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
+  let sample = r#"
+    function Read(useSample)
+      local result = 0
+      local value = Estimate()
+      if useSample then
+        result = First(value)
+      else
+        result = Default(value)
+      end
+      return result, value
+    end
+    function ReadFrom(source, useSample)
+      local result = false
+      local value = source:Estimate()
+      if useSample then
+        result = First(value)
+      else
+        result = Default(value)
+      end
+      return result, value
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      function Estimate()
+        calls[#calls+1] = "read"
+        return 2
+      end
+      function First(value)
+        assert(value == 2)
+        calls[#calls+1] = "first"
+        return 4
+      end
+      function Default(value)
+        assert(value == 2)
+        calls[#calls+1] = "default"
+      end
+      local source = {}
+      function source:Estimate()
+        assert(self == source)
+        return Estimate()
+      end
+      local function checkBoth(read)
+        local result, value = read(true)
+        assert(result == 4 and value == 2)
+        result, value = read(false)
+        assert(result == nil and value == 2)
+      end
+      checkBoth(Read)
+      checkBoth(function(useSample) return ReadFrom(source, useSample) end)
+      assert(table.concat(calls, ",") == "read,first,read,default,read,first,read,default")
+      return "checked"
+    "#,
+    &[" = Estimate()", ":Estimate()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_initialized_slots_before_call_reassignment() -> Result<()> {
   let sample = r#"
     function Estimate(input)

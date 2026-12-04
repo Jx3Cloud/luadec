@@ -1499,9 +1499,21 @@ fn simplify(
               };
               // An adjacent initializer can reserve the earlier scalar's local slot.
               let adjacent_local = matches!(value, K(_) | Bool(_) | Nil)
-                && matches!(rev.last(), Some((Stmt::Set(to, from), _))
-                  if matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(next)], [K(_) | Bool(_) | Nil | Table { .. }]) if *next == *r + 1));
+                && match rev.as_slice() {
+                  // The receiver copy from SELF remains until the method call is folded.
+                  [.., (Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]
+                    if matches!((to.as_slice(), from.as_slice(), receiver.as_slice()),
+                      ([Reg(next)], [Call(callee, args)], [Reg(saved)])
+                        if *next == *r + 1 && *saved == *next + 1
+                          && matches!(&**callee, Field(base, _) if matches!(&**base, Reg(reg) if reg == saved))
+                          && matches!(args.first(), Some(Reg(reg)) if reg == saved)) =>
+                  {
+                    true
+                  }
+                  [.., (Stmt::Set(to, from), _)] => matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(next)], [K(_) | Bool(_) | Nil | Table { .. } | Call(..) | Method(..)]) if *next == *r + 1),
+                  _ => false,
+                };
               // The declaration makes the call write to a temporary
               // before assigning its result back to the existing local.
               let initialized_before_call = matches!(value, K(_) | Bool(_) | Nil)
