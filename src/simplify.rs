@@ -616,6 +616,53 @@ fn new_captures(stmt: &Stmt) -> Live {
 fn captures(body: &[Stmt]) -> Live {
   body.iter().fold(Live::EMPTY, |m, s| m | new_captures(s))
 }
+
+// A private local captured by a returning arm cannot remain open in a sibling.
+pub(super) fn scope_returning_captures(body: &mut [Stmt], mut used: Live) -> Live {
+  fn scope(arm: &mut Vec<Stmt>, incoming: Live) -> Live {
+    if !matches!(arm.last(), Some(Stmt::Return { .. })) {
+      return Live::EMPTY;
+    }
+    let Some(Stmt::Set(lhs, rhs)) = arm.first() else {
+      return Live::EMPTY;
+    };
+    let [Reg(slot)] = lhs.as_slice() else {
+      return Live::EMPTY;
+    };
+    if (incoming | reads(rhs) | before(arm, Live::EMPTY, Live::ALL)).contains(*slot)
+      || !captures(arm).contains(*slot)
+    {
+      return Live::EMPTY;
+    }
+    let local = bit(*slot);
+    let scoped = std::mem::take(arm);
+    arm.push(Stmt::Locals(local, scoped));
+    local
+  }
+
+  let mut scoped = Live::EMPTY;
+  for stmt in body.iter_mut() {
+    match stmt {
+      Stmt::If(test, yes, no) => {
+        let incoming = used | test.reads();
+        scoped |= scope(yes, incoming) | scope(no, incoming);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        let incoming = arms
+          .iter()
+          .fold(used, |live, (test, _)| live | test.reads());
+        for (_, arm) in arms {
+          scoped |= scope(arm, incoming);
+        }
+        scoped |= scope(tail, incoming);
+      }
+      _ => {}
+    }
+    used |= stmt.free_registers();
+  }
+  scoped & !captures(body)
+}
+
 // A physical register can be reused many times. Only close bindings that
 // might already be open on this path. Loop exits include early breaks.
 pub fn trim_closes(body: &mut Vec<Stmt>, mut open: Live, exit: Live) -> Live {
@@ -1550,8 +1597,32 @@ fn simplify(
         simplify_arm(tail);
       }
       Stmt::Locals(slots, b) => {
-        let scoped_pins = pins | captures(b);
-        simplify(b, live & !*slots, on_break, scoped_pins, settings);
+        let captured = captures(b);
+        let scoped_pins = pins | captured;
+        let local_captures = captured & *slots & !pins;
+        let exit = live & !*slots;
+        let first_capture = (local_captures != Live::EMPTY)
+          .then(|| {
+            b.iter()
+              .position(|stmt| new_captures(stmt) & local_captures != Live::EMPTY)
+          })
+          .flatten();
+        if let Some(first) = first_capture.filter(|&index| index > 0) {
+          // Finish initializers before the bindings are captured, then fold
+          // the callable and its arguments together with the captures protected.
+          let mut tail = b.split_off(first);
+          simplify(&mut tail, exit, on_break, scoped_pins, settings);
+          let required = before(&tail, exit, on_break);
+          simplify(
+            b,
+            required,
+            on_break,
+            scoped_pins & !local_captures,
+            settings,
+          );
+          b.append(&mut tail);
+        }
+        simplify(b, exit, on_break, scoped_pins, settings);
       }
       Stmt::For(_, _, b, local) | Stmt::Each(_, _, _, b, local) => {
         let pins = if keep_unused_initializers {

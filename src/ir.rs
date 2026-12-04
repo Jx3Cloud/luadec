@@ -212,6 +212,8 @@ impl<'a> Node<'a> {
     };
     if let Some(body) = &mut node.body {
       let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
+      let branch_captures =
+        crate::simplify::scope_returning_captures(body, Registers::below(incoming));
       let count = unused_entry_locals(f, body, incoming);
       let initial = body.drain(..count).collect::<Vec<_>>();
       crate::simplify::block(
@@ -309,7 +311,7 @@ impl<'a> Node<'a> {
         });
       crate::simplify::scope_initializers(
         body,
-        Registers::below(incoming) | lift.all_captures | cells,
+        Registers::below(incoming) | (lift.all_captures & !branch_captures) | cells,
         crate::simplify::ScopeReservations {
           nil: reserved_nil,
           moves: reserved_moves,

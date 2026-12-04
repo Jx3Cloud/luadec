@@ -289,6 +289,67 @@ fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
 }
 
 #[test]
+fn keeps_captured_locals_inside_their_returning_arms() -> Result<()> {
+  let sample = r#"
+    function ShowMenu(name)
+      if name == "friend" then
+        local info = FetchAccount()
+        Remember(function() return info end)
+        return true
+      elseif name == "self" then
+        local menu = {
+          onClose = function()
+            if IsOpen() then return false else return true end
+          end,
+          {optionName = Labels.copy, fnAction = CopyAccount(Current.info)},
+        }
+        Popup(menu)
+        return true
+      end
+    end
+
+    function UpdateBeforeReturn(choose)
+      local shared = FetchAccount()
+      Remember(function() return shared end)
+      if choose then
+        shared = "updated"
+        Observe(function() return shared end)
+        return true
+      end
+      return false
+    end
+  "#;
+  let exercise = r#"
+    local trace, menu, remember, observe = {}
+    local function record(value) trace[#trace + 1] = value end
+    function FetchAccount() record("fetch"); return "friend" end
+    function Observe(callback) record("observe"); observe = callback end
+    function IsOpen() record("open"); return true end
+    function CopyAccount(info)
+      record(info)
+      return function() return info end
+    end
+    function Popup(value) record("popup"); menu = value end
+    Labels, Current = {copy = "Copy"}, {info = "self"}
+    setmetatable(_G, {__index = function(_, key)
+      assert(key == "Remember")
+      record("lookup")
+      return function(callback) record("remember"); remember = callback end
+    end})
+    assert(ShowMenu("unknown") == nil)
+    assert(ShowMenu("friend") and remember() == "friend")
+    assert(ShowMenu("self") and remember() == "friend")
+    assert(menu[1].optionName == "Copy" and menu[1].fnAction() == "self" and not menu.onClose())
+    assert(UpdateBeforeReturn(true) and remember() == "updated" and observe() == "updated")
+    local result = table.concat(trace, ",")
+    assert(result == "fetch,lookup,remember,self,popup,open,fetch,lookup,remember,observe")
+    return result
+  "#;
+  check(sample, exercise, &["onClose = function("])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_explicit_boolean_writes_distinct_from_a_boolean_expression() -> Result<()> {
   let sample = r#"
     function Eligible(member, limit, allowed)
