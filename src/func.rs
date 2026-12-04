@@ -87,8 +87,8 @@ pub struct Function {
 }
 
 impl Function {
-  pub(super) fn entry_write_base(&self) -> Option<usize> {
-    let (op, a, ..) = crate::source::fields(*self.code.first()?);
+  pub(super) fn initial_write_base(&self, pc: usize) -> Option<usize> {
+    let (op, a, ..) = crate::source::fields(*self.code.get(pc)?);
     // An eligible entry instruction writes at A or above. Earlier slots
     // can hold locals initialized to nil by the VM on function entry.
     (self.signature[2] & 4 == 0 && matches!(op, 0..=6 | 10..=21 | 37)).then_some(a)

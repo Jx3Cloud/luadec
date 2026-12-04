@@ -699,6 +699,26 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_
     }
   };
 
+  let scope_arm = |body: &mut Vec<Stmt>, outside: Live| {
+    scope_initializers(body, outside, reserved_nil);
+    let mut seen = outside | reserved_nil;
+    let locals: Vec<_> = body
+      .iter()
+      .enumerate()
+      .filter_map(|(index, stmt)| {
+        let local = stmt
+          .local_initializer()
+          .filter(|slots| *slots & seen == Live::EMPTY);
+        seen |= stmt.free_registers();
+        local.map(|slots| (index, slots))
+      })
+      .collect();
+    for (index, slots) in locals.into_iter().rev() {
+      let suffix = body.split_off(index);
+      body.push(Stmt::Locals(slots, suffix));
+    }
+  };
+
   fn registers(body: &[Stmt]) -> Live {
     body
       .iter()
@@ -724,8 +744,24 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_
       Stmt::If(test, yes, no) => {
         let outside = outside | test.reads();
         let yes_slots = registers(yes);
-        scope_body(yes, outside | registers(no), reserved_nil);
-        scope_body(no, outside | yes_slots, reserved_nil);
+        scope_arm(yes, outside | registers(no));
+        scope_arm(no, outside | yes_slots);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        let mut later = registers(tail);
+        let mut earlier = outside;
+        let mut siblings = Vec::with_capacity(arms.len());
+        for (test, arm) in arms.iter().rev() {
+          siblings.push(later);
+          later |= registers(arm);
+          earlier |= test.reads();
+        }
+        for ((_, arm), later) in arms.iter_mut().zip(siblings.into_iter().rev()) {
+          let used = registers(arm);
+          scope_arm(arm, earlier | later);
+          earlier |= used;
+        }
+        scope_arm(tail, earlier);
       }
       Stmt::While(setup, test, body) if setup.is_empty() => {
         scope_body(body, outside | test.reads(), reserved_nil);

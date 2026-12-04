@@ -149,7 +149,7 @@ fn entry_nil_slots(
   body: &[Stmt],
   mut declared: Registers,
 ) -> Registers {
-  let Some(end) = node.f.entry_write_base() else {
+  let Some(end) = node.f.initial_write_base(0) else {
     return Registers::EMPTY;
   };
   if !scope.cells.is_empty() {
@@ -528,6 +528,17 @@ impl Render {
     }
     Ok(())
   }
+  fn branch(&mut self, b: &[Stmt], n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
+    // A local introduced in the branch's suffix goes out of scope at the
+    // end of the branch, so it needs no separate do block.
+    let Some((scope @ Stmt::Locals(..), prefix)) = b.split_last() else {
+      return self.block(b, n, s, id, level);
+    };
+    for stmt in prefix {
+      self.statement(stmt, n, s, id, level, false)?;
+    }
+    self.block(std::slice::from_ref(scope), n, s, id, level)
+  }
   fn condition(&mut self, e: &Expr, n: &Node, s: &Scope, id: &str, d: usize) -> Result<String> {
     let Expr::Binary(op @ ("and" | "or"), _, _) = e else {
       return self.expr(e, n, s, id, d);
@@ -643,7 +654,7 @@ impl Render {
           let c = self.condition(test, n, s, id, d)?;
           self.line(d, &format!("{keyword} {c} then"));
           keyword = "elseif";
-          self.block(branch, n, s, id, d + 1)
+          self.branch(branch, n, s, id, d + 1)
         };
         let mut tail = std::slice::from_ref(stmt);
         loop {
@@ -663,7 +674,7 @@ impl Render {
         }
         if !tail.is_empty() {
           self.line(d, "else");
-          self.block(tail, n, s, id, d + 1)?
+          self.branch(tail, n, s, id, d + 1)?
         }
         "end".into()
       }

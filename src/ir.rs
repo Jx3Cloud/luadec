@@ -205,13 +205,28 @@ impl<'a> Node<'a> {
       );
       // A reserved slot can mark an outer local even when its initial value
       // is dead. Lua clears entry locals implicitly and later locals explicitly.
-      let entry_nil = range(incoming, f.entry_write_base().unwrap_or(incoming));
+      // An entry comparison can precede the first temporary allocation.
+      let mut prefix = 0;
+      while matches!(f.code.get(prefix..prefix + 2), Some([test, jump])
+        if matches!(test & 63, 23..=26) && jump & 63 == 22)
+      {
+        prefix += 2;
+      }
+      let entry_nil = range(incoming, f.initial_write_base(prefix).unwrap_or(incoming));
+      let missing_entry = if prefix == 0 {
+        Registers::EMPTY
+      } else {
+        body
+          .iter()
+          .fold(entry_nil, |missing, stmt| missing & !stmt.free_registers())
+      };
       let reserved_nil = f.code.iter().fold(entry_nil, |slots, word| {
         let (op, a, b, _, _) = fields(*word);
-        if op == 3 {
-          slots | range(a, b + 1)
-        } else {
-          slots
+        match op {
+          3 => slots | range(a, b + 1),
+          // A propagated move can leave only its source register in the IR.
+          0 if missing_entry.contains(a) => slots | slot(b),
+          _ => slots,
         }
       });
       crate::simplify::scope_initializers(

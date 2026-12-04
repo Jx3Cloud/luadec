@@ -244,6 +244,106 @@ fn localizes_branch_initializers_without_shadowing_shared_slots() -> Result<()> 
 }
 
 #[test]
+fn localizes_initializers_after_earlier_branch_statements() -> Result<()> {
+  let sample = r#"
+    function EndSession(member, lookup)
+      if member then
+        member.Stop()
+        member.Clear()
+        local nextMember = lookup()
+        if nextMember then nextMember.Finish() end
+      end
+    end
+    function ReadCount(member)
+      if member.Active() and member.GetEntry() then
+        local entry = member.GetEntry()
+        local count = entry.Count
+        member.Remove()
+      end
+    end
+    function KeepShared(take, lookup, visit)
+      local selected
+      local read = function() return selected end
+      if take then
+        visit(read)
+        selected = lookup()
+        visit(read)
+      end
+      return selected, read
+    end
+    function ReadPanel(event)
+      local message
+      if event == "focus" then
+        OpenPanel()
+      elseif event == "message" then
+        CheckPanel()
+        message = ReadMessage()
+        ShowMessage(message)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function push(x) trace[#trace+1] = x end
+      local member = {
+        Stop = function() push("stop") end,
+        Clear = function() push("clear") end,
+        Active = function() push("active"); return true end,
+        GetEntry = function()
+          push("entry")
+          return setmetatable({}, {__index = function(_, key) push(key); return 12 end})
+        end,
+        Remove = function() push("remove") end,
+      }
+      EndSession(nil, function() error("unexpected lookup") end)
+      EndSession(member, function()
+        push("lookup")
+        return {Finish = function() push("finish") end}
+      end)
+      EndSession(member, function() push("empty") end)
+      ReadCount(member)
+      local visits = 0
+      local selected, read = KeepShared(true, function() return 0 end, function(observe)
+        visits = visits + 1
+        assert(observe() == (visits == 2 and 0 or nil))
+      end)
+      assert(selected == 0 and read() == 0 and visits == 2)
+      function OpenPanel() push("open") end
+      function CheckPanel() push("check") end
+      function ReadMessage() push("message"); return "accepted" end
+      function ShowMessage(message) push(message) end
+      ReadPanel("focus")
+      ReadPanel("message")
+      assert(table.concat(trace, ","):sub(-27) == "open,check,message,accepted")
+      return table.concat(trace, ",")
+    "#,
+    &[".Clear()\n    local ", ".Count"],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  for index in [0, 1, 3] {
+    let (before, after) = (
+      &original.main.children[index],
+      &compiled.main.children[index],
+    );
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+    assert!(
+      before.constants == after.constants,
+      "constant order changed"
+    );
+  }
+  Ok(())
+}
+
+#[test]
 fn while_setup_initializers_stay_with_their_iteration() -> Result<()> {
   let sample = r#"
     function LastSegment(path)
