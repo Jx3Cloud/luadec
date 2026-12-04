@@ -130,6 +130,18 @@ fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
       local ready = api.ready()
       if ready and api.rank() == 1 then api.act(5) end
     end
+    function ReturnLiteral(api)
+      local ready = api.ready()
+      if ready then return true end
+    end
+    function ReturnField(api, fallback)
+      local rank = api.rank()
+      if rank < 2 then return api.result.value end
+      return fallback
+    end
+    function ReturnExisting(api)
+      if api.ready() then return api end
+    end
   "#;
   check(
     sample,
@@ -147,8 +159,15 @@ fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
       Inline(api)
       Compound(api)
       assert(table.concat(trace, ",") == "rank,1,rank,limit,2,ready,3,ready,4,ready")
+      assert(select('#', ReturnLiteral(api)) == 0)
+      assert(select('#', ReturnExisting(api)) == 0)
       api.ready = function() return true end
       Compound(api)
+      api.result = {value = "ok"}
+      assert(ReturnLiteral(api) and ReturnExisting(api) == api)
+      assert(ReturnField(api, "unused") == "ok")
+      api.rank = function() return 3 end
+      assert(ReturnField(api, "fallback") == "fallback")
       return table.concat(trace, ",")
     "#,
     &[".rank()", ".ready() then", "act(5)"],

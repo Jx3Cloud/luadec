@@ -63,21 +63,23 @@ impl Lift<'_> {
   }
 
   pub(super) fn branch_predicate(&self, pc: usize) -> Option<Expr> {
-    self.predicate_with_base(pc, self.branch_call_base(pc).unwrap_or(0))
+    self.predicate_with_base(pc, self.branch_value_base(pc).unwrap_or(0))
   }
 
-  // Calls begin at the first free slot. If the fallthrough arm allocates
-  // its first call above a tested register, that register is still a local.
-  fn branch_call_base(&self, test: usize) -> Option<usize> {
+  // A call or a computed return starts at the first free slot. If the
+  // fallthrough uses a higher slot, the tested register can still be a local.
+  fn branch_value_base(&self, test: usize) -> Option<usize> {
     let start = test + 2;
     let end = self.target(test + 1)?.min(start + 32);
-    let (op, base, ..) = self.ins(start)?;
-    if !matches!(op, 0 | 4..=6 | 11) {
+    let (first, base, ..) = self.ins(start)?;
+    if !super::values::value_instruction(self.f.code[start]) {
       return None;
     }
     for pc in start + 1..end {
-      let (op, dest, ..) = self.ins(pc)?;
-      if matches!(op, 28 | 29) && dest == base {
+      let (op, dest, count, ..) = self.ins(pc)?;
+      let call = matches!(first, 0 | 4..=6 | 11) && matches!(op, 28 | 29);
+      let computed_return = op == 30 && count != 1;
+      if dest == base && (call || computed_return) {
         return Some(base);
       }
       if dest < base || !super::values::value_instruction(self.f.code[pc]) {
