@@ -4510,6 +4510,58 @@ fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
 }
 
 #[test]
+fn retains_a_comparison_result_below_the_disjunction_arm() -> Result<()> {
+  let sample = r#"
+    function SetState(state)
+      function Update(rows, cursor)
+        local merged = state.Merge(rows)
+        if merged < 1 or not cursor then
+          state.cursor = nil
+          state.more = false
+        else
+          state.cursor = cursor
+          state.more = true
+        end
+      end
+      function Inline(rows, cursor)
+        if state.Merge(rows) < 1 or not cursor then
+          state.cursor = nil
+        else
+          state.cursor = cursor
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local fields = {Merge = function(rows)
+        trace[#trace + 1] = "merge"
+        return #rows
+      end}
+      local state = setmetatable({}, {__index = fields, __newindex = function(_, key, value)
+        trace[#trace + 1] = key
+        fields[key] = value
+      end})
+      SetState(state)
+      Update({}, "hidden")
+      assert(fields.cursor == nil and fields.more == false)
+      Update({1}, "next")
+      assert(fields.cursor == "next" and fields.more == true)
+      Update({1})
+      assert(fields.cursor == nil and fields.more == false)
+      Inline({1}, "inline")
+      assert(fields.cursor == "inline")
+      assert(table.concat(trace, ",") == "merge,cursor,more,merge,cursor,more,merge,cursor,more,merge,cursor")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_guard_call_result_before_a_branch_local() -> Result<()> {
   let sample = r#"
     function Paint(window)

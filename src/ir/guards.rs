@@ -75,6 +75,7 @@ impl Lift<'_> {
       if jump != start + 1 || !matches!(self.ins(start), Some((30, _, 1, ..))) {
         return self
           .prepared_value_base(start, jump)
+          .or_else(|| self.disjunction_value_base(test, start, jump))
           .or_else(|| self.branch_base_after_writes(test, start, jump));
       }
 
@@ -92,6 +93,30 @@ impl Lift<'_> {
       }
     }
     None
+  }
+
+  fn disjunction_value_base(&self, test: usize, next_test: usize, arm: usize) -> Option<usize> {
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let (28, result, _, 2, _) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    let (26, other, ..) = self.ins(next_test)? else {
+      return None;
+    };
+    if (result != left && result != right)
+      || other >= result
+      || arm != next_test + 2
+      || !matches!(self.ins(next_test + 1), Some((22, ..)))
+    {
+      return None;
+    }
+    // Both true edges enter the same arm. Its first expression uses the
+    // free slots after the tests, even when the second test has no setup.
+    self
+      .prepared_value_base(arm, self.target(next_test + 1)?)
+      .filter(|&base| base > result)
   }
 
   fn branch_base_after_writes(&self, test: usize, start: usize, end: usize) -> Option<usize> {
