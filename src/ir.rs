@@ -649,6 +649,7 @@ struct Lift<'a> {
   loop_headers: std::cell::OnceCell<std::collections::BTreeMap<usize, usize>>,
   next_control: std::cell::OnceCell<Vec<usize>>,
   live_before: std::cell::OnceCell<Vec<Registers>>,
+  first_constant_reference: std::cell::OnceCell<Vec<usize>>,
   graph_budget: Option<usize>,
 }
 impl<'a> Lift<'a> {
@@ -661,11 +662,61 @@ impl<'a> Lift<'a> {
       loop_headers: std::cell::OnceCell::new(),
       next_control: std::cell::OnceCell::new(),
       live_before: std::cell::OnceCell::new(),
+      first_constant_reference: std::cell::OnceCell::new(),
       graph_budget: None,
     }
   }
   fn ins(&self, pc: usize) -> Option<(usize, usize, usize, usize, usize)> {
     Some(fields(*self.f.code.get(pc)?))
+  }
+  fn first_constant_references(&self) -> &[usize] {
+    self.first_constant_reference.get_or_init(|| {
+      let mut references = vec![usize::MAX; self.f.constants.len()];
+      let mut code = self.f.code.iter().copied().enumerate();
+      while let Some((pc, word)) = code.next() {
+        let (op, _, b, c, bx) = fields(word);
+        let mut mark = |index: usize| {
+          if let Some(first) = references.get_mut(index) {
+            *first = (*first).min(pc);
+          }
+        };
+        match op {
+          1 | 5 | 7 => mark(bx),
+          6 | 11 if c >= 256 => mark(c - 256),
+          9 | 12..=17 | 23..=25 => {
+            if b >= 256 {
+              mark(b - 256);
+            }
+            if c >= 256 {
+              mark(c - 256);
+            }
+          }
+          34 if c == 0 => {
+            code.next(); // An extended SETLIST block number is data.
+          }
+          _ => {}
+        }
+      }
+      references
+    })
+  }
+  fn retain_call_before_global_store(&self, pc: usize, slot: usize, target: usize) -> bool {
+    if self.optimization != OptimizationLevel::Roundtrip
+      || pc < 2
+      || !matches!(self.ins(pc - 1), Some((28, a, 2, 2, _)) if a == slot)
+    {
+      return false;
+    }
+    let Some((5, argument_slot, _, _, argument)) = self.ins(pc - 2) else {
+      return false;
+    };
+    if argument_slot != slot + 1 || argument >= target {
+      return false;
+    }
+    // A direct assignment interns its global target before parsing the call.
+    // Keep the result in a local when these first references show the reverse order.
+    let first = self.first_constant_references();
+    first.get(argument) == Some(&(pc - 2)) && first.get(target) == Some(&pc)
   }
   fn target(&self, pc: usize) -> Option<usize> {
     (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)
@@ -855,7 +906,14 @@ impl<'a> Lift<'a> {
           retain_local_operand(b, a),
           retain_local_operand(c, a),
         )),
-        7 => Stmt::Set(vec![Expr::Global(bx)], vec![Reg(a)]),
+        7 => {
+          let value = if self.retain_call_before_global_store(pc, a, bx) {
+            Expr::RetainedLocal(a)
+          } else {
+            Reg(a)
+          };
+          Stmt::Set(vec![Expr::Global(bx)], vec![value])
+        }
         8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
         9 => Stmt::Set(
           vec![field(Reg(a), retain_local_operand(b, a))],

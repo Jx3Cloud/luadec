@@ -2117,6 +2117,48 @@ fn recovers_parallel_field_stores_without_reordering_writes() -> Result<()> {
 }
 
 #[test]
+fn preserves_constant_order_for_a_staged_global_assignment() -> Result<()> {
+  let sample = r#"
+    function SetStaged()
+      local value = Read(PaletteChoice)
+      PaletteResult = value
+    end
+
+    function SetDirect()
+      PaletteResult = Read(PaletteChoice)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      for _, setter in ipairs({SetStaged, SetDirect}) do
+        local events = {}
+        setfenv(setter, setmetatable({}, {
+          __index = function(_, key)
+            events[#events + 1] = key
+            if key == "PaletteChoice" then return 6 end
+            assert(key == "Read")
+            return function(selection)
+              events[#events + 1] = "call"
+              assert(selection == 6)
+              return 17
+            end
+          end,
+          __newindex = function(_, key, value)
+            events[#events + 1] = key .. ":" .. value
+          end,
+        }))
+        setter()
+        assert(table.concat(events, ",") == "Read,PaletteChoice,call,PaletteResult:17")
+      end
+      return "checked"
+    "#,
+    &["PaletteResult = Read(PaletteChoice)"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn late_call_results_can_be_declared_in_the_for_body() -> Result<()> {
   let sample = r#"
     function Collect(page)
