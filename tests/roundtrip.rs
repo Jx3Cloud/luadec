@@ -1600,6 +1600,61 @@ fn function_declarations_keep_recursive_bindings_and_table_lookup_order() -> Res
 }
 
 #[test]
+fn list_constructor_does_not_keep_slots_reserved_for_a_later_recursive_local() -> Result<()> {
+  fn assert_instructions_match(before: &Function, after: &Function, source: &str) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert_eq!(before.children.len(), after.children.len(), "{source}");
+    assert!(before.constants == after.constants, "{source}");
+    for (left, right) in before.children.iter().zip(&after.children) {
+      assert_instructions_match(left, right, source);
+    }
+  }
+
+  let sample = r#"
+    local directions = {"north", "south", "east", "west", "inside", "outside"}
+    local state = {}
+    local function choose(n)
+      if n > 2 then return choose(n - 1) end
+      return directions[n], state
+    end
+    Choose = choose
+
+    function CountDown(number)
+      local start = math.ceil(number)
+      local tick = nil
+      tick = function(n)
+        if n > 0 then return tick(n - 1) end
+        return n
+      end
+      return tick, start
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local first, state = Choose(1)
+      local second, same = Choose(4)
+      assert(first == "north" and second == "south" and same == state)
+      local tick, start = CountDown(3.2)
+      assert(tick(3) == 0 and start == 4)
+      return table.concat({first, second}, ",")
+    "#,
+    &["\"north\", \"south\"", "local function "],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert!(!source.contains("__lua_setlist"), "{source}");
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_instructions_match(&original.main, &compiled.main, &source);
+  Ok(())
+}
+
+#[test]
 fn field_function_declarations_keep_captured_receivers_and_shared_handlers() -> Result<()> {
   check(
     include_str!("fixtures/field_functions.lua"),

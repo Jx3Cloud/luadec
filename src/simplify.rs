@@ -151,11 +151,19 @@ fn through(stmt: &Stmt, after: Live, on_break: Live) -> Live {
     _ => after,
   }
 }
+fn closure_destination(lhs: &[Expr], rhs: &[Expr]) -> Live {
+  match (lhs, rhs) {
+    ([Reg(r)], [Closure(..)]) => bit(*r),
+    _ => Live::EMPTY,
+  }
+}
+
 fn live_in(stmt: &Stmt, after: Live, on_break: Live) -> Live {
   through(stmt, after, on_break)
     | match stmt {
       Stmt::Set(lhs, v) => {
-        reads(v)
+        // CLOSURE replaces its destination before binding a recursive upvalue.
+        (reads(v) & !closure_destination(lhs, v))
           | lhs
             .iter()
             .filter(|v| matches!(v, Field(..)))
@@ -495,10 +503,7 @@ fn staged_constructor(stmt: &mut Stmt, tail: &mut Vec<(Stmt, Live)>, pins: Live)
   else {
     return None;
   };
-  if pins.contains(*owner)
-    || *remaining_records == 0
-    || matches!(fields.last(), Some((None, Spread(_))))
-  {
+  if pins.contains(*owner) || matches!(fields.last(), Some((None, Spread(_)))) {
     return None;
   }
   let mut staged = Live::EMPTY;
@@ -537,7 +542,6 @@ fn staged_constructor(stmt: &mut Stmt, tail: &mut Vec<(Stmt, Live)>, pins: Live)
       Stmt::List(r, offset, values)
         if r == owner
           && entries > 0
-          && records > 0
           && values.len() <= 50
           && values.len() >= entries
           && values[..entries]
@@ -811,10 +815,25 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live, paramete
   let mut pins = Live::EMPTY;
   let mut previous = None;
   for (i, stmt) in body.iter().enumerate() {
+    let prior_pins = pins;
     pins |= new_captures(stmt);
     // Split long table initializers into bounded optimization windows.
     if previous != Some(pins) || i % 2048 == 0 {
-      segments.push((i, pins));
+      let mut starts_binding = Live::EMPTY;
+      if let Stmt::Set(lhs, rhs) = stmt {
+        starts_binding = closure_destination(lhs, rhs) & !prior_pins;
+      }
+      if let Some(Stmt::Set(lhs, rhs)) = i.checked_sub(1).and_then(|prior| body.get(prior)) {
+        // An explicit nil initialization is still part of the original
+        // local declaration when it immediately precedes the closure.
+        if matches!(rhs.as_slice(), [Nil]) {
+          starts_binding &= !lhs.iter().fold(Live::EMPTY, |initialized, to| match to {
+            Reg(r) => initialized | bit(*r),
+            _ => initialized,
+          });
+        }
+      }
+      segments.push((i, pins, pins & !starts_binding));
       previous = Some(pins);
     }
     // Subsequent writes to this register can no longer affect the closure.
@@ -824,7 +843,7 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live, paramete
   }
   let mut exit = pins;
   let mut optimized: Vec<(Live, Live, Vec<Stmt>)> = Vec::new();
-  for (start, pins) in segments.into_iter().rev() {
+  for (start, pins, entry_pins) in segments.into_iter().rev() {
     let mut part = body.split_off(start);
     simplify(
       &mut part,
@@ -849,13 +868,13 @@ pub fn block(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live, paramete
           constants,
           parameters,
         );
-        exit = before(&part, *right_exit, Live::EMPTY) | pins;
+        exit = before(&part, *right_exit, Live::EMPTY) | entry_pins;
         *right = part;
         continue;
       }
     }
     let after = exit;
-    exit = before(&part, exit, Live::EMPTY) | pins;
+    exit = before(&part, exit, Live::EMPTY) | entry_pins;
     optimized.push((pins, after, part));
   }
   // A callback's first capture can split a table constructor or an argument
