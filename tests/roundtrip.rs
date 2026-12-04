@@ -1680,6 +1680,59 @@ fn field_function_declarations_keep_captured_receivers_and_shared_handlers() -> 
 }
 
 #[test]
+fn keeps_guard_locals_before_explicit_nil_declarations() -> Result<()> {
+  let sample = r#"
+    function Named(id, target)
+      local guard = Lookup(target)
+      if not guard then return end
+      local actor
+      if IsMember(id) then actor = Lookup(id) else actor = LookupPeer(id) end
+      return actor
+    end
+
+    function Inline(id, target)
+      if not Lookup(target) then return end
+      local actor
+      if IsMember(id) then actor = Lookup(id) else actor = LookupPeer(id) end
+      return actor
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events = {}
+      function Lookup(id)
+        events[#events + 1] = id
+        if id ~= "absent" then return id end
+      end
+      function IsMember(id) return id == "member" end
+      function LookupPeer(id) return "peer:" .. id end
+      for _, callback in ipairs({Named, Inline}) do
+        assert(select('#', callback("member", "absent")) == 0)
+        assert(callback("member", "target") == "member")
+        assert(callback("alternate", "target") == "peer:alternate")
+      end
+      return table.concat(events, ",")
+    "#,
+    &["if not Lookup(", " = Lookup("],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), rebuilt.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&rebuilt.main.children) {
+    let source = String::from_utf8_lossy(&recovered);
+    assert_eq!(before.code, after.code, "{source}");
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()> {
   let sample = include_str!("fixtures/return_guards.lua");
   check(

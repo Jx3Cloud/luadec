@@ -74,6 +74,10 @@ impl Lift<'_> {
     // An immediate return has no operands to inspect. The continuing path
     // can still show which slots were reserved when the guard ran.
     if jump == start + 1 && matches!(self.ins(start), Some((30, _, 1, ..))) {
+      // An explicit nil declaration starts above locals already in scope.
+      if let Some((3, base, ..)) = self.ins(jump) {
+        return Some(base);
+      }
       return self.prepared_value_base(jump, self.f.code.len());
     }
     self.prepared_value_base(start, jump)
