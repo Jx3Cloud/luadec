@@ -1149,6 +1149,15 @@ impl<'a> Lift<'a> {
             pc = join;
             continue;
           }
+          if let Some(exit) = loop_exit.filter(|_| op != 27) {
+            let budget = self.graph_budget;
+            if let Some((after, test)) = self.compound_break(pc, end, exit, depth, local_target) {
+              body.push(Stmt::If(test, vec![Stmt::Break], vec![]));
+              pc = after;
+              continue;
+            }
+            self.graph_budget = budget;
+          }
           let compound = if op == 27 {
             None
           } else {

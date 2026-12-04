@@ -345,6 +345,53 @@ impl Lift<'_> {
     best
   }
 
+  // Lua emits direct jumps to the loop exit for the early terms of a
+  // negated conjunction. Its last term skips the explicit break jump.
+  pub(super) fn compound_break(
+    &mut self,
+    first: usize,
+    end: usize,
+    exit: usize,
+    depth: usize,
+    local_target: impl Fn(usize) -> usize,
+  ) -> Option<(usize, Expr)> {
+    // A while loop can also jump directly to its exit from its header.
+    // The iterator instructions identify a break inside a for loop.
+    let latch = exit.checked_sub(1)?;
+    let iterator = match self.ins(latch)?.0 {
+      31 => true,
+      22 => matches!(self.ins(latch.checked_sub(1)?), Some((33, ..))),
+      _ => false,
+    };
+    if !iterator || local_target(self.target(first + 1)?) != exit {
+      return None;
+    }
+    let mut condition = self.branch_predicate(first)?;
+    let mut start = first + 2;
+    for _ in 1..24 {
+      let test = self.next_guard_test(start, end)?;
+      let fallthrough = test + 2;
+      let jump = local_target(self.target(test + 1)?);
+      if self.crosses_loop_header(first, fallthrough) {
+        return None;
+      }
+      if jump == exit {
+        condition = binary("and", condition, self.guard_operand(start, test, depth)?);
+        start = fallthrough;
+      } else if jump == fallthrough + 1
+        && jump <= end
+        && matches!(self.ins(fallthrough), Some((22, ..)))
+        && local_target(self.target(fallthrough)?) == exit
+      {
+        let last = negate(self.guard_operand(start, test, depth)?);
+        return Some((jump, negate(binary("and", condition, last))));
+      } else {
+        return None;
+      }
+    }
+    None
+  }
+
   fn next_guard_test(&self, start: usize, end: usize) -> Option<usize> {
     for pc in start..end.saturating_sub(1).min(start + 32) {
       let (op, _, _, _, _) = self.ins(pc)?;

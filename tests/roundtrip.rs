@@ -6448,6 +6448,56 @@ fn short_circuit_guards_keep_each_call_lazy() -> Result<()> {
 }
 
 #[test]
+fn reconstructs_a_short_circuit_break_in_iterator_loops() -> Result<()> {
+  let sample = r#"
+    function CountNumbered(records, limit)
+      local sum = 0
+      for index = 1, limit do
+        if not (records[index] and records[index].enabled and records[index].value) then
+          break
+        end
+        sum = sum + records[index].value
+      end
+      return sum
+    end
+
+    function CountEntries(records)
+      local sum = 0
+      for _, entry in ipairs(records) do
+        if not (entry and entry.enabled and entry.value) then
+          break
+        end
+        sum = sum + entry.value
+      end
+      return sum
+    end
+  "#;
+  let exercise = r#"
+    local reads = {}
+    local function entry(name, enabled, value)
+      return setmetatable({}, {__index = function(_, field)
+        reads[#reads + 1] = name .. "." .. field
+        if field == "enabled" then return enabled end
+        assert(enabled and field == "value")
+        return value
+      end})
+    end
+    local good = entry("ready", true, 9)
+    local disabled = entry("disabled", false)
+    local noValue = entry("empty", true)
+    local unread = setmetatable({}, {__index = function() error("iteration continued after break") end})
+    assert(CountNumbered({}, 2) == 0 and #reads == 0)
+    assert(CountNumbered({good, disabled, unread}, 3) == 9)
+    assert(CountEntries({good, noValue, unread}) == 9)
+    local trace = table.concat(reads, ",")
+    assert(trace == "ready.enabled,ready.value,ready.value,disabled.enabled,ready.enabled,ready.value,ready.value,empty.enabled,empty.value")
+    return trace
+  "#;
+  check(sample, exercise, &["break"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn breaks_exit_their_own_loops_with_live_values() -> Result<()> {
   check(
     include_str!("fixtures/break.lua"),
