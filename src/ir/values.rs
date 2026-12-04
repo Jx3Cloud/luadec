@@ -12,6 +12,16 @@ pub(super) fn value_instruction(word: u32) -> bool {
     || op == 37 && matches!(b, 0 | 2)
 }
 
+// A false fallback can normalize nil or false. Every truthy result must
+// already be true, since the original bytecode writes a boolean literal.
+fn truthy_result_is_true(value: &Expr) -> bool {
+  match value {
+    Expr::Binary("and", _, right) => truthy_result_is_true(right),
+    Expr::Binary("or", left, right) => truthy_result_is_true(left) && truthy_result_is_true(right),
+    _ => value.is_boolean(),
+  }
+}
+
 impl Lift<'_> {
   // Different edges can reach a boolean literal through forwarding jumps.
   // LOADBOOL can itself skip the literal for the opposite result.
@@ -54,17 +64,31 @@ impl Lift<'_> {
     if reg != other || join != exit || on_fall == on_jump {
       return None;
     }
-    // The compiler emits two direct, non-skipping writes for explicit arms.
-    // Keep those arms when both edges enter their writes without forwarding.
-    if self.optimization == OptimizationLevel::Roundtrip && direct_fall && direct_jump {
-      return None;
-    }
     // A separate result slot can sit above locals used by a single test.
     let cond = if let Some(test) = test {
       self.predicate_with_base(test, reg)?
     } else {
       cond.clone()
     };
+    if self.optimization == OptimizationLevel::Roundtrip && direct_fall && direct_jump {
+      // Explicit arms also use two direct writes. An "or false" expression
+      // leaves a second false load that skips the true load at the join.
+      if on_fall
+        || jump != fall + 3
+        || join != fall + 4
+        || self.ins(fall + 1)?.0 != 22
+        || self.target(fall + 1)? != join
+        || !matches!(self.ins(fall + 2), Some((2, dst, 0, 1, _)) if dst == reg)
+      {
+        return None;
+      }
+      let choice = invert_guard(cond);
+      if !truthy_result_is_true(&choice) {
+        return None;
+      }
+      let value = binary("or", choice, Expr::Bool(false));
+      return Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![value])));
+    }
     let value = if on_fall { cond } else { negate(cond) };
     Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![boolean(value)])))
   }

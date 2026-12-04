@@ -1136,6 +1136,50 @@ fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
 }
 
 #[test]
+fn recovers_boolean_returns_with_a_false_fallback() -> Result<()> {
+  let sample = r#"
+    function IsPanelReset(region)
+      local state = ReadState(region)
+      return state and state.group == 0 or false
+    end
+    function HasOptionsPreview(region)
+      local skin = ReadState(region)
+      return skin and skin.view > 0 or false
+    end
+    function IsZero(value) return value == 0 or false end
+    function HasValue(value) return not not value or false end
+  "#;
+  let exercise = r#"
+    local access = {}
+    local function record(key) table.insert(access, key) end
+    local function recordFields(fields)
+      return setmetatable({}, {__index = function(_, key)
+        record(key)
+        return fields[key]
+      end})
+    end
+    local states = {
+      blocked = false,
+      open = recordFields({group = 0, view = 19}),
+      owned = recordFields({group = 41, view = 0}),
+    }
+    function ReadState(region)
+      record(region)
+      return states[region]
+    end
+    assert(IsPanelReset("missing") == false and IsPanelReset("blocked") == false)
+    assert(IsPanelReset("open") == true and IsPanelReset("owned") == false)
+    assert(HasOptionsPreview("open") == true and HasOptionsPreview("owned") == false)
+    assert(table.concat(access, ",") == "missing,blocked,open,group,owned,group,open,view,owned,view")
+    assert(IsZero(0) == true and IsZero(nil) == false)
+    assert(HasValue(false) == false and HasValue(nil) == false and HasValue({}) == true)
+    return "boolean"
+  "#;
+  check(sample, exercise, &[" or false"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_scalar_local_reassigned_by_a_returned_call() -> Result<()> {
   let sample = r#"
     function ReplaceDefault(subject)
