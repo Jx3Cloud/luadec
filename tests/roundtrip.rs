@@ -373,6 +373,60 @@ fn keeps_assignments_to_parameter_slots() -> Result<()> {
 }
 
 #[test]
+fn preserves_local_call_arguments_and_parallel_list_values() -> Result<()> {
+  let sample = r#"
+    function OpenDialog(panel, show)
+      local path = "Normal/Example/Action"
+      show(panel.confirm, path)
+    end
+    function RecordValues(entries, out)
+      local id, first, second, third
+      for key, entry in pairs(entries) do
+        id = entry.Id(key)
+        first, second, third = entry.Read(id)
+        out[key] = {first, second, third}
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local panel = setmetatable({}, {__index = function(_, key) trace[#trace+1] = key; return 4 end})
+      OpenDialog(panel, function(n, path) assert(n == 4 and path == 'Normal/Example/Action') end)
+      assert(trace[1] == 'confirm')
+      local out = {}
+      local function entry(offset)
+        return {Id = function(key) return key + offset end, Read = function(id) return id, nil, id + 1 end}
+      end
+      RecordValues({entry(3), entry(5)}, out)
+      assert(out[1][1] == 4 and out[1][2] == nil and out[1][3] == 5)
+      assert(out[2][1] == 7 and out[2][2] == nil and out[2][3] == 8)
+      return 'checked'
+    "#,
+    &[" = \"Normal/Example/Action\"", ".Read("],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(
+    original.main.children.len(),
+    compiled.main.children.len(),
+    "{source}"
+  );
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn restores_nil_locals_before_the_first_temporary() -> Result<()> {
   let sample = r#"
     function ReadSlots(kind)

@@ -30,7 +30,7 @@ fn writes_global_key(f: &Function, body: &[Stmt], key: usize) -> bool {
     Stmt::Set(to, _) => to.iter().any(|v| {
       matches!(v, Expr::Field(t, k)
       if matches!(t.as_ref(), Expr::Global(i) if global_name(f,*i)==Some("_G"))
-        && matches!(k.as_ref(), Expr::Reg(r) if *r==key))
+        && matches!(k.as_ref(), Expr::Reg(r) | Expr::RetainedLocal(r) if *r==key))
     }),
     Stmt::Locals(_, b) => writes_global_key(f, b, key),
     Stmt::If(_, a, b) => writes_global_key(f, a, key) || writes_global_key(f, b, key),
@@ -73,8 +73,8 @@ fn alias_prefix<'a>(f: &'a Function, dst: &Expr, record: usize, key: usize) -> O
   let Expr::Binary("..", prefix, suffix) = subscript.as_ref() else {
     return None;
   };
-  if matches!(table.as_ref(), Expr::Reg(r) if *r == record)
-    && matches!(suffix.as_ref(), Expr::Reg(r) if *r == key)
+  if matches!(table.as_ref(), Expr::Reg(r) | Expr::RetainedLocal(r) if *r == record)
+    && matches!(suffix.as_ref(), Expr::Reg(r) | Expr::RetainedLocal(r) if *r == key)
   {
     literal_key(f, prefix)
   } else {

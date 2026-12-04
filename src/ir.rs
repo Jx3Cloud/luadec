@@ -11,6 +11,8 @@ use crate::registers::{range, slot, Registers};
 use crate::source::fields;
 use std::collections::HashSet;
 
+const FIELDS_PER_SETLIST: usize = 50;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Capture {
   Local(usize),
@@ -634,7 +636,22 @@ impl<'a> Lift<'a> {
       let mut next = pc + 1;
       let assign = |e| Stmt::Set(vec![Reg(a)], vec![e]);
       let stmt = match op {
-        0 => assign(Reg(b)),
+        0 => {
+          // A copy from below its destination can identify a lexical local.
+          // Keep copies into a SETLIST batch available to constructor folding.
+          let list_slot = b < a
+            && self.f.code[pc + 1..]
+              .iter()
+              .take(FIELDS_PER_SETLIST)
+              .map(|word| fields(*word))
+              .find(|&(op, ..)| op != 0)
+              .is_some_and(|(op, first, count, ..)| op == 34 && first < a && a <= first + count);
+          assign(if list_slot {
+            Reg(b)
+          } else {
+            lookup_operand(b, a)
+          })
+        }
         1 => assign(K(bx)),
         2 => {
           next += usize::from(c != 0);
@@ -874,7 +891,7 @@ impl<'a> Lift<'a> {
           };
           Stmt::List(
             a,
-            block.checked_sub(1)?.checked_mul(50)?,
+            block.checked_sub(1)?.checked_mul(FIELDS_PER_SETLIST)?,
             if b == 0 {
               values(a + 1, 0)?
             } else {
