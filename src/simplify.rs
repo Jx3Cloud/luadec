@@ -1129,6 +1129,19 @@ fn store_field_function(stmt: &mut Stmt, temp: usize, value: &Expr, cells: Live)
   true
 }
 
+fn copied_results(stmt: &Stmt, base: usize, count: usize) -> Option<&[Expr]> {
+  let Stmt::Set(results, values) = stmt else {
+    return None;
+  };
+  (results.len() == count
+    && results
+      .iter()
+      .enumerate()
+      .all(|(i, result)| matches!(result, Reg(slot) if *slot == base + i))
+    && matches!(values.as_slice(), [Call(..) | Method(..) | Varargs]))
+  .then_some(values)
+}
+
 // Lua evaluates parallel assignment values from left to right and copies
 // them to their destinations from right to left. Recover that assignment
 // once each temporary is independent of the other values and dead afterward.
@@ -1166,17 +1179,13 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
     return None;
   }
   let before_copies = &body[..body.len() - copied];
-  if let Some(Stmt::Set(results, values)) = before_copies.last() {
-    if copied > 1
-      && results.len() == copied
-      && results
-        .iter()
-        .enumerate()
-        .all(|(i, item)| matches!(item, Reg(r) if *r == *base + i))
-      && matches!(values.as_slice(), [Call(..) | Method(..) | Varargs])
-      && reads(values) & temps == Live::EMPTY
+  if copied > 1 {
+    if let Some(values) = before_copies
+      .last()
+      .and_then(|stmt| copied_results(stmt, *base, copied))
+      .filter(|values| reads(values) & temps == Live::EMPTY)
     {
-      return Some((before_copies.len() - 1, Stmt::Set(targets, values.clone())));
+      return Some((before_copies.len() - 1, Stmt::Set(targets, values.to_vec())));
     }
   }
   let staged_values = |statements: &[Stmt]| {
@@ -1209,6 +1218,49 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   Some((start, Stmt::Set(targets, values)))
 }
 
+// SETUPVAL and SETGLOBAL also store staged results from right to left.
+// A global write can call a metamethod that observes earlier local values.
+fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
+  let mut base = None;
+  let mut targets = Vec::new();
+  let mut has_nonlocal = false;
+  for stmt in body.iter().rev() {
+    let Stmt::Set(to, from) = stmt else { break };
+    let ([target], [Reg(value)]) = (to.as_slice(), from.as_slice()) else {
+      break;
+    };
+    let first = *base.get_or_insert(*value);
+    if *value != first + targets.len() {
+      break;
+    }
+    let duplicate = targets.iter().any(|previous| match (previous, target) {
+      (Reg(a), Reg(b)) | (Up(a), Up(b)) | (Global(a), Global(b)) => a == b,
+      _ => false,
+    });
+    if duplicate {
+      break;
+    }
+    match target {
+      Up(_) | Global(_) => has_nonlocal = true,
+      Reg(slot) if *slot < first => {}
+      _ => break,
+    }
+    targets.push(target.clone());
+  }
+  let base = base?;
+  let count = targets.len();
+  if !has_nonlocal || count < 2 {
+    return None;
+  }
+  let producer = body.len().checked_sub(count + 1)?;
+  let values = copied_results(&body[producer], base, count)?;
+  let temps = crate::registers::range(base, base + count);
+  if (live | reads(values)) & temps != Live::EMPTY {
+    return None;
+  }
+  Some((producer, Stmt::Set(targets, values.to_vec())))
+}
+
 // A multiple-result call can follow table operands already evaluated for
 // the left-hand side. Recover the assignment without moving any table read
 // past the call or changing the right-to-left order of the stores.
@@ -1237,18 +1289,9 @@ fn staged_field_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   let first_table = base - count;
   let producer = body.len().checked_sub(count + 1)?;
   let start = producer.checked_sub(count)?;
-  let Stmt::Set(results, values) = &body[producer] else {
-    return None;
-  };
+  let values = copied_results(&body[producer], base, count)?;
   let temporaries = crate::registers::range(first_table, base + count);
-  if results.len() != count
-    || !results
-      .iter()
-      .enumerate()
-      .all(|(i, r)| matches!(r, Reg(dst) if *dst == base + i))
-    || !matches!(values.as_slice(), [Call(..) | Method(..) | Varargs])
-    || (live | reads(values)) & temporaries != Live::EMPTY
-  {
+  if (live | reads(values)) & temporaries != Live::EMPTY {
     return None;
   }
   let targets = fields
@@ -1269,7 +1312,7 @@ fn staged_field_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
       }
     })
     .collect::<Option<Vec<_>>>()?;
-  Some((start, Stmt::Set(targets, values.clone())))
+  Some((start, Stmt::Set(targets, values.to_vec())))
 }
 
 fn simplify(
@@ -1360,6 +1403,7 @@ fn simplify(
     let mut remaining = std::mem::take(body);
     while !remaining.is_empty() {
       let assignment = staged_assignment(&remaining, live | pins)
+        .or_else(|| staged_nonlocal_assignment(&remaining, live | pins))
         .or_else(|| staged_field_assignment(&remaining, live | pins));
       let mut s = if let Some((start, assignment)) = assignment {
         remaining.truncate(start);

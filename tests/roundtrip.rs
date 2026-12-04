@@ -1872,6 +1872,42 @@ fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
 }
 
 #[test]
+fn recovers_parallel_assignments_to_upvalues_and_globals_in_store_order() -> Result<()> {
+  let sample = r#"
+    local cached = 7
+    function Update()
+      cached, Left, Right = Fetch()
+      return cached
+    end
+    function Read()
+      return cached
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events = {}
+      setfenv(Update, setmetatable({
+        Fetch = function()
+          events[#events + 1] = "fetch"
+          return 41, 44, 43
+        end,
+      }, {
+        __newindex = function(_, key, value)
+          events[#events + 1] = key .. ":" .. Read() .. ":" .. value
+        end,
+      }))
+      assert(Update() == 41 and Read() == 41)
+      local result = table.concat(events, ",")
+      assert(result == "fetch,Right:7:43,Left:7:44")
+      return result
+    "#,
+    &[", Left, Right = Fetch()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_multiple_result_initializers_inside_the_while_body() -> Result<()> {
   let sample = r#"
     function Collect()
