@@ -1379,6 +1379,64 @@ fn keeps_a_call_result_when_a_later_guard_uses_its_flag() -> Result<()> {
 }
 
 #[test]
+fn keeps_locals_across_stores_and_table_fallbacks() -> Result<()> {
+  let sample = r#"
+    local saved
+    function ApplyEdit(edit)
+      local root = edit:GetRoot()
+      local text = edit:GetText()
+      saved = text
+      Refresh()
+    end
+    function ReadEdit()
+      return saved
+    end
+
+    function ExistingOrEmpty(fetch, key)
+      local row = fetch(key)
+      if not row then row = {} end
+      return row
+    end
+  "#;
+  let exercise = r#"
+    local calls = {}
+    local edit = {}
+    function edit:GetRoot()
+      assert(self == edit)
+      calls[#calls + 1] = "root"
+      return {}
+    end
+    function edit:GetText()
+      assert(self == edit)
+      calls[#calls + 1] = "text"
+      return "updated"
+    end
+    function Refresh()
+      assert(ReadEdit() == "updated")
+      calls[#calls + 1] = "refresh"
+    end
+    ApplyEdit(edit)
+
+    local row = {value = 7}
+    local function fetch(key)
+      calls[#calls + 1] = key
+      if key == "hit" then return row end
+      if key == "off" then return false end
+    end
+    assert(ExistingOrEmpty(fetch, "hit") == row)
+    local empty = ExistingOrEmpty(fetch, "off")
+    local other = ExistingOrEmpty(fetch, "miss")
+    assert(type(empty) == "table" and next(empty) == nil)
+    assert(type(other) == "table" and next(other) == nil and other ~= empty)
+    local trace = table.concat(calls, ",")
+    assert(trace == "root,text,refresh,hit,off,miss")
+    return trace
+  "#;
+  check(sample, exercise, &[":GetRoot()", ":GetText()", "Refresh()"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_return_values_in_their_original_scope() -> Result<()> {
   let sample = r#"
     function FindLink(fetch)

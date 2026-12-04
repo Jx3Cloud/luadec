@@ -1313,6 +1313,7 @@ fn value_choice(
   yes: &[Stmt],
   no: &[Stmt],
   pins: Live,
+  parameters: Live,
   optimization: OptimizationLevel,
 ) -> Option<Stmt> {
   fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
@@ -1334,6 +1335,14 @@ fn value_choice(
     None if keeps_dst && test.reads().contains(dst) && pins & bit(dst) == Live::EMPTY => &unchanged,
     _ => return None,
   };
+  // A fallback built above the destination was assigned to an existing local.
+  if optimization == OptimizationLevel::Roundtrip
+    && keeps_dst
+    && !parameters.contains(dst)
+    && matches!(yes, Table { base, .. } if *base > dst)
+  {
+    return None;
+  }
   let value = if let Some(value) = retained_value(test, yes, no) {
     value
   } else if keeps_dst
@@ -1853,7 +1862,7 @@ fn simplify(
       _ => {}
     }
     if let Stmt::If(test, yes, no) = s {
-      if let Some(choice) = value_choice(test, yes, no, pins, optimization) {
+      if let Some(choice) = value_choice(test, yes, no, pins, parameters, optimization) {
         *s = choice;
       }
     }
@@ -2172,6 +2181,13 @@ fn simplify(
                             && (matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
                               || adjacent_call
                               || uses_next_slot(stmt)))
+                  }
+                  // The copied value still occupies a local below the next call.
+                  (Stmt::Set(to, from), Some((Stmt::Call { base, .. }, _))) => {
+                    *base == *r + 1
+                      && matches!(value, Call(..) | Method(..) | Field(..))
+                      && matches!((to.as_slice(), from.as_slice()),
+                        ([Up(_) | Global(_) | Field(..)], [Reg(src)]) if src == r)
                   }
                   _ => false,
                 };
