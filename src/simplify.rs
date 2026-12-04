@@ -1499,7 +1499,7 @@ fn simplify(
                 _ => false,
               };
               // An adjacent initializer can reserve the earlier scalar's local slot.
-              let adjacent_local = matches!(value, K(_) | Bool(_))
+              let adjacent_local = matches!(value, K(_) | Bool(_) | Nil)
                 && matches!(rev.last(), Some((Stmt::Set(to, from), _))
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(next)], [K(_) | Bool(_) | Nil | Table { .. }]) if *next == *r + 1));

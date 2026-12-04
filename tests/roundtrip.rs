@@ -3218,6 +3218,47 @@ fn keeps_adjacent_scalar_and_nil_declarations_before_branches() -> Result<()> {
 }
 
 #[test]
+fn preserves_nil_before_an_adjacent_scalar_initializer() -> Result<()> {
+  let sample = r#"
+    function Read(useSample)
+      Begin()
+      local spare = nil
+      local estimate = 2
+      if useSample then
+        spare = Sample(estimate)
+      else
+        spare = Default(estimate)
+      end
+      return spare, estimate
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      function Begin() calls[#calls+1] = "begin" end
+      function Sample(estimate)
+        assert(estimate == 2)
+        calls[#calls+1] = "sample"
+        return 4
+      end
+      function Default(estimate)
+        assert(estimate == 2)
+        calls[#calls+1] = "default"
+      end
+      local spare, estimate = Read(true)
+      assert(spare == 4 and estimate == 2)
+      spare, estimate = Read(false)
+      assert(spare == nil and estimate == 2)
+      assert(table.concat(calls, ",") == "begin,sample,begin,default")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_initialized_slots_before_call_reassignment() -> Result<()> {
   let sample = r#"
     function Estimate(input)
