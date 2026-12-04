@@ -5619,6 +5619,21 @@ fn keeps_a_guard_slot_below_loop_control_registers() -> Result<()> {
         frame:Track(index, items[index])
       end
     end
+
+    local configuration
+    function Configure(value) configuration = value end
+    function PreviewChanged()
+      local actor = GetActiveMember()
+      if not actor then return end
+      if configuration.multiple then
+        for key, value in pairs(configuration.items) do
+          if value == 5 then return key end
+        end
+      else
+        return configuration.single
+      end
+      return false
+    end
   "#;
   check(
     sample,
@@ -5637,6 +5652,19 @@ fn keeps_a_guard_slot_below_loop_control_registers() -> Result<()> {
         visit(frame, {"one", "two"})
         assert(table.concat(events, ",") == "one,two")
       end
+      local calls, active = 0, false
+      function GetActiveMember()
+        calls = calls + 1
+        if active then return {entryId = 51} end
+      end
+      assert(select('#', PreviewChanged()) == 0 and calls == 1)
+      active = true
+      Configure({multiple = true, items = {alpha = 0, bravo = 5}})
+      assert(PreviewChanged() == "bravo" and calls == 2)
+      Configure({multiple = true, items = {alpha = 0, bravo = 2}})
+      assert(PreviewChanged() == false and calls == 3)
+      Configure({multiple = false, single = "ready"})
+      assert(PreviewChanged() == "ready" and calls == 4)
       return "checked"
     "#,
     &[],
