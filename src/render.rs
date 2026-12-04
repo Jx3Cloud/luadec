@@ -577,7 +577,7 @@ impl Render {
         }
         return Ok(());
       }
-      Stmt::Return(v) => {
+      Stmt::Return { values: v, .. } => {
         if v.is_empty() {
           "return".into()
         } else {

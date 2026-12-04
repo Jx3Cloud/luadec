@@ -62,7 +62,7 @@ pub(super) fn initial_nil(body: &mut [Stmt], mut fresh: Live) {
     if fresh == Live::EMPTY {
       break;
     }
-    if let Stmt::Set(_, values) | Stmt::Return(values) = stmt {
+    if let Stmt::Set(_, values) | Stmt::Return { values, .. } = stmt {
       for v in values {
         if matches!(v, Reg(r) if fresh.contains(*r)) {
           *v = Nil;
@@ -104,7 +104,7 @@ fn through(stmt: &Stmt, after: Live, on_break: Live) -> Live {
     Stmt::Set(lhs, _) => lhs
       .iter()
       .fold(after, |m, v| if let Reg(r) = v { m & !bit(*r) } else { m }),
-    Stmt::Return(_) => Live::EMPTY,
+    Stmt::Return { .. } => Live::EMPTY,
     Stmt::Break => on_break,
     Stmt::If(_, yes, no) => before(yes, after, on_break) | before(no, after, on_break),
     Stmt::ElseIf(arms, tail) => {
@@ -170,7 +170,7 @@ fn live_in(stmt: &Stmt, after: Live, on_break: Live) -> Live {
             .filter(|v| matches!(v, Field(..)))
             .fold(Live::EMPTY, |m, x| m | x.reads())
       }
-      Stmt::Return(v) | Stmt::Each(_, _, v, _) | Stmt::For(_, v, _) => reads(v),
+      Stmt::Return { values: v, .. } | Stmt::Each(_, _, v, _) | Stmt::For(_, v, _) => reads(v),
       Stmt::If(c, _, _) | Stmt::Call { expression: c, .. } => c.reads(),
       Stmt::ElseIf(arms, _) => arms[0].0.reads(),
       Stmt::List(r, _, v) => bit(*r) | reads(v),
@@ -196,7 +196,10 @@ fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
     Stmt::Call { expression: e, .. } | Stmt::If(e, _, _) => visit(e),
     // Only the first test runs on every entry into the ladder.
     Stmt::ElseIf(arms, _) => visit(&mut arms[0].0),
-    Stmt::Return(v) | Stmt::List(_, _, v) | Stmt::For(_, v, _) | Stmt::Each(_, _, v, _) => {
+    Stmt::Return { values: v, .. }
+    | Stmt::List(_, _, v)
+    | Stmt::For(_, v, _)
+    | Stmt::Each(_, _, v, _) => {
       for e in v {
         visit(e)
       }
@@ -1019,7 +1022,7 @@ fn boolean_choice(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
 // Returning a call or varargs can expose zero, one, or many values. A Lua
 // logical operator always returns one. Only fold arms with fixed arity.
 fn returned_value(arm: &[Stmt]) -> Option<&Expr> {
-  let [Stmt::Return(values)] = arm else {
+  let [Stmt::Return { values, .. }] = arm else {
     return None;
   };
   let [value] = &values[..] else { return None };
@@ -1078,7 +1081,7 @@ fn fold_returns(body: &mut Vec<Stmt>, fold_values: bool) {
   }
   // Only a terminal branch can become a return statement in Lua source.
   // Keep a long dispatcher as separate arms so the expression stays readable.
-  let mut following = body.pop_if(|s| matches!(s, Stmt::Return(_)));
+  let mut following = body.pop_if(|s| matches!(s, Stmt::Return { .. }));
   for _ in 0..2 {
     let Some(stmt) = body.last_mut() else { break };
     let (test, yes, no) = match stmt {
@@ -1102,7 +1105,10 @@ fn fold_returns(body: &mut Vec<Stmt>, fold_values: bool) {
     let Some(value) = retained_value(test, yes, no) else {
       break;
     };
-    let result = Stmt::Return(vec![value]);
+    let result = Stmt::Return {
+      base: None,
+      values: vec![value],
+    };
     if let Stmt::ElseIf(arms, tail) = stmt {
       if arms.len() > 1 {
         arms.pop();
@@ -1606,8 +1612,8 @@ fn simplify(
                 && matches!(rev.as_slice(),
                   [.., (Stmt::If(_, left, right), _), (Stmt::If(test, yes, no), _)]
                     if !test.reads().contains(*r)
-                      && ((yes.is_empty() && matches!(no.as_slice(), [Stmt::Return(_)]))
-                        || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return(_)])))
+                      && ((yes.is_empty() && matches!(no.as_slice(), [Stmt::Return { .. }]))
+                        || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return { .. }])))
                       && [left, right].into_iter().all(|arm| matches!(arm.as_slice(),
                         [Stmt::Set(to, from)] if matches!((to.as_slice(), from.as_slice()),
                           ([Reg(dst)], [Field(..)]) if dst == r))));
@@ -1627,7 +1633,7 @@ fn simplify(
               }
             } else if let Some(((next, after), following)) = rev.split_last_mut() {
               // Reuse a local already returned by the preceding guard.
-              let returns_slot = |stmt: &Stmt| matches!(stmt, Stmt::Return(v) if matches!(v.as_slice(), [Reg(dst)] if dst == r));
+              let returns_slot = |stmt: &Stmt| matches!(stmt, Stmt::Return { values: v, .. } if matches!(v.as_slice(), [Reg(dst)] if dst == r));
               let returned_early = returns_slot(next)
                 && matches!(remaining.last(), Some(Stmt::If(_, yes, no))
                   if [yes, no].into_iter().any(|arm| matches!(arm.as_slice(), [stmt] if returns_slot(stmt))));
@@ -1642,31 +1648,36 @@ fn simplify(
                 && matches!(remaining.iter().rfind(|stmt| stmt.free_registers().contains(*r)),
                   Some(Stmt::Set(to, from)) if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(dst)], [Table { fields, .. }]) if dst == r && fields.is_empty()));
-              // Inlining a guard call can move the first local in its branch
-              // down a register. Keep the original slot reserved at -O0.
-              let loop_uses_slot = |stmt: &Stmt| {
-                matches!(stmt, Stmt::For(index, ..) | Stmt::Each(index, ..)
-                  if index.checked_sub(3) == Some(*r + 1))
+              let uses_next_slot = |stmt: &Stmt| match stmt {
+                Stmt::For(index, ..) | Stmt::Each(index, ..) => {
+                  index.checked_sub(3) == Some(*r + 1)
+                }
+                Stmt::Return {
+                  base: Some(base),
+                  values,
+                } => *base == *r + 1 && !values.is_empty(),
+                _ => false,
               };
-              let before_branch_local = keep_unused_initializers
+              // Keep the original guard slot below branch-local registers.
+              let before_branch_slot = keep_unused_initializers
                 && matches!(value, Call(..) | Method(..))
                 && matches!(&*next, Stmt::If(test, yes, no) if test.reads().contains(*r)
                 && [yes, no].into_iter().any(|arm| arm.first().is_some_and(|stmt| {
                   matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
-                    || loop_uses_slot(stmt)
+                    || uses_next_slot(stmt)
                 })));
-              // A declaration, call, or loop after an early return can also
-              // start above the original guard result in the enclosing block.
-              let before_following_local_or_call = keep_unused_initializers
+              // The next statement after an early return can also use
+              // registers above the guard slot in the enclosing block.
+              let before_following_slot = keep_unused_initializers
                 && matches!(value, Call(..) | Method(..))
                 && matches!((&*next, following.last()),
                   (Stmt::If(test, yes, no), Some((stmt, _)))
                     if test.reads().contains(*r)
-                      && ((yes.is_empty() && matches!(no.as_slice(), [Stmt::Return(_)]))
-                        || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return(_)])))
+                      && ((yes.is_empty() && matches!(no.as_slice(), [Stmt::Return { .. }]))
+                        || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return { .. }])))
                       && (matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
                         || matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1)
-                        || loop_uses_slot(stmt)));
+                        || uses_next_slot(stmt)));
               // Field stores can precede a call without declaring a local.
               // Use the original call base to keep the guard's slot reserved.
               let before_branch_call = keep_unused_initializers
@@ -1680,8 +1691,8 @@ fn simplify(
                 }));
               if !returned_early
                 && !returns_reassigned_table
-                && !before_branch_local
-                && !before_following_local_or_call
+                && !before_branch_slot
+                && !before_following_slot
                 && !before_branch_call
                 && through(next, *after, on_break) & bit(*r) == Live::EMPTY
                 && (store_field_function(next, *r, value, cells)

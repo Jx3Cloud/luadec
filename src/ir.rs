@@ -48,8 +48,15 @@ pub(crate) enum Expr {
 pub(crate) enum Stmt {
   Set(Vec<Expr>, Vec<Expr>),
   // Operand folding can erase the register that held the original callable.
-  Call { base: usize, expression: Expr },
-  Return(Vec<Expr>),
+  Call {
+    base: usize,
+    expression: Expr,
+  },
+  // Synthesized returns do not have an original operand base.
+  Return {
+    base: Option<usize>,
+    values: Vec<Expr>,
+  },
   Break,
   // Retains a branch that contains no executable statements.
   Empty,
@@ -90,7 +97,7 @@ impl Stmt {
     match self {
       Stmt::Set(l, r) => all(l) | all(r),
       Stmt::Call { expression, .. } => expression.reads(),
-      Stmt::Return(v) => all(v),
+      Stmt::Return { values: v, .. } => all(v),
       Stmt::Break | Stmt::Empty => Registers::EMPTY,
       Stmt::Close(slots) => *slots,
       Stmt::Locals(slots, b) => block(b) & !*slots,
@@ -381,7 +388,7 @@ impl<'a> Node<'a> {
 }
 
 fn trim_implicit_return(f: &Function, body: &mut Vec<Stmt>, optimization: OptimizationLevel) {
-  let Some((Stmt::Return(values), preceding)) = body.split_last() else {
+  let Some((Stmt::Return { values, .. }, preceding)) = body.split_last() else {
     return;
   };
   if !values.is_empty() {
@@ -389,7 +396,7 @@ fn trim_implicit_return(f: &Function, body: &mut Vec<Stmt>, optimization: Optimi
   }
   fn ends_with_return(body: &[Stmt]) -> bool {
     match body.last() {
-      Some(Stmt::Return(_)) => true,
+      Some(Stmt::Return { .. }) => true,
       Some(Stmt::If(_, yes, no)) => ends_with_return(yes) && ends_with_return(no),
       Some(Stmt::ElseIf(arms, tail)) => {
         ends_with_return(tail) && arms.iter().all(|(_, arm)| ends_with_return(arm))
@@ -413,7 +420,10 @@ fn trim_implicit_return(f: &Function, body: &mut Vec<Stmt>, optimization: Optimi
 }
 
 fn retain_literal_return(f: &Function, body: &mut Vec<Stmt>) {
-  let [Stmt::Return(returned)] = body.as_slice() else {
+  let [Stmt::Return {
+    values: returned, ..
+  }] = body.as_slice()
+  else {
     return;
   };
   let Some((&implicit, code)) = f.code.split_last() else {
@@ -455,7 +465,7 @@ fn retain_literal_return(f: &Function, body: &mut Vec<Stmt>) {
     // Lua requires a return to be the last statement in its block.
     let reachable = std::mem::take(body);
     body.push(Stmt::Locals(Registers::EMPTY, reachable));
-    body.push(Stmt::Return(values));
+    body.push(Stmt::Return { base: None, values });
   }
 }
 
@@ -1139,7 +1149,10 @@ impl<'a> Lift<'a> {
             if self.ins(next).is_some_and(|i| i.0 == 30 && i.2 == 0) && next < end {
               next += 1
             }
-            Stmt::Return(vec![Expr::Spread(Box::new(call))])
+            Stmt::Return {
+              base: Some(a),
+              values: vec![Expr::Spread(Box::new(call))],
+            }
           } else if c == 0 {
             open = Some((a, call));
             pc = next;
@@ -1153,7 +1166,10 @@ impl<'a> Lift<'a> {
             Stmt::Set(regs(a, c - 1), vec![call])
           }
         }
-        30 => Stmt::Return(values(a, b)?),
+        30 => Stmt::Return {
+          base: Some(a),
+          values: values(a, b)?,
+        },
         32 => {
           let latch = self.target(pc)?;
           let (op, reg, _, _, _) = self.ins(latch)?;
@@ -1231,7 +1247,7 @@ impl<'a> Lift<'a> {
       if next > end {
         return None;
       }
-      let terminates = matches!(stmt, Stmt::Return(_) | Stmt::Break);
+      let terminates = matches!(stmt, Stmt::Return { .. } | Stmt::Break);
       body.push(stmt);
       pc = next;
       if terminates {

@@ -237,7 +237,10 @@ impl Lift<'_> {
     depth: usize,
   ) -> Option<(Expr, Registers)> {
     let setup = self.region(start, end, depth + 1, None)?;
-    let mut consumer = Stmt::Return(vec![operand]);
+    let mut consumer = Stmt::Return {
+      base: None,
+      values: vec![operand],
+    };
     let mut written = Registers::EMPTY;
     let captured = self.captured_at(start);
     for stmt in setup.into_iter().rev() {
@@ -253,14 +256,14 @@ impl Lift<'_> {
       // SELF saved the receiver for both lookup and the first argument.
       // Merge that pair before substituting the receiver's producer.
       if matches!(value, Expr::Field(..)) {
-        let Stmt::Return(values) = &mut consumer else {
+        let Stmt::Return { values, .. } = &mut consumer else {
           unreachable!()
         };
         crate::simplify::simplify_expr(&mut values[0], captured, &self.f.constants);
       }
       written |= slot(*r);
     }
-    let Stmt::Return(mut values) = consumer else {
+    let Stmt::Return { mut values, .. } = consumer else {
       unreachable!()
     };
     Some((values.pop()?, written))

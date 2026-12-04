@@ -3985,6 +3985,46 @@ fn keeps_a_guard_slot_below_loop_control_registers() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_guard_slot_below_return_operands() -> Result<()> {
+  let sample = r#"
+    function Accept(gate, alternate)
+      local found = gate()
+      if found then
+        return alternate
+      else
+        return false
+      end
+      return alternate
+    end
+
+    function Selected(panel, alternate)
+      local ready = panel:IsReady()
+      if ready then return alternate end
+      return "waiting"
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local function gate()
+        calls = calls + 1
+        return calls == 1
+      end
+      assert(Accept(gate, 12) == 12 and Accept(gate, 12) == false and calls == 2)
+      local panel = {}
+      function panel:IsReady() return self.ready end
+      assert(Selected(panel, 25) == "waiting")
+      panel.ready = true
+      assert(Selected(panel, 25) == 25)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
   let sample = r#"
     function Read(useSample)
