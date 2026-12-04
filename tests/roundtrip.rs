@@ -1379,6 +1379,68 @@ fn keeps_a_call_result_when_a_later_guard_uses_its_flag() -> Result<()> {
 }
 
 #[test]
+fn keeps_branch_assignments_and_their_surrounding_slots() -> Result<()> {
+  let sample = r#"
+    function ReportFee(status)
+      local blocked = status == 1 or status == true
+      if blocked then
+        local fee = Config.Fee
+        Report(fee)
+        Report(fee + 1)
+      end
+    end
+
+    function ReportRoll()
+      local selected = 0
+      local result = Roll()
+      if result > 50 then selected = 1 end
+      Report(selected)
+    end
+
+    function ReportMap(view, count)
+      local restricted = false
+      local map = view.Map
+      if not view.Available or map == 6 then
+        restricted = true
+        count = 1
+      end
+      for index = 1, count do
+        Report(index)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Report(value) trace[#trace + 1] = value end
+    Config = setmetatable({}, {__index = function(_, key)
+      assert(key == "Fee")
+      trace[#trace + 1] = "fee"
+      return 9
+    end})
+    ReportFee(false)
+    ReportFee("1")
+    ReportFee(true)
+    ReportFee(1)
+    local roll = 50
+    function Roll()
+      trace[#trace + 1] = "roll"
+      return roll
+    end
+    ReportRoll()
+    roll = 51
+    ReportRoll()
+    ReportMap({Available = true, Map = 5}, 3)
+    ReportMap({Available = false, Map = 5}, 3)
+    ReportMap({Available = true, Map = 6}, 3)
+    local events = table.concat(trace, ",")
+    assert(events == "fee,9,10,fee,9,10,roll,0,roll,1,1,2,3,1,1")
+    return events
+  "#;
+  check(sample, exercise, &["Report(", "Roll()", "for "])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_guard_result_below_the_next_table_local() -> Result<()> {
   let sample = r#"
     function FillRecords(member, entries, result)

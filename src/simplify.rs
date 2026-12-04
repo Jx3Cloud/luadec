@@ -1752,14 +1752,26 @@ fn simplify(
   for s in body.iter_mut().rev() {
     let across = through(s, live, on_break);
     let simplify_arm = |arm: &mut Vec<Stmt>| {
-      // A single unused scalar has no consumer to inline into. Keep the
-      // local declaration that gives this arm its original instruction.
-      if keep_unused_initializers
-        && matches!(arm.as_slice(), [Stmt::Set(to, from)]
-        if matches!((to.as_slice(), from.as_slice()), ([Reg(slot)], [K(_) | Bool(_)])
-          if !(live | pins | parameters).contains(*slot)))
-      {
-        return;
+      // Keep an unused scalar write on a simple branch. A flag update
+      // can share the arm with a write to a live outer local.
+      if keep_unused_initializers {
+        let needed = live | pins | parameters;
+        match arm.as_slice() {
+          [Stmt::Set(to, from)]
+            if matches!((to.as_slice(), from.as_slice()), ([Reg(slot)], [K(_) | Bool(_)])
+              if !needed.contains(*slot)) =>
+          {
+            return;
+          }
+          [Stmt::Set(flag, state), Stmt::Set(to, from)]
+            if matches!((flag.as_slice(), state.as_slice(), to.as_slice(), from.as_slice()),
+              ([Reg(slot)], [Bool(_)], [Reg(outer)], [K(_) | Bool(_) | Nil])
+              if *outer < *slot && needed.contains(*outer) && !needed.contains(*slot)) =>
+          {
+            return;
+          }
+          _ => {}
+        }
       }
       simplify(arm, live, on_break, pins, settings);
     };
@@ -2093,20 +2105,28 @@ fn simplify(
                     && matches!(key.as_ref(), K(_) | Reg(_) | RetainedLocal(_))),
                 _ => false,
               };
-              // Keep the original guard slot below branch-local registers.
+              // A call or a materialized boolean can occupy a local
+              // below the registers the branch uses.
+              let guard_local = matches!(value, Call(..) | Method(..)) || value.is_boolean();
               let before_branch_slot = keep_unused_initializers
-                && matches!(value, Call(..) | Method(..))
+                && guard_local
                 && matches!(&*next, Stmt::If(test, yes, no) if test.reads().contains(*r)
                 && [yes, no].into_iter().any(|arm| arm.first().is_some_and(|stmt| {
                   matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
                     || uses_next_slot(stmt)
                 })));
-              // An adjacent table local keeps its slot above the guard result.
-              // After a returning guard, other adjacent uses can also need it.
+              // The following statement can still use a slot above the
+              // guard's local, including after an arm updates an outer local.
               let before_following_slot = keep_unused_initializers
-                && matches!(value, Call(..) | Method(..))
                 && match (&*next, following.last()) {
                   (Stmt::If(test, yes, no), Some((stmt, _))) if test.reads().contains(*r) => {
+                    let adjacent_call = matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1);
+                    let updates_outer_local = adjacent_call
+                      && [yes, no].into_iter().any(|arm| {
+                        matches!(arm.as_slice(), [Stmt::Set(to, from)]
+                        if matches!((to.as_slice(), from.as_slice()),
+                          ([Reg(dst)], [K(_) | Bool(_) | Nil]) if *dst < *r))
+                      });
                     let adjacent_table = matches!(stmt, Stmt::Set(to, from)
                       if matches!((to.as_slice(), from.as_slice()),
                         ([Reg(dst)], [Table { fields, .. }]) if *dst == *r + 1 && fields.is_empty()));
@@ -2130,19 +2150,21 @@ fn simplify(
                     } else {
                       false
                     };
-                    adjacent_table
-                      || before_flag_guard
-                      || returning_guard
-                        && (matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
-                          || matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1)
-                          || uses_next_slot(stmt))
+                    updates_outer_local
+                      || matches!(value, Call(..) | Method(..))
+                        && (adjacent_table
+                          || before_flag_guard
+                          || returning_guard
+                            && (matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
+                              || adjacent_call
+                              || uses_next_slot(stmt)))
                   }
                   _ => false,
                 };
               // Field stores can precede a call without declaring a local.
               // Use the original call base to keep the guard's slot reserved.
               let before_branch_call = keep_unused_initializers
-                && matches!(value, Call(..) | Method(..))
+                && guard_local
                 && matches!(&*next, Stmt::If(test, yes, no) if test.reads().contains(*r)
                 && [yes, no].into_iter().any(|arm| {
                   let first = arm.iter().find(|stmt| !matches!(stmt, Stmt::Set(to, _)
