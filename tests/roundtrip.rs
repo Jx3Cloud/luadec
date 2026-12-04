@@ -1680,6 +1680,57 @@ fn field_function_declarations_keep_captured_receivers_and_shared_handlers() -> 
 }
 
 #[test]
+fn preserves_an_explicit_empty_else_without_adding_one_to_other_branches() -> Result<()> {
+  let sample = r#"
+    function Explicit(actor, matched)
+      if not actor then return end
+      actor.Clear()
+      if matched == true and actor.Check() == 1 then
+      else
+      end
+    end
+
+    function Implicit(actor, matched)
+      if not actor then return end
+      actor.Clear()
+      if matched == true and actor.Check() == 1 then
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      local actor = {
+        Clear = function() calls[#calls + 1] = "clear" end,
+        Check = function() calls[#calls + 1] = "check"; return 1 end,
+      }
+      Explicit(nil, true)
+      Explicit(actor, false)
+      Explicit(actor, true)
+      Implicit(nil, false)
+      Implicit(actor, true)
+      return table.concat(calls, ",")
+    "#,
+    &["else", ".Check()"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), rebuilt.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&rebuilt.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn preserves_call_result_assignments_to_existing_locals() -> Result<()> {
   let sample = r#"
     function Follow(flag, selectedId, sourceId)

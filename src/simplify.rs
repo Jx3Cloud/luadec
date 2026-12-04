@@ -174,7 +174,9 @@ fn live_in(stmt: &Stmt, after: Live, on_break: Live) -> Live {
       Stmt::ElseIf(arms, _) => arms[0].0.reads(),
       Stmt::List(r, _, v) => bit(*r) | reads(v),
       Stmt::Close(slots) => *slots,
-      Stmt::Break | Stmt::Locals(..) | Stmt::While(..) | Stmt::Repeat(..) => Live::EMPTY,
+      Stmt::Break | Stmt::Empty | Stmt::Locals(..) | Stmt::While(..) | Stmt::Repeat(..) => {
+        Live::EMPTY
+      }
     }
 }
 fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
@@ -199,7 +201,12 @@ fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
       }
     }
     // Moving a definition into a repeated condition changes its frequency.
-    Stmt::Break | Stmt::Close(_) | Stmt::Locals(..) | Stmt::While(..) | Stmt::Repeat(..) => {}
+    Stmt::Break
+    | Stmt::Empty
+    | Stmt::Close(_)
+    | Stmt::Locals(..)
+    | Stmt::While(..)
+    | Stmt::Repeat(..) => {}
   }
 }
 // Count reads in evaluation order. Stop inlining across earlier calls, global

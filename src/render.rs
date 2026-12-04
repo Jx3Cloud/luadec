@@ -615,6 +615,7 @@ impl Render {
       }
       Stmt::Call(e) => self.expr(e, n, s, id, d)?,
       Stmt::Break => "break".into(),
+      Stmt::Empty => return Ok(()),
       Stmt::Locals(..) => {
         self.line(d, "do");
         self.block(std::slice::from_ref(stmt), n, s, id, d + 1)?;

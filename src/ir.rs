@@ -50,6 +50,8 @@ pub(crate) enum Stmt {
   Call(Expr),
   Return(Vec<Expr>),
   Break,
+  // Retains a branch that contains no executable statements.
+  Empty,
   Close(Registers),
   Locals(Registers, Vec<Stmt>),
   List(usize, usize, Vec<Expr>),
@@ -88,7 +90,7 @@ impl Stmt {
       Stmt::Set(l, r) => all(l) | all(r),
       Stmt::Call(c) => c.reads(),
       Stmt::Return(v) => all(v),
-      Stmt::Break => Registers::EMPTY,
+      Stmt::Break | Stmt::Empty => Registers::EMPTY,
       Stmt::Close(slots) => *slots,
       Stmt::Locals(slots, b) => block(b) & !*slots,
       Stmt::List(i, _, v) => slot(*i) | all(v),
@@ -848,6 +850,21 @@ impl<'a> Lift<'a> {
                 cond,
                 self.region(pc + 2, dest - 1, depth + 1, Some(dest))?,
               )
+            }
+            Some(exit) if exit == dest && Some(exit) != loop_exit => {
+              // An explicit empty else can leave a jump to the next instruction.
+              let budget = self.graph_budget;
+              if let Some(yes) = self.region(pc + 2, dest - 1, depth + 1, loop_exit) {
+                Stmt::If(cond, yes, vec![Stmt::Empty])
+              } else {
+                // Nested edges can still need the final jump to identify their join.
+                self.graph_budget = budget;
+                Stmt::If(
+                  cond,
+                  self.region(pc + 2, dest, depth + 1, loop_exit)?,
+                  Vec::new(),
+                )
+              }
             }
             Some(exit) if exit > dest && exit <= end && Some(exit) != loop_exit => {
               next = exit;
