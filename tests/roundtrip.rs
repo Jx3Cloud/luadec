@@ -447,6 +447,75 @@ fn localizes_initializers_after_earlier_branch_statements() -> Result<()> {
 }
 
 #[test]
+fn keeps_later_initializers_inside_their_loop() -> Result<()> {
+  let sample = r#"
+    function CopyLimits(entries, limits, result)
+      for _, entry in pairs(entries) do
+        local kind = entry.kind
+        local info = limits[kind]
+        result[kind] = info.max
+      end
+    end
+    function CountBefore(entries, count, strength)
+      local position = 0
+      for index, entry in pairs(entries) do
+        local entryCount = tonumber(entry.count)
+        local entryStrength = tonumber(entry.strength)
+        if entryCount <= count and entryStrength <= strength then
+          position = index + 1
+        end
+      end
+      return position
+    end
+    function ObserveReads(entries, inspect)
+      local carried = 5
+      local observers = {}
+      for i = 1, #entries do
+        inspect(carried)
+        local value = entries[i]
+        local adjusted = value + carried
+        observers[i] = function() return adjusted end
+        carried = adjusted
+      end
+      return observers, carried
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local result = {}
+      CopyLimits({{kind = 3}, {kind = 4}}, {{}, {}, {max = 80}, {max = 90}}, result)
+      assert(result[3] == 80 and result[4] == 90)
+      local position = CountBefore({{count = '2', strength = '5'}, {count = '3', strength = '8'}}, 3, 6)
+      assert(position == 2 and CountBefore({}, 0, 0) == 0)
+      local inspected = {}
+      local observers, final = ObserveReads({2, 3}, function(n) inspected[#inspected + 1] = n end)
+      assert(observers[1]() == 7 and observers[2]() == 10 and final == 10)
+      assert(table.concat(inspected, ',') == '5,7')
+      return 'checked'
+    "#,
+    &[".kind", ".strength", ".count"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  for index in [0, 1] {
+    let (before, after) = (
+      &original.main.children[index],
+      &compiled.main.children[index],
+    );
+    let source = String::from_utf8_lossy(&recovered);
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn while_setup_initializers_stay_with_their_iteration() -> Result<()> {
   let sample = r#"
     function LastSegment(path)

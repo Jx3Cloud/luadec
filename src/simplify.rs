@@ -689,26 +689,16 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_
     })
     .collect();
 
-  let scope_body = |body: &mut Vec<Stmt>, outside: Live, reserved: Live| {
+  let scope_suffix = |body: &mut Vec<Stmt>, outside: Live, reserved: Live, late_groups: bool| {
     scope_initializers(body, outside, reserved_nil);
-    if let Some(slots) = body.first().and_then(Stmt::local_initializer) {
-      if slots & (outside | reserved) == Live::EMPTY {
-        let statements = std::mem::take(body);
-        body.push(Stmt::Locals(slots, statements));
-      }
-    }
-  };
-
-  let scope_arm = |body: &mut Vec<Stmt>, outside: Live| {
-    scope_initializers(body, outside, reserved_nil);
-    let mut seen = outside | reserved_nil;
+    let mut seen = outside | reserved;
     let locals: Vec<_> = body
       .iter()
       .enumerate()
       .filter_map(|(index, stmt)| {
-        let local = stmt
-          .local_initializer()
-          .filter(|slots| *slots & seen == Live::EMPTY);
+        let local = stmt.local_initializer().filter(|slots| {
+          *slots & seen == Live::EMPTY && (late_groups || index == 0 || slots.count() == 1)
+        });
         seen |= stmt.free_registers();
         local.map(|slots| (index, slots))
       })
@@ -717,6 +707,14 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_
       let suffix = body.split_off(index);
       body.push(Stmt::Locals(slots, suffix));
     }
+  };
+
+  let scope_arm = |body: &mut Vec<Stmt>, outside| {
+    scope_suffix(body, outside, reserved_nil, true);
+  };
+  // A late multi-result write in a loop can reuse outer slots as a group.
+  let scope_iteration = |body: &mut Vec<Stmt>, outside, reserved| {
+    scope_suffix(body, outside, reserved, false);
   };
 
   fn registers(body: &[Stmt]) -> Live {
@@ -730,12 +728,12 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_
     let outside = earlier | later;
     match stmt {
       // Lua allocates new iteration locals above the loop variables.
-      Stmt::For(r, bounds, body) => scope_body(
+      Stmt::For(r, bounds, body) => scope_iteration(
         body,
         earlier | later_values | reads(bounds) | Live::below(*r + 1),
         Live::EMPTY,
       ),
-      Stmt::Each(r, count, iter, body) => scope_body(
+      Stmt::Each(r, count, iter, body) => scope_iteration(
         body,
         earlier | later_values | reads(iter) | Live::below(*r + *count),
         Live::EMPTY,
@@ -764,7 +762,7 @@ pub(super) fn scope_initializers(body: &mut [Stmt], mut earlier: Live, reserved_
         scope_arm(tail, earlier);
       }
       Stmt::While(setup, test, body) if setup.is_empty() => {
-        scope_body(body, outside | test.reads(), reserved_nil);
+        scope_iteration(body, outside | test.reads(), reserved_nil);
       }
       Stmt::While(setup, test, body) => {
         scope_initializers(
