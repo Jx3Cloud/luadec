@@ -1288,6 +1288,59 @@ fn scopes_locals_to_each_arm_when_siblings_initialize_the_same_slot() -> Result<
 }
 
 #[test]
+fn keeps_guard_locals_before_list_and_record_call_arguments() -> Result<()> {
+  let sample = r#"
+    function CollectList(records, key, target)
+      for index, entry in ipairs(records) do
+        if entry and entry.enabled then
+          local group = entry.group
+          if group == key then
+            table.insert(target, {index, entry})
+          end
+        end
+      end
+    end
+
+    function CollectRecord(records, key, target)
+      for index, entry in ipairs(records) do
+        if entry and entry.enabled then
+          local group = entry.group
+          if group == key then
+            table.insert(target, {slot = index, record = entry})
+          end
+        end
+      end
+    end
+  "#;
+  let exercise = r#"
+    local reads = {}
+    local function record(name, enabled, group)
+      return setmetatable({}, {__index = function(_, field)
+        reads[#reads + 1] = name .. "." .. field
+        if field == "enabled" then return enabled end
+        assert(enabled and field == "group")
+        return group
+      end})
+    end
+    local chosen = record("chosen", true, "alpha")
+    local absent = record("absent", true, "beta")
+    local disabled = record("disabled", false, "alpha")
+    local records = {disabled, chosen, absent}
+    local list, entries = {}, {}
+    CollectList(records, "alpha", list)
+    CollectRecord(records, "alpha", entries)
+    assert(#list == 1 and list[1][1] == 2 and list[1][2] == chosen)
+    assert(#entries == 1 and entries[1].slot == 2 and entries[1].record == chosen)
+    local oneLoop = "disabled.enabled,chosen.enabled,chosen.group,absent.enabled,absent.group"
+    local trace = table.concat(reads, ",")
+    assert(trace == oneLoop .. "," .. oneLoop)
+    return trace
+  "#;
+  check(sample, exercise, &["table.insert"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_guard_result_below_the_next_table_local() -> Result<()> {
   let sample = r#"
     function FillRecords(member, entries, result)

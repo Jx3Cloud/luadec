@@ -213,6 +213,7 @@ impl Lift<'_> {
     if !super::values::value_instruction(self.f.code[start]) {
       return None;
     }
+    let mut constructor_slots = Registers::EMPTY;
     for pc in start + 1..end.min(start + 32) {
       let (op, dest, count, other, _) = self.ins(pc)?;
       let call = matches!(first, 0 | 4..=6 | 11) && matches!(op, 28 | 29);
@@ -228,8 +229,17 @@ impl Lift<'_> {
       if tested || dest == base && (call || computed_return || store) {
         return Some(base);
       }
+      // Stores into fresh table arguments are still part of the setup.
+      if constructor_slots.contains(dest) && (op == 9 || op == 34 && count != 0 && other != 0) {
+        continue;
+      }
       if dest < base || !super::values::value_instruction(self.f.code[pc]) {
         break;
+      }
+      // A lower destination can reuse the temporaries above it.
+      constructor_slots &= Registers::below(dest);
+      if op == 10 && dest > base {
+        constructor_slots |= slot(dest);
       }
     }
     None
