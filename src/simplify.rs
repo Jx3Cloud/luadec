@@ -854,6 +854,69 @@ struct Simplification<'a> {
   optimization: OptimizationLevel,
 }
 
+const OPTIMIZATION_WINDOW: usize = 2048;
+
+fn window_boundaries(body: &[Stmt]) -> Vec<usize> {
+  let count = body.len().saturating_sub(1) / OPTIMIZATION_WINDOW;
+  if count == 0 {
+    return Vec::new();
+  }
+  let mut boundaries = vec![(usize::MAX, usize::MAX, 0); count];
+  let mut live = Live::EMPTY;
+  for (index, stmt) in body.iter().enumerate().rev() {
+    live = live_in(stmt, live, Live::EMPTY);
+    let window = (index + OPTIMIZATION_WINDOW / 2) / OPTIMIZATION_WINDOW;
+    if (1..=count).contains(&window) {
+      let distance = index.abs_diff(window * OPTIMIZATION_WINDOW);
+      if distance <= OPTIMIZATION_WINDOW / 16 {
+        // Fewer live temporaries favor a cut between completed expressions.
+        // Prefer the original boundary when it has the same liveness.
+        let candidate = (live.count(), distance, index);
+        boundaries[window - 1] = boundaries[window - 1].min(candidate);
+      }
+    }
+  }
+  boundaries.into_iter().map(|(_, _, index)| index).collect()
+}
+
+fn attach_exported_table(body: &mut Vec<Stmt>) {
+  let [Stmt::Set(receiver, input), Stmt::Set(destination, constructor), Stmt::Set(target, value), Stmt::Return { values, .. }] =
+    body.as_mut_slice()
+  else {
+    return;
+  };
+  let (
+    [Reg(receiver)],
+    [Global(0)],
+    [Reg(destination)],
+    [Table { fields, .. }],
+    [Field(base, key)],
+    [Reg(value_slot)],
+  ) = (
+    receiver.as_slice(),
+    input.as_slice(),
+    destination.as_slice(),
+    constructor.as_slice(),
+    target.as_slice(),
+    value.as_slice(),
+  )
+  else {
+    return;
+  };
+  // The compiler interns the target field before parsing its constructor.
+  // The three successive constants identify the original inline assignment.
+  if values.is_empty()
+    && destination == value_slot
+    && destination > receiver
+    && matches!(**base, Reg(r) | RetainedLocal(r) if r == *receiver)
+    && matches!(**key, K(1))
+    && matches!(fields.first(), Some((Some(K(2)), _)))
+  {
+    value[0] = std::mem::replace(&mut constructor[0], Nil);
+    body.remove(1);
+  }
+}
+
 pub fn block(
   body: &mut Vec<Stmt>,
   constants: &[Constant],
@@ -868,6 +931,9 @@ pub fn block(
     optimization,
   };
   let mut segments = Vec::new();
+  let boundaries = window_boundaries(body);
+  let split_long_block = !boundaries.is_empty();
+  let mut boundaries = boundaries.into_iter().peekable();
   let mut pins = Live::EMPTY;
   let mut previous = None;
   for (i, stmt) in body.iter().enumerate() {
@@ -882,7 +948,8 @@ pub fn block(
     };
     pins |= new_captures(stmt) & !local_captures;
     // Split long table initializers into bounded optimization windows.
-    if previous != Some(pins) || i % 2048 == 0 {
+    let periodic = boundaries.next_if_eq(&i).is_some();
+    if previous != Some(pins) || periodic {
       let mut starts_binding = Live::EMPTY;
       if let Stmt::Set(lhs, rhs) = stmt {
         starts_binding = closure_destination(lhs, rhs) & !prior_pins;
@@ -913,7 +980,7 @@ pub fn block(
     // A window can end halfway through a list element. Rejoin neighboring
     // windows once they are small enough to recover a single Lua constructor.
     if let Some((right_pins, right_exit, right)) = optimized.last_mut() {
-      if pins == *right_pins && part.len() + right.len() <= 2048 {
+      if pins == *right_pins && part.len() + right.len() <= OPTIMIZATION_WINDOW {
         part.append(right);
         simplify(&mut part, *right_exit, Live::EMPTY, pins, &settings);
         exit = before(&part, *right_exit, Live::EMPTY) | entry_pins;
@@ -932,7 +999,9 @@ pub fn block(
   while let Some((initial_pins, mut exit, mut part)) = windows.next() {
     let mut pins = initial_pins;
     while let Some((more_pins, after, mut tail)) = windows.next_if(|(next, _, tail)| {
-      *next != pins && pins & !*next == Live::EMPTY && part.len() + tail.len() <= 2048
+      *next != pins
+        && pins & !*next == Live::EMPTY
+        && part.len() + tail.len() <= OPTIMIZATION_WINDOW
     }) {
       // Finish earlier record stores before treating their destination as
       // captured. Liveness still includes the later closure's read of it.
@@ -956,6 +1025,15 @@ pub fn block(
       simplify(&mut part, exit, Live::EMPTY, pins, &settings);
     }
     body.append(&mut part);
+  }
+  if split_long_block {
+    // Once the nested values have been simplified, adjacent writes can
+    // finish the outer constructor across the original window boundaries.
+    let captured = captures(body) | cells;
+    constructors(body, captured, constants);
+    if captured == Live::EMPTY {
+      attach_exported_table(body);
+    }
   }
   if body.iter().any(|s| matches!(s, Stmt::Close(_))) {
     let mut later = cells;

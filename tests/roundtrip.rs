@@ -166,6 +166,54 @@ fn keeps_a_call_before_the_first_reference_to_a_direct_field_key() -> Result<()>
 }
 
 #[test]
+fn keeps_nested_records_in_a_large_table_constructor() -> Result<()> {
+  use std::fmt::Write;
+
+  let mut constructor = String::from("{\n");
+  let record = |base| {
+    format!(
+      "{{ base={base}, spread=0, heal=0, healSpread=0, size=10, mode=4, damage=1, healing=1 }}"
+    )
+  };
+  for id in 1..2250 {
+    writeln!(
+      constructor,
+      "[{id}] = {{ {}, {} }},",
+      record(id + 3000),
+      record(id + 6000)
+    )?;
+  }
+  constructor.push('}');
+  let lua = Lua::new();
+  for sample in [
+    format!("local target = _G\nlocal options = {constructor}\ntarget.generatedOptions = options"),
+    format!("local target = _G\ntarget.generatedOptions = {constructor}"),
+  ] {
+    let mut original = Chunk::decode(&lua.load(&sample).into_function()?.dump(false))?;
+    strip_debug(&mut original.main);
+    let foreign = Layout {
+      little_endian: !original.layout.little_endian,
+      int: 8,
+      size_t: 4,
+      ..original.layout
+    };
+    for layout in [original.layout, foreign] {
+      let chunk = Chunk::decode(&original.encode(layout)?)?;
+      let mut recovered = Vec::new();
+      reconstruct(&chunk, &mut recovered)?;
+      let mut rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+      strip_debug(&mut rebuilt.main);
+      assert!(!recovered.windows(13).any(|text| text == b"__lua_setlist"));
+      assert!(
+        rebuilt.encode(layout)? == chunk.encode(layout)?,
+        "nested constructor changed executable bytecode"
+      );
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn completes_a_constructor_before_its_first_capture() -> Result<()> {
   let sample = r#"
     local function report(x) return x * 2 end
