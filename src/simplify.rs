@@ -118,8 +118,8 @@ fn through(stmt: &Stmt, after: Live, on_break: Live) -> Live {
       live
     }
     Stmt::Locals(slots, b) => (after & *slots) | (before(b, after & !*slots, on_break) & !*slots),
-    Stmt::For(r, _, body) => loop_live(body, after, bit(*r)),
-    Stmt::Each(r, n, _, body) => loop_live(
+    Stmt::For(r, _, body, _) => loop_live(body, after, bit(*r)),
+    Stmt::Each(r, n, _, body, _) => loop_live(
       body,
       after,
       (*r..r + n).fold(Live::EMPTY, |m, i| m | bit(i)),
@@ -170,7 +170,7 @@ fn live_in(stmt: &Stmt, after: Live, on_break: Live) -> Live {
             .filter(|v| matches!(v, Field(..)))
             .fold(Live::EMPTY, |m, x| m | x.reads())
       }
-      Stmt::Return { values: v, .. } | Stmt::Each(_, _, v, _) | Stmt::For(_, v, _) => reads(v),
+      Stmt::Return { values: v, .. } | Stmt::Each(_, _, v, ..) | Stmt::For(_, v, ..) => reads(v),
       Stmt::If(c, _, _) | Stmt::Call { expression: c, .. } => c.reads(),
       Stmt::ElseIf(arms, _) => arms[0].0.reads(),
       Stmt::List(r, _, v) => bit(*r) | reads(v),
@@ -198,8 +198,8 @@ fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
     Stmt::ElseIf(arms, _) => visit(&mut arms[0].0),
     Stmt::Return { values: v, .. }
     | Stmt::List(_, _, v)
-    | Stmt::For(_, v, _)
-    | Stmt::Each(_, _, v, _) => {
+    | Stmt::For(_, v, ..)
+    | Stmt::Each(_, _, v, ..) => {
       for e in v {
         visit(e)
       }
@@ -609,7 +609,7 @@ fn new_captures(stmt: &Stmt) -> Live {
       .iter()
       .fold(captures(tail), |m, (_, b)| m | captures(b)),
     Stmt::Locals(slots, b) => captures(b) & !*slots,
-    Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) => captures(b),
+    Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Repeat(b, _) => captures(b),
     _ => Live::EMPTY,
   }
 }
@@ -651,7 +651,7 @@ pub fn trim_closes(body: &mut Vec<Stmt>, mut open: Live, exit: Live) -> Live {
         trim_closes(setup, open, Live::ALL);
         trim_closes(b, open, Live::ALL);
       }
-      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) => {
+      Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Repeat(b, _) => {
         open |= captures(b);
         trim_closes(b, open, Live::ALL);
       }
@@ -782,12 +782,12 @@ pub(super) fn scope_initializers(
     match stmt {
       // Lua allocates iteration locals above the loop variables. A later
       // loop can reuse their slots without reading the values left here.
-      Stmt::For(r, bounds, body) => scope_suffix(
+      Stmt::For(r, bounds, body, _) => scope_suffix(
         body,
         earlier | live_after | reads(bounds) | Live::below(*r + 1),
         Block::For,
       ),
-      Stmt::Each(r, count, iter, body) => scope_suffix(
+      Stmt::Each(r, count, iter, body, _) => scope_suffix(
         body,
         earlier | live_after | reads(iter) | Live::below(*r + *count),
         Block::For,
@@ -872,7 +872,15 @@ pub fn block(
   let mut previous = None;
   for (i, stmt) in body.iter().enumerate() {
     let prior_pins = pins;
-    pins |= new_captures(stmt);
+    let local_captures = match stmt {
+      Stmt::For(_, _, _, local) | Stmt::Each(_, _, _, _, local)
+        if optimization == OptimizationLevel::Roundtrip =>
+      {
+        *local
+      }
+      _ => Live::EMPTY,
+    };
+    pins |= new_captures(stmt) & !local_captures;
     // Split long table initializers into bounded optimization windows.
     if previous != Some(pins) || i % 2048 == 0 {
       let mut starts_binding = Live::EMPTY;
@@ -1085,7 +1093,7 @@ fn fold_returns(body: &mut Vec<Stmt>, fold_values: bool) {
         simplify_test(test);
         fold_returns(b, fold_values);
       }
-      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Locals(_, b) => {
+      Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Locals(_, b) => {
         fold_returns(b, fold_values)
       }
       _ => {}
@@ -1417,7 +1425,14 @@ fn simplify(
         let scoped_pins = pins | captures(b);
         simplify(b, live & !*slots, on_break, scoped_pins, settings);
       }
-      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) => simplify(b, across, live, pins, settings),
+      Stmt::For(_, _, b, local) | Stmt::Each(_, _, _, b, local) => {
+        let pins = if keep_unused_initializers {
+          pins | *local
+        } else {
+          pins
+        };
+        simplify(b, across, live, pins, settings);
+      }
       Stmt::Repeat(b, c) => {
         b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
         simplify(b, across | live, live, pins, settings);
@@ -1470,7 +1485,8 @@ fn simplify(
         live = after;
         changed = true;
       }
-      if let (Stmt::Set(to, from), Some((Stmt::Each(i, _, iter, b), after))) = (&s, rev.last_mut())
+      if let (Stmt::Set(to, from), Some((Stmt::Each(i, _, iter, b, _), after))) =
+        (&s, rev.last_mut())
       {
         let base = *i - 3;
         let hidden = bit(base) | bit(base + 1) | bit(base + 2);

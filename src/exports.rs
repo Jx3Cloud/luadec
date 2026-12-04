@@ -108,7 +108,7 @@ pub fn published_names(f: &Function, module: &str) -> BTreeSet<String> {
           }
         }
       }
-      Stmt::Each(key, _, iter, body) => match pairs_table(f, iter) {
+      Stmt::Each(key, _, iter, body, _) => match pairs_table(f, iter) {
         Some(Expr::Table { fields, .. }) if writes_global_key(f, body, *key) => {
           public.extend(Record::from_table(f, fields).keys);
         }

@@ -39,11 +39,11 @@ pub(super) fn parameter_names<'a>(
             }
           }
         }
-        Stmt::For(r, _, b) => {
+        Stmt::For(r, _, b, _) => {
           *rejected |= slot(*r);
           collect(f, b, names, rejected);
         }
-        Stmt::Each(r, count, _, b) => {
+        Stmt::Each(r, count, _, b, _) => {
           *rejected |= range(*r, *r + count);
           collect(f, b, names, rejected);
         }

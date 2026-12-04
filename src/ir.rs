@@ -66,8 +66,9 @@ pub(crate) enum Stmt {
   List(usize, usize, Vec<Expr>),
   If(Expr, Vec<Stmt>, Vec<Stmt>),
   ElseIf(Vec<(Expr, Vec<Stmt>)>, Vec<Stmt>),
-  For(usize, Vec<Expr>, Vec<Stmt>),
-  Each(usize, usize, Vec<Expr>, Vec<Stmt>),
+  // The last operand records captures that the source-level loop closes.
+  For(usize, Vec<Expr>, Vec<Stmt>, Registers),
+  Each(usize, usize, Vec<Expr>, Vec<Stmt>, Registers),
   While(Vec<Stmt>, Expr, Vec<Stmt>),
   Repeat(Vec<Stmt>, Expr),
 }
@@ -107,8 +108,8 @@ impl Stmt {
       Stmt::ElseIf(arms, tail) => arms
         .iter()
         .fold(block(tail), |m, (c, b)| m | c.reads() | block(b)),
-      Stmt::For(i, v, b) => all(v) | (block(b) & !slot(*i)),
-      Stmt::Each(i, n, v, b) => all(v) | (block(b) & !range(*i, *i + *n)),
+      Stmt::For(i, v, b, _) => all(v) | (block(b) & !slot(*i)),
+      Stmt::Each(i, n, v, b, _) => all(v) | (block(b) & !range(*i, *i + *n)),
       Stmt::While(a, c, b) => block(a) | c.reads() | block(b),
       Stmt::Repeat(b, c) => block(b) | c.reads(),
     }
@@ -510,8 +511,8 @@ fn fits_wide_frame(f: &Function, body: &[Stmt], cells: Registers, entry_locals: 
           0
         }
         Stmt::Locals(slots, b) => slots.count() + scoped_locals(b, cells & !*slots),
-        Stmt::For(_, _, b) => 4 + scoped_locals(b, cells),
-        Stmt::Each(_, n, _, b) => 3 + n + scoped_locals(b, cells),
+        Stmt::For(_, _, b, _) => 4 + scoped_locals(b, cells),
+        Stmt::Each(_, n, _, b, _) => 3 + n + scoped_locals(b, cells),
         Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
           scoped_locals(a, cells).max(scoped_locals(b, cells))
         }
@@ -556,7 +557,7 @@ pub(super) fn closed_slots(stmt: &Stmt) -> Registers {
     Stmt::Locals(slots, b) => block(b) & !*slots,
     Stmt::If(_, a, b) | Stmt::While(a, _, b) => block(a) | block(b),
     Stmt::ElseIf(arms, tail) => arms.iter().fold(block(tail), |m, (_, b)| m | block(b)),
-    Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Repeat(b, _) => block(b),
+    Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Repeat(b, _) => block(b),
     _ => Registers::EMPTY,
   }
 }
@@ -740,8 +741,9 @@ impl<'a> Lift<'a> {
     exit: usize,
     bindings: Registers,
     depth: usize,
-  ) -> Option<Vec<Stmt>> {
+  ) -> Option<(Vec<Stmt>, Registers)> {
     let mut body = self.region(start, latch, depth, Some(exit))?;
+    let mut lexical_captures = Registers::EMPTY;
     // Lua creates fresh lexical for variables on every iteration. Use them
     // directly if this loop accounts for the entire captured lifetime.
     if let Some(Stmt::Close(slots)) = body.last() {
@@ -760,13 +762,14 @@ impl<'a> Lift<'a> {
             unreachable!()
           };
           *slots &= !native;
+          lexical_captures = native;
           if *slots == Registers::EMPTY {
             body.pop();
           }
         }
       }
     }
-    Some(body)
+    Some((body, lexical_captures))
   }
   fn region(
     &mut self,
@@ -992,9 +995,9 @@ impl<'a> Lift<'a> {
             return None;
           }
           let bindings = range(base + 3, base + 3 + count);
-          let loop_body = self.for_body(pc + 1, iter, iter + 2, bindings, depth + 1)?;
+          let (loop_body, captures) = self.for_body(pc + 1, iter, iter + 2, bindings, depth + 1)?;
           next = iter + 2;
-          Stmt::Each(base + 3, count, regs(base, 3), loop_body)
+          Stmt::Each(base + 3, count, regs(base, 3), loop_body, captures)
         }
         23..=27 => {
           if pc + 1 >= end || self.ins(pc + 1)?.0 != 22 {
@@ -1179,11 +1182,9 @@ impl<'a> Lift<'a> {
             return None;
           }
           next = latch + 1;
-          Stmt::For(
-            a + 3,
-            regs(a, 3),
-            self.for_body(pc + 1, latch, latch + 1, slot(a + 3), depth + 1)?,
-          )
+          let (loop_body, captures) =
+            self.for_body(pc + 1, latch, latch + 1, slot(a + 3), depth + 1)?;
+          Stmt::For(a + 3, regs(a, 3), loop_body, captures)
         }
         34 => {
           let block = if c == 0 {

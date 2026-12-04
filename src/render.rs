@@ -622,7 +622,7 @@ impl Render {
         }
         "end".into()
       }
-      Stmt::For(r, bounds, body) => {
+      Stmt::For(r, bounds, body, _) => {
         let mut vals = self.values(bounds, n, s, id, d, false)?;
         if vals.last().is_some_and(|x| x == "1") {
           vals.pop();
@@ -634,7 +634,7 @@ impl Render {
         self.block(body, n, s, id, d + 1)?;
         "end".into()
       }
-      Stmt::Each(r, count, iter, body) => {
+      Stmt::Each(r, count, iter, body, _) => {
         let (vars, inner) = s.iterator_bindings(n, *r..r + count, iter, body)?;
         let vals = self.values(iter, n, s, id, d, true)?.join(", ");
         self.line(d, &format!("for {vars} in {vals} do"));
@@ -835,11 +835,11 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
           }
         }
       }
-      Stmt::For(r, _, b) => {
+      Stmt::For(r, _, b, _) => {
         record(hints, *r, Some("index".into()));
         infer_names(n, b, hints)
       }
-      Stmt::Each(r, count, _, b) => {
+      Stmt::Each(r, count, _, b, _) => {
         for i in *r..r + count {
           record(hints, i, None);
         }

@@ -93,6 +93,65 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn recovers_table_fields_before_a_loop_reuses_the_closure_slot() -> Result<()> {
+  let sample = r#"
+    local name
+    local function choose(key) name = key end
+
+    function CraftFilter(region)
+      local label = region:Lookup("image")
+      local menu = {
+        width = label:GetWidth(),
+        x = label:GetAbsoluteX(),
+        y = label:GetAbsoluteY() + label:GetHeight(),
+      }
+      table.insert(menu, {
+        title = "all",
+        checked = name == nil,
+        action = function() choose(nil) end,
+        autoclose = function() return true end,
+      })
+      for key in pairs(region.filters) do
+        table.insert(menu, {
+          title = key,
+          checked = name == key,
+          action = function() choose(key) end,
+          autoclose = function() return true end,
+        })
+      end
+      return menu
+    end
+  "#;
+  let exercise = r#"
+    local label = {
+      GetWidth = function() return 12 end,
+      GetAbsoluteX = function() return 3 end,
+      GetAbsoluteY = function() return 4 end,
+      GetHeight = function() return 5 end,
+    }
+    local region = {
+      Lookup = function(_, key) assert(key == "image"); return label end,
+      filters = { iron = true, silk = true },
+    }
+    local menu = CraftFilter(region)
+    assert(menu.width == 12 and menu.x == 3 and menu.y == 9)
+    assert(menu[1].title == "all" and menu[1].checked and menu[1].autoclose())
+    for index = 2, #menu do
+      assert(menu[index].autoclose())
+      menu[index].action()
+      for _, item in ipairs(CraftFilter(region)) do
+        assert(item.checked == (item.title == menu[index].title))
+      end
+    end
+    menu[1].action()
+    assert(CraftFilter(region)[1].checked)
+    return "checked"
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_explicit_table_choices_and_short_circuit_expressions() -> Result<()> {
   let sample = r#"
     function BuildExplicit(mark, suffix)
