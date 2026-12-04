@@ -6540,6 +6540,60 @@ fn closed_locals_keep_sibling_writes_and_separate_loop_iterations() -> Result<()
 }
 
 #[test]
+fn keeps_menu_callbacks_bound_to_their_iterator_values() -> Result<()> {
+  let sample = r#"
+    function BuildMenu(control, mapRows)
+      local name = control:GetName()
+      if control.kindFlag then
+        Select(control)
+      elseif name == "Map" then
+        local root = control:GetRoot()
+        local menu = {options = {}}
+        for _, row in ipairs(mapRows) do
+          local option = {
+            label = row.name,
+            choose = function()
+              root.map = row.id
+              return row.name
+            end,
+          }
+          table.insert(menu.options, option)
+        end
+        Popup(menu)
+      else
+        Fallback(control)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local panel, menu = {}, nil
+    function Popup(value) menu = value end
+    local control = {
+      GetName = function() return "Map" end,
+      GetRoot = function() return panel end,
+    }
+    BuildMenu(control, {{id = 5, name = "West"}, {id = 7, name = "East"}})
+    assert(menu.options[1].label == "West" and menu.options[2].label == "East")
+    assert(menu.options[2].choose() == "East" and panel.map == 7)
+    assert(menu.options[1].choose() == "West" and panel.map == 5)
+    return menu.options[1].label
+  "#;
+  check(sample, exercise, &[" in ipairs(", "table.insert("])?;
+  check_executable_roundtrip(sample)?;
+
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  for optimization in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+    let mut source = Vec::new();
+    reconstruct_with_optimization(&chunk, &mut source, optimization)?;
+    let source = String::from_utf8(source)?;
+    assert!(!source.contains("Cell"), "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn block_and_lexical_closures_can_write_the_same_closed_local() -> Result<()> {
   let lua = Lua::new();
   let original = lua

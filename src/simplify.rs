@@ -2,7 +2,7 @@
 //! expression can move into its immediate consumer only in VM evaluation order.
 use crate::func::Constant;
 use crate::ir::{binary, boolean, invert_guard, negate, Capture, Expr, Stmt};
-use crate::registers::{slot as bit, Registers as Live};
+use crate::registers::{range, slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
 use Expr::*;
 impl Expr {
@@ -840,7 +840,25 @@ pub fn trim_closes(body: &mut Vec<Stmt>, mut open: Live, exit: Live) -> Live {
         trim_closes(setup, open, Live::ALL);
         trim_closes(b, open, Live::ALL);
       }
-      Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Repeat(b, _) => {
+      Stmt::Each(first, count, _, b, _) => {
+        // The lexical loop closes its iterator variables at the end of
+        // each iteration. A capture open on entry or closed elsewhere in
+        // the body still needs the explicit storage transition.
+        let iteration_locals = if let Some((Stmt::Close(closes), prefix)) = b.split_last_mut() {
+          let earlier_closes = prefix.iter().fold(Live::EMPTY, |slots, stmt| {
+            slots | crate::ir::closed_slots(stmt)
+          });
+          let natural = *closes & range(*first, *first + *count) & !(open | earlier_closes);
+          *closes &= !natural;
+          natural
+        } else {
+          Live::EMPTY
+        };
+        let inside = captures(b);
+        trim_closes(b, open | inside, Live::ALL);
+        open |= inside & !iteration_locals;
+      }
+      Stmt::For(_, _, b, _) | Stmt::Repeat(b, _) => {
         open |= captures(b);
         trim_closes(b, open, Live::ALL);
       }
