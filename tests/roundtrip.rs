@@ -1136,6 +1136,52 @@ fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
 }
 
 #[test]
+fn keeps_entry_parameter_copies_before_direct_constant_stores() -> Result<()> {
+  let sample = r#"
+    function SetRange(option, source, target)
+      local configured = false
+      local unused = target
+      option.radius = 1280
+      return
+    end
+    function SetCost(option, source, target)
+      local unused = target
+      option.cost = 13000
+      return true
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local writes = {}
+      local option = setmetatable({}, {__newindex = function(_, key, value)
+        writes[#writes + 1] = key .. "=" .. value
+      end})
+      local function checkCost(...)
+        assert(select("#", ...) == 1 and (...) == true)
+      end
+      assert(select("#", SetRange(option, nil, {})) == 0)
+      checkCost(SetCost(option, nil, {}))
+      assert(table.concat(writes, ",") == "radius=1280,cost=13000")
+      return "configured"
+    "##,
+    &[".radius = 1280", ".cost = 13000"],
+  )?;
+  check_executable_roundtrip(sample)?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut optimized = Vec::new();
+  reconstruct_with_optimization(&original, &mut optimized, OptimizationLevel::Readable)?;
+  let compiled = Chunk::decode(&lua.load(&optimized).into_function()?.dump(false))?;
+  for callback in compiled.main.children {
+    assert!(callback.code.iter().all(|word| word & 63 != 0));
+  }
+  Ok(())
+}
+
+#[test]
 fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
   let sample = r#"
     function Compare(api)

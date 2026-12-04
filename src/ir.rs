@@ -232,7 +232,7 @@ impl<'a> Node<'a> {
         &f.constants,
         optimization,
       );
-      let count = unused_entry_locals(f, body, incoming);
+      let count = unused_entry_locals(f, body, incoming, optimization);
       let initial = body.drain(..count).collect::<Vec<_>>();
       crate::simplify::block(
         body,
@@ -517,18 +517,34 @@ fn entry_method_setup(f: &Function, incoming: usize) -> Option<usize> {
 
 // Consecutive entry assignments may reserve low local slots even when only
 // higher slots are used by the rest of the function.
-fn unused_entry_locals(f: &Function, body: &[Stmt], incoming: usize) -> usize {
+fn unused_entry_locals(
+  f: &Function,
+  body: &[Stmt],
+  incoming: usize,
+  optimization: OptimizationLevel,
+) -> usize {
+  let parameters = f.signature[1] as usize;
   let mut preserve = 0;
   for (pc, (stmt, word)) in body.iter().zip(&f.code).enumerate() {
     let register = incoming + pc;
     let (op, dest, b, c, _) = fields(*word);
     let inert = (op == 0 && b < register) || op == 1 || (op == 2 && c == 0);
+    // A direct constant store into a parameter allocates no temporaries.
+    // The preceding parameter copy still has its own slot.
+    let direct_store_after_copy = optimization == OptimizationLevel::Roundtrip
+      && op == 0
+      && b < parameters
+      && f.code.get(pc + 1).is_some_and(|word| {
+        matches!(fields(*word), (9, table, key, value, _)
+          if table < parameters && key >= 256 && value >= 256)
+      });
     if dest != register
       || !(inert || matches!(op, 5 | 6))
       || stmt.local_initializer() != Some(slot(register))
-      || f
-        .initial_write_base(pc + 1)
-        .is_none_or(|next| next <= register)
+      || !(direct_store_after_copy
+        || f
+          .initial_write_base(pc + 1)
+          .is_some_and(|next| next > register))
       || body[pc + 1..]
         .iter()
         .any(|stmt| stmt.free_registers().contains(register))
