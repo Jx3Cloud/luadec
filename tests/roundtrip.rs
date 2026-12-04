@@ -1235,6 +1235,59 @@ fn keeps_assignments_to_outer_locals_before_returning_from_loops() -> Result<()>
 }
 
 #[test]
+fn scopes_locals_to_each_arm_when_siblings_initialize_the_same_slot() -> Result<()> {
+  let sample = r#"
+    function ObserveMode(mode, enabled)
+      Trace(mode)
+      if mode == 1 then
+        local label = "first"
+        local previous, active
+        local now = GetTime()
+        if enabled then active = true end
+        RecordFirst(label, previous, active, now)
+      elseif mode == 2 then
+        local label = "second"
+        local now = GetTime()
+        if now > 0 then Notify(label) end
+        RecordSecond(label, now)
+      elseif mode == 3 then
+        local label = "third"
+        local previous, active
+        local now = GetTime()
+        if enabled then active = false end
+        RecordFirst(label, previous, active, now)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local time = 0
+    function Trace(mode) trace[#trace + 1] = mode end
+    function GetTime() return time end
+    function Notify(label) trace[#trace + 1] = label .. ":notify" end
+    function RecordFirst(label, previous, active, now)
+      assert(previous == nil and now == time)
+      trace[#trace + 1] = label .. ":" .. tostring(active)
+    end
+    function RecordSecond(label, now)
+      trace[#trace + 1] = label .. ":" .. now
+    end
+    ObserveMode(1, true)
+    ObserveMode(2, true)
+    time = 5
+    ObserveMode(2, false)
+    ObserveMode(3, true)
+    ObserveMode(3, false)
+    ObserveMode(4, true)
+    local events = table.concat(trace, ",")
+    assert(events == "1,first:true,2,second:0,2,second:notify,second:5,3,third:false,3,third:nil,4")
+    return events
+  "#;
+  check(sample, exercise, &["elseif", " = GetTime()"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_guard_result_below_the_next_table_local() -> Result<()> {
   let sample = r#"
     function FillRecords(member, entries, result)

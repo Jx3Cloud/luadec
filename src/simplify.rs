@@ -917,7 +917,12 @@ pub(super) fn scope_initializers(
     })
     .collect();
 
-  let scope_suffix = |body: &mut Vec<Stmt>, outside: Live, kind: Block| {
+  fn scope_suffix(
+    body: &mut Vec<Stmt>,
+    outside: Live,
+    kind: Block,
+    reservations: ScopeReservations,
+  ) {
     scope_initializers(body, outside, reservations);
     let reserved = if kind == Block::For {
       Live::EMPTY
@@ -934,8 +939,8 @@ pub(super) fn scope_initializers(
         let nil_declaration = (kind == Block::Arm
           || (kind == Block::ConditionalLoop && reservations.keep_nil_declarations))
           && matches!(stmt, Stmt::Set(targets, values)
-            if (targets.len() > 1 || reservations.keep_nil_declarations)
-              && matches!(values.as_slice(), [Nil]));
+          if (targets.len() > 1 || reservations.keep_nil_declarations)
+            && matches!(values.as_slice(), [Nil]));
         let local = stmt.local_initializer().filter(|slots| {
           *slots & seen == Live::EMPTY
             && (nil_declaration || *slots & reserved == Live::EMPTY)
@@ -952,10 +957,32 @@ pub(super) fn scope_initializers(
       let suffix = body.split_off(index);
       body.push(Stmt::Locals(slots, suffix));
     }
-  };
+  }
 
-  let scope_arm = |body: &mut Vec<Stmt>, outside| {
-    scope_suffix(body, outside, Block::Arm);
+  fn nil_initializers(body: &[Stmt]) -> Live {
+    // Before elseif folding, the else arm of a conditional can hold
+    // the rest of the chain as a single nested If.
+    if let [Stmt::If(_, yes, no)] = body {
+      return nil_initializers(yes) | nil_initializers(no);
+    }
+    body
+      .iter()
+      .filter_map(|stmt| match stmt {
+        Stmt::Set(_, values) if matches!(values.as_slice(), [Nil]) => stmt.local_initializer(),
+        _ => None,
+      })
+      .fold(Live::EMPTY, |slots, initialized| slots | initialized)
+  }
+
+  let scope_arm = |body: &mut Vec<Stmt>, outside, sibling_nil: Live| {
+    // An exclusive sibling can reuse a slot for its own nil initializer.
+    // The outside registers still protect live and captured outer locals.
+    let sibling_only = sibling_nil & !nil_initializers(body);
+    let reservations = ScopeReservations {
+      nil: reservations.nil & !sibling_only,
+      ..reservations
+    };
+    scope_suffix(body, outside, Block::Arm, reservations);
   };
 
   fn registers(body: &[Stmt]) -> Live {
@@ -975,42 +1002,48 @@ pub(super) fn scope_initializers(
         body,
         earlier | live_after | reads(bounds) | Live::below(*r + 1),
         Block::For,
+        reservations,
       ),
       Stmt::Each(r, count, iter, body, _) => scope_suffix(
         body,
         earlier | live_after | reads(iter) | Live::below(*r + *count),
         Block::For,
+        reservations,
       ),
-      Stmt::Locals(slots, body) => scope_suffix(body, outside | *slots, Block::Arm),
+      Stmt::Locals(slots, body) => scope_suffix(body, outside | *slots, Block::Arm, reservations),
       Stmt::If(test, yes, no) => {
         let outside = earlier | live_after | test.reads();
         // Sibling arms can reuse the same local slot. Protect incoming
         // reads and temporary slots reserved by the original allocation.
         let yes_inputs = sibling_inputs(yes);
-        scope_arm(yes, outside | sibling_inputs(no));
-        scope_arm(no, outside | yes_inputs);
+        let yes_nil = nil_initializers(yes);
+        scope_arm(yes, outside | sibling_inputs(no), nil_initializers(no));
+        scope_arm(no, outside | yes_inputs, yes_nil);
       }
       Stmt::ElseIf(arms, tail) => {
         let mut later = sibling_inputs(tail);
         let mut earlier = earlier | live_after;
         let mut siblings = Vec::with_capacity(arms.len());
+        let mut sibling_nil = nil_initializers(tail);
         for (test, arm) in arms.iter().rev() {
           siblings.push(later);
+          sibling_nil |= nil_initializers(arm);
           later |= sibling_inputs(arm);
           earlier |= test.reads();
         }
         for ((_, arm), later) in arms.iter_mut().zip(siblings.into_iter().rev()) {
           let used = sibling_inputs(arm);
-          scope_arm(arm, earlier | later);
+          scope_arm(arm, earlier | later, sibling_nil);
           earlier |= used;
         }
-        scope_arm(tail, earlier);
+        scope_arm(tail, earlier, sibling_nil);
       }
       Stmt::While(setup, test, body) => {
         scope_suffix(
           body,
           earlier | live_after | registers(setup) | test.reads(),
           Block::ConditionalLoop,
+          reservations,
         );
         if let Some(slots) = setup.first().and_then(Stmt::local_initializer) {
           if slots & (earlier | later_values | reservations.nil) == Live::EMPTY {
@@ -1028,6 +1061,7 @@ pub(super) fn scope_initializers(
         body,
         earlier | live_after | test.reads(),
         Block::ConditionalLoop,
+        reservations,
       ),
       _ => {}
     }
