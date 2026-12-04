@@ -1560,12 +1560,27 @@ fn simplify(
                 && matches!(rev.as_slice(), [.., (Stmt::Set(to, from), _), (Stmt::Call(_), _)]
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(dst)], [Call(..) | Method(..)]) if dst == r));
+              // A nil declaration can reserve the slot below a call's
+              // results or below the three hidden loop control registers.
+              let before_iterator_or_results = keep_unused_initializers
+                && matches!(value, Nil)
+                && match rev.last() {
+                  Some((Stmt::For(index, ..) | Stmt::Each(index, ..), _)) => {
+                    index.checked_sub(3) == Some(*r + 1)
+                  }
+                  Some((Stmt::Set(to, from), _)) if to.len() > 1 => {
+                    matches!(to.first(), Some(Reg(next)) if *next == *r + 1)
+                      && matches!(from.as_slice(), [Call(..) | Method(..)])
+                  }
+                  _ => false,
+                };
               if !overwritten_in_branches
                 && !initialized_before_call
                 && !assigned_call
                 && !adjacent_local
                 && !clears_local
                 && !initialized_before_effect
+                && !before_iterator_or_results
                 && (value.inert() || empty_table)
               {
                 changed = true;

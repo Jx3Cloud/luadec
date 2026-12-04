@@ -3619,6 +3619,86 @@ fn keeps_a_nil_declaration_before_an_effectful_call() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_nil_declaration_before_iterator_slots() -> Result<()> {
+  let sample = r#"
+    function WalkNumeric(rows, record)
+      Begin()
+      if rows then
+        local selected
+        for index = 1, #rows do
+          selected = Choose(rows[index])
+          if selected then record(selected) end
+        end
+      end
+    end
+    function WalkGeneric(rows, record)
+      Begin()
+      if rows then
+        local selected
+        for _, row in ipairs(rows) do
+          selected = Choose(row)
+          if selected then record(selected) end
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      function Begin() trace[#trace + 1] = "begin" end
+      function Choose(row) if row > 0 then return row end end
+      local function record(row) trace[#trace + 1] = row end
+      WalkNumeric({7, 0, 9}, record)
+      WalkGeneric({0, 11, 0, 13}, record)
+      WalkGeneric({}, record)
+      local result = table.concat(trace, ",")
+      assert(result == "begin,7,9,begin,11,13,begin")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_nil_declaration_before_multiple_call_results() -> Result<()> {
+  let sample = r#"
+    function CreateMarker(source)
+      Begin()
+      local marker
+      local x, y, z = source:Coordinates()
+      marker = Place(x, y, z)
+      return marker, x, y, z
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, source = {}, {}
+      function Begin() trace[#trace + 1] = "begin" end
+      function source:Coordinates()
+        assert(self == source)
+        trace[#trace + 1] = "read"
+        return 8, nil, 4, 25
+      end
+      function Place(x, y, z)
+        assert(x == 8 and y == nil and z == 4)
+        trace[#trace + 1] = "place"
+        return "marker"
+      end
+      local marker, x, y, z = CreateMarker(source)
+      assert(marker == "marker" and x == 8 and y == nil and z == 4)
+      local result = table.concat(trace, ",")
+      assert(result == "begin,read,place")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
   let sample = r#"
     function Read(useSample)
