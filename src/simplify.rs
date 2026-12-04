@@ -1011,46 +1011,6 @@ fn returned_value(arm: &[Stmt]) -> Option<&Expr> {
   (!matches!(value, Spread(_))).then_some(value)
 }
 
-fn return_choice(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
-  if let Some(value) = retained_value(test, yes, no) {
-    return Some(value);
-  }
-  // The bytecode returns separately from the two arms. Keep the predicate
-  // in branch context. A value expression materializes a boolean instead
-  // and changes the Lua 5.1 control flow at recompilation.
-  if matches!((yes, no), (Bool(_), Bool(_))) {
-    return None;
-  }
-  let value = boolean_choice(test, yes, no)?;
-  let Binary(op @ ("and" | "or"), left, right) = value else {
-    return Some(value);
-  };
-  // Keep a guard with a nonboolean result explicit. Combine short
-  // predicates, applying Lua's boolean conversion once to the result.
-  if !matches!(
-    &*right,
-    Unary("not", _) | Binary("==" | "~=" | "<" | "<=" | ">" | ">=", _, _)
-  ) {
-    return None;
-  }
-  fn uncoerce(e: &Expr) -> Option<&Expr> {
-    if let Unary("not", inner) = e {
-      if let Unary("not", v) = &**inner {
-        return Some(v);
-      }
-    }
-    None
-  }
-  match (uncoerce(&left), uncoerce(&right)) {
-    (None, None) => Some(Binary(op, left, right)),
-    (a, b) => Some(boolean(binary(
-      op,
-      a.unwrap_or(&left).clone(),
-      b.unwrap_or(&right).clone(),
-    ))),
-  }
-}
-
 // In a branch only truthiness is observed. This also holds for both sides
 // of a logical operator in that branch, but a comparison or call can observe
 // the operand's actual type, so stop there.
@@ -1116,7 +1076,9 @@ fn fold_returns(body: &mut Vec<Stmt>) {
     let (Some(yes), Some(no)) = (returned_value(yes), returned_value(no)) else {
       break;
     };
-    let Some(value) = return_choice(test, yes, no) else {
+    // Separate Boolean returns encode control flow. Only combine the
+    // arms when short-circuiting preserves the tested value itself.
+    let Some(value) = retained_value(test, yes, no) else {
       break;
     };
     let result = Stmt::Return(vec![value]);

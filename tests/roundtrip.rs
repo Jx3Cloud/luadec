@@ -2082,6 +2082,38 @@ fn keeps_guard_locals_before_explicit_nil_declarations() -> Result<()> {
 }
 
 #[test]
+fn keeps_explicit_guard_returns_followed_by_boolean_expressions() -> Result<()> {
+  let sample = r#"
+    function Ready(page)
+      local month = GetMonth(page)
+      if not month or month == -1 then return false end
+      return not IsClaimed(month)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local months = {missing = nil, closed = -1, upcoming = 4, claimed = 7}
+      local checked = {}
+      function GetMonth(page) return months[page] end
+      function IsClaimed(month)
+        checked[#checked + 1] = month
+        return month == 7
+      end
+      assert(Ready("missing") == false and Ready("closed") == false and #checked == 0)
+      assert(Ready("upcoming") == true and Ready("claimed") == false)
+      assert(table.concat(checked, ",") == "4,7")
+      return table.concat(checked, ",")
+    "#,
+    &[
+      "or month == -1 then\n    return false",
+      "return not IsClaimed(month)",
+    ],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()> {
   let sample = include_str!("fixtures/return_guards.lua");
   check(
