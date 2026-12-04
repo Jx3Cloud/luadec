@@ -710,13 +710,20 @@ pub(super) fn scope_initializers(
 
   let scope_suffix = |body: &mut Vec<Stmt>, outside: Live, reserved: Live, late_groups: bool| {
     scope_initializers(body, outside, reserved_nil, reserved_moves);
-    let mut seen = outside | reserved;
+    let mut seen = outside;
     let locals: Vec<_> = body
       .iter()
       .enumerate()
       .filter_map(|(index, stmt)| {
+        // A multi-slot nil write can be the declaration itself. The
+        // reservation still protects these slots from other initializers.
+        let nil_declaration = late_groups
+          && matches!(stmt, Stmt::Set(targets, values)
+            if targets.len() > 1 && matches!(values.as_slice(), [Nil]));
         let local = stmt.local_initializer().filter(|slots| {
-          *slots & seen == Live::EMPTY && (late_groups || index == 0 || slots.count() == 1)
+          *slots & seen == Live::EMPTY
+            && (nil_declaration || *slots & reserved == Live::EMPTY)
+            && (late_groups || index == 0 || slots.count() == 1)
         });
         seen |= stmt.free_registers();
         local.map(|slots| (index, slots))

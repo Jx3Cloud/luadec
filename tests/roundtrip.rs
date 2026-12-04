@@ -1768,6 +1768,43 @@ fn reuses_the_local_returned_by_an_earlier_guard() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_nil_declaration_inside_the_guard_that_owns_its_slots() -> Result<()> {
+  let sample = r#"
+    function Handle(actor)
+      if not actor then return end
+      if actor.IsReady() then
+        actor.Begin()
+        local item, status
+        local resultValue = actor.GetResultValue()
+        if resultValue then item = resultValue.amount end
+        local step = actor.GetStep()
+        if step then status = step.number end
+        if item then actor.Finish(item, status) end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local started, result = 0, ""
+      Handle(nil)
+      Handle({IsReady = function() return false end})
+      Handle({
+        IsReady = function() return true end,
+        Begin = function() started = started + 1 end,
+        GetResultValue = function() return {amount = 7} end,
+        GetStep = function() return {number = 3} end,
+        Finish = function(item, status) result = item .. ":" .. status end,
+      })
+      assert(started == 1 and result == "7:3")
+      return result
+    "#,
+    &[".IsReady() then", ".Begin()\n    local "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_an_explicit_empty_else_without_adding_one_to_other_branches() -> Result<()> {
   let sample = r#"
     function Explicit(actor, matched)
