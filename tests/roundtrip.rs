@@ -3850,6 +3850,40 @@ fn copied_varargs_keep_their_pre_loop_local_slots() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_scalar_update_below_the_preceding_call_base() -> Result<()> {
+  let sample = r#"
+    function Update(index)
+      local mode = 1
+      local record = Read(index)
+      if record then
+        Rebuild(record)
+        mode = 2
+      end
+      Emit(index)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      function Read(index)
+        trace[#trace + 1] = 'read-' .. index
+        if index == 2 then return 'record' end
+      end
+      function Rebuild(record) trace[#trace + 1] = 'rebuild-' .. record end
+      function Emit(index) trace[#trace + 1] = 'emit-' .. index end
+      Update(1)
+      Update(2)
+      local outcome = table.concat(trace, ',')
+      assert(outcome == 'read-1,emit-1,read-2,rebuild-record,emit-2')
+      return outcome
+    "#,
+    &[" = 2\n"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn releases_nested_nil_declarations_before_a_cleanup_branch() -> Result<()> {
   let sample = r#"
     function Reuse(active, entry, cleanup)

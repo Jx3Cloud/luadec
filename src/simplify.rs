@@ -2108,6 +2108,11 @@ fn simplify(
                 && matches!(value, K(_) | Bool(_))
                 && matches!(remaining.last(), Some(Stmt::Call { base, .. }) if base == r)
                 && matches!(rev.last(), Some((Stmt::Call { base, .. }, _)) if *base == *r + 1);
+              // A scalar write below the preceding call's base updates a
+              // slot that was already allocated when the call ran.
+              let updates_local_after_call = keep_unused_initializers
+                && matches!(value, K(_) | Bool(_))
+                && matches!(remaining.last(), Some(Stmt::Call { base, .. }) if *base > *r);
               // A declaration can reserve the slot below the hidden loop
               // controls or below a call's multiple results.
               let before_iterator_or_results = keep_unused_initializers
@@ -2166,6 +2171,7 @@ fn simplify(
                 && !clears_local
                 && !initialized_before_effect
                 && !between_calls
+                && !updates_local_after_call
                 && !before_iterator_or_results
                 && !before_guard_results
                 && !before_returning_guard
