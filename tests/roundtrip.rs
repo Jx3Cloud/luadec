@@ -1768,6 +1768,39 @@ fn reuses_the_local_returned_by_an_earlier_guard() -> Result<()> {
 }
 
 #[test]
+fn recovers_parallel_field_stores_without_reordering_writes() -> Result<()> {
+  let sample = r#"
+    local totals = {}
+    function SetTotals(table) totals = table end
+    function Update()
+      totals.bySeason, totals.overall = GetTotals()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events = {}
+      local first = setmetatable({}, {__newindex = function(_, key, value)
+        events[#events + 1] = key .. ":" .. value
+      end})
+      local replacement = {}
+      SetTotals(first)
+      function GetTotals()
+        events[#events + 1] = "call"
+        SetTotals(replacement)
+        return 6, 17
+      end
+      Update()
+      local trace = table.concat(events, ",")
+      assert(trace == "call,overall:17,bySeason:6" and next(replacement) == nil)
+      return trace
+    "#,
+    &[".bySeason,", ".overall = GetTotals()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_nil_declaration_inside_the_guard_that_owns_its_slots() -> Result<()> {
   let sample = r#"
     function Handle(actor)

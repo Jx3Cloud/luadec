@@ -1222,6 +1222,69 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   Some((start, Stmt::Set(targets, values)))
 }
 
+// A multiple-result call can follow table operands already evaluated for
+// the left-hand side. Recover the assignment without moving any table read
+// past the call or changing the right-to-left order of the stores.
+fn staged_field_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
+  let mut base = None;
+  let mut fields = Vec::new();
+  for stmt in body.iter().rev() {
+    let Stmt::Set(to, from) = stmt else { break };
+    let ([Field(table, key)], [Reg(value)]) = (to.as_slice(), from.as_slice()) else {
+      break;
+    };
+    let (Reg(table), K(key)) = (table.as_ref(), key.as_ref()) else {
+      break;
+    };
+    let first = *base.get_or_insert(*value);
+    if *value != first + fields.len() || *table >= first {
+      break;
+    }
+    fields.push((*table, *key));
+  }
+  let base = base?;
+  let count = fields.len();
+  if count < 2 || base < count {
+    return None;
+  }
+  let first_table = base - count;
+  let producer = body.len().checked_sub(count + 1)?;
+  let start = producer.checked_sub(count)?;
+  let Stmt::Set(results, values) = &body[producer] else {
+    return None;
+  };
+  let temporaries = crate::registers::range(first_table, base + count);
+  if results.len() != count
+    || !results
+      .iter()
+      .enumerate()
+      .all(|(i, r)| matches!(r, Reg(dst) if *dst == base + i))
+    || !matches!(values.as_slice(), [Call(..) | Method(..) | Varargs])
+    || (live | reads(values)) & temporaries != Live::EMPTY
+  {
+    return None;
+  }
+  let targets = fields
+    .into_iter()
+    .zip(&body[start..producer])
+    .enumerate()
+    .map(|(i, ((table, key), stage))| {
+      let Stmt::Set(to, from) = stage else {
+        return None;
+      };
+      match (to.as_slice(), from.as_slice()) {
+        ([Reg(dst)], [value @ (Up(_) | Global(_))])
+          if *dst == table && table == first_table + i =>
+        {
+          Some(Field(Box::new(value.clone()), Box::new(K(key))))
+        }
+        _ => None,
+      }
+    })
+    .collect::<Option<Vec<_>>>()?;
+  Some((start, Stmt::Set(targets, values.clone())))
+}
+
 fn simplify(
   body: &mut Vec<Stmt>,
   exit: Live,
@@ -1309,7 +1372,9 @@ fn simplify(
     let mut live = exit;
     let mut remaining = std::mem::take(body);
     while !remaining.is_empty() {
-      let mut s = if let Some((start, assignment)) = staged_assignment(&remaining, live | pins) {
+      let assignment = staged_assignment(&remaining, live | pins)
+        .or_else(|| staged_field_assignment(&remaining, live | pins));
+      let mut s = if let Some((start, assignment)) = assignment {
         remaining.truncate(start);
         changed = true;
         assignment
