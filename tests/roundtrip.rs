@@ -3388,6 +3388,53 @@ fn preserves_declarations_before_adjacent_expression_results() -> Result<()> {
 }
 
 #[test]
+fn roundtrips_bare_returns_and_fallthrough() -> Result<()> {
+  let sample = r#"
+    function Explicit()
+      Touch("explicit")
+      return
+    end
+    function Implicit()
+      Touch("implicit")
+    end
+    function Exhaustive(first)
+      if first then
+        Touch("first")
+        return
+      else
+        Touch("second")
+        return
+      end
+    end
+    function Guarded(active)
+      if active then
+        Touch("early")
+        return
+      end
+      Touch("fallthrough")
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local calls = {}
+      function Touch(label) calls[#calls+1] = label end
+      assert(select("#", Explicit()) == 0)
+      assert(select("#", Implicit()) == 0)
+      assert(select("#", Exhaustive(true)) == 0)
+      assert(select("#", Exhaustive(false)) == 0)
+      assert(select("#", Guarded(true)) == 0)
+      assert(select("#", Guarded(false)) == 0)
+      local trace = table.concat(calls, ",")
+      assert(trace == "explicit,implicit,first,second,early,fallthrough")
+      return trace
+    "##,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_empty_table_declarations_before_reassignment() -> Result<()> {
   let sample = r#"
     function Read(present)

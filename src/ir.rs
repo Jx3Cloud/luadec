@@ -307,9 +307,43 @@ impl<'a> Node<'a> {
       if f.signature[3] > 100 && !fits_wide_frame(f, body, cells) {
         node.body = None;
         node.cells = Registers::EMPTY;
+      } else {
+        trim_implicit_return(f, body, optimization);
       }
     }
     node
+  }
+}
+
+fn trim_implicit_return(f: &Function, body: &mut Vec<Stmt>, optimization: OptimizationLevel) {
+  let Some((Stmt::Return(values), preceding)) = body.split_last() else {
+    return;
+  };
+  if !values.is_empty() {
+    return;
+  }
+  fn ends_with_return(body: &[Stmt]) -> bool {
+    match body.last() {
+      Some(Stmt::Return(_)) => true,
+      Some(Stmt::If(_, yes, no)) => ends_with_return(yes) && ends_with_return(no),
+      Some(Stmt::ElseIf(arms, tail)) => {
+        ends_with_return(tail) && arms.iter().all(|(_, arm)| ends_with_return(arm))
+      }
+      Some(Stmt::Locals(_, scoped)) => ends_with_return(scoped),
+      _ => false,
+    }
+  }
+  let is_bare_return = |word| {
+    let (op, _, results, _, _) = fields(word);
+    op == 30 && results == 1
+  };
+  // Lua appends an implicit return even after an explicit bare return.
+  let explicit = optimization == OptimizationLevel::Roundtrip
+    && matches!(f.code.as_slice(), [.., a, b] if is_bare_return(*a) && is_bare_return(*b))
+    && !ends_with_return(preceding)
+    && flow::code_stays_in_prefix(f, f.code.len() - 1);
+  if !explicit {
+    body.pop();
   }
 }
 

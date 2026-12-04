@@ -490,15 +490,12 @@ impl Render {
     let initial = entry_nil_slots(n, s, body, declared);
     declare(self, initial);
     declared |= initial;
-    for (index, stmt) in body.iter().enumerate() {
+    for stmt in body {
       let needed = stmt.free_registers() & !declared;
       declared |= needed;
       let inline = can_initialize(stmt, needed, n, s);
       if !inline {
         declare(self, needed);
-      }
-      if index + 1 == body.len() && matches!(stmt,Stmt::Return(v) if v.is_empty()) {
-        break;
       }
       self.statement(stmt, n, s, id, level, inline)?;
     }
