@@ -670,7 +670,10 @@ impl<'a> Lift<'a> {
         )),
         7 => Stmt::Set(vec![Expr::Global(bx)], vec![Reg(a)]),
         8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
-        9 => Stmt::Set(vec![field(Reg(a), rk(b))], vec![rk(c)]),
+        9 => Stmt::Set(
+          vec![field(Reg(a), retain_local_operand(b, a))],
+          vec![retain_local_operand(c, a)],
+        ),
         10 => {
           // NEWTABLE's C operand is Lua's floating-byte hash capacity. The
           // compiler leaves it zero when source code assigns fields later.

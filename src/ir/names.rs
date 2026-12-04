@@ -21,7 +21,9 @@ pub(super) fn parameter_names<'a>(
             match target {
               Expr::Reg(r) => *rejected |= slot(*r),
               Expr::Field(_, key) => {
-                let (Expr::K(k), Some(Expr::Reg(r))) = (key.as_ref(), src.get(i)) else {
+                let (Expr::K(k), Some(Expr::Reg(r) | Expr::RetainedLocal(r))) =
+                  (key.as_ref(), src.get(i))
+                else {
                   continue;
                 };
                 let (Some(name), Some(hint)) = (names.get_mut(*r), global_name(f, *k)) else {

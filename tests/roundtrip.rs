@@ -58,6 +58,61 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn preserves_locals_used_as_table_assignment_operands() -> Result<()> {
+  let sample = r#"
+    function SetCached(readKey, readValue)
+      local key = readKey()
+      local value = readValue()
+      local result = {stable = 5}
+      result[key] = value
+      return result
+    end
+    function SetInline(readKey, readValue)
+      local result = {stable = 5}
+      result[readKey()] = readValue()
+      return result
+    end
+    function CreateCached(readKey, readValue)
+      local key = readKey()
+      local value = readValue()
+      return {stable = 5, [key] = value}
+    end
+    function CreateInline(readKey, readValue)
+      return {stable = 5, [readKey()] = readValue()}
+    end
+  "#;
+  check(
+    sample,
+    r#"
+    local calls = {}
+    local function key() calls[#calls + 1] = 'key'; return 'selected' end
+    local function value() calls[#calls + 1] = 'value'; return 7 end
+    for _, build in ipairs({SetCached, SetInline, CreateCached, CreateInline}) do
+      local result = build(key, value)
+      assert(result.stable == 5 and result.selected == 7)
+    end
+    assert(table.concat(calls, ',') == 'key,value,key,value,key,value,key,value')
+    return 'checked'
+  "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_scalar_declared_in_a_single_statement_branch() -> Result<()> {
   let sample = r#"
     function Guard(read)
