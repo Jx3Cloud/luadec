@@ -3161,6 +3161,42 @@ fn a_large_initializer_with_a_branch_round_trips() -> Result<()> {
 }
 
 #[test]
+fn preserves_scalar_slots_before_call_reassignment() -> Result<()> {
+  let sample = r#"
+    function Estimate(input)
+      if input then
+        local scale = 1
+        scale = cofactor(input)
+        local limit = modifier()
+        return (input + limit) * scale
+      else
+        return 0
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      function cofactor(input)
+        assert(input == 20)
+        calls[#calls+1] = "cofactor"
+        return 3
+      end
+      function modifier()
+        calls[#calls+1] = "modifier"
+        return 2
+      end
+      assert(Estimate(nil) == 0 and #calls == 0)
+      assert(Estimate(20) == 66 and table.concat(calls, ",") == "cofactor,modifier")
+      return table.concat(calls, ",")
+    "#,
+    &[" = 1", " = cofactor("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_conditional_copies_from_a_separate_register() -> Result<()> {
   let sample = r#"
     function Select(current, fetch)
