@@ -1136,6 +1136,77 @@ fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
 }
 
 #[test]
+fn retains_scalar_local_reassigned_by_a_returned_call() -> Result<()> {
+  let sample = r#"
+    function ReplaceDefault(subject)
+      local value = 1
+      value = Read(subject)
+      return value
+    end
+    function ReplaceFlag(subject)
+      local value = false
+      value = subject:read()
+      return value
+    end
+  "#;
+  let exercise = r##"
+    local subject = {}
+    local trace = {}
+    function Read(value)
+      assert(value == subject)
+      trace[#trace + 1] = "read"
+      return nil, 4
+    end
+    function subject:read()
+      assert(self == subject)
+      trace[#trace + 1] = "method"
+      return false, 8
+    end
+    local function checkResult(expected, ...)
+      assert(select("#", ...) == 1 and (...) == expected)
+    end
+    checkResult(nil, ReplaceDefault(subject))
+    checkResult(false, ReplaceFlag(subject))
+    assert(table.concat(trace, ",") == "read,method")
+    return "single result"
+  "##;
+  check(sample, exercise, &[" = 1", " = false"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_an_unused_scalar_between_calls_to_preserve_their_bases() -> Result<()> {
+  let sample = r#"
+    ReadMarker("first")
+    local unused = 89
+    ReadMarker("second")
+    function MarkerCallback() return 3 end
+  "#;
+  let exercise = r#"
+    assert(table.concat(markers, ",") == "first,second" and MarkerCallback() == 3)
+    return "two markers"
+  "#;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  for optimization in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+    let mut recovered = Vec::new();
+    reconstruct_with_optimization(&original, &mut recovered, optimization)?;
+    let source = String::from_utf8(recovered)?;
+    assert_eq!(
+      source.contains("89"),
+      optimization == OptimizationLevel::Roundtrip
+    );
+    let vm = Lua::new();
+    vm.load("markers = {}; function ReadMarker(value) markers[#markers + 1] = value end")
+      .exec()?;
+    vm.load(&source).exec()?;
+    assert_eq!(vm.load(exercise).eval::<String>()?, "two markers");
+  }
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_entry_parameter_copies_before_direct_constant_stores() -> Result<()> {
   let sample = r#"
     function SetRange(option, source, target)

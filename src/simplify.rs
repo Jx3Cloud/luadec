@@ -1900,27 +1900,29 @@ fn simplify(
                 }
                 _ => false,
               };
+              // The receiver copy from SELF remains until the method call is folded.
+              let following_assignment = match rev.as_slice() {
+                [.., (call @ Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]
+                  if matches!((to.as_slice(), from.as_slice(), receiver.as_slice()),
+                    ([Reg(next)], [Call(callee, args)], [Reg(saved)])
+                      if (*next == *r || *next == *r + 1) && *saved == *r + 2
+                        && matches!(&**callee, Field(base, _) if matches!(&**base, Reg(reg) if reg == saved))
+                        && matches!(args.first(), Some(Reg(reg)) if reg == saved)) =>
+                {
+                  Some(call)
+                }
+                [.., (stmt, _)] => Some(stmt),
+                _ => None,
+              };
               // An adjacent initializer can still depend on the earlier slot being reserved.
               let adjacent_local = preserve_slot
-                && match rev.as_slice() {
-                  // The receiver copy from SELF remains until the method call is folded.
-                  [.., (Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]
-                    if matches!((to.as_slice(), from.as_slice(), receiver.as_slice()),
-                      ([Reg(next)], [Call(callee, args)], [Reg(saved)])
-                        if *next == *r + 1 && *saved == *next + 1
-                          && matches!(&**callee, Field(base, _) if matches!(&**base, Reg(reg) if reg == saved))
-                          && matches!(args.first(), Some(Reg(reg)) if reg == saved)) =>
-                  {
-                    true
-                  }
-                  [.., (Stmt::Set(to, from), _)] => matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(next)], [K(_) | Bool(_) | Nil | Table { .. } | Call(..) | Method(..) | Field(..) | Unary(..) | Binary(..)]) if *next == *r + 1),
-                  _ => false,
-                };
+                && matches!(following_assignment, Some(Stmt::Set(to, from))
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(next)], [K(_) | Bool(_) | Nil | Table { .. } | Call(..) | Method(..) | Field(..) | Unary(..) | Binary(..)]) if *next == *r + 1));
               // The declaration makes the call write to a temporary
               // before assigning its result back to the existing local.
               let initialized_before_call = preserve_slot
-                && matches!(rev.last(), Some((Stmt::Set(to, from), _))
+                && matches!(following_assignment, Some(Stmt::Set(to, from))
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(next)], [Call(..) | Method(..)]) if next == r));
               // A nil write can clear a local already used by this block.
@@ -1939,6 +1941,12 @@ fn simplify(
                 && matches!(rev.as_slice(), [.., (Stmt::Set(to, from), _), (Stmt::Call { .. }, _)]
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(dst)], [Call(..) | Method(..)]) if dst == r));
+              // After a call frees its base, a declaration can reserve that
+              // slot and make the next call use the higher base.
+              let between_calls = keep_unused_initializers
+                && matches!(value, K(_) | Bool(_))
+                && matches!(remaining.last(), Some(Stmt::Call { base, .. }) if base == r)
+                && matches!(rev.last(), Some((Stmt::Call { base, .. }, _)) if *base == *r + 1);
               // A declaration can reserve the slot below the hidden loop
               // controls or below a call's multiple results.
               let before_iterator_or_results = keep_unused_initializers
@@ -1996,6 +2004,7 @@ fn simplify(
                 && !adjacent_local
                 && !clears_local
                 && !initialized_before_effect
+                && !between_calls
                 && !before_iterator_or_results
                 && !before_guard_results
                 && !before_returning_guard
@@ -2010,9 +2019,9 @@ fn simplify(
               let returned_early = returns_slot(next)
                 && matches!(remaining.last(), Some(Stmt::If(_, yes, no))
                   if [yes, no].into_iter().any(|arm| matches!(arm.as_slice(), [stmt] if returns_slot(stmt))));
-              // A call can overwrite a table local just before returning it.
+              // A call can overwrite a local just before returning it.
               // Keep that assignment so the compiler reserves the original slot.
-              let returns_reassigned_table = keep_unused_initializers
+              let returns_reassigned_local = keep_unused_initializers
                 && returns_slot(next)
                 && (matches!(value, Call(..) | Method(..))
                   || matches!((value, remaining.last()), (Reg(src), Some(Stmt::Set(to, from)))
@@ -2020,7 +2029,8 @@ fn simplify(
                       ([Reg(dst)], [Call(..) | Method(..)]) if dst == src)))
                 && matches!(remaining.iter().rfind(|stmt| stmt.free_registers().contains(*r)),
                   Some(Stmt::Set(to, from)) if matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(dst)], [Table { fields, .. }]) if dst == r && fields.is_empty()));
+                    ([Reg(dst)], [initial]) if dst == r && (matches!(initial, K(_) | Bool(_))
+                      || matches!(initial, Table { fields, .. } if fields.is_empty()))));
               let uses_next_slot = |stmt: &Stmt| match stmt {
                 Stmt::For(index, ..) | Stmt::Each(index, ..) => {
                   index.checked_sub(3) == Some(*r + 1)
@@ -2069,7 +2079,7 @@ fn simplify(
                   matches!(first, Some(Stmt::Call { base, .. }) if *base == *r + 1)
                 }));
               if !returned_early
-                && !returns_reassigned_table
+                && !returns_reassigned_local
                 && !before_branch_slot
                 && !before_following_slot
                 && !before_branch_call
