@@ -289,6 +289,57 @@ fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
 }
 
 #[test]
+fn keeps_fixed_method_results_together_before_capturing_them() -> Result<()> {
+  let sample = r#"
+    function SelectMenu()
+      local name = Current:GetName()
+      if name == "friend" then
+        local x, y = Current:GetAbsolutePosition()
+        local width, height = Current:GetSize()
+        Remember(function() return x, y, height end)
+        return true
+      elseif name == "self" then
+        local menu = {
+          onClose = function() return not IsOpen() end,
+          {optionName = Labels.copy, fnAction = CopyAccount(Current.info)},
+        }
+        Popup(menu)
+        return true
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, remembered, menu = {}, nil, nil
+    local function record(value) trace[#trace + 1] = value end
+    local function window(name, x, y, width, height)
+      return setmetatable({info = name}, {__index = function(_, key)
+        record("lookup:" .. key)
+        if key == "GetName" then return function(self) assert(self.info == name); return name end end
+        if key == "GetAbsolutePosition" then return function(self) assert(self.info == name); return x,y end end
+        if key == "GetSize" then return function(self) assert(self.info == name); return width,height end end
+      end})
+    end
+    function Remember(fn) record("remember"); remembered = fn end
+    function IsOpen() return false end
+    function CopyAccount(info) record("copy:" .. info); return function() return info end end
+    function Popup(entries) record("popup"); menu = entries end
+    Labels = {copy = "Copy"}
+    Current = window("friend", 20, 35, 50, 15)
+    assert(SelectMenu())
+    Current = window("self", 60, 70, 90, 10)
+    assert(SelectMenu())
+    local x, y, height = remembered()
+    assert(x == 20 and y == 35 and height == 15)
+    assert(menu.onClose() and menu[1].optionName == "Copy" and menu[1].fnAction() == "self")
+    local result = table.concat(trace, ",")
+    assert(result == "lookup:GetName,lookup:GetAbsolutePosition,lookup:GetSize,remember,lookup:GetName,copy:self,popup")
+    return result
+  "#;
+  check(sample, exercise, &[":GetAbsolutePosition()", ":GetSize()"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn releases_the_entry_method_receiver_copy_before_branch_captures() -> Result<()> {
   let template = r#"
     function ShowMenu(PARAMETER)

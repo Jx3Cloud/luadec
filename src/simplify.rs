@@ -617,15 +617,75 @@ fn captures(body: &[Stmt]) -> Live {
   body.iter().fold(Live::EMPTY, |m, s| m | new_captures(s))
 }
 
+fn method_result_slots(setup: &[Stmt]) -> Option<Live> {
+  let [Stmt::Set(receiver, object), Stmt::Set(saved, value), Stmt::Set(callee, lookup), Stmt::Set(results, call)] =
+    setup
+  else {
+    return None;
+  };
+  let ([Reg(base)], [Global(_)], [Reg(saved)], [Reg(source)], [Reg(callee)]) = (
+    receiver.as_slice(),
+    object.as_slice(),
+    saved.as_slice(),
+    value.as_slice(),
+    callee.as_slice(),
+  ) else {
+    return None;
+  };
+  let ([Field(receiver, key)], [Call(target, args)]) = (lookup.as_slice(), call.as_slice()) else {
+    return None;
+  };
+  if *saved != *base + 1
+    || source != base
+    || callee != base
+    || !matches!(**receiver, Reg(reg) if reg == *saved)
+    || !matches!(**key, K(_))
+    || !matches!(**target, Reg(reg) if reg == *base)
+    || !matches!(args.as_slice(), [Reg(reg)] if reg == saved)
+    || results.len() < 2
+    || !results
+      .iter()
+      .enumerate()
+      .all(|(index, value)| matches!(value, Reg(reg) if *reg == *base + index))
+  {
+    return None;
+  }
+  Some(crate::registers::range(*base, *base + results.len()))
+}
+
 // A private local captured by a returning arm cannot remain open in a sibling.
-pub(super) fn scope_returning_captures(body: &mut [Stmt], mut used: Live) -> Live {
-  fn scope(arm: &mut Vec<Stmt>, incoming: Live) -> Live {
+pub(super) fn scope_returning_captures(
+  body: &mut [Stmt],
+  mut used: Live,
+  constants: &[Constant],
+  optimization: OptimizationLevel,
+) -> Live {
+  fn scope(
+    arm: &mut Vec<Stmt>,
+    incoming: Live,
+    constants: &[Constant],
+    optimization: OptimizationLevel,
+  ) -> Live {
     if !matches!(arm.last(), Some(Stmt::Return { .. })) {
       return Live::EMPTY;
     }
     let captured = captures(arm);
     if captured == Live::EMPTY {
       return Live::EMPTY;
+    }
+    let mut used = incoming | before(arm, Live::EMPTY, Live::ALL);
+    let mut index = 0;
+    while index < arm.len() {
+      let slots = arm.get(index..index + 4).and_then(method_result_slots);
+      if slots.is_some_and(|slots| slots & used == Live::EMPTY && slots & captured != Live::EMPTY) {
+        // The receiver copy is overwritten by the second result. Fold the
+        // whole call before introducing locals for any of its captured results.
+        let mut setup = arm.drain(index..index + 4).collect();
+        block(&mut setup, constants, Live::EMPTY, used, optimization);
+        arm.splice(index..index, setup);
+      }
+      used |= arm[index].free_registers();
+      index += 1;
     }
     let mut seen = incoming | before(arm, Live::EMPTY, Live::ALL);
     let initializers: Vec<_> = arm
@@ -654,16 +714,17 @@ pub(super) fn scope_returning_captures(body: &mut [Stmt], mut used: Live) -> Liv
     match stmt {
       Stmt::If(test, yes, no) => {
         let incoming = used | test.reads();
-        scoped |= scope(yes, incoming) | scope(no, incoming);
+        scoped |= scope(yes, incoming, constants, optimization)
+          | scope(no, incoming, constants, optimization);
       }
       Stmt::ElseIf(arms, tail) => {
         let incoming = arms
           .iter()
           .fold(used, |live, (test, _)| live | test.reads());
         for (_, arm) in arms {
-          scoped |= scope(arm, incoming);
+          scoped |= scope(arm, incoming, constants, optimization);
         }
-        scoped |= scope(tail, incoming);
+        scoped |= scope(tail, incoming, constants, optimization);
       }
       _ => {}
     }
@@ -848,7 +909,7 @@ pub(super) fn scope_initializers(
         earlier | live_after | reads(iter) | Live::below(*r + *count),
         Block::For,
       ),
-      Stmt::Locals(slots, body) => scope_initializers(body, outside | *slots, reservations),
+      Stmt::Locals(slots, body) => scope_suffix(body, outside | *slots, Block::Arm),
       Stmt::If(test, yes, no) => {
         let outside = earlier | live_after | test.reads();
         // Sibling arms can reuse the same local slot. Protect incoming

@@ -226,8 +226,12 @@ impl<'a> Node<'a> {
         );
         body.splice(..0, setup);
       }
-      let branch_captures =
-        crate::simplify::scope_returning_captures(body, Registers::below(incoming));
+      let branch_captures = crate::simplify::scope_returning_captures(
+        body,
+        Registers::below(incoming),
+        &f.constants,
+        optimization,
+      );
       let count = unused_entry_locals(f, body, incoming);
       let initial = body.drain(..count).collect::<Vec<_>>();
       crate::simplify::block(
