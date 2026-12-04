@@ -6622,6 +6622,59 @@ fn keeps_menu_callbacks_bound_to_their_iterator_values() -> Result<()> {
 }
 
 #[test]
+fn captured_siblings_keep_their_search_locals_in_each_branch() -> Result<()> {
+  let sample = r#"
+    function Changed(control)
+      local name = control:GetName()
+      if name == "search" then
+        if control:GetText() == "" then
+          local parent = control:GetParent()
+          parent:ShowPlaceholder()
+          parent:HideClearButton()
+        end
+      elseif name == "near" then
+        local source = control
+        Schedule(function()
+          return source:GetName()
+        end)
+      elseif name == "far" then
+        local source = control
+        Schedule(function()
+          return source:GetName()
+        end)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local tasks, events = {}, {}
+      function Schedule(callback) tasks[#tasks + 1] = callback end
+      local owner = {
+        ShowPlaceholder = function() events[#events + 1] = "show" end,
+        HideClearButton = function() events[#events + 1] = "hide" end,
+      }
+      local function input(name, text)
+        return {
+          GetName = function() return name end,
+          GetText = function() return text end,
+          GetParent = function() return owner end,
+        }
+      end
+      Changed(input("near"))
+      Changed(input("search", ""))
+      Changed(input("far"))
+      Changed(input("search", "populated"))
+      assert(#tasks == 2 and table.concat(events, ",") == "show,hide")
+      assert(tasks[2]() == "far" and tasks[1]() == "near")
+      return table.concat(events, ",")
+    "#,
+    &[":GetParent()", ":HideClearButton()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn block_and_lexical_closures_can_write_the_same_closed_local() -> Result<()> {
   let lua = Lua::new();
   let original = lua

@@ -613,7 +613,7 @@ fn new_captures(stmt: &Stmt) -> Live {
     _ => Live::EMPTY,
   }
 }
-fn captures(body: &[Stmt]) -> Live {
+pub(super) fn captures(body: &[Stmt]) -> Live {
   body.iter().fold(Live::EMPTY, |m, s| m | new_captures(s))
 }
 

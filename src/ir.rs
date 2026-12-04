@@ -231,6 +231,9 @@ impl<'a> Node<'a> {
         );
         body.splice(..0, setup);
       }
+      // Close trimming can already have put a capture inside a lexical
+      // scope. A sibling arm is free to reuse that register.
+      let unscoped_captures = crate::simplify::captures(body);
       let branch_captures = crate::simplify::scope_returning_captures(
         body,
         Registers::below(incoming),
@@ -338,7 +341,7 @@ impl<'a> Node<'a> {
         });
       crate::simplify::scope_initializers(
         body,
-        Registers::below(incoming) | (lift.all_captures & !branch_captures) | cells,
+        Registers::below(incoming) | (unscoped_captures & !branch_captures) | cells,
         crate::simplify::ScopeReservations {
           nil: reserved_nil,
           moves: reserved_moves,
