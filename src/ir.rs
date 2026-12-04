@@ -194,16 +194,15 @@ impl<'a> Node<'a> {
     };
     if let Some(body) = &mut node.body {
       let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
-      let initial = unused_entry_local(f, body, incoming).then(|| body.remove(0));
+      let count = unused_entry_locals(f, body, incoming);
+      let initial = body.drain(..count).collect::<Vec<_>>();
       crate::simplify::block(
         body,
         &f.constants,
         cells,
         Registers::below(f.signature[1] as usize),
       );
-      if let Some(initial) = initial {
-        body.insert(0, initial);
-      }
+      body.splice(..0, initial);
       // At entry Lua clears every non-argument stack slot. A captured slot
       // can be changed indirectly and the legacy vararg table is an input.
       crate::simplify::initial_nil(
@@ -274,26 +273,31 @@ impl<'a> Node<'a> {
   }
 }
 
-// An initializer can reserve the first local slot even when it is never
-// read. The original lookup still starts above that slot.
-fn unused_entry_local(f: &Function, body: &[Stmt], incoming: usize) -> bool {
-  let Some((Stmt::Set(to, from), rest)) = body.split_first() else {
-    return false;
-  };
-  let ([Reg(reg)], [_], [initial, next, ..]) = (to.as_slice(), from.as_slice(), f.code.as_slice())
-  else {
-    return false;
-  };
-  let (op, a, b, c, _) = fields(*initial);
-  let (next_op, next_dest, ..) = fields(*next);
-  *reg == incoming
-    && a == *reg
-    && ((op == 0 && b < incoming) || op == 1 || (op == 2 && c == 0))
-    && matches!(next_op, 5 | 6)
-    && next_dest > *reg
-    && rest
-      .iter()
-      .all(|stmt| !stmt.free_registers().contains(*reg))
+// Consecutive entry assignments may reserve low local slots even when only
+// higher slots are used by the rest of the function.
+fn unused_entry_locals(f: &Function, body: &[Stmt], incoming: usize) -> usize {
+  let mut preserve = 0;
+  for (pc, (stmt, word)) in body.iter().zip(&f.code).enumerate() {
+    let register = incoming + pc;
+    let (op, dest, b, c, _) = fields(*word);
+    let inert = (op == 0 && b < register) || op == 1 || (op == 2 && c == 0);
+    if dest != register
+      || !(inert || matches!(op, 5 | 6))
+      || stmt.local_initializer() != Some(slot(register))
+      || f
+        .initial_write_base(pc + 1)
+        .is_none_or(|next| next <= register)
+      || body[pc + 1..]
+        .iter()
+        .any(|stmt| stmt.free_registers().contains(register))
+    {
+      break;
+    }
+    if inert {
+      preserve = pc + 1;
+    }
+  }
+  preserve
 }
 
 // The VM can reuse stack slots that become distinct locals or temporary

@@ -74,6 +74,21 @@ fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
       local level = option.rank
       return true
     end
+    function ReadAfterNamedSlot(option)
+      local level = option.rank
+      local unused = 1
+      option.radius = 20 * UNIT_SCALE
+      return true
+    end
+    function ReadAfterTwoLocals(option, member)
+      local configured = false
+      local unused = member
+      local level = option.rank
+      return true
+    end
+    function ReadWithInlineArguments(option, send)
+      return send(1, option.rank)
+    end
     function ReadWithArgument(option, member)
       local copy = member
       local level = option.rank
@@ -101,7 +116,13 @@ fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
       assert(ReadWithArgument(option, {}))
       CallWithoutResult(option)
       CallWithUnusedResult(option)
-      assert(table.concat(trace, ",") == "rank,rank,rank,rank,clear,called,clear,called")
+      UNIT_SCALE = 4
+      assert(ReadAfterNamedSlot(option) and option.radius == 80)
+      assert(ReadAfterTwoLocals(option, {}))
+      assert(ReadWithInlineArguments(option, function(code, level)
+        return code == 1 and level == 4
+      end))
+      assert(table.concat(trace, ",") == "rank,rank,rank,rank,clear,called,clear,called,rank,rank,rank")
       return "read"
     "#,
     &[" = false", " = 23", ".rank"],
