@@ -960,7 +960,9 @@ fn value_choice(test: &Expr, yes: &[Stmt], no: &[Stmt], pins: Live) -> Option<St
   let keeps_dst = no.is_empty();
   let no = match assignment(no) {
     Some((other, value)) if other == dst => value,
-    None if keeps_dst && pins & bit(dst) == Live::EMPTY => &unchanged,
+    // A test of a different register followed by a copy is an explicit
+    // branch. Folding it would introduce a TESTSET for the destination.
+    None if keeps_dst && test.reads().contains(dst) && pins & bit(dst) == Live::EMPTY => &unchanged,
     _ => return None,
   };
   let value = if let Some(value) = retained_value(test, yes, no) {

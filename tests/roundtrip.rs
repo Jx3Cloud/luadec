@@ -3161,6 +3161,41 @@ fn a_large_initializer_with_a_branch_round_trips() -> Result<()> {
 }
 
 #[test]
+fn preserves_conditional_copies_from_a_separate_register() -> Result<()> {
+  let sample = r#"
+    function Select(current, fetch)
+      local replacement = fetch(current)
+      if replacement then
+        current = replacement
+      end
+      return current, replacement
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local function verify(result, wanted)
+        local selected, copied = Select("old", function(old)
+          assert(old == "old")
+          calls = calls + 1
+          return result
+        end)
+        assert(selected == wanted and copied == result)
+      end
+      verify(nil, "old")
+      verify(false, "old")
+      verify(0, 0)
+      verify("new", "new")
+      assert(calls == 4)
+      return calls
+    "#,
+    &["if "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn short_circuit_updates_keep_the_old_value_on_the_rejected_edge() -> Result<()> {
   let sample = r#"
     function Select(current, available, fetch)
