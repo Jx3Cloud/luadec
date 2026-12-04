@@ -512,6 +512,78 @@ fn preserves_arithmetic_locals_and_inline_operands() -> Result<()> {
 }
 
 #[test]
+fn scopes_branch_locals_before_unrelated_assignments_to_their_slots() -> Result<()> {
+  let sample = r#"
+    function Place(panel, position)
+      if position then
+        panel:Set(position[1], position[2])
+      else
+        local x, y = Cursor.GetPos()
+        panel:Set(x, y)
+      end
+      local item = panel:Read()
+      local tag = item:Tag()
+      return tag.id
+    end
+
+    function Select(panel, choice)
+      if choice == 1 then
+        local item = panel:Read()
+        panel:Set(item.id, 10)
+      elseif choice == 2 then
+        local item = panel:Read()
+        panel:Set(item.id, 20)
+      end
+      local item = panel:Read()
+      return item.id
+    end
+
+    function ReadShared(panel, choice)
+      local item
+      if choice then
+        item = panel:Read()
+      else
+        return nil
+      end
+      return item.id
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local reads = 0
+      local calls = {}
+      Cursor = {GetPos = function() reads = reads + 1; return 20, 30 end}
+      local panel = {
+        Set = function(_, x, y) calls[#calls+1] = x .. ',' .. y end,
+        Read = function() return {id = 7, Tag = function() return {id = 9} end} end,
+      }
+      assert(Place(panel, {5, 6}) == 9 and reads == 0)
+      assert(Place(panel, nil) == 9 and reads == 1)
+      assert(Select(panel, 1) == 7 and Select(panel, 2) == 7 and Select(panel, 3) == 7)
+      assert(table.concat(calls, ';') == '5,6;20,30;7,10;7,20')
+      assert(ReadShared(panel, true) == 7 and ReadShared(panel, false) == nil)
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn restores_nil_locals_before_the_first_temporary() -> Result<()> {
   let sample = r#"
     function ReadSlots(kind)

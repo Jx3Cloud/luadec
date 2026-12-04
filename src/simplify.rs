@@ -749,7 +749,7 @@ pub(super) fn scope_initializers(
         scope_initializers(body, outside | *slots, reserved_nil, reserved_moves)
       }
       Stmt::If(test, yes, no) => {
-        let outside = outside | test.reads();
+        let outside = earlier | later_values | test.reads();
         // Sibling arms can reuse the same local slot. Protect incoming
         // reads and temporary slots reserved by the original allocation.
         let yes_inputs = sibling_inputs(yes);
@@ -758,7 +758,7 @@ pub(super) fn scope_initializers(
       }
       Stmt::ElseIf(arms, tail) => {
         let mut later = sibling_inputs(tail);
-        let mut earlier = outside;
+        let mut earlier = earlier | later_values;
         let mut siblings = Vec::with_capacity(arms.len());
         for (test, arm) in arms.iter().rev() {
           siblings.push(later);
