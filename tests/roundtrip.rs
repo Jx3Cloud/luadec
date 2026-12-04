@@ -3699,6 +3699,58 @@ fn keeps_a_nil_declaration_before_multiple_call_results() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_nil_declaration_before_a_conditional_call_result() -> Result<()> {
+  let sample = r#"
+    function Visit(id)
+      local member = CurrentMember()
+      if member and id == member.entryId then
+        local view = member.GetView()
+        local frame
+        if Accept(view.areaId) then
+          frame = FindWindow()
+          if not frame then frame = OpenPanelView() end
+          frame:Show()
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, map, opened = {}, 1, nil
+      local frame = {}
+      function frame:Show()
+        assert(self == frame)
+        trace[#trace + 1] = "show"
+      end
+      function CurrentMember()
+        return {entryId = 5, GetView = function() return {areaId = map} end}
+      end
+      function Accept(id) return id == 2 end
+      function FindWindow()
+        trace[#trace + 1] = "find"
+        return opened
+      end
+      function OpenPanelView()
+        trace[#trace + 1] = "open"
+        opened = frame
+        return frame
+      end
+      Visit(6)
+      Visit(5)
+      map = 2
+      Visit(5)
+      Visit(5)
+      local result = table.concat(trace, ",")
+      assert(result == "find,open,show,find,show")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
   let sample = r#"
     function Read(useSample)

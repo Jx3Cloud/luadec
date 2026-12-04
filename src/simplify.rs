@@ -1574,6 +1574,21 @@ fn simplify(
                   }
                   _ => false,
                 };
+              // A branch can assign a call result to a local whose nil
+              // value is never read. The declaration still reserves its slot.
+              let before_guard_results = keep_unused_initializers
+                && matches!(value, Nil)
+                && match rev.last() {
+                  Some((Stmt::If(test, yes, no), _)) if !test.reads().contains(*r) => {
+                    [yes, no].iter().any(|arm| {
+                      let first = arm.iter().find(|stmt| stmt.free_registers().contains(*r));
+                      matches!(first, Some(Stmt::Set(to, from))
+                        if matches!((to.as_slice(), from.as_slice()),
+                          ([Reg(dst)], [Call(..) | Method(..)]) if dst == r))
+                    })
+                  }
+                  _ => false,
+                };
               if !overwritten_in_branches
                 && !initialized_before_call
                 && !assigned_call
@@ -1581,6 +1596,7 @@ fn simplify(
                 && !clears_local
                 && !initialized_before_effect
                 && !before_iterator_or_results
+                && !before_guard_results
                 && (value.inert() || empty_table)
               {
                 changed = true;
