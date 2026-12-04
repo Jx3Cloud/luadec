@@ -2640,7 +2640,7 @@ fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()
     &[
       ".flag then",
       "then\n    return false\n  else\n    return true",
-      "return arg1 or arg2",
+      "if arg1 then\n    return arg1\n  end\n  return arg2",
       "return arg1 < arg2 and arg2 < arg3",
       "return not not (arg1.entry or arg2 < arg3)",
       "if arg1() and arg2(not not arg1()) then",
@@ -2649,6 +2649,9 @@ fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()
   let lua = Lua::new();
   let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
   strip_debug(&mut original.main);
+  let mut readable = Vec::new();
+  reconstruct_with_optimization(&original, &mut readable, OptimizationLevel::Readable)?;
+  assert!(String::from_utf8(readable)?.contains("return arg1 or arg2"));
   let mut recovered = Vec::new();
   reconstruct(&original, &mut recovered)?;
   let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
@@ -3430,6 +3433,45 @@ fn roundtrips_bare_returns_and_fallthrough() -> Result<()> {
       return trace
     "##,
     &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_explicit_short_circuit_return_branches_by_default() -> Result<()> {
+  let sample = r#"
+    function Choose(read, fallback)
+      local value = read()
+      if value then return value end
+      return (fallback())
+    end
+    function LiteralPair()
+      do return false, "live" end
+      return true, "unreachable"
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local calls = {}
+      local function produce(label, value)
+        return function()
+          calls[#calls + 1] = label
+          return value, "extra"
+        end
+      end
+      local value = {}
+      assert(Choose(produce("table", value), produce("unused", 0)) == value)
+      assert(Choose(produce("zero", 0), produce("unused", 0)) == 0)
+      assert(Choose(produce("nil", nil), produce("false fallback", false)) == false)
+      assert(select("#", Choose(produce("false", false), produce("nil fallback", nil))) == 1)
+      local flag, text = LiteralPair()
+      assert(flag == false and text == "live")
+      local trace = table.concat(calls, ",")
+      assert(trace == "table,zero,nil,false fallback,false,nil fallback")
+      return trace
+    "##,
+    &["if ", "unreachable"],
   )?;
   check_executable_roundtrip(sample)
 }

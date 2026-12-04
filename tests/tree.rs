@@ -210,8 +210,18 @@ fn roundtrip_distinguishes_identical_code_from_unreachable_code() -> Result<()> 
   assert_eq!(lua.load(&recovered).eval::<(bool, bool)>()?, expected);
   fs::write(dir.path().join("unreachable.luac"), unreachable)?;
   fs::write(dir.path().join("plain.lua"), "return 1")?;
+  let default = Command::new(env!("CARGO_BIN_EXE_luadec"))
+    .args(["--roundtrip", "--require-identical"])
+    .arg(dir.path())
+    .output()?;
+  assert!(default.status.success(), "{:?}", default.stderr);
   let result = Command::new(env!("CARGO_BIN_EXE_luadec"))
-    .args(["--roundtrip", "--require-identical", "--roundtrip-details"])
+    .args([
+      "--roundtrip",
+      "--require-identical",
+      "--roundtrip-details",
+      "-O3",
+    ])
     .arg(dir.path())
     .output()?;
   assert!(!result.status.success());
@@ -293,7 +303,7 @@ fn roundtrip_exports_in_the_original_layout_and_preserves_the_tree() -> Result<(
 
   let broken = dir.path().join("partial");
   let unreachable = lua
-    .load("do return 17 end; return 11")
+    .load("do return 17 end; return 11, 12")
     .into_function()?
     .dump(false);
   fs::write(input.join("z-unreachable.luac"), unreachable)?;

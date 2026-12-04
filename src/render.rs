@@ -517,7 +517,9 @@ impl Render {
           return self.block(rest, n, &inner, id, level);
         }
       }
-      self.line(level, &format!("local {}", names.join(", ")));
+      if !names.is_empty() {
+        self.line(level, &format!("local {}", names.join(", ")));
+      }
       return self.block(body, n, &inner, id, level);
     }
     for stmt in b {

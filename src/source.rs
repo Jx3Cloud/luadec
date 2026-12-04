@@ -13,7 +13,7 @@ pub enum OptimizationLevel {
   /// Favor the original compiler's register allocation.
   #[default]
   Roundtrip,
-  /// Remove dead scalar initializers even when they reserve registers.
+  /// Remove dead scalar initializers and fold equivalent return branches.
   Readable,
 }
 

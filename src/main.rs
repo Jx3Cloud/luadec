@@ -35,7 +35,7 @@ struct Args {
   /// Include the path and first mismatch for each differing prototype.
   #[arg(long, requires = "roundtrip")]
   roundtrip_details: bool,
-  /// Source optimization level. 0 favors roundtrips, 3 removes unused scalar initializers.
+  /// Source optimization level. 0 favors roundtrips. 3 also folds return branches and removes unused scalar initializers.
   #[arg(short = 'O', long, value_parser = ["0", "3"], requires = "reconstruction")]
   opt_level: Option<String>,
 }

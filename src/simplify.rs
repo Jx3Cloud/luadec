@@ -938,7 +938,7 @@ pub fn block(
     }
     body.retain(|s| !matches!(s, Stmt::Close(Live::EMPTY)));
   }
-  fold_returns(body);
+  fold_returns(body, optimization == OptimizationLevel::Readable);
 }
 // Recover lazy value expressions while retaining explicit scalar assignments.
 fn value_choice(test: &Expr, yes: &[Stmt], no: &[Stmt], pins: Live) -> Option<Stmt> {
@@ -1044,28 +1044,34 @@ fn simplify_test(test: &mut Expr) {
   }
 }
 
-fn fold_returns(body: &mut Vec<Stmt>) {
+fn fold_returns(body: &mut Vec<Stmt>, fold_values: bool) {
   for stmt in body.iter_mut() {
     match stmt {
       Stmt::If(test, yes, no) => {
         simplify_test(test);
-        fold_returns(yes);
-        fold_returns(no);
+        fold_returns(yes, fold_values);
+        fold_returns(no, fold_values);
       }
       Stmt::ElseIf(arms, tail) => {
         for (test, arm) in arms {
           simplify_test(test);
-          fold_returns(arm);
+          fold_returns(arm, fold_values);
         }
-        fold_returns(tail);
+        fold_returns(tail, fold_values);
       }
       Stmt::While(_, test, b) | Stmt::Repeat(b, test) => {
         simplify_test(test);
-        fold_returns(b);
+        fold_returns(b, fold_values);
       }
-      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Locals(_, b) => fold_returns(b),
+      Stmt::For(_, _, b) | Stmt::Each(_, _, _, b) | Stmt::Locals(_, b) => {
+        fold_returns(b, fold_values)
+      }
       _ => {}
     }
+  }
+  // Combining explicit returns may replace a TEST and branch with TESTSET.
+  if !fold_values {
+    return;
   }
   // Only a terminal branch can become a return statement in Lua source.
   // Keep a long dispatcher as separate arms so the expression stays readable.

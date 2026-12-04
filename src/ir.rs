@@ -309,6 +309,9 @@ impl<'a> Node<'a> {
         node.cells = Registers::EMPTY;
       } else {
         trim_implicit_return(f, body, optimization);
+        if optimization == OptimizationLevel::Roundtrip {
+          retain_literal_return(f, body);
+        }
       }
     }
     node
@@ -344,6 +347,53 @@ fn trim_implicit_return(f: &Function, body: &mut Vec<Stmt>, optimization: Optimi
     && flow::code_stays_in_prefix(f, f.code.len() - 1);
   if !explicit {
     body.pop();
+  }
+}
+
+fn retain_literal_return(f: &Function, body: &mut Vec<Stmt>) {
+  let [Stmt::Return(returned)] = body.as_slice() else {
+    return;
+  };
+  let Some((&implicit, code)) = f.code.split_last() else {
+    return;
+  };
+  let arity = returned.len();
+  let block_len = arity + 1;
+  if arity == 0 || code.len() != 2 * block_len || !matches!(fields(implicit), (30, 0, 1, 0, _)) {
+    return;
+  }
+  let (first, second) = code.split_at(block_len);
+  let (op, base, count, _, _) = fields(first[arity]);
+  if op != 30
+    || count != block_len
+    || !matches!(fields(second[arity]), (30, a, b, _, _) if a == base && b == count)
+  {
+    return;
+  }
+  let literal = |(offset, &word)| match fields(word) {
+    (2, a, b @ 0..=1, 0, _) if a == base + offset => Some(Expr::Bool(b != 0)),
+    (1, a, _, _, k) if a == base + offset && k < f.constants.len() => Some(Expr::K(k)),
+    _ => None,
+  };
+  // Only consecutive literal loads may precede the first return. That
+  // return makes the entire second block unreachable.
+  if !first[..arity]
+    .iter()
+    .enumerate()
+    .all(|load| literal(load).is_some())
+  {
+    return;
+  }
+  let values = second[..arity]
+    .iter()
+    .enumerate()
+    .map(literal)
+    .collect::<Option<Vec<_>>>();
+  if let Some(values) = values {
+    // Lua requires a return to be the last statement in its block.
+    let reachable = std::mem::take(body);
+    body.push(Stmt::Locals(Registers::EMPTY, reachable));
+    body.push(Stmt::Return(values));
   }
 }
 
