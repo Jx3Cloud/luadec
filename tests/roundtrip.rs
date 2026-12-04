@@ -2086,6 +2086,9 @@ fn recovers_parallel_field_stores_without_reordering_writes() -> Result<()> {
     function Update()
       totals.bySeason, totals.overall = GetTotals()
     end
+    function UpdateParameter(destination)
+      destination.bySeason, destination.overall = GetTotals()
+    end
   "#;
   check(
     sample,
@@ -2102,8 +2105,10 @@ fn recovers_parallel_field_stores_without_reordering_writes() -> Result<()> {
         return 6, 17
       end
       Update()
+      UpdateParameter(first)
       local trace = table.concat(events, ",")
-      assert(trace == "call,overall:17,bySeason:6" and next(replacement) == nil)
+      assert(trace == "call,overall:17,bySeason:6,call,overall:17,bySeason:6")
+      assert(next(replacement) == nil)
       return trace
     "#,
     &[".bySeason,", ".overall = GetTotals()"],

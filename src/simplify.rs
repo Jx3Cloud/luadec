@@ -1273,7 +1273,7 @@ fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)
 // A multiple-result call can follow table operands already evaluated for
 // the left-hand side. Recover the assignment without moving any table read
 // past the call or changing the right-to-left order of the stores.
-fn staged_field_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
+fn staged_field_assignment(body: &[Stmt], live: Live, parameters: Live) -> Option<(usize, Stmt)> {
   let mut base = None;
   let mut targets = Vec::new();
   let mut fields = 0;
@@ -1303,12 +1303,24 @@ fn staged_field_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   if fields == 0 || count < 2 {
     return None;
   }
-  let first_table = base.checked_sub(fields)?;
   let producer = body.len().checked_sub(count + 1)?;
-  let start = producer.checked_sub(fields)?;
   let values = copied_results(&body[producer], base, count)?;
+  let occupied = live | reads(values);
+  // Literal keys on ordinary parameter slots need no receiver temporaries.
+  // The parallel assignment keeps Lua's right-to-left stores and restores
+  // the order in which the compiler sees the field names.
+  if fields == count
+    && targets.iter().all(|target| {
+      matches!(target, Field(table, _) if matches!(table.as_ref(), Reg(r) if parameters.contains(*r)))
+    })
+    && occupied & crate::registers::range(base, base + count) == Live::EMPTY
+  {
+    return Some((producer, Stmt::Set(targets.into_iter().cloned().collect(), values.to_vec())));
+  }
+  let first_table = base.checked_sub(fields)?;
+  let start = producer.checked_sub(fields)?;
   let temporaries = crate::registers::range(first_table, base + count);
-  if (live | reads(values)) & temporaries != Live::EMPTY {
+  if occupied & temporaries != Live::EMPTY {
     return None;
   }
 
@@ -1423,7 +1435,7 @@ fn simplify(
     while !remaining.is_empty() {
       let assignment = staged_assignment(&remaining, live | pins)
         .or_else(|| staged_nonlocal_assignment(&remaining, live | pins))
-        .or_else(|| staged_field_assignment(&remaining, live | pins));
+        .or_else(|| staged_field_assignment(&remaining, live | pins, parameters & !cells));
       let mut s = if let Some((start, assignment)) = assignment {
         remaining.truncate(start);
         changed = true;
