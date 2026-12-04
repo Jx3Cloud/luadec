@@ -1266,50 +1266,64 @@ fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)
 // past the call or changing the right-to-left order of the stores.
 fn staged_field_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   let mut base = None;
-  let mut fields = Vec::new();
+  let mut targets = Vec::new();
+  let mut fields = 0;
   for stmt in body.iter().rev() {
     let Stmt::Set(to, from) = stmt else { break };
-    let ([Field(table, key)], [Reg(value)]) = (to.as_slice(), from.as_slice()) else {
-      break;
-    };
-    let (Reg(table), K(key)) = (table.as_ref(), key.as_ref()) else {
+    let ([target], [Reg(value)]) = (to.as_slice(), from.as_slice()) else {
       break;
     };
     let first = *base.get_or_insert(*value);
-    if *value != first + fields.len() || *table >= first {
+    if *value != first + targets.len() {
       break;
     }
-    fields.push((*table, *key));
+    match target {
+      Field(table, key)
+        if matches!(table.as_ref(), Reg(slot) if *slot < first) && matches!(key.as_ref(), K(_)) =>
+      {
+        fields += 1;
+      }
+      Reg(slot) if *slot < first => {}
+      Up(_) | Global(_) => {}
+      _ => break,
+    }
+    targets.push(target);
   }
   let base = base?;
-  let count = fields.len();
-  if count < 2 || base < count {
+  let count = targets.len();
+  if fields == 0 || count < 2 {
     return None;
   }
-  let first_table = base - count;
+  let first_table = base.checked_sub(fields)?;
   let producer = body.len().checked_sub(count + 1)?;
-  let start = producer.checked_sub(count)?;
+  let start = producer.checked_sub(fields)?;
   let values = copied_results(&body[producer], base, count)?;
   let temporaries = crate::registers::range(first_table, base + count);
   if (live | reads(values)) & temporaries != Live::EMPTY {
     return None;
   }
-  let targets = fields
+
+  // Lua evaluates the indexed targets from left to right before the call,
+  // even when only some destinations are fields.
+  let mut staged = (first_table..base).zip(&body[start..producer]);
+  let targets = targets
     .into_iter()
-    .zip(&body[start..producer])
-    .enumerate()
-    .map(|(i, ((table, key), stage))| {
-      let Stmt::Set(to, from) = stage else {
-        return None;
-      };
-      match (to.as_slice(), from.as_slice()) {
-        ([Reg(dst)], [value @ (Up(_) | Global(_))])
-          if *dst == table && table == first_table + i =>
-        {
-          Some(Field(Box::new(value.clone()), Box::new(K(key))))
+    .map(|target| match target {
+      Field(table, key) => {
+        let (slot, Stmt::Set(to, from)) = staged.next()? else {
+          return None;
+        };
+        match (to.as_slice(), from.as_slice()) {
+          ([Reg(dst)], [receiver @ (Up(_) | Global(_))])
+            if *dst == slot && matches!(table.as_ref(), Reg(table) if *table == slot) =>
+          {
+            Some(Field(Box::new(receiver.clone()), key.clone()))
+          }
+          _ => None,
         }
-        _ => None,
       }
+      Reg(slot) if *slot >= first_table => None,
+      _ => Some(target.clone()),
     })
     .collect::<Option<Vec<_>>>()?;
   Some((start, Stmt::Set(targets, values.to_vec())))

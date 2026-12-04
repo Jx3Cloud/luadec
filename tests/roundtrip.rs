@@ -1908,6 +1908,59 @@ fn recovers_parallel_assignments_to_upvalues_and_globals_in_store_order() -> Res
 }
 
 #[test]
+fn mixed_assignments_read_the_table_before_the_call() -> Result<()> {
+  let sample = r#"
+    local selected = 7
+    function Select()
+      Selection.main, selected, DefaultSelection = Query()
+      return selected
+    end
+    function Read()
+      return selected
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events = {}
+      local first = setmetatable({}, {
+        __newindex = function(table, key, value)
+          assert(key == "main")
+          events[#events + 1] = "field:" .. Read() .. ":" .. value
+          rawset(table, key, value)
+        end,
+      })
+      local replacement = {}
+      local receiver = first
+      setfenv(Select, setmetatable({
+        Query = function()
+          events[#events + 1] = "query"
+          receiver = replacement
+          return 33, 41, 44
+        end,
+      }, {
+        __index = function(_, key)
+          assert(key == "Selection")
+          events[#events + 1] = "lookup:" .. key
+          return receiver
+        end,
+        __newindex = function(_, key, value)
+          assert(key == "DefaultSelection")
+          events[#events + 1] = "default:" .. Read() .. ":" .. value
+        end,
+      }))
+      assert(Select() == 41 and Read() == 41)
+      assert(first.main == 33 and replacement.main == nil)
+      local result = table.concat(events, ",")
+      assert(result == "lookup:Selection,query,default:7:44,field:41:33")
+      return result
+    "#,
+    &["Selection.main, ", ", DefaultSelection = Query()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_multiple_result_initializers_inside_the_while_body() -> Result<()> {
   let sample = r#"
     function Collect()
