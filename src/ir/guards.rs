@@ -121,8 +121,22 @@ impl Lift<'_> {
 
   pub(super) fn predicate_with_base(&self, pc: usize, branch_base: usize) -> Option<Expr> {
     let (op, a, b, c, _) = self.ins(pc)?;
+    let assigned = if self.optimization == OptimizationLevel::Roundtrip && op != 27 && pc >= 2 {
+      match (self.ins(pc - 2), self.ins(pc - 1)) {
+        (Some((28, result, _, 2, _)), Some((0, local, source, _, _)))
+          if local < result && source == result =>
+        {
+          // An ordinary predicate can test a result assigned to an existing
+          // local. TESTSET already accounts for the short-circuit copy.
+          Some(local)
+        }
+        _ => None,
+      }
+    } else {
+      None
+    };
     let operand_expr = |r: usize| {
-      if (self.f.signature[1] as usize..branch_base).contains(&r) {
+      if Some(r) == assigned || (self.f.signature[1] as usize..branch_base).contains(&r) {
         Expr::RetainedLocal(r)
       } else {
         rk(r)

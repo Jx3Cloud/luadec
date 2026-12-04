@@ -289,6 +289,69 @@ fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_reassigned_local_in_a_compound_loop_guard() -> Result<()> {
+  let sample = r#"
+    function Update(actor, party, shared)
+      local phase = actor.GetPhase()
+      if phase == 1 or phase == 2 then
+        if shared then
+          local map = actor.GetView().map
+          for index = 1, #party do
+            local member = party[index]
+            if member then
+              local other = member.GetView().map
+              phase = member.GetPhase()
+              if phase == 1 and map == other then
+                member.AddCredit()
+              end
+            end
+          end
+        elseif phase == 1 then
+          actor.AddCredit()
+        end
+      end
+    end
+    function Read(useFirst)
+      local target
+      if useFirst then
+        target = FindFirst()
+      else
+        target = FindSecond()
+      end
+      local flag = target and target.GetFlag()
+      return flag
+    end
+  "#;
+  let exercise = r#"
+    local log = {}
+    local function actor(name, phase, map)
+      return {
+        GetPhase = function()
+          log[#log + 1] = name .. ":phase"
+          return phase
+        end,
+        GetView = function() return {map = map} end,
+        AddCredit = function() log[#log + 1] = name .. ":credit" end,
+      }
+    end
+    local owner = actor("owner", 1, 145)
+    local peer = actor("peer", 1, 145)
+    local otherMap = actor("other", 1, 146)
+    local differentPhase = actor("phase", 2, 145)
+    Update(owner, {peer, otherMap, differentPhase}, true)
+    Update(owner, {}, false)
+    function FindFirst() return false end
+    function FindSecond() return {GetFlag = function() return 7 end} end
+    assert(Read(true) == false and Read(false) == 7)
+    local trace = table.concat(log, ",")
+    assert(trace == "owner:phase,peer:phase,peer:credit,other:phase,phase:phase,owner:phase,owner:credit")
+    return trace
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn completes_a_constructor_before_its_first_capture() -> Result<()> {
   let sample = r#"
     local function report(x) return x * 2 end
