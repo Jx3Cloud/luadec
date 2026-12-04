@@ -58,7 +58,7 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
-fn keeps_entry_literals_that_reserve_a_local_slot() -> Result<()> {
+fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
   let sample = r#"
     function ReadWithFlag(option)
       local configured = false
@@ -74,6 +74,17 @@ fn keeps_entry_literals_that_reserve_a_local_slot() -> Result<()> {
       local level = option.rank
       return true
     end
+    function ReadWithArgument(option, member)
+      local copy = member
+      local level = option.rank
+      return true
+    end
+    function CallWithoutResult(option)
+      option.clear()
+    end
+    function CallWithUnusedResult(option)
+      local result = option.clear()
+    end
   "#;
   check(
     sample,
@@ -81,10 +92,16 @@ fn keeps_entry_literals_that_reserve_a_local_slot() -> Result<()> {
       local trace = {}
       local option = setmetatable({}, {__index = function(_, field)
         trace[#trace+1] = field
+        if field == "clear" then
+          return function() trace[#trace+1] = "called"; return nil, 7 end
+        end
         return 4
       end})
       assert(ReadWithFlag(option) and ReadWithNumber(option) and ReadWithoutPrefix(option))
-      assert(table.concat(trace, ",") == "rank,rank,rank")
+      assert(ReadWithArgument(option, {}))
+      CallWithoutResult(option)
+      CallWithUnusedResult(option)
+      assert(table.concat(trace, ",") == "rank,rank,rank,rank,clear,called,clear,called")
       return "read"
     "#,
     &[" = false", " = 23", ".rank"],

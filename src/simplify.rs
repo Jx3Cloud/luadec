@@ -1276,13 +1276,11 @@ fn simplify(
         if let ([Reg(r)], [value]) = (&lhs[..], &rhs[..]) {
           if pins & bit(*r) == Live::EMPTY {
             if live & bit(*r) == Live::EMPTY {
+              // A call assignment requests a result even when the local is
+              // unread. Keep it distinct from a zero-result call statement.
               if value.inert() || matches!(value, Table { fields, .. } if fields.is_empty()) {
                 changed = true;
                 continue;
-              }
-              if matches!(value, Call(..) | Method(..)) {
-                s = Stmt::Call(value.clone());
-                changed = true
               }
             } else if let Some((next, after)) = rev.last_mut() {
               if through(next, *after, on_break) & bit(*r) == Live::EMPTY

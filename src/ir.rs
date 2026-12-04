@@ -192,7 +192,7 @@ impl<'a> Node<'a> {
     };
     if let Some(body) = &mut node.body {
       let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
-      let initial = unused_entry_literal(f, body, incoming).then(|| body.remove(0));
+      let initial = unused_entry_local(f, body, incoming).then(|| body.remove(0));
       crate::simplify::block(body, &f.constants, cells);
       if let Some(initial) = initial {
         body.insert(0, initial);
@@ -243,22 +243,21 @@ impl<'a> Node<'a> {
   }
 }
 
-// A literal can reserve the first local slot even when the program never
-// reads it. The original lookup still starts above that slot.
-fn unused_entry_literal(f: &Function, body: &[Stmt], incoming: usize) -> bool {
+// An initializer can reserve the first local slot even when it is never
+// read. The original lookup still starts above that slot.
+fn unused_entry_local(f: &Function, body: &[Stmt], incoming: usize) -> bool {
   let Some((Stmt::Set(to, from), rest)) = body.split_first() else {
     return false;
   };
-  let ([Reg(reg)], [Expr::Bool(_) | K(_)], [initial, next, ..]) =
-    (to.as_slice(), from.as_slice(), f.code.as_slice())
+  let ([Reg(reg)], [_], [initial, next, ..]) = (to.as_slice(), from.as_slice(), f.code.as_slice())
   else {
     return false;
   };
-  let (op, a, _, c, _) = fields(*initial);
+  let (op, a, b, c, _) = fields(*initial);
   let (next_op, next_dest, ..) = fields(*next);
   *reg == incoming
     && a == *reg
-    && (op == 1 || (op == 2 && c == 0))
+    && ((op == 0 && b < incoming) || op == 1 || (op == 2 && c == 0))
     && matches!(next_op, 5 | 6)
     && next_dest > *reg
     && rest
