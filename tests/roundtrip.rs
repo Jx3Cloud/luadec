@@ -1379,6 +1379,61 @@ fn keeps_a_call_result_when_a_later_guard_uses_its_flag() -> Result<()> {
 }
 
 #[test]
+fn keeps_return_values_in_their_original_scope() -> Result<()> {
+  let sample = r#"
+    function FindLink(fetch)
+      local row = fetch()
+      if row and row.url then
+        local id = tonumber(row.url)
+        if id and id ~= 0 then
+          return LinkType.Entry, id
+        end
+      end
+      return nil, nil
+    end
+
+    function ReadRow(key)
+      local row
+      row = Finder:Search(key)
+      return row
+    end
+  "#;
+  let exercise = r#"
+    LinkType = {Entry = "entry"}
+    local trace = {}
+    local function makeFetch(value)
+      return function()
+        trace[#trace + 1] = "fetch"
+        return value
+      end
+    end
+    local function empty(...)
+      local kind, id = ...
+      assert(select('#', ...) == 2 and kind == nil and id == nil)
+    end
+    empty(FindLink(makeFetch(nil)))
+    empty(FindLink(makeFetch({url = "0"})))
+    empty(FindLink(makeFetch({url = "bad"})))
+    local kind, id = FindLink(makeFetch({url = "42"}))
+    assert(kind == "entry" and id == 42)
+    Finder = {Search = function(self, key)
+      assert(self == Finder)
+      trace[#trace + 1] = key
+      if key == "hit" then return 0, "extra" end
+      return nil, "extra"
+    end}
+    local hit, extra = ReadRow("hit")
+    assert(hit == 0 and extra == nil)
+    assert(ReadRow("miss") == nil)
+    local events = table.concat(trace, ",")
+    assert(events == "fetch,fetch,fetch,fetch,hit,miss")
+    return events
+  "#;
+  check(sample, exercise, &["return nil, nil", "Finder:Search("])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_nil_locals_below_an_adjacent_field() -> Result<()> {
   let sample = r#"
     function ReportCoordinates(point)

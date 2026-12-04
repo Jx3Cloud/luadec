@@ -210,6 +210,11 @@ impl<'a> Node<'a> {
       parameter_names,
       globals,
     };
+    let returned_local = if optimization == OptimizationLevel::Roundtrip {
+      returned_entry_local(f)
+    } else {
+      Registers::EMPTY
+    };
     if let Some(body) = &mut node.body {
       let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
       if let Some(length) = entry_method_setup(f, incoming)
@@ -238,7 +243,7 @@ impl<'a> Node<'a> {
         body,
         &f.constants,
         cells,
-        Registers::below(f.signature[1] as usize),
+        Registers::below(f.signature[1] as usize) | returned_local,
         optimization,
       );
       body.splice(..0, initial);
@@ -272,13 +277,17 @@ impl<'a> Node<'a> {
         .fold(entry_nil, |slots, (pc, word)| {
           let (op, a, b, _, _) = fields(*word);
           match op {
-            // A single nil consumed by the next store or return can be a
-            // temporary. It does not reserve the slot in earlier branches.
-            3 if a == b
-              && f.code.get(pc + 1).is_some_and(|next| {
-                let (op, start, count, ..) = fields(*next);
-                start == a && ((op == 30 && count == 2) || matches!(op, 7 | 8))
-              }) =>
+            // Nil values passed directly to a return or a single store
+            // are temporary operands. Other branches can reuse their slots.
+            3 if f.code.get(pc + 1).is_some_and(|next| {
+              let (op, start, count, ..) = fields(*next);
+              start == a
+                && ((a == b && matches!(op, 7 | 8))
+                  || (op == 30
+                    && b >= a
+                    && count == b - a + 2
+                    && (a == b || optimization == OptimizationLevel::Roundtrip)))
+            }) =>
             {
               slots
             }
@@ -339,7 +348,7 @@ impl<'a> Node<'a> {
       );
     }
     if let Some(body) = &node.body {
-      node.entry_locals = node.entry_nil_slots(body, optimization);
+      node.entry_locals = node.entry_nil_slots(body, returned_local, optimization);
     }
     if let Some(body) = &mut node.body {
       if f.signature[3] > 100 && !fits_wide_frame(f, body, cells, node.entry_locals) {
@@ -378,7 +387,12 @@ impl<'a> Node<'a> {
           if self.children[*i].can_declare(captures, |r| self.cells.contains(r))))
   }
 
-  fn entry_nil_slots(&self, body: &[Stmt], optimization: OptimizationLevel) -> Registers {
+  fn entry_nil_slots(
+    &self,
+    body: &[Stmt],
+    returned_local: Registers,
+    optimization: OptimizationLevel,
+  ) -> Registers {
     let Some(end) = self.f.initial_write_base(0) else {
       return Registers::EMPTY;
     };
@@ -399,13 +413,39 @@ impl<'a> Node<'a> {
     // earlier bare local can share this prefix with locals first assigned
     // later in the body. Declare the whole prefix to keep the first write
     // in its original register.
-    let bare = candidates & bare;
+    let bare = candidates & (bare | returned_local);
     let preserve_prefix = optimization == OptimizationLevel::Roundtrip && self.f.signature[2] == 0;
     if bare == candidates || (preserve_prefix && bare != Registers::EMPTY) {
       candidates
     } else {
       Registers::EMPTY
     }
+  }
+}
+
+// A call can copy its single result into a local that was implicitly nil
+// at entry. Keep the declaration and assignment before returning that slot.
+fn returned_entry_local(f: &Function) -> Registers {
+  if f.signature[2] != 0 {
+    return Registers::EMPTY;
+  }
+  let params = f.signature[1] as usize;
+  let entry = range(params, f.initial_write_base(0).unwrap_or(params));
+  let [.., call, store, ret, implicit] = f.code.as_slice() else {
+    return Registers::EMPTY;
+  };
+  match (
+    fields(*call),
+    fields(*store),
+    fields(*ret),
+    fields(*implicit),
+  ) {
+    ((28, base, _, 2, _), (0, dst, copied, _, _), (30, returned, 2, _, _), (30, _, 1, _, _))
+      if dst + 1 == base && copied == base && returned == dst && entry.contains(dst) =>
+    {
+      slot(dst)
+    }
+    _ => Registers::EMPTY,
   }
 }
 
