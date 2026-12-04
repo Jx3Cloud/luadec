@@ -235,11 +235,12 @@ impl<'a> Node<'a> {
         .fold(entry_nil, |slots, (pc, word)| {
           let (op, a, b, _, _) = fields(*word);
           match op {
-            // A single nil loaded for an immediate return is local to that exit.
+            // A single nil consumed by the next store or return can be a
+            // temporary. It does not reserve the slot in earlier branches.
             3 if a == b
               && f.code.get(pc + 1).is_some_and(|next| {
                 let (op, start, count, ..) = fields(*next);
-                op == 30 && start == a && count == 2
+                start == a && ((op == 30 && count == 2) || matches!(op, 7 | 8))
               }) =>
             {
               slots

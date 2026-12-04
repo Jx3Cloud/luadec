@@ -1801,6 +1801,50 @@ fn recovers_parallel_field_stores_without_reordering_writes() -> Result<()> {
 }
 
 #[test]
+fn nil_store_temporaries_do_not_hoist_branch_local_initializers() -> Result<()> {
+  let handle = r#"
+    function Handle(actor)
+      local root = actor:GetRoot()
+      if Watch(root:GetName(), actor:GetName()) then
+        local first = First
+        local second = Second
+        current = Format(actor, first, second)
+        Publish(current)
+      end
+      if Forward then Forward() end
+      current = nil
+    end
+    function ReadCurrent() return current end
+  "#;
+  let exercise = r#"
+    local actor = {
+      GetName = function() return "actor" end,
+      GetRoot = function() return {GetName = function() return "root" end} end,
+    }
+    local watch, updates, forwarded = false, 0, 0
+    First, Second = 5, 17
+    function Watch(root, name) assert(root == "root" and name == "actor"); return watch end
+    function Format(owner, first, second) assert(owner == actor); return first .. ":" .. second end
+    function Publish(value)
+      assert(value == "5:17" and ReadCurrent() == value)
+      updates = updates + 1
+    end
+    function Forward() forwarded = forwarded + 1 end
+    Handle(actor)
+    watch = true
+    Handle(actor)
+    assert(ReadCurrent() == nil and updates == 1 and forwarded == 2)
+    return tostring(updates)
+  "#;
+  for declaration in ["", "local current\n"] {
+    let sample = format!("{declaration}{handle}");
+    check(&sample, exercise, &["then\n    local ", " = First"])?;
+    check_executable_roundtrip(&sample)?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_nil_declaration_inside_the_guard_that_owns_its_slots() -> Result<()> {
   let sample = r#"
     function Handle(actor)
