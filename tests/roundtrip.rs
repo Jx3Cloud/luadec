@@ -1680,6 +1680,105 @@ fn field_function_declarations_keep_captured_receivers_and_shared_handlers() -> 
 }
 
 #[test]
+fn preserves_call_result_assignments_to_existing_locals() -> Result<()> {
+  let sample = r#"
+    function Follow(flag, selectedId, sourceId)
+      local source = GetObject(sourceId)
+      if not source then return end
+      local selected
+      if flag then selected = GetObject(selectedId) end
+      local target = GetObject(sourceId)
+      return target
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      function GetObject(id)
+        calls[#calls + 1] = id
+        if id ~= "absent" then return id end
+      end
+      assert(select('#', Follow(true, "chosen", "absent")) == 0)
+      assert(Follow(true, "chosen", "source") == "source")
+      assert(Follow(false, "unused", "source") == "source")
+      return table.concat(calls, ",")
+    "#,
+    &[" = GetObject(", "if "],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  let (before, after) = (&original.main.children[0], &rebuilt.main.children[0]);
+  assert_eq!(before.signature, after.signature, "{source}");
+  assert_eq!(before.code, after.code, "{source}");
+  assert!(before.constants == after.constants, "{source}");
+  Ok(())
+}
+
+#[test]
+fn keeps_grouped_nil_locals_and_inlines_nil_guard_arguments() -> Result<()> {
+  let sample = r#"
+    function Apply(id, target)
+      local targetMember = GetMember(target)
+      if not targetMember then return end
+      local source, reserved
+      if IsMember(id) then
+      else
+        source = GetPeer(id)
+      end
+      if not source then return end
+    end
+
+    function Inline(check, action)
+      if check(nil, nil) then action() end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      function GetMember(id)
+        calls[#calls + 1] = id
+        if id ~= "absent" then return id end
+      end
+      function IsMember(id) return id == "member" end
+      function GetPeer(id)
+        calls[#calls + 1] = id
+        return id
+      end
+      Apply("peer", "absent")
+      Apply("member", "target")
+      Apply("peer", "target")
+      Inline(function(...)
+        assert(select('#', ...) == 2 and (...) == nil and select(2, ...) == nil)
+        return true
+      end, function() calls[#calls + 1] = "inline" end)
+      return table.concat(calls, ",")
+    "#,
+    &["(nil, nil)", "local "],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), rebuilt.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&rebuilt.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn preserves_scalar_branch_assignments_and_table_value_expressions() -> Result<()> {
   let sample = r#"
     function Wrap(x)

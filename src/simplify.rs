@@ -1326,7 +1326,14 @@ fn simplify(
       // LOADNIL can fill several arguments or list fields in one instruction.
       // Keep any slots that are captured or still needed after this consumer.
       if let (Stmt::Set(slots, values), Some((next, after))) = (&mut s, rev.last_mut()) {
-        if slots.len() > 1 && matches!(values.as_slice(), [Nil]) {
+        let nil_group = slots.len() > 1 && matches!(values.as_slice(), [Nil]);
+        // Keep the declaration together if the following test uses none of its slots.
+        let branch_locals = nil_group
+          && matches!(&*next, Stmt::If(test, ..) if {
+            let inputs = test.reads();
+            slots.iter().all(|slot| matches!(slot, Reg(r) if !inputs.contains(*r)))
+          });
+        if nil_group && !branch_locals {
           let across = through(next, *after, on_break) | pins | parameters;
           let count = slots.len();
           slots.retain(|slot| match slot {
@@ -1355,7 +1362,16 @@ fn simplify(
               // and the code after them still uses the slot.
               let overwritten_in_branches = matches!(value, K(_) | Bool(_))
                 && matches!(rev.last(), Some((Stmt::If(..) | Stmt::ElseIf(..), after)) if after.contains(*r));
+              // A call's temporary result can still be assigned to an existing local.
+              let assigned_call = match (value, remaining.last()) {
+                (Reg(src), Some(Stmt::Set(to, from))) if *src > *r => {
+                  matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(result)], [Call(..) | Method(..)]) if result == src)
+                }
+                _ => false,
+              };
               if !overwritten_in_branches
+                && !assigned_call
                 && (value.inert() || matches!(value, Table { fields, .. } if fields.is_empty()))
               {
                 changed = true;
