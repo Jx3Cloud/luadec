@@ -1296,6 +1296,25 @@ impl<'a> Lift<'a> {
           if dest < pc + 2 {
             return None;
           }
+          // The source of a returned TESTSET value occupies its own local
+          // slot below the result. Keep the operand there when folding the
+          // short-circuit copy and fallback into a single expression.
+          let retained_choice = op == 27
+            && self.optimization == OptimizationLevel::Roundtrip
+            && b < a
+            && dest > pc + 2
+            && matches!(self.ins(dest), Some((30, register, 2, _, _)) if register == a);
+          let tested = if retained_choice {
+            let local = Expr::RetainedLocal(b);
+            cond = if c != 0 {
+              negate(local.clone())
+            } else {
+              local.clone()
+            };
+            local
+          } else {
+            Reg(b)
+          };
           if op == 27 && dest == pc + 2 {
             // Both edges rejoin here. TESTSET copies the selected operand
             // only on its jump edge, and otherwise keeps the destination.
@@ -1330,7 +1349,7 @@ impl<'a> Lift<'a> {
               let yes = self.region(pc + 2, join, depth + 1, loop_exit)?;
               let mut no = self.region(dest, join, depth + 1, loop_exit)?;
               if op == 27 {
-                no.insert(0, assign(Reg(b)));
+                no.insert(0, assign(tested));
               }
               body.push(Stmt::If(cond, yes, no));
               pc = join;
@@ -1341,7 +1360,7 @@ impl<'a> Lift<'a> {
             body.push(Stmt::If(
               cond,
               self.region(pc + 2, dest, depth + 1, loop_exit)?,
-              vec![assign(Reg(b))],
+              vec![assign(tested)],
             ));
             pc = dest;
             continue;

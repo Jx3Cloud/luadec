@@ -1461,11 +1461,14 @@ fn retained_value(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
     Unary("not", e) => (&**e, no, yes),
     _ => (test, yes, no),
   };
-  let Reg(r) = tested else { return None };
-  if matches!(truthy, Reg(i) if i == r) {
-    Some(binary("or", Reg(*r), falsy.clone()))
-  } else if matches!(falsy, Reg(i) if i == r) {
-    Some(binary("and", Reg(*r), truthy.clone()))
+  let is_tested = |value: &Expr| match (value, tested) {
+    (Reg(value), Reg(tested)) | (RetainedLocal(value), RetainedLocal(tested)) => value == tested,
+    _ => false,
+  };
+  if is_tested(truthy) {
+    Some(binary("or", tested.clone(), falsy.clone()))
+  } else if is_tested(falsy) {
+    Some(binary("and", tested.clone(), truthy.clone()))
   } else {
     None
   }

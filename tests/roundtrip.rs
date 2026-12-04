@@ -3884,6 +3884,46 @@ fn keeps_a_scalar_update_below_the_preceding_call_base() -> Result<()> {
 }
 
 #[test]
+fn retains_a_local_selected_by_a_returned_logical_expression() -> Result<()> {
+  let sample = r#"
+    function Complete(key)
+      local ready = GetState(key)
+      return ready and true
+    end
+
+    function Select(key)
+      local selected = GetState(key)
+      return selected or Default(key)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local selected = {}
+      function GetState(key)
+        if key == "selected" then return selected, "ignored" end
+        if key == "disabled" then return false end
+      end
+      local calls = 0
+      function Default(key)
+        calls = calls + 1
+        return key, "ignored"
+      end
+      assert(Complete("selected") == true)
+      assert(Complete("disabled") == false)
+      assert(Complete("missing") == nil)
+      assert(Select("selected") == selected and calls == 0)
+      local found, extra = Select("disabled")
+      assert(found == "disabled" and extra == nil and calls == 1)
+      assert(Select("missing") == "missing" and calls == 2)
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_later_nil_declaration_out_of_an_earlier_branch() -> Result<()> {
   let sample = r#"
     function Visit(actor, key)
