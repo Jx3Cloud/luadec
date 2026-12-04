@@ -1377,15 +1377,27 @@ fn simplify(
                 }
                 _ => false,
               };
+              // An adjacent initializer can reserve the earlier scalar's local slot.
+              let adjacent_local = matches!(value, K(_) | Bool(_))
+                && matches!(rev.last(), Some((Stmt::Set(to, from), _))
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(next)], [K(_) | Bool(_) | Table { .. }]) if *next == *r + 1));
               if !overwritten_in_branches
                 && !assigned_call
+                && !adjacent_local
                 && (value.inert() || matches!(value, Table { fields, .. } if fields.is_empty()))
               {
                 changed = true;
                 continue;
               }
             } else if let Some((next, after)) = rev.last_mut() {
-              if through(next, *after, on_break) & bit(*r) == Live::EMPTY
+              // Reuse a local already returned by the preceding guard.
+              let returns_slot = |stmt: &Stmt| matches!(stmt, Stmt::Return(v) if matches!(v.as_slice(), [Reg(dst)] if dst == r));
+              let returned_early = returns_slot(next)
+                && matches!(remaining.last(), Some(Stmt::If(_, yes, no))
+                  if [yes, no].into_iter().any(|arm| matches!(arm.as_slice(), [stmt] if returns_slot(stmt))));
+              if !returned_early
+                && through(next, *after, on_break) & bit(*r) == Live::EMPTY
                 && (store_field_function(next, *r, value, cells)
                   || substitute(next, *r, value, pins))
               {

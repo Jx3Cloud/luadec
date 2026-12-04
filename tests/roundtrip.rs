@@ -21,6 +21,31 @@ fn run(source: &[u8], exercise: &str) -> Result<String> {
   Ok(lua.load(exercise).eval()?)
 }
 
+fn check_executable_roundtrip(sample: &str) -> Result<()> {
+  fn compare(before: &Function, after: &Function, source: &str) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+    assert_eq!(before.children.len(), after.children.len(), "{source}");
+    for (left, right) in before.children.iter().zip(&after.children) {
+      compare(left, right, source);
+    }
+  }
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  compare(
+    &original.main,
+    &rebuilt.main,
+    &String::from_utf8_lossy(&recovered),
+  );
+  Ok(())
+}
+
 // Compile the sample with the bundled Lua 5.1 compiler. Exercise original
 // bytecode and reconstructed source in separate VMs so globals cannot leak.
 fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
@@ -1677,6 +1702,69 @@ fn field_function_declarations_keep_captured_receivers_and_shared_handlers() -> 
     "#,
     &[".OnScore(", ".OnReset("],
   )
+}
+
+#[test]
+fn retains_adjacent_scalar_declarations_before_table_locals() -> Result<()> {
+  let sample = r#"
+    module("LayoutWeights", package.seeall)
+    local base = 7000
+    local legacyWindowName = "examples/overview"
+    local legacyProfile = "examples/details"
+    local choices = {COMPACT = 1, EXPANDED = 2}
+    local weights = {[1] = 21, [2] = 37}
+
+    function Choose(name)
+      return choices[name]
+    end
+
+    function Amount(n)
+      return base + weights[n]
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local prize = LayoutWeights
+      assert(prize.Choose("COMPACT") == 1 and prize.Choose("EXPANDED") == 2)
+      assert(prize.Amount(1) == 7021 and prize.Amount(2) == 7037)
+      return tostring(prize.Amount(2))
+    "#,
+    &["examples/overview", "examples/details", "COMPACT = 1"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn reuses_the_local_returned_by_an_earlier_guard() -> Result<()> {
+  let sample = r#"
+    function ReadProfile()
+      local profile = 1
+      local actor = GetActor()
+      if not actor then return profile end
+      profile = actor.profile
+      return profile
+    end
+
+    function ReadDirectly()
+      local profile = 1
+      local actor = GetActor()
+      if not actor then return profile end
+      return actor.profile
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      function GetActor() return nil end
+      assert(ReadProfile() == 1 and ReadDirectly() == 1)
+      function GetActor() return {profile = 7} end
+      assert(ReadProfile() == 7 and ReadDirectly() == 7)
+      return tostring(ReadProfile())
+    "#,
+    &["if not ", ".profile"],
+  )?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]
