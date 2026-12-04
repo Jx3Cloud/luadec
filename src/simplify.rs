@@ -771,15 +771,16 @@ pub(super) fn scope_initializers(
   for (stmt, (later, later_values, live_after)) in body.iter_mut().zip(suffix.into_iter().rev()) {
     let outside = earlier | later;
     match stmt {
-      // Lua allocates new iteration locals above the loop variables.
+      // Lua allocates iteration locals above the loop variables. A later
+      // loop can reuse their slots without reading the values left here.
       Stmt::For(r, bounds, body) => scope_suffix(
         body,
-        earlier | later_values | reads(bounds) | Live::below(*r + 1),
+        earlier | live_after | reads(bounds) | Live::below(*r + 1),
         Block::For,
       ),
       Stmt::Each(r, count, iter, body) => scope_suffix(
         body,
-        earlier | later_values | reads(iter) | Live::below(*r + *count),
+        earlier | live_after | reads(iter) | Live::below(*r + *count),
         Block::For,
       ),
       Stmt::Locals(slots, body) => scope_initializers(body, outside | *slots, reservations),

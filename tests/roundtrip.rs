@@ -1186,6 +1186,75 @@ fn keeps_sibling_branch_locals_in_their_own_scopes() -> Result<()> {
 }
 
 #[test]
+fn successive_loops_reuse_slots_without_sharing_locals() -> Result<()> {
+  let sample = r#"
+    local first, second
+    function SetSources(a, b)
+      first = a
+      second = b
+    end
+    local maps, names
+    function BuildNumeric()
+      maps = {}
+      for index = 1, MAP_COUNT do
+        local key = first[index]
+        maps[key] = index
+      end
+      names = {}
+      for index = 1, NAME_COUNT do
+        local key = second[index]
+        names[key] = index
+      end
+    end
+    function BuildGeneric()
+      maps = {}
+      for index, item in ipairs(first) do
+        local key = item.key
+        maps[key] = index
+      end
+      names = {}
+      for index, item in ipairs(second) do
+        local key = item.key
+        names[key] = index
+      end
+    end
+    function Lookup(map, name)
+      return maps[map], names[name]
+    end
+    function ReplaceMap(table)
+      maps = table
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local replacement, calls = {}, {}
+      local first = setmetatable({}, {__index = function(_, index)
+        calls[#calls + 1] = "m" .. index
+        if index == 1 then ReplaceMap(replacement) end
+        return "map" .. index
+      end})
+      local second = setmetatable({}, {__index = function(_, index)
+        calls[#calls + 1] = "n" .. index
+        return "name" .. index
+      end})
+      MAP_COUNT, NAME_COUNT = 2, 2
+      SetSources(first, second)
+      BuildNumeric()
+      local map, name = Lookup("map1", "name2")
+      assert(map == 1 and name == 2 and replacement.map1 == 1 and replacement.map2 == 2)
+      SetSources({{key = "A"}, {key = "B"}}, {{key = "C"}})
+      BuildGeneric()
+      map, name = Lookup("B", "C")
+      assert(map == 2 and name == 1)
+      return table.concat(calls, ",")
+    "#,
+    &[" = 1, MAP_COUNT do", " in ipairs(", "local key"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_later_initializers_inside_their_loop() -> Result<()> {
   let sample = r#"
     function CopyLimits(entries, limits, result)
