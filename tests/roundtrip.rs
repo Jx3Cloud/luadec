@@ -4138,6 +4138,47 @@ fn keeps_a_guard_slot_below_loop_control_registers() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_guard_slot_below_a_table_assigned_to_a_direct_field() -> Result<()> {
+  let sample = r#"
+    function Paint(target, check, flags)
+      local blocked = check()
+      if not blocked and target then
+        target.options = {[flags.wide] = {limit = 2}}
+      end
+      return target
+    end
+
+    function PaintNested(owner, check, key)
+      if check(key) then
+        owner.content[key] = {limit = 2}
+      end
+    end
+  "#;
+  let exercise = r#"
+    local target, flags = {}, {wide = "wide"}
+    assert(Paint(target, function() return true end, flags) == target and target.options == nil)
+    assert(Paint(target, function() return false end, flags).options.wide.limit == 2)
+    local content, trace = {}, {}
+    local owner = setmetatable({}, {__index = function(_, key)
+      assert(key == "content")
+      trace[#trace + 1] = "lookup"
+      return content
+    end})
+    PaintNested(owner, function() return false end, "other")
+    assert(#trace == 0 and content.other == nil)
+    PaintNested(owner, function(key)
+      assert(key == "wide")
+      trace[#trace + 1] = "check"
+      return true
+    end, "wide")
+    assert(content.wide.limit == 2)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_guard_slot_below_return_operands() -> Result<()> {
   let sample = r#"
     function Accept(gate, alternate)

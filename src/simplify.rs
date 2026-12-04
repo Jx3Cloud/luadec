@@ -1702,6 +1702,12 @@ fn simplify(
                   base: Some(base),
                   values,
                 } => *base == *r + 1 && !values.is_empty(),
+                // A computed assignment target can use the guard's slot as
+                // its own temporary before the constructor allocates a slot.
+                Stmt::Set(to, values) => matches!((to.as_slice(), values.as_slice()),
+                  ([Field(receiver, key)], [Table {base, ..}]) if *base == *r + 1
+                    && matches!(receiver.as_ref(), Reg(_) | RetainedLocal(_))
+                    && matches!(key.as_ref(), K(_) | Reg(_) | RetainedLocal(_))),
                 _ => false,
               };
               // Keep the original guard slot below branch-local registers.
