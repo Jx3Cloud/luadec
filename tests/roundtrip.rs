@@ -1716,6 +1716,65 @@ fn keeps_a_single_nil_declaration_inside_its_branch() -> Result<()> {
 }
 
 #[test]
+fn keeps_nil_locals_inside_conditional_loops() -> Result<()> {
+  let sample = r#"
+    function Walk(read, show)
+      while true do
+        local entry = read()
+        if not entry then break end
+        local text
+        if entry.visible then text = entry.text end
+        if text then show(text) end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local rows = {{visible = true, text = "first"}, {}, {visible = true, text = "last"}}
+      local index, trace = 0, {}
+      Walk(function()
+        index = index + 1
+        assert(index <= 4)
+        return rows[index]
+      end, function(text) trace[#trace + 1] = text end)
+      assert(index == 4 and table.concat(trace, ",") == "first,last")
+      return table.concat(trace, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)?;
+
+  check(
+    r#"
+      function Collect(read, save, done)
+        repeat
+          local value
+          local row = read()
+          if row then value = row.value end
+          save(function() return value end)
+        until done(value)
+      end
+    "#,
+    r#"
+      local rows = {{value = 5}, {}, {value = false}, {value = "stop"}}
+      local index, callbacks = 0, {}
+      Collect(function()
+        index = index + 1
+        assert(index <= 4)
+        return rows[index]
+      end, function(callback) callbacks[#callbacks + 1] = callback end,
+      function(value) return value == "stop" end)
+      assert(index == 4 and #callbacks == 4)
+      assert(callbacks[1]() == 5 and callbacks[2]() == nil)
+      assert(callbacks[3]() == false and callbacks[4]() == "stop")
+      return "captured"
+    "#,
+    &[],
+  )
+}
+
+#[test]
 fn iterator_names_preserve_scopes_captures_and_result_positions() -> Result<()> {
   let sample = include_str!("fixtures/iterator_bindings.lua");
   check(
