@@ -1902,14 +1902,28 @@ fn simplify(
       // Keep any slots that are captured or still needed after this consumer.
       if let (Stmt::Set(slots, values), Some((next, after))) = (&mut s, rev.last_mut()) {
         let nil_group = slots.len() > 1 && matches!(values.as_slice(), [Nil]);
-        // Keep the declaration together if the following test uses none of its slots.
-        let branch_locals = keep_unused_initializers
+        // A following branch or adjacent initializer can mark the nil group
+        // as a local declaration whose slots affect later register allocation.
+        let declared_locals = keep_unused_initializers
           && nil_group
-          && matches!(&*next, Stmt::If(test, ..) if {
-            let inputs = test.reads();
-            slots.iter().all(|slot| matches!(slot, Reg(r) if !inputs.contains(*r)))
-          });
-        if nil_group && !branch_locals {
+          && match &*next {
+            Stmt::If(test, ..) => {
+              let inputs = test.reads();
+              slots
+                .iter()
+                .all(|slot| matches!(slot, Reg(r) if !inputs.contains(*r)))
+            }
+            Stmt::Set(to, from) => {
+              let used = next.free_registers();
+              matches!((slots.last(), to.as_slice(), from.as_slice()),
+                (Some(Reg(last)), [Reg(dst)], [Field(..) | Call(..) | Method(..)]) if *dst == *last + 1)
+                && slots
+                  .iter()
+                  .all(|slot| matches!(slot, Reg(r) if !used.contains(*r)))
+            }
+            _ => false,
+          };
+        if nil_group && !declared_locals {
           let across = through(next, *after, on_break) | pins | parameters;
           let count = slots.len();
           slots.retain(|slot| match slot {

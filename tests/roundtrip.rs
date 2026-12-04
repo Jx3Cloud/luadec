@@ -1379,6 +1379,54 @@ fn keeps_a_call_result_when_a_later_guard_uses_its_flag() -> Result<()> {
 }
 
 #[test]
+fn keeps_nil_locals_below_an_adjacent_field() -> Result<()> {
+  let sample = r#"
+    function ReportCoordinates(point)
+      local view = point.GetView()
+      local effect, reserved = nil
+      local x = point.x
+      local y = point.y
+      local z = point.z
+      if x and y and z then
+        effect = view.MakeEffect(x, y, z)
+      end
+      if effect then
+        ReportEffect(effect)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local view = {MakeEffect = function(x, y, z)
+      trace[#trace + 1] = "effect"
+      return x + y + z
+    end}
+    local point = {GetView = function()
+      trace[#trace + 1] = "view"
+      return view
+    end}
+    local coordinates = {x = 0, y = 3, z = 7}
+    setmetatable(point, {__index = function(_, key)
+      trace[#trace + 1] = key
+      return coordinates[key]
+    end})
+    function ReportEffect(effect) trace[#trace + 1] = effect end
+    ReportCoordinates(point)
+    coordinates.y = nil
+    ReportCoordinates(point)
+    local events = table.concat(trace, ",")
+    assert(events == "view,x,y,z,effect,10,view,x,y,z")
+    return events
+  "#;
+  check(
+    sample,
+    exercise,
+    &[".GetView()", ".MakeEffect(", "ReportEffect("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_branch_assignments_and_their_surrounding_slots() -> Result<()> {
   let sample = r#"
     function ReportFee(status)
