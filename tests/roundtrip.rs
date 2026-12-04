@@ -155,6 +155,55 @@ fn keeps_a_scalar_declared_in_a_single_statement_branch() -> Result<()> {
 }
 
 #[test]
+fn keeps_the_local_initializer_when_every_branch_overwrites_it() -> Result<()> {
+  let sample = r#"
+    function ReadTotal(modern)
+      local member = GetActiveMember()
+      if not member then return end
+      local total = 0
+      if modern then
+        local first, second = member.GetNewValues()
+        total = first + second
+      else
+        local first, second = member.GetOldValues()
+        total = first + second
+      end
+      return total
+    end
+  "#;
+  check(
+    sample,
+    r#"
+    GetActiveMember = function() return nil end
+    assert(ReadTotal(true) == nil)
+    local calls = {}
+    local member = {
+      GetNewValues = function() calls[#calls + 1] = 'new'; return 3, 4 end,
+      GetOldValues = function() calls[#calls + 1] = 'old'; return 5, 6 end,
+    }
+    GetActiveMember = function() return member end
+    assert(ReadTotal(true) == 7 and ReadTotal(false) == 11)
+    assert(table.concat(calls, ',') == 'new,old')
+    return 'checked'
+  "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  let before = &original.main.children[0];
+  let after = &compiled.main.children[0];
+  assert_eq!(before.signature, after.signature, "{source}");
+  assert_eq!(before.code, after.code, "{source}");
+  assert!(before.constants == after.constants, "{source}");
+  Ok(())
+}
+
+#[test]
 fn scopes_repeated_branch_locals_and_locals_before_a_loop_break() -> Result<()> {
   let sample = r#"
     function ShowChanges(frame, info)

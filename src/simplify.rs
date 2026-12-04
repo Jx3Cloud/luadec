@@ -1338,7 +1338,13 @@ fn simplify(
             if live & bit(*r) == Live::EMPTY {
               // A call assignment requests a result even when the local is
               // unread. Keep it distinct from a zero-result call statement.
-              if value.inert() || matches!(value, Table { fields, .. } if fields.is_empty()) {
+              // Keep the declaration when the branches overwrite its value
+              // and the code after them still uses the slot.
+              let overwritten_in_branches = matches!(value, K(_) | Bool(_))
+                && matches!(rev.last(), Some((Stmt::If(..) | Stmt::ElseIf(..), after)) if after.contains(*r));
+              if !overwritten_in_branches
+                && (value.inert() || matches!(value, Table { fields, .. } if fields.is_empty()))
+              {
                 changed = true;
                 continue;
               }
