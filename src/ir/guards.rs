@@ -89,7 +89,8 @@ impl Lift<'_> {
       let call = matches!(first, 0 | 4..=6 | 11) && matches!(op, 28 | 29);
       let computed_return = op == 30 && count != 1;
       let store = matches!(op, 7..=9);
-      if dest == base && (call || computed_return || store) {
+      let tested = matches!(first, 5 | 6) && op == 26 && matches!(self.ins(pc + 1), Some((22, ..)));
+      if dest == base && (call || computed_return || store || tested) {
         return Some(base);
       }
       if dest < base || !super::values::value_instruction(self.f.code[pc]) {

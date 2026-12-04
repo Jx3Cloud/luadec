@@ -58,6 +58,66 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn keeps_a_guard_local_when_the_next_guard_uses_a_higher_slot() -> Result<()> {
+  let sample = r#"
+    function LocalGuard(read)
+      local value = read()
+      if not value then return end
+      if not nextGate then return end
+    end
+    function InlineGuard(read)
+      if not read() then return end
+      if not nextGate then return end
+    end
+    function TableGuard(read, context)
+      local value = read()
+      if not value then return end
+      if not context.gate then return end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local checks = 0
+      setmetatable(_G, {__index = function(_, key)
+        assert(key == 'nextGate')
+        checks = checks + 1
+        return false
+      end})
+      local context = setmetatable({}, {__index = function(_, key)
+        assert(key == 'gate')
+        checks = checks + 1
+        return true
+      end})
+      for _, guard in ipairs({LocalGuard, InlineGuard, TableGuard}) do
+        guard(function() return false end, context)
+        assert(checks == 0)
+      end
+      for _, guard in ipairs({LocalGuard, InlineGuard, TableGuard}) do
+        guard(function() return true end, context)
+      end
+      assert(checks == 3)
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
   let sample = r#"
     function ReadWithFlag(option)
