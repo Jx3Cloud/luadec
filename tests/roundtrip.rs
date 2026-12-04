@@ -1089,6 +1089,12 @@ fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
     function CallWithUnusedResult(option)
       local result = option.clear()
     end
+    function CallAboveUnusedNumber(option)
+      local level = option.rank
+      local unused = 87
+      option.apply(level)
+      option.apply(level + 1)
+    end
   "#;
   check(
     sample,
@@ -1098,6 +1104,9 @@ fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
         trace[#trace+1] = field
         if field == "clear" then
           return function() trace[#trace+1] = "called"; return nil, 7 end
+        end
+        if field == "apply" then
+          return function(level) trace[#trace+1] = tostring(level) end
         end
         return 4
       end})
@@ -1111,10 +1120,11 @@ fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
       assert(ReadWithInlineArguments(option, function(code, level)
         return code == 1 and level == 4
       end))
-      assert(table.concat(trace, ",") == "rank,rank,rank,rank,clear,called,clear,called,rank,rank,rank")
+      CallAboveUnusedNumber(option)
+      assert(table.concat(trace, ",") == "rank,rank,rank,rank,clear,called,clear,called,rank,rank,rank,rank,apply,4,apply,5")
       return "read"
     "#,
-    &[" = false", " = 23", ".rank"],
+    &[" = false", " = 23", " = 87", ".rank"],
   )?;
 
   let lua = Lua::new();

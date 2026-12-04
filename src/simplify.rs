@@ -1992,11 +1992,17 @@ fn simplify(
                 [.., (stmt, _)] => Some(stmt),
                 _ => None,
               };
-              // An adjacent initializer can still depend on the earlier slot being reserved.
+              // Preserve the local when the next initializer or call starts
+              // in the slot immediately above it.
               let adjacent_local = preserve_slot
-                && matches!(following_assignment, Some(Stmt::Set(to, from))
-                  if matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(next)], [K(_) | Bool(_) | Nil | Table { .. } | Call(..) | Method(..) | Field(..) | Unary(..) | Binary(..)]) if *next == *r + 1));
+                && match following_assignment {
+                  Some(Stmt::Set(to, from)) => matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(next)], [K(_) | Bool(_) | Nil | Table { .. } | Call(..) | Method(..) | Field(..) | Unary(..) | Binary(..)]) if *next == *r + 1),
+                  Some(Stmt::Call { base, .. }) => {
+                    keep_unused_initializers && !empty_table && *base == *r + 1
+                  }
+                  _ => false,
+                };
               // The declaration makes the call write to a temporary
               // before assigning its result back to the existing local.
               let initialized_before_call = preserve_slot
