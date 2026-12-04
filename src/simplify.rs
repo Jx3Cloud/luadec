@@ -2200,12 +2200,12 @@ fn simplify(
                     // A later branch can reserve its temporaries above the
                     // result of the call checked by the returning guard.
                     let before_following_branch = matches!(stmt, Stmt::If(later, left, right)
-                      if !later.reads().contains(*r) && [left, right].into_iter().any(|arm| {
-                        arm.first().is_some_and(|entry| uses_next_slot(entry)
-                          || matches!(entry, Stmt::Call { base, .. } if *base == *r + 1)
-                          || matches!(entry, Stmt::Set(to, from) if matches!((to.as_slice(), from.as_slice()),
-                            ([Reg(dst)], [Call(..) | Method(..)]) if *dst == *r + 1)))
-                      }));
+                    if !later.reads().contains(*r) && [left, right].into_iter().any(|arm| {
+                      arm.first().is_some_and(|entry| uses_next_slot(entry)
+                        || matches!(entry, Stmt::Call { base, .. } if *base == *r + 1)
+                        || matches!(entry, Stmt::Set(to, from) if matches!((to.as_slice(), from.as_slice()),
+                          ([Reg(dst)], [Call(..) | Method(..)]) if *dst == *r + 1)))
+                    }));
                     updates_outer_local
                       || matches!(value, Call(..) | Method(..))
                         && (adjacent_table
