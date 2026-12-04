@@ -686,6 +686,7 @@ pub(super) struct ScopeReservations {
   pub nil: Live,
   pub moves: Live,
   pub copied_results: Live,
+  pub keep_single_nil_declarations: bool,
 }
 
 // An initializer can introduce a lexical local inside a branch or an
@@ -734,11 +735,12 @@ pub(super) fn scope_initializers(
       .iter()
       .enumerate()
       .filter_map(|(index, stmt)| {
-        // A multi-slot nil write can be the declaration itself. The
-        // reservation still protects these slots from other initializers.
+        // A nil write can declare a local inside an arm. The caller's live
+        // and earlier slots still protect locals declared outside it.
         let nil_declaration = kind == Block::Arm
           && matches!(stmt, Stmt::Set(targets, values)
-            if targets.len() > 1 && matches!(values.as_slice(), [Nil]));
+            if (targets.len() > 1 || reservations.keep_single_nil_declarations)
+              && matches!(values.as_slice(), [Nil]));
         let local = stmt.local_initializer().filter(|slots| {
           *slots & seen == Live::EMPTY
             && (nil_declaration || *slots & reserved == Live::EMPTY)

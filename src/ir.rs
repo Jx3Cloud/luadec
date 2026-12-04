@@ -304,6 +304,7 @@ impl<'a> Node<'a> {
           nil: reserved_nil,
           moves: reserved_moves,
           copied_results,
+          keep_single_nil_declarations: optimization == OptimizationLevel::Roundtrip,
         },
       );
     }

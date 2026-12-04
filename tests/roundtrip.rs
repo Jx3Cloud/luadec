@@ -1661,6 +1661,61 @@ fn keeps_entry_slots_for_locals_assigned_after_a_guard() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_single_nil_declaration_inside_its_branch() -> Result<()> {
+  let sample = r#"
+    function Resolve(option, level)
+      local mirror = FindMirror(option)
+      if option and mirror and mirror ~= 0 then
+        local found
+        local member = FindMember()
+        if member then found = member.GetLevel(option) end
+        if found and found > 0 then
+          option = mirror
+          level = found
+        end
+      end
+      return option, level
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local calls, answer, member = {}, nil, nil
+      function FindMirror(option)
+        calls[#calls + 1] = "mirror"
+        if option then return 29 end
+      end
+      function FindMember()
+        calls[#calls + 1] = "member"
+        return member
+      end
+      local option, level = Resolve(false, 5)
+      assert(option == false and level == 5)
+      option, level = Resolve(12, 5)
+      assert(option == 12 and level == 5)
+      member = { GetLevel = function(option)
+        assert(option == 12)
+        calls[#calls + 1] = "level"
+        return answer, 99
+      end }
+      option, level = Resolve(12, 5)
+      assert(option == 12 and level == 5)
+      answer = 0
+      option, level = Resolve(12, 5)
+      assert(option == 12 and level == 5)
+      answer = 42
+      option, level = Resolve(12, 5)
+      assert(option == 29 and level == 42)
+      local trace = table.concat(calls, ",")
+      assert(trace == "mirror,mirror,member,mirror,member,level,mirror,member,level,mirror,member,level")
+      return trace
+    "##,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn iterator_names_preserve_scopes_captures_and_result_positions() -> Result<()> {
   let sample = include_str!("fixtures/iterator_bindings.lua");
   check(
