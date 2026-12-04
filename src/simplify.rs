@@ -744,7 +744,7 @@ pub(super) fn scope_initializers(
             && (index == 0
               || slots.count() == 1
               || kind == Block::Arm
-              || (kind == Block::For && *slots & reservations.copied_results == Live::EMPTY))
+              || *slots & reservations.copied_results == Live::EMPTY)
         });
         seen |= stmt.free_registers();
         local.map(|slots| (index, slots))
@@ -811,10 +811,10 @@ pub(super) fn scope_initializers(
         scope_suffix(body, outside | test.reads(), Block::While);
       }
       Stmt::While(setup, test, body) => {
-        scope_initializers(
+        scope_suffix(
           body,
           outside | registers(setup) | test.reads(),
-          reservations,
+          Block::While,
         );
         if let Some(slots) = setup.first().and_then(Stmt::local_initializer) {
           if slots & (earlier | later_values | reservations.nil) == Live::EMPTY {

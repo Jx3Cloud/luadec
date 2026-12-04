@@ -1832,6 +1832,71 @@ fn late_call_results_can_be_declared_in_the_for_body() -> Result<()> {
 }
 
 #[test]
+fn keeps_multiple_result_initializers_inside_the_while_body() -> Result<()> {
+  let sample = r#"
+    function Collect()
+      local active = {}
+      while Continue() do
+        local key = ReadKey()
+        local kind, id, extra = ReadResult(key)
+        if kind == OPTION then active[id] = true end
+      end
+      return active
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      OPTION = 1
+      function Continue() calls = calls + 1; return calls < 4 end
+      function ReadKey() return calls + 10 end
+      function ReadResult(key) return key % 2, key * 2, 99 end
+      local active = Collect()
+      assert(calls == 4 and active[22] and not active[24] and active[26])
+      return tostring(calls)
+    "#,
+    &["while Continue() do", " = ReadResult("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_while_body_locals_after_the_loop_condition_setup() -> Result<()> {
+  let sample = r#"
+    function Refresh(data)
+      local index = 1
+      while true do
+        local button = Lookup(index)
+        if not button then break end
+        local info = data[index] or {}
+        local label = Find(button, index)
+        local title = info.title or ""
+        Record(label, title)
+        index = index + 1
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local seen, records = 0, {}
+      function Lookup(index)
+        seen = seen + 1
+        if index <= 2 then return {index = index} end
+      end
+      function Find(button, index) assert(button.index == index); return "row" .. index end
+      function Record(label, title) records[#records + 1] = label .. ":" .. title end
+      Refresh({{title = "news"}})
+      assert(seen == 3 and table.concat(records, ",") == "row1:news,row2:")
+      return table.concat(records, ",")
+    "#,
+    &[" = Lookup(", " = Find("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn copied_call_results_keep_their_pre_loop_local_slots() -> Result<()> {
   let sample = r#"
     local mapped
