@@ -1553,11 +1553,19 @@ fn simplify(
                   .rev()
                   .find(|stmt| stmt.free_registers().contains(*r))
                   .is_some_and(|stmt| live_in(stmt, Live::EMPTY, Live::EMPTY).contains(*r));
+              // Keep the declaration across the intervening call so both
+              // calls use the original temporary range above the local.
+              let initialized_before_effect = keep_unused_initializers
+                && matches!(value, Nil)
+                && matches!(rev.as_slice(), [.., (Stmt::Set(to, from), _), (Stmt::Call(_), _)]
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(dst)], [Call(..) | Method(..)]) if dst == r));
               if !overwritten_in_branches
                 && !initialized_before_call
                 && !assigned_call
                 && !adjacent_local
                 && !clears_local
+                && !initialized_before_effect
                 && (value.inert() || empty_table)
               {
                 changed = true;

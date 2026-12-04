@@ -3583,6 +3583,42 @@ fn preserves_nil_before_an_adjacent_scalar_initializer() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_nil_declaration_before_an_effectful_call() -> Result<()> {
+  let sample = r#"
+    function CreatePreview(factory, available)
+      BeginPreview()
+      local preview
+      factory:ShowPreview(available)
+      preview = factory:CreatePreview(available)
+      if not preview then return false end
+      return preview.id
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, factory = {}, {}
+      function BeginPreview() trace[#trace + 1] = "begin" end
+      function factory:ShowPreview(available)
+        assert(self == factory)
+        trace[#trace + 1] = tostring(available)
+      end
+      function factory:CreatePreview(available)
+        assert(self == factory)
+        trace[#trace + 1] = "create"
+        if available then return {id = 17} end
+      end
+      assert(CreatePreview(factory, true) == 17 and CreatePreview(factory, false) == false)
+      local result = table.concat(trace, ",")
+      assert(result == "begin,true,create,begin,false,create")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
   let sample = r#"
     function Read(useSample)
