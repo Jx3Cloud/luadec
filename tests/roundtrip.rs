@@ -453,6 +453,67 @@ fn keeps_terminal_branch_captures_after_temporary_method_operands() -> Result<()
 }
 
 #[test]
+fn restores_captures_that_close_inside_branches_and_iterations() -> Result<()> {
+  let sample = r#"
+    function RememberBranch(enabled)
+      if enabled then
+        local label = First()
+        do
+          local inner = Second()
+          Remember(function() return label, inner end)
+        end
+        label = Third()
+        do
+          local inner = Fourth()
+          Remember(function() return label, inner end)
+        end
+        label = Fifth()
+      end
+    end
+
+    function RememberNumeric(limit)
+      for index = 1, limit do
+        local copy = index
+        Remember(function() return copy, index end)
+      end
+    end
+
+    function RememberEach(values)
+      for index, value in ipairs(values) do
+        local copy = value
+        Remember(function() return copy, index end)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local pending, trace = {}, {}
+      function First() return "initial" end
+      function Second() return "inner one" end
+      function Third() return "updated" end
+      function Fourth() return "inner two" end
+      function Fifth() return "final" end
+      function Remember(callback) pending[#pending + 1] = callback end
+      RememberBranch(false)
+      RememberBranch(true)
+      RememberNumeric(2)
+      RememberEach({"Ari", "Bo"})
+      assert(#pending == 6)
+      for index = #pending, 1, -1 do
+        local first, second = pending[index]()
+        trace[#trace + 1] = first .. ":" .. second
+      end
+      local actual = table.concat(trace, ",")
+      assert(actual == "Bo:2,Ari:1,2:2,1:1,final:inner two,final:inner one", actual)
+      return actual
+    "#,
+    &["for ", "do\n      local "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn releases_the_entry_method_receiver_copy_before_branch_captures() -> Result<()> {
   let template = r#"
     function ShowMenu(PARAMETER)

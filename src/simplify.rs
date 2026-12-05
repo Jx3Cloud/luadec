@@ -863,25 +863,13 @@ pub fn trim_closes(body: &mut Vec<Stmt>, mut open: Live, exit: Live) -> Live {
         trim_closes(setup, open, Live::ALL);
         trim_closes(b, open, Live::ALL);
       }
-      Stmt::Each(first, count, _, b, _) => {
-        // The lexical loop closes its iterator variables at the end of
-        // each iteration. A capture open on entry or closed elsewhere in
-        // the body still needs the explicit storage transition.
-        let iteration_locals = if let Some((Stmt::Close(closes), prefix)) = b.split_last_mut() {
-          let earlier_closes = prefix.iter().fold(Live::EMPTY, |slots, stmt| {
-            slots | crate::ir::closed_slots(stmt)
-          });
-          let natural = *closes & range(*first, *first + *count) & !(open | earlier_closes);
-          *closes &= !natural;
-          natural
-        } else {
-          Live::EMPTY
-        };
-        let inside = captures(b);
-        trim_closes(b, open | inside, Live::ALL);
-        open |= inside & !iteration_locals;
+      Stmt::For(first, _, b, _) => {
+        open |= scope_iteration(b, open, after, *first, 1);
       }
-      Stmt::For(_, _, b, _) | Stmt::Repeat(b, _) => {
+      Stmt::Each(first, count, _, b, _) => {
+        open |= scope_iteration(b, open, after, *first, *count);
+      }
+      Stmt::Repeat(b, _) => {
         open |= captures(b);
         trim_closes(b, open, Live::ALL);
       }
@@ -892,7 +880,87 @@ pub fn trim_closes(body: &mut Vec<Stmt>, mut open: Live, exit: Live) -> Live {
   open
 }
 
+fn scope_iteration(
+  body: &mut Vec<Stmt>,
+  open: Live,
+  after: Live,
+  first: usize,
+  count: usize,
+) -> Live {
+  // Lua closes the visible iterator variables separately from the locals in
+  // the body. A binding closed on another path still needs that transition.
+  let mut scoped = Live::EMPTY;
+  if let Some((Stmt::Close(closes), prefix)) = body.split_last_mut() {
+    let earlier_closes = prefix
+      .iter()
+      .fold(open, |slots, stmt| slots | crate::ir::closed_slots(stmt));
+    scoped = *closes & range(first, first + count) & !earlier_closes;
+    *closes &= !scoped;
+  }
+  let inside = captures(body);
+  trim_closes(body, open | inside, Live::ALL);
+  // Slots below the ended iterator scope still belong to enclosing code.
+  scoped |= scope_closes(body, open | Live::below(first + count), after, true);
+  inside & !scoped
+}
+
+// Explicit closes can belong to a local block whose enclosing arm or loop
+// continues. Only recover a block when its initializer and uses are private.
+fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, terminal_only: bool) -> Live {
+  let mut scoped = Live::EMPTY;
+  let mut next = if terminal_only {
+    body.len().saturating_sub(1)
+  } else {
+    0
+  };
+  while let Some(offset) = body[next..]
+    .iter()
+    .position(|stmt| matches!(stmt, Stmt::Close(_)))
+  {
+    let close = next + offset;
+    next = close + 1;
+    if next == body.len() && !terminal_only {
+      break;
+    }
+    let (prefix, rest) = body.split_at(close);
+    let [Stmt::Close(slots), tail @ ..] = rest else {
+      unreachable!()
+    };
+    let slots = *slots;
+    let nested = prefix.iter().fold(open, |registers, stmt| {
+      registers | crate::ir::closed_slots(stmt)
+    });
+    let outside = nested | before(prefix, Live::EMPTY, Live::ALL) | before(tail, after, Live::ALL);
+    if slots == Live::EMPTY || slots & outside != Live::EMPTY {
+      continue;
+    }
+    let Some(capture) = prefix
+      .iter()
+      .position(|stmt| new_captures(stmt) & slots != Live::EMPTY)
+    else {
+      continue;
+    };
+    // Earlier operands can reuse the same register before the binding starts.
+    let Some(start) = prefix[..capture]
+      .iter()
+      .rposition(|stmt| stmt.local_initializer() == Some(slots))
+    else {
+      continue;
+    };
+    if captures(&prefix[capture..]) & slots != slots || crate::ir::has_free_break(&prefix[start..])
+    {
+      continue;
+    }
+    let local = body.drain(start..close).collect();
+    body[start] = Stmt::Locals(slots, local);
+    scoped |= slots;
+    next = start + 1;
+  }
+  scoped & !captures(body)
+}
+
 fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
+  scope_closes(body, open, after, false);
   let Some((Stmt::Close(slots), prefix)) = body.split_last() else {
     return;
   };
