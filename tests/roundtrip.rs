@@ -1129,6 +1129,96 @@ fn preserves_constant_order_for_an_empty_branch_and_a_global_call_result() -> Re
 }
 
 #[test]
+fn keeps_nil_initialized_locals_before_assignment() -> Result<()> {
+  let sample = r#"
+    function ReadPanel(panel, sink)
+      if panel.MenuEnabled() then
+        local owner = panel.GetOwner()
+        if not owner then
+          if panel.Visible() then
+            local record = nil
+            record = panel.Read()
+            local score = nil
+            score = record.total
+            if score then sink("branch score", score) end
+          end
+        end
+      end
+      local state = panel.State()
+      if not state then return end
+      if panel.Ready() then
+        local first = panel.Read()
+        local second = panel.Read()
+        if first and second then sink("ready records", first.total, second.total) end
+      end
+    end
+
+    function ReadLimit(selection)
+      local panel = FindPanel()
+      if not panel then return end
+      local limit = nil
+      limit = 999999
+      if panel.Full() then
+        panel.SetLimit(limit)
+      elseif selection == 1 then
+        panel.SetLimit(limit, true)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local function run(owner, state, expected)
+        local trace, index = {}, 0
+        local panel = {
+          MenuEnabled = function() return true end,
+          GetOwner = function() return owner end,
+          Visible = function() return true end,
+          State = function() return state end,
+          Ready = function() return true end,
+          Read = function()
+            index = index + 1
+            local total = index - 1
+            return setmetatable({}, {__index = function(_, key)
+              assert(key == "total")
+              trace[#trace + 1] = tostring(total)
+              return total
+            end})
+          end,
+        }
+        ReadPanel(panel, function(label, first, second)
+          trace[#trace + 1] = label .. " " .. first .. (second and " " .. second or "")
+        end)
+        local actual = table.concat(trace, ",")
+        assert(actual == expected, actual)
+        return actual
+      end
+      local calls, full = 0, false
+      function FindPanel()
+        return {
+          Full = function() return full end,
+          SetLimit = function(limit, alternate)
+            calls = calls + 1
+            assert(limit == 999999 and alternate == (not full or nil))
+          end,
+        }
+      end
+      ReadLimit(0)
+      assert(calls == 0)
+      ReadLimit(1)
+      full = true
+      ReadLimit(0)
+      assert(calls == 2)
+      return run(false, true, "0,branch score 0,1,2,ready records 1 2"),
+        run(true, true, "0,1,ready records 0 1"),
+        run(false, false, "0,branch score 0")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_unused_copies_until_a_parallel_call_assignment_is_recovered() -> Result<()> {
   let sample = r#"
     function Update(actor)

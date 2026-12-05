@@ -2284,12 +2284,16 @@ fn simplify(
                   }
                   _ => false,
                 };
-              // The declaration makes the call write to a temporary
-              // before assigning its result back to the existing local.
-              let initialized_before_call = preserve_slot
+              // The original initializer reserved an existing local. Calls
+              // assign back from a temporary, while a scalar expression can
+              // assign directly to the slot after its nil declaration.
+              let initialized_before_assignment = preserve_slot
                 && matches!(following_assignment, Some(Stmt::Set(to, from))
                   if matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(next)], [Call(..) | Method(..)]) if next == r));
+                    ([Reg(next)], [source]) if next == r
+                      && (matches!(source, Call(..) | Method(..))
+                        || keep_unused_initializers && matches!(value, Nil)
+                          && matches!(source, Field(..) | Global(_) | Up(_) | Binary(..) | Unary(..) | K(_) | Bool(_)))));
               // A nil write can clear a local already used by this block.
               // A preceding write alone can instead be a reused temporary.
               let clears_local = keep_unused_initializers
@@ -2369,7 +2373,7 @@ fn simplify(
                         [Stmt::Set(to, from)] if matches!((to.as_slice(), from.as_slice()),
                           ([Reg(dst)], [Field(..)]) if dst == r))));
               if !overwritten_in_branches
-                && !initialized_before_call
+                && !initialized_before_assignment
                 && !assigned_call
                 && !adjacent_local
                 && !clears_local
