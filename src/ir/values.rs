@@ -142,20 +142,23 @@ impl Lift<'_> {
 
   pub(super) fn boolean_value(
     &self,
+    first: usize,
     fall: usize,
     jump: usize,
     end: usize,
     cond: &Expr,
-    test: Option<usize>,
   ) -> Option<(usize, Stmt)> {
+    if let Some(value) = self.boolean_with_local_fallback(first, fall, jump, end, cond) {
+      return Some(value);
+    }
     let (reg, on_fall, join, direct_fall) = self.bool_arm(fall, end)?;
     let (other, on_jump, exit, direct_jump) = self.bool_arm(jump, end)?;
     if reg != other || join != exit || on_fall == on_jump {
       return None;
     }
     // A separate result slot can sit above locals used by a single test.
-    let cond = if let Some(test) = test {
-      self.predicate_with_base(test, reg)?
+    let cond = if first + 2 == fall {
+      self.predicate_with_base(first, reg)?
     } else {
       cond.clone()
     };
@@ -180,6 +183,45 @@ impl Lift<'_> {
     }
     let value = if on_fall { cond } else { negate(cond) };
     Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![boolean(value)])))
+  }
+
+  fn boolean_with_local_fallback(
+    &self,
+    first: usize,
+    fall: usize,
+    jump: usize,
+    end: usize,
+    cond: &Expr,
+  ) -> Option<(usize, Stmt)> {
+    let join = fall + 3;
+    if join > end || !(fall + 1..=fall + 2).contains(&jump) {
+      return None;
+    }
+    let (2, reg, 0, 1, _) = self.ins(fall + 1)? else {
+      return None;
+    };
+    // An assignment such as `x = not test() or x` jumps over both boolean
+    // loads when it keeps x. The other edge selects one load in the pair.
+    if reg >= usize::from(self.f.signature[3])
+      || !matches!(self.ins(fall + 2), Some((2, dst, 1, 0, _)) if dst == reg)
+      || self.ins(fall)?.0 != 22
+      || self.target(fall)? != join
+      || self.has_external_entry(first, join)
+    {
+      return None;
+    }
+    let cond = if first + 2 == fall {
+      self.predicate_with_base(first, reg)?
+    } else {
+      cond.clone()
+    };
+    let (operator, tested) = if jump == fall + 2 {
+      ("or", invert_guard(cond))
+    } else {
+      ("and", cond)
+    };
+    let value = binary(operator, boolean(tested), Expr::RetainedLocal(reg));
+    Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![value])))
   }
 
   // Recover a value expression from the true and false successors of each

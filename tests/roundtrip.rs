@@ -11134,6 +11134,66 @@ fn short_circuit_updates_keep_the_old_value_on_the_rejected_edge() -> Result<()>
 }
 
 #[test]
+fn preserves_a_boolean_assignment_with_a_local_fallback() -> Result<()> {
+  let sample = r#"
+    function SelectOr(previous)
+      previous = not Ready() or previous
+      return previous
+    end
+
+    function SelectAnd(previous)
+      previous = not Ready() and previous
+      return previous
+    end
+
+    function CompareAnd(previous)
+      previous = Ready() == 3 and previous
+      return previous
+    end
+
+    function NestedOr(previous)
+      previous = not Ready() or not Enabled() or previous
+      return previous
+    end
+
+    function SelectCaptured(previous, change)
+      local function update(value) previous = value end
+      previous = not change(update) or previous
+      return previous
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local first, second, trace
+      function Ready() trace[#trace + 1] = "ready"; return first end
+      function Enabled() trace[#trace + 1] = "enabled"; return second end
+      local function run(selectValue, ready, enabled, previous, expected, calls)
+        first, second, trace = ready, enabled, {}
+        assert(selectValue(previous) == expected and table.concat(trace, ",") == calls)
+      end
+      local token = {}
+      run(SelectOr, false, true, nil, true, "ready")
+      run(SelectOr, true, false, false, false, "ready")
+      run(SelectOr, true, false, nil, nil, "ready")
+      run(SelectOr, true, false, token, token, "ready")
+      run(SelectAnd, true, false, token, false, "ready")
+      run(SelectAnd, false, true, nil, nil, "ready")
+      run(CompareAnd, 3, true, token, token, "ready")
+      run(CompareAnd, 4, true, token, false, "ready")
+      run(NestedOr, false, true, token, true, "ready")
+      run(NestedOr, true, true, token, token, "ready,enabled")
+      run(NestedOr, true, false, token, true, "ready,enabled")
+      assert(SelectCaptured(nil, function(update) update(token); return true end) == token)
+      assert(SelectCaptured(nil, function(update) update(token); return false end) == true)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_guarded_updates_with_an_implicit_fallback() -> Result<()> {
   let sample = r#"
     function Normalize(value)

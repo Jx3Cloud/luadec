@@ -1900,9 +1900,7 @@ impl<'a> Lift<'a> {
               pc = dest;
               continue;
             }
-            if let Some((join, value)) =
-              self.boolean_value(pc + 2, dest, end, &cond, single_test.then_some(pc))
-            {
+            if let Some((join, value)) = self.boolean_value(first_test, pc + 2, dest, end, &cond) {
               body.push(value);
               pc = join;
               continue;
