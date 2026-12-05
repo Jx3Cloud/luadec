@@ -2573,6 +2573,15 @@ fn simplify(
               let adjacent_local = preserve_slot
                 && match following_assignment {
                   Some(Stmt::Set(to, from)) => match (to.as_slice(), from.as_slice()) {
+                    // LOADNIL can initialize several locals in one instruction.
+                    ([Reg(next), _, ..], [Nil])
+                      if keep_unused_initializers && matches!(value, K(_) | Bool(_) | Nil) =>
+                    {
+                      *next == *r + 1
+                        && to.iter().enumerate().all(
+                          |(offset, into)| matches!(into, Reg(slot) if *slot == *next + offset),
+                        )
+                    }
                     (
                       [Reg(next)],
                       [K(_)

@@ -6505,6 +6505,41 @@ fn keeps_adjacent_scalar_and_nil_declarations_before_branches() -> Result<()> {
 }
 
 #[test]
+fn keeps_unused_scalars_before_a_group_of_nil_locals() -> Result<()> {
+  let sample = r#"
+    module("TaskPanel", package.seeall)
+    local layout = "task.ini"
+    local defaultTab = 1
+    local window, option, callback
+
+    function ConfigureWindow(nextWindow, nextOption, nextCallback)
+      window = nextWindow
+      option = nextOption
+      callback = nextCallback
+    end
+
+    function ConfirmWindow()
+      return callback(window, option)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local function confirm(window, option)
+        assert(window.ready)
+        return window.member .. ":" .. option
+      end
+      TaskPanel.ConfigureWindow({member = "Ari", ready = true}, 4, confirm)
+      local first = TaskPanel.ConfirmWindow()
+      TaskPanel.ConfigureWindow({member = "Bo", ready = true}, 9, confirm)
+      return first .. "," .. TaskPanel.ConfirmWindow()
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_nil_before_an_adjacent_scalar_initializer() -> Result<()> {
   let sample = r#"
     function Read(useSample)
