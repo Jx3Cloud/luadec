@@ -655,29 +655,34 @@ fn method_result_slots(setup: &[Stmt]) -> Option<Live> {
 
 fn fixed_call_setup(body: &[Stmt], base: usize) -> Option<(usize, Live)> {
   for (index, statement) in body.iter().take(8).enumerate() {
-    let Stmt::Set(dst, source) = statement else {
-      return None;
+    let (dst, callee, args) = match statement {
+      Stmt::Call {
+        base: dst,
+        expression: Call(callee, args),
+      } => (dst, callee, args),
+      Stmt::Set(dst, source) => match (dst.as_slice(), source.as_slice()) {
+        ([Reg(dst)], [Call(callee, args)]) => (dst, callee, args),
+        ([Reg(dst)], [value])
+          if *dst >= base && !matches!(value, Method(..) | Closure { .. } | Spread(_)) =>
+        {
+          continue;
+        }
+        _ => return None,
+      },
+      _ => return None,
     };
-    let ([Reg(dst)], [source]) = (dst.as_slice(), source.as_slice()) else {
-      return None;
-    };
-    if let Call(callee, args) = source {
-      if *dst != base || !matches!(callee.as_ref(), Reg(slot) if *slot == base) {
-        return None;
-      }
-      if !args
-        .iter()
-        .enumerate()
-        .all(|(i, arg)| matches!(arg, Reg(r) if *r == base + i + 1))
-      {
-        return None;
-      }
-      let arguments = crate::registers::range(base + 1, base + args.len() + 1);
-      return Some((index + 1, arguments));
-    }
-    if *dst < base || matches!(source, Method(..) | Closure { .. } | Spread(_)) {
+    if *dst != base || !matches!(callee.as_ref(), Reg(slot) if *slot == base) {
       return None;
     }
+    if !args
+      .iter()
+      .enumerate()
+      .all(|(i, arg)| matches!(arg, Reg(r) if *r == base + i + 1))
+    {
+      return None;
+    }
+    let arguments = crate::registers::range(base + 1, base + args.len() + 1);
+    return Some((index + 1, arguments));
   }
   None
 }
@@ -705,12 +710,13 @@ fn captured_method_setup(body: &[Stmt], captured: Live, used: Live) -> Option<us
   ) else {
     return None;
   };
+  let method_slots = bit(*base) | bit(*saved);
   if *saved != *base + 1
     || receiver >= base
     || !matches!(table.as_ref(), Reg(slot) if slot == saved)
     || !matches!(key.as_ref(), K(_))
-    || !captured.contains(*base)
-    || used.contains(*base)
+    || captured & method_slots == Live::EMPTY
+    || used & method_slots != Live::EMPTY
   {
     return None;
   }
@@ -718,8 +724,8 @@ fn captured_method_setup(body: &[Stmt], captured: Live, used: Live) -> Option<us
   arguments.contains(*saved).then_some(length + 2)
 }
 
-// A private local captured by a returning arm cannot remain open in a sibling.
-pub(super) fn scope_returning_captures(
+// A private local captured by an arm at function exit cannot remain open in a sibling.
+pub(super) fn scope_terminal_captures(
   body: &mut [Stmt],
   mut used: Live,
   constants: &[Constant],
@@ -730,8 +736,9 @@ pub(super) fn scope_returning_captures(
     incoming: Live,
     constants: &[Constant],
     optimization: OptimizationLevel,
+    ends_function: bool,
   ) -> Live {
-    if !matches!(arm.last(), Some(Stmt::Return { .. })) {
+    if !ends_function && !matches!(arm.last(), Some(Stmt::Return { .. })) {
       return Live::EMPTY;
     }
     let captured = captures(arm);
@@ -772,6 +779,15 @@ pub(super) fn scope_returning_captures(
       })
       .collect();
     let mut scoped = Live::EMPTY;
+    if ends_function {
+      // The inferred nested blocks close these bindings at the end of the arm.
+      let inferred = initializers
+        .iter()
+        .fold(Live::EMPTY, |slots, (_, more)| slots | *more);
+      if matches!(arm.last(), Some(Stmt::Close(closes)) if *closes & !inferred == Live::EMPTY) {
+        arm.pop();
+      }
+    }
     // Keep the whole initializer together, including any uncaptured results.
     for (index, slots) in initializers.into_iter().rev() {
       let suffix = arm.split_off(index);
@@ -782,21 +798,28 @@ pub(super) fn scope_returning_captures(
   }
 
   let mut scoped = Live::EMPTY;
-  for stmt in body.iter_mut() {
+  let last_guard = if matches!(body.last(), Some(Stmt::Return { values, .. }) if values.is_empty())
+  {
+    body.len().checked_sub(2)
+  } else {
+    None
+  };
+  for (index, stmt) in body.iter_mut().enumerate() {
+    let ends_function = Some(index) == last_guard;
     match stmt {
       Stmt::If(test, yes, no) => {
         let incoming = used | test.reads();
-        scoped |= scope(yes, incoming, constants, optimization)
-          | scope(no, incoming, constants, optimization);
+        scoped |= scope(yes, incoming, constants, optimization, ends_function)
+          | scope(no, incoming, constants, optimization, ends_function);
       }
       Stmt::ElseIf(arms, tail) => {
         let incoming = arms
           .iter()
           .fold(used, |live, (test, _)| live | test.reads());
         for (_, arm) in arms {
-          scoped |= scope(arm, incoming, constants, optimization);
+          scoped |= scope(arm, incoming, constants, optimization, ends_function);
         }
-        scoped |= scope(tail, incoming, constants, optimization);
+        scoped |= scope(tail, incoming, constants, optimization, ends_function);
       }
       _ => {}
     }

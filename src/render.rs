@@ -23,6 +23,7 @@ struct Scope {
   regs: Vec<String>,
   cells: HashMap<usize, String>,
   up: Vec<Binding>,
+  consecutive_closes: bool,
 }
 #[derive(Clone)]
 enum Binding {
@@ -179,7 +180,16 @@ impl Render {
       .filter(|(r, _)| node.cells.contains(*r))
       .map(|(r, name)| (r, allocate(format!("{name}Cell"), &mut used)))
       .collect();
-    Scope { regs, cells, up }
+    let consecutive_closes = f
+      .code
+      .windows(2)
+      .any(|pair| pair.iter().all(|word| word & 63 == 35));
+    Scope {
+      regs,
+      cells,
+      up,
+      consecutive_closes,
+    }
   }
   fn line(&mut self, indent: usize, s: &str) {
     self.out.push_str(&"  ".repeat(indent));
@@ -462,6 +472,14 @@ impl Render {
       if let Some((first, rest)) = body.split_first() {
         if first.local_initializer() == Some(*slots) {
           self.statement(first, n, &inner, id, level, true)?;
+          // Suffix locals share the same end unless the original compiler
+          // emitted distinct closes for nested captures.
+          if !s.consecutive_closes || n.captured & *slots == Registers::EMPTY {
+            return self.branch(rest, n, &inner, id, level);
+          }
+          if let [nested @ Stmt::Locals(..)] = rest {
+            return self.statement(nested, n, &inner, id, level, false);
+          }
           return self.block(rest, n, &inner, id, level);
         }
       }

@@ -377,6 +377,82 @@ fn keeps_fixed_method_results_together_before_capturing_them() -> Result<()> {
 }
 
 #[test]
+fn keeps_terminal_branch_captures_after_temporary_method_operands() -> Result<()> {
+  let terminal = r#"
+    function Play(panel, enabled)
+      if panel and enabled then
+        local handle = panel:Lookup("", "")
+        local effect = handle:Lookup("effect")
+        effect:Play()
+        effect:Show()
+        local image = handle:Lookup("image")
+        Later(40, function()
+          if image then image:Show() end
+          if effect then effect:Hide() end
+        end)
+      end
+    end
+  "#;
+  let nested = r#"
+    function PlayNested(panel, enabled)
+      if panel and enabled then
+        local handle = panel:Lookup("", "")
+        local effect = handle:Lookup("effect")
+        effect:Play()
+        do
+          local image = handle:Lookup("image")
+          Later(40, function()
+            if image then image:Show() end
+            if effect then effect:Hide() end
+          end)
+        end
+      end
+    end
+  "#;
+  let sample = format!("{terminal}\n{nested}");
+  check(
+    &sample,
+    r#"
+      local trace, pending = {}, {}
+      local function panel(label)
+        local effect, image, handle, root = {}, {}, {}, {}
+        local function record(action) trace[#trace + 1] = label .. ":" .. action end
+        function effect:Play() assert(self == effect); record("play") end
+        function effect:Show() assert(self == effect); record("effect show") end
+        function effect:Hide() assert(self == effect); record("effect hide") end
+        function image:Show() assert(self == image); record("image show") end
+        function handle:Lookup(name)
+          assert(self == handle and (name == "effect" or name == "image"))
+          record(name)
+          if name == "effect" then return effect end
+          return image
+        end
+        function root:Lookup(path, name)
+          assert(self == root and path == "" and name == "")
+          return handle
+        end
+        return root
+      end
+      function Later(delay, callback)
+        assert(delay == 40)
+        pending[#pending + 1] = callback
+      end
+      Play(panel("skipped"), false)
+      Play(panel("Ari"), true)
+      PlayNested(panel("Bo"), true)
+      assert(#pending == 2)
+      pending[2]()
+      pending[1]()
+      local actual = table.concat(trace, ",")
+      assert(actual == "Ari:effect,Ari:play,Ari:effect show,Ari:image,Bo:effect,Bo:play,Bo:image,Bo:image show,Bo:effect hide,Ari:image show,Ari:effect hide", actual)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(&sample)
+}
+
+#[test]
 fn releases_the_entry_method_receiver_copy_before_branch_captures() -> Result<()> {
   let template = r#"
     function ShowMenu(PARAMETER)

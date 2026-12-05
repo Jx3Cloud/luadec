@@ -126,6 +126,8 @@ pub(crate) struct Node<'a> {
   pub body: Option<Vec<Stmt>>,
   pub children: Vec<Node<'a>>,
   pub cells: Registers,
+  // Registers captured by child prototypes in the original instructions.
+  pub captured: Registers,
   pub entry_locals: Registers,
   pub parameter_names: Vec<Option<&'a str>>,
   // A local in this function must leave these global accesses visible in
@@ -150,6 +152,7 @@ impl<'a> Node<'a> {
       }
     }
     let mut lift = Lift::new(f, optimization);
+    let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
     let mut body = if f.signature[1] <= f.signature[3]
       && (f.signature[2] & 4 == 0 || (f.signature[2] & 7 == 7 && f.signature[1] < f.signature[3]))
       && f.signature[1] <= 200
@@ -183,6 +186,19 @@ impl<'a> Node<'a> {
         );
       }
       if lift.all_captures != Registers::EMPTY && f.code.iter().any(|word| word & 63 == 35) {
+        // Recover the nested local declarations before close trimming can
+        // wrap a whole arm in the scope of its innermost capture.
+        if matches!(f.code.as_slice(), [.., inner, outer, ret]
+          if matches!((fields(*inner), fields(*outer), fields(*ret)),
+            ((35, nested, ..), (35, enclosing, ..), (30, _, 1, _, _)) if nested > enclosing))
+        {
+          crate::simplify::scope_terminal_captures(
+            body,
+            Registers::below(incoming),
+            &f.constants,
+            optimization,
+          );
+        }
         crate::simplify::trim_closes(body, Registers::EMPTY, Registers::EMPTY);
       }
       let mut shadows = 0;
@@ -211,6 +227,7 @@ impl<'a> Node<'a> {
       body,
       children,
       cells,
+      captured: lift.all_captures,
       entry_locals: Registers::EMPTY,
       parameter_names,
       globals,
@@ -221,7 +238,6 @@ impl<'a> Node<'a> {
       Registers::EMPTY
     };
     if let Some(body) = &mut node.body {
-      let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
       if let Some(length) = entry_method_setup(f, incoming)
         .filter(|&length| length <= body.len() && lift.all_captures.contains(incoming + 1))
       {
@@ -239,7 +255,7 @@ impl<'a> Node<'a> {
       // Close trimming can already have put a capture inside a lexical
       // scope. A sibling arm is free to reuse that register.
       let unscoped_captures = crate::simplify::captures(body);
-      let branch_captures = crate::simplify::scope_returning_captures(
+      let branch_captures = crate::simplify::scope_terminal_captures(
         body,
         Registers::below(incoming),
         &f.constants,
