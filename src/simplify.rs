@@ -2236,6 +2236,21 @@ fn choice_tests_register(mut expression: &Expr, register: usize) -> bool {
   }
 }
 
+fn branch_updates_outer_local_before_call_results(arm: &[Stmt], guard: usize) -> bool {
+  let [update @ Stmt::Set(target, value), Stmt::Set(results, call), ..] = arm else {
+    return false;
+  };
+  matches!((target.as_slice(), value.as_slice()), ([Reg(outer)], [Call(..) | Method(..)])
+    if *outer < guard)
+    && !update.free_registers().contains(guard)
+    && matches!(call.as_slice(), [Call(..) | Method(..)])
+    && results.len() > 1
+    && results
+      .iter()
+      .enumerate()
+      .all(|(offset, target)| matches!(target, Reg(result) if *result == guard + 1 + offset))
+}
+
 fn simplify(
   body: &mut Vec<Stmt>,
   exit: Live,
@@ -2657,8 +2672,8 @@ fn simplify(
                     && matches!(key.as_ref(), K(_) | Reg(_) | RetainedLocal(_))),
                 _ => false,
               };
-              // A call or a materialized boolean can occupy a local
-              // below the registers the branch uses.
+              // A branch can reuse a temporary above the guard's local
+              // after writing a call result back into an outer local.
               let guard_local = matches!(value, Call(..) | Method(..)) || value.is_boolean();
               let before_branch_slot = keep_unused_initializers
                 && guard_local
@@ -2666,6 +2681,9 @@ fn simplify(
                 && [yes, no].into_iter().any(|arm| arm.first().is_some_and(|stmt| {
                   matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
                     || uses_next_slot(stmt)
+                    || (matches!(value, Call(..) | Method(..))
+                      && choice_tests_register(test, *r)
+                      && branch_updates_outer_local_before_call_results(arm, *r))
                 })));
               // The following statement can still use a slot above the
               // guard's local, including after an arm updates an outer local.

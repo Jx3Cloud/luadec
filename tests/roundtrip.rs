@@ -9013,6 +9013,50 @@ fn keeps_short_circuit_operands_in_separate_local_slots() -> Result<()> {
 }
 
 #[test]
+fn keeps_branch_guard_when_a_call_updates_an_outer_local() -> Result<()> {
+  let sample = r#"
+    function DisplayPrice(picker, info, free)
+      local price = info.price
+      local eligible = picker:IsDiscounted(info)
+      if eligible and not free then
+        price = math.floor(price * info.discount / 100)
+        local from, to = picker:GetDiscountDates(info)
+        ShowDiscount(price, from, to)
+      end
+      return price
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, picker = {}, {}
+      function picker:IsDiscounted(info)
+        trace[#trace + 1] = 'eligible'
+        return info.eligible
+      end
+      function picker:GetDiscountDates(info)
+        assert(info.discount == 80)
+        trace[#trace + 1] = 'dates'
+        return 'start', 'end', 'extra'
+      end
+      function ShowDiscount(price, from, to)
+        trace[#trace + 1] = table.concat({price, from, to}, '/')
+      end
+      local info = {price = 179, discount = 80}
+      assert(DisplayPrice(picker, info, false) == 179)
+      info.eligible = true
+      assert(DisplayPrice(picker, info, true) == 179)
+      assert(DisplayPrice(picker, info, false) == 143)
+      local actual = table.concat(trace, ',')
+      assert(actual == 'eligible,eligible,eligible,dates,143/start/end')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn value_choices_keep_lazy_lookups_and_return_one_value() -> Result<()> {
   check(
     include_str!("fixtures/value_choices.lua"),
