@@ -2311,8 +2311,8 @@ fn staged_field_pair(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
 }
 
 // With local receivers, Lua can stage the first value and write the second
-// directly. A following call or iterator must reuse the staging slot to
-// establish where the temporary ends.
+// directly. The next expression must reuse the staging slot to establish
+// where the temporary ends.
 fn staged_local_field_pair(
   body: &[Stmt],
   following: &[(Stmt, Live)],
@@ -2351,7 +2351,10 @@ fn staged_local_field_pair(
       matches!(from.as_slice(), [Call(_, _, base) | Method(_, _, _, base)] if base == slot)
         && following_call_at(following, *slot)
     }
-    (Reg(r) | RetainedLocal(r), _) if r < slot => following_call_at(following, *slot),
+    (Reg(r) | RetainedLocal(r), next) if r < slot => {
+      following_call_at(following, *slot)
+        || matches!(next, Some((Stmt::If(test, ..), _)) if guard_call_at(test, *slot))
+    }
     _ => false,
   };
   if result != slot

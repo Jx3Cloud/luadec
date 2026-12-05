@@ -295,6 +295,62 @@ fn retains_scalar_writes_below_guard_call_base() -> Result<()> {
 }
 
 #[test]
+fn recovers_parallel_field_pair_before_call_guard() -> Result<()> {
+  let sample = r#"
+    function RecordQuota(actor, record, cap)
+      record.initialLeft = 0
+      record.lastLeft = 0
+      local left = actor.GetRemainingQuota(7)
+      if cap >= left then return end
+      record.initialLeft, record.lastLeft = left, left
+      if not Extend(actor, record, cap) then
+        Discard(actor, record)
+        return
+      end
+      return record
+    end
+  "#;
+  let exercise = r#"
+    local values, trace = {}, {}
+    local record = setmetatable({}, {
+      __index = values,
+      __newindex = function(_, key, value)
+        values[key] = value
+        trace[#trace + 1] = key .. "=" .. value
+      end,
+    })
+    local actor = { accepts = true }
+    function actor.GetRemainingQuota(id)
+      assert(id == 7)
+      return 160
+    end
+    function Extend(owner, data, cap)
+      assert(owner == actor and data == record and cap == 140)
+      assert(data.initialLeft == 160 and data.lastLeft == 160)
+      trace[#trace + 1] = "extend"
+      return owner.accepts
+    end
+    function Discard(owner, data)
+      assert(owner == actor and data == record)
+      trace[#trace + 1] = "discard"
+    end
+    assert(RecordQuota(actor, record, 140) == record)
+    actor.accepts = false
+    assert(RecordQuota(actor, record, 140) == nil)
+    assert(RecordQuota(actor, record, 160) == nil)
+    return table.concat(trace, ",")
+  "#;
+  let with_local = sample.replace(
+    "record.initialLeft, record.lastLeft = left, left",
+    "local initial = left\n      record.lastLeft = left\n      record.initialLeft = initial",
+  );
+  check_executable_roundtrip(sample)?;
+  check_executable_roundtrip(&with_local)?;
+  check(sample, exercise, &[".initialLeft, "])?;
+  check(&with_local, exercise, &[])
+}
+
+#[test]
 fn recovers_the_else_join_after_a_return_in_a_loop() -> Result<()> {
   let sample = r#"
     function ChooseUnit(bytes)
