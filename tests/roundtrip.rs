@@ -6014,6 +6014,49 @@ fn recovers_staged_table_receivers_before_parallel_call_results() -> Result<()> 
 }
 
 #[test]
+fn recovers_parallel_field_results_before_a_table_and_loop_reuse_the_slots() -> Result<()> {
+  let sample = r#"
+    function Upgrade(read)
+      local record = {}
+      record.low, record.high = read()
+      local notes = {}
+      for i = 0, 2 do notes[i] = record.low end
+      return record, notes
+    end
+
+    function Explicit(read)
+      local record = {}
+      local first, last = read()
+      record.high = last
+      record.low = first
+      first = {}
+      for i = 0, 2 do first[i] = record.low end
+      return record, first
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local reads = 0
+      local function read()
+        reads = reads + 1
+        return reads + 70, reads + 90, 'discarded'
+      end
+      for call, upgrade in ipairs({Upgrade, Explicit}) do
+        local record, notes = upgrade(read)
+        assert(record.low == call + 70 and record.high == call + 90)
+        for i = 0, 2 do assert(notes[i] == record.low) end
+        assert(notes[3] == nil)
+      end
+      assert(reads == 2)
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
   let sample = r#"
     local last

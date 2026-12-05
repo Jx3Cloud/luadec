@@ -2260,7 +2260,13 @@ fn staged_call_values(body: &[Stmt], base: usize, count: usize) -> Option<(usize
 
 // Recover calls and stores without moving any receiver read past the call
 // or changing the right-to-left order of the stores.
-fn staged_field_assignment(body: &[Stmt], live: Live, parameters: Live) -> Option<(usize, Stmt)> {
+fn staged_field_assignment(
+  body: &[Stmt],
+  following: &[(Stmt, Live)],
+  live: Live,
+  parameters: Live,
+  cells: Live,
+) -> Option<(usize, Stmt)> {
   let mut base = None;
   let mut targets = Vec::new();
   let mut fields = 0;
@@ -2292,12 +2298,20 @@ fn staged_field_assignment(body: &[Stmt], live: Live, parameters: Live) -> Optio
   }
   let (producer, values) = staged_call_values(&body[..body.len() - count], base, count)?;
   let occupied = live | reads(&values);
-  // Literal keys on ordinary parameter slots need no receiver temporaries.
-  // The parallel assignment keeps Lua's right-to-left stores and restores
-  // the order in which the compiler sees the field names.
+  // A new table can reuse the first result slot, followed by the loop's
+  // three hidden controls. That placement rules out reserved result locals.
+  let reused_for_loop = matches!(following,
+    [.., (Stmt::For(index, ..) | Stmt::Each(index, ..), _), (next, _)]
+      if next.table_destination() == Some(base) && index.checked_sub(3) == Some(base + 1));
+  let receivers = if reused_for_loop {
+    !cells
+  } else {
+    parameters & !cells
+  };
+  // Literal keys on these local receivers need no receiver temporaries.
   if fields == count
     && targets.iter().all(|target| {
-      matches!(target, Field(table, _) if matches!(table.as_ref(), Reg(r) if parameters.contains(*r)))
+      matches!(target, Field(table, _) if matches!(table.as_ref(), Reg(r) if receivers.contains(*r)))
     })
     && occupied & crate::registers::range(base, base + count) == Live::EMPTY
   {
@@ -2614,7 +2628,7 @@ fn simplify(
     while !remaining.is_empty() {
       let assignment = staged_assignment(&remaining, live | pins)
         .or_else(|| staged_nonlocal_assignment(&remaining, live | pins))
-        .or_else(|| staged_field_assignment(&remaining, live | pins, parameters & !cells))
+        .or_else(|| staged_field_assignment(&remaining, &rev, live | pins, parameters, cells))
         .or_else(|| staged_field_pair(&remaining, live | pins))
         .or_else(|| staged_local_field_pair(&remaining, &rev, live | pins, cells));
       let mut s = if let Some((start, assignment)) = assignment {
