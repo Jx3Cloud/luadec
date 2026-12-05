@@ -245,20 +245,24 @@ impl Lift<'_> {
     if !super::values::value_instruction(self.f.code[start]) {
       return None;
     }
+    let roundtrip = self.optimization == OptimizationLevel::Roundtrip;
     let mut constructor_slots = Registers::EMPTY;
+    let mut prepared = Registers::EMPTY;
     for pc in start + 1..end.min(start + 32) {
       let (op, dest, count, other, _) = self.ins(pc)?;
       let call = matches!(first, 0 | 4..=6 | 11) && matches!(op, 28 | 29);
       let computed_return = op == 30 && count != 1;
       let store = matches!(op, 7..=9);
-      let direct = |operand| operand < base || operand >= 256;
-      let nested_comparison = self.optimization == OptimizationLevel::Roundtrip
-        && matches!(op, 23..=25)
-        && (count == base && direct(other) || other == base && direct(count));
+      // A comparison or indexed store can use two operands prepared after
+      // the guard. Its first temporary still shows where the free slots start.
+      let ready = |operand| operand < base || operand >= 256 || prepared.contains(operand);
+      let uses_base = (count == base && ready(other)) || (other == base && ready(count));
+      let nested_comparison = roundtrip && matches!(op, 23..=25) && uses_base;
       let tested = matches!(first, 5 | 6)
         && (op == 26 && dest == base || nested_comparison)
         && matches!(self.ins(pc + 1), Some((22, ..)));
-      if tested || dest == base && (call || computed_return || store) {
+      let indexed_store = roundtrip && op == 9 && dest < base && uses_base;
+      if tested || indexed_store || dest == base && (call || computed_return || store) {
         return Some(base);
       }
       // Stores into fresh table arguments are still part of the setup.
@@ -267,6 +271,9 @@ impl Lift<'_> {
       }
       if dest < base || !super::values::value_instruction(self.f.code[pc]) {
         break;
+      }
+      if (op != 28 || other == 2) && (op != 37 || count == 2) {
+        prepared |= slot(dest);
       }
       // A lower destination can reuse the temporaries above it.
       constructor_slots &= Registers::below(dest);

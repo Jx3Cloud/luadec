@@ -6724,6 +6724,84 @@ fn keeps_a_returning_guard_result_before_the_next_local() -> Result<()> {
 }
 
 #[test]
+fn keeps_guard_locals_below_prepared_comparisons_and_stores() -> Result<()> {
+  let sample = r#"
+    function Press()
+      local key = MessageKey()
+      local name = KeyName(key)
+      if name == "Close" then
+        if Window.kind == WindowKind.Message then
+          ClosePanelView(WindowKind.Message)
+        end
+        return 1
+      end
+    end
+
+    function ChangeScore(profile)
+      local allowed = profile.GetSelection()
+      if not allowed then return end
+      profile.score = profile.score + 1
+      if profile.GetRank() == 1 then
+        profile.score = profile.score + 3
+      end
+    end
+
+    function SaveScore(profile, names, saved)
+      local allowed = profile.GetSelection()
+      if allowed then
+        saved[names.current] = profile.score + 1
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      local keyName = "Close"
+      function MessageKey() record("key"); return 7 end
+      function KeyName(key) assert(key == 7); record("name"); return keyName end
+      Window = setmetatable({}, {__index = function(_, key) record(key); return 9 end})
+      WindowKind = setmetatable({}, {__index = function(_, key) record(key); return 9 end})
+      function ClosePanelView(kind) assert(kind == 9); record("close") end
+      assert(Press() == 1)
+      keyName = "Other"
+      assert(Press() == nil)
+
+      local function profile(allowed)
+        local fields = {score = 0}
+        function fields.GetSelection() record("selection"); return allowed end
+        function fields.GetRank() record("rank"); return 1 end
+        return setmetatable({}, {
+          __index = function(_, key)
+            if key == "score" then record("read") end
+            return fields[key]
+          end,
+          __newindex = function(_, key, value)
+            record("set " .. value)
+            fields[key] = value
+          end,
+        }), fields
+      end
+      local first, ari = profile("selected")
+      local second, bo = profile(false)
+      local names = setmetatable({}, {__index = function(_, key) record(key); return "Ari" end})
+      local saved = {}
+      ChangeScore(first)
+      ChangeScore(second)
+      SaveScore(first, names, saved)
+      SaveScore(second, names, saved)
+      assert(ari.score == 4 and bo.score == 0 and saved.Ari == 5)
+      local actual = table.concat(trace, ",")
+      assert(actual == "key,name,kind,Message,Message,close,key,name,selection,read,set 1,rank,read,set 4,selection,selection,current,read,selection", actual)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_guard_slot_before_an_effectful_branch_call() -> Result<()> {
   let sample = r#"
     local callbacks = {}
