@@ -2434,8 +2434,21 @@ fn simplify(
             }
             Stmt::Set(to, from) => {
               let used = next.free_registers();
-              matches!((slots.last(), to.as_slice(), from.as_slice()),
-                (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1)
+              let reserves_next_slot = matches!((slots.last(), to.as_slice(), from.as_slice()),
+                (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1);
+              // Copies directly above the nil group can mark where the
+              // branch allocated locals that receive their values later.
+              let before_copies = matches!(slots.last(), Some(Reg(last)) if
+                to.iter().enumerate().all(|(offset, target)| matches!(target, Reg(dst) if *dst == *last + 1 + offset)))
+                && !to.is_empty()
+                && to.len() == from.len()
+                && from
+                  .iter()
+                  .all(|value| matches!(value, Reg(_) | RetainedLocal(_)))
+                && slots
+                  .iter()
+                  .all(|slot| matches!(slot, Reg(r) if !live.contains(*r)));
+              (reserves_next_slot || before_copies)
                 && slots
                   .iter()
                   .all(|slot| matches!(slot, Reg(r) if !used.contains(*r)))

@@ -9013,6 +9013,51 @@ fn keeps_short_circuit_operands_in_separate_local_slots() -> Result<()> {
 }
 
 #[test]
+fn keeps_branch_local_nil_slots_before_register_copies() -> Result<()> {
+  let sample = r#"
+    function SetOffset(id)
+      local panel = Panel(id)
+      if panel then
+        local adjustment = panel.offset
+        local x, y
+        local dx = adjustment
+        local dy = adjustment
+        if adjustment > 64 and adjustment < 128 then
+          dx = 128 - adjustment
+          dy = adjustment
+        end
+        x = ProjectX(dx) + adjustment
+        y = ProjectY(dy) + adjustment
+        MovePanel(panel, x, y)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      function Panel(id)
+        record('panel:' .. id)
+        if id == 1 then return {offset = 45} end
+        if id == 2 then return {offset = 96} end
+      end
+      function ProjectX(x) record('x:' .. x); return x * 2 end
+      function ProjectY(y) record('y:' .. y); return y * 3 end
+      function MovePanel(_, x, y) record('move:' .. x .. '/' .. y) end
+      SetOffset(0)
+      SetOffset(1)
+      SetOffset(2)
+      local actual = table.concat(trace, ',')
+      assert(actual == 'panel:0,panel:1,x:45,y:45,move:135/180,panel:2,x:32,y:96,move:160/384')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_branch_guard_when_a_call_updates_an_outer_local() -> Result<()> {
   let sample = r#"
     function DisplayPrice(picker, info, free)
