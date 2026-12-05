@@ -2881,6 +2881,95 @@ fn retains_scalar_local_reassigned_by_a_returned_call() -> Result<()> {
 }
 
 #[test]
+fn retains_an_overwritten_scalar_in_the_slot_above_a_call_result() -> Result<()> {
+  let sample = r#"
+    function Paint(panel, count, total)
+      local width = panel:GetWidth()
+      local filled = 0
+      if count and total and total ~= 0 then
+        if count > total then
+          count = total
+        end
+        filled = count / total
+        panel:Move(filled * width)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local moves, widthReads = {}, 0
+      local panel = {}
+      function panel:GetWidth()
+        widthReads = widthReads + 1
+        return 120
+      end
+      function panel:Move(x) moves[#moves + 1] = x end
+      Paint(panel, 3, 4)
+      Paint(panel, 5, 4)
+      Paint(panel, 4, 0)
+      assert(widthReads == 3 and #moves == 2 and moves[1] == 90 and moves[2] == 120)
+      return table.concat(moves, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_terminal_scalar_after_a_call_result() -> Result<()> {
+  let sample = r#"
+    function Finish()
+      local value = Read()
+      local unused = 0
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local reads = 0
+      function Read() reads = reads + 1; return reads end
+      assert(select('#', Finish()) == 0)
+      assert(select('#', Finish()) == 0 and reads == 2)
+      return tostring(reads)
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_scalar_initializer_before_a_copy_into_the_same_local() -> Result<()> {
+  let sample = r#"
+    function Choose(panel, input)
+      local window = Lookup(panel)
+      if not window then return end
+      local active = 0
+      active = input
+      window:Accept(active)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local updates = {}
+      function Lookup(panel)
+        if panel == "closed" then return end
+        return {Accept = function(_, value) updates[#updates + 1] = panel .. ":" .. value end}
+      end
+      Choose("Ari", 4)
+      Choose("closed", 5)
+      Choose("Bo", 9)
+      local trace = table.concat(updates, ",")
+      assert(trace == "Ari:4,Bo:9")
+      return trace
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_an_unused_scalar_between_calls_to_preserve_their_bases() -> Result<()> {
   let sample = r#"
     ReadMarker("first")

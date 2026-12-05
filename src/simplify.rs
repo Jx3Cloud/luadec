@@ -2653,6 +2653,8 @@ fn simplify(
                       && (matches!(source, Call(..) | Method(..))
                         || keep_unused_initializers && matches!(source,
                           Binary("or" | "and", left, _) if matches!(&**left, Call(..) | Method(..)))
+                        || keep_unused_initializers && matches!(value, K(_) | Bool(_))
+                          && matches!(source, Reg(src) | RetainedLocal(src) if src < r)
                         || keep_unused_initializers && matches!(value, Nil)
                           && matches!(source, Field(..) | Global(_) | Up(_) | Binary(..) | Unary(..) | K(_) | Bool(_)))));
               // A nil write can clear a local already used by this block.
@@ -2682,6 +2684,24 @@ fn simplify(
               let updates_local_after_call = keep_unused_initializers
                 && matches!(value, K(_) | Bool(_))
                 && matches!(remaining.last(), Some(Stmt::Call { base, .. }) if *base > *r);
+              // A scalar initialized above a call result can go unread when
+              // the next branch assigns it or the function ends.
+              let after_call_result = keep_unused_initializers
+                && matches!(value, K(_) | Bool(_))
+                && matches!(remaining.last(), Some(Stmt::Set(to, from))
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(dst)], [Call(..) | Method(..)]) if *dst + 1 == *r))
+                && match following_assignment {
+                  Some(Stmt::Return { values, .. }) => values.is_empty(),
+                  Some(Stmt::If(test, yes, no)) if !test.reads().contains(*r) => {
+                    [yes, no].iter().any(|arm| {
+                      matches!(arm.iter().find(|stmt| stmt.free_registers().contains(*r)),
+                      Some(Stmt::Set(to, from)) if matches!(to.as_slice(), [Reg(dst)] if dst == r)
+                        && !reads(from).contains(*r))
+                    })
+                  }
+                  _ => false,
+                };
               // A declaration can reserve the slot below the hidden loop
               // controls or below a call's multiple results.
               let before_iterator_or_results = keep_unused_initializers
@@ -2757,6 +2777,7 @@ fn simplify(
                 && !initialized_before_effect
                 && !between_calls
                 && !updates_local_after_call
+                && !after_call_result
                 && !before_iterator_or_results
                 && !before_guard_results
                 && !before_guard_concat
