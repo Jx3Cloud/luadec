@@ -1402,6 +1402,12 @@ fn retains_a_field_receiver_below_the_next_call() -> Result<()> {
       profile.score = score
       Publish()
     end
+
+    function UpdateMethod(actor, score)
+      local profile = actor.profile
+      profile.score = score
+      actor:Publish("profile")
+    end
   "#;
   check(
     sample,
@@ -1418,6 +1424,10 @@ fn retains_a_field_receiver_below_the_next_call() -> Result<()> {
         record("lookup")
         return profile
       end})
+      function actor:Publish(kind)
+        assert(self == actor and kind == "profile")
+        record("method " .. observed)
+      end
       function Fetch() record("fetch"); return profile end
       function Publish(current)
         assert(current == actor or current == nil)
@@ -1425,9 +1435,92 @@ fn retains_a_field_receiver_below_the_next_call() -> Result<()> {
       end
       Update(actor, 33)
       Apply(57)
+      UpdateMethod(actor, 71)
       local trace = table.concat(log, ",")
-      assert(trace == "lookup,33,published 33,fetch,57,published 57")
+      assert(trace == "lookup,33,published 33,fetch,57,published 57,lookup,71,method 71")
       return trace
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_entry_locals_before_a_closure_and_a_bare_return() -> Result<()> {
+  let sample = r#"
+    local unused = 83
+    function Complete(key)
+      local ready = false
+      local previous = key
+      return
+    end
+  "#;
+  check(
+    sample,
+    "assert(select('#', Complete('done')) == 0); return 'ok'",
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn returns_the_local_assigned_from_a_call_after_a_guard() -> Result<()> {
+  let sample = r#"
+    function EnsurePanel()
+      local panel = FindPanel()
+      if panel then return end
+      panel = OpenPanel()
+      return panel
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local current, opened = nil, 0
+      function FindPanel() return current end
+      function OpenPanel()
+        opened = opened + 1
+        current = {}
+        return current, "ignored"
+      end
+      local panel, extra = EnsurePanel()
+      assert(panel == current and extra == nil and opened == 1)
+      assert(select('#', EnsurePanel()) == 0 and opened == 1)
+      return 'ok'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_a_comparison_local_below_the_returned_choice() -> Result<()> {
+  let sample = r#"
+    function CanPreview(actor)
+      local preview = GetPreviewSource()
+      return preview == PREVIEW_TYPE.OWNED and actor.complete
+    end
+    function CanKeep(actor)
+      local preview = GetPreviewSource()
+      return preview ~= PREVIEW_TYPE.OWNED or actor.complete
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local reads, source = 0, "peer"
+      PREVIEW_TYPE = {OWNED = "peer"}
+      function GetPreviewSource() return source end
+      local actor = setmetatable({}, {__index = function(_, key)
+        assert(key == 'complete')
+        reads = reads + 1
+        return 'selected'
+      end})
+      assert(CanPreview(actor) == 'selected' and CanKeep(actor) == 'selected')
+      source = 'member'
+      assert(CanPreview(actor) == false and CanKeep(actor) == true)
+      assert(reads == 2)
+      return 'ok'
     "#,
     &[],
   )?;

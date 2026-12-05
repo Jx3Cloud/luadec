@@ -617,10 +617,18 @@ fn unused_entry_locals(
         matches!(fields(*word), (9, table, key, value, _)
           if table < parameters && key >= 256 && value >= 256)
       });
+    let before_closure_or_return = optimization == OptimizationLevel::Roundtrip
+      && inert
+      && f.code.get(pc + 1).is_some_and(|word| match fields(*word) {
+        (36, base, ..) => base > register,
+        (30, _, 1, _, _) => true,
+        _ => false,
+      });
     if dest != register
       || !(inert || matches!(op, 5 | 6))
       || stmt.local_initializer() != Some(slot(register))
       || !(direct_store_after_copy
+        || before_closure_or_return
         || f
           .initial_write_base(pc + 1)
           .is_some_and(|next| next > register))
@@ -1150,7 +1158,13 @@ impl<'a> Lift<'a> {
         }
         8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
         9 => {
-          let receiver = if self.retains_assigned_field_receiver(pc, a, c) {
+          let before_method = self.optimization == OptimizationLevel::Roundtrip
+            && pc
+              .checked_sub(1)
+              .and_then(|prev| self.ins(prev))
+              .is_some_and(|(op, dest, _, _, _)| op == 6 && dest == a)
+            && matches!(self.ins(pc + 1), Some((11, base, receiver, _, _)) if base == a + 1 && receiver < a);
+          let receiver = if before_method || self.retains_assigned_field_receiver(pc, a, c) {
             Expr::RetainedLocal(a)
           } else {
             Reg(a)
@@ -1438,15 +1452,21 @@ impl<'a> Lift<'a> {
           }
         }
         30 => {
-          // Concatenating into a slot below its operands can update an
-          // existing local. Returning the expression inline would instead
-          // put the result in the slot used by the first operand.
+          // A concatenation or copied call result can update an existing
+          // local. Returning the expression inline would reuse the temporary.
           let updated_local = self.optimization == OptimizationLevel::Roundtrip
             && b == 2
             && pc
               .checked_sub(1)
               .and_then(|prev| self.ins(prev))
-              .is_some_and(|(op, dest, first, _, _)| op == 21 && dest == a && first > a);
+              .is_some_and(|(op, dest, source, _, _)| {
+                dest == a
+                  && source > a
+                  && (op == 21
+                    || op == 0
+                      && pc >= 2
+                      && matches!(self.ins(pc - 2), Some((28, call, _, 2, _)) if call == source))
+              });
           Stmt::Return {
             base: Some(a),
             values: if updated_local {
