@@ -9243,6 +9243,58 @@ fn keeps_stored_values_below_following_method_results() -> Result<()> {
 }
 
 #[test]
+fn keeps_empty_table_writes_before_loop_reassignment() -> Result<()> {
+  let sample = r#"
+    function TryGroup(counts)
+      local working = {}
+      working = CopyCounts(counts)
+      for key, count in pairs(counts) do
+        if count > 1 then
+          working[key] = working[key] - 2
+          if AcceptGroup(working, key) then
+            return true
+          else
+            working = {}
+            working = CopyCounts(counts)
+          end
+        end
+      end
+      return false
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local input = {4}
+      local previous
+      local trace = {}
+      function CopyCounts(counts)
+        assert(counts == input and counts[1] == 4)
+        local copy = {counts[1]}
+        assert(copy ~= previous)
+        previous = copy
+        trace[#trace + 1] = "copy"
+        return copy
+      end
+      local accept = false
+      function AcceptGroup(counts, key)
+        assert(counts == previous and counts[key] == 2)
+        trace[#trace + 1] = "test"
+        return accept
+      end
+      assert(TryGroup(input) == false)
+      accept = true
+      assert(TryGroup(input) == true)
+      local actual = table.concat(trace, ",")
+      assert(actual == "copy,test,copy,copy,test")
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_callback_receivers_below_the_next_lookup() -> Result<()> {
   let sample = r#"
     function Attach(panel)

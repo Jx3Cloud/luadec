@@ -2503,6 +2503,18 @@ fn simplify(
                 continue;
               }
               let empty_table = matches!(value, Table { fields, .. } if fields.is_empty());
+              // A constructor built in a higher slot and then moved was an
+              // assignment to an existing local. Keep the write before and
+              // after folding the constructor into the assignment.
+              let reassigns_empty_table = keep_unused_initializers
+                && match value {
+                  Table { base, .. } => empty_table && *base > *r,
+                  Reg(source) if source > r => matches!(remaining.last(), Some(Stmt::Set(to, from))
+                    if matches!((to.as_slice(), from.as_slice()),
+                      ([Reg(dst)], [Table { base, fields, .. }])
+                        if dst == source && base == source && fields.is_empty())),
+                  _ => false,
+                };
               let preserve_slot =
                 matches!(value, K(_) | Bool(_) | Nil) || (keep_unused_initializers && empty_table);
               // A call assignment requests a result even when the local is
@@ -2659,6 +2671,7 @@ fn simplify(
                         [Stmt::Set(to, from)] if matches!((to.as_slice(), from.as_slice()),
                           ([Reg(dst)], [Field(..)]) if dst == r))));
               if !overwritten_in_branches
+                && !reassigns_empty_table
                 && !initialized_before_assignment
                 && !assigned_result
                 && !preserve_local_copy
