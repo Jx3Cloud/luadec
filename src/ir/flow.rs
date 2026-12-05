@@ -342,6 +342,117 @@ impl Lift<'_> {
       .unwrap_or(Registers::ALL)
   }
 
+  // A discarded local can occupy the slot immediately before a new
+  // expression needs it as scratch space. Lua allocates these operands
+  // above the active locals, so keeping the old declaration in scope
+  // would move the expression's registers.
+  pub(super) fn releases_literal_slot(&self, pc: usize, end: usize, register: usize) -> bool {
+    let incoming = usize::from(self.f.signature[1]) + usize::from(self.f.signature[2] & 4 != 0);
+    let first_at_entry = pc == 0 && register == incoming;
+    let follows_call = pc
+      .checked_sub(1)
+      .and_then(|prior| self.ins(prior))
+      .is_some_and(|(op, base, _, results, _)| op == 28 && results == 1 && base <= register);
+    if !first_at_entry && !follows_call {
+      return false;
+    }
+    let start = pc + 1;
+    let Some((first, base, ..)) = self.ins(start) else {
+      return false;
+    };
+    if start >= end || base != register || !matches!(first, 0 | 4..=6 | 10 | 11) {
+      return false;
+    }
+    let slot = slot(register);
+    if self.captured_at(pc) & slot != Registers::EMPTY
+      || self.live_at(start) & slot != Registers::EMPTY
+    {
+      return false;
+    }
+    if first == 10 {
+      return !self.has_external_entry(pc, start + 1);
+    }
+    for at in start + 1..end.min(start + 32) {
+      let Some(flow) = self.instruction_flow(at) else {
+        return false;
+      };
+      let (op, dest, ..) = fields(self.f.code[at]);
+      let [Some((next, writes)), other] = flow.successors else {
+        return false;
+      };
+      if flow.reads & slot != Registers::EMPTY
+        && (writes & slot != Registers::EMPTY
+          || op == 28 && dest == register
+          || matches!(op, 23..=27))
+      {
+        return !self.has_external_entry(pc, at + 1);
+      }
+      if writes & slot != Registers::EMPTY || next != at + 1 || other.is_some() {
+        return false;
+      }
+    }
+    false
+  }
+
+  pub(super) fn guard_reserves_literal_slot(&self, pc: usize, end: usize, register: usize) -> bool {
+    let start = pc + 1;
+    let temporary = register + 1;
+    if !matches!(self.ins(start), Some((0 | 4..=6 | 11, base, ..)) if base == temporary) {
+      return false;
+    }
+    let Some(test) = self.next_guard_test(start, end) else {
+      return false;
+    };
+    let Some(join) = self
+      .target(test + 1)
+      .filter(|&target| target >= test + 2 && target < end)
+    else {
+      return false;
+    };
+    if !matches!(self.ins(join), Some((0 | 4..=6 | 11, base, ..)) if base == temporary) {
+      return false;
+    }
+    let reassigns_local = (join..end.min(join + 32))
+      .take_while(|&at| super::values::value_instruction(self.f.code[at]))
+      .any(|at| {
+        self.instruction_flow(at).is_some_and(|flow| {
+          matches!(flow.successors, [Some((_, written)), None] if written.contains(register))
+        })
+      });
+    reassigns_local
+      && self
+        .instruction_flow(test)
+        .is_some_and(|flow| flow.reads.contains(temporary))
+      && !self.live_at(start).contains(register)
+      && !self.has_external_entry(pc, test + 1)
+  }
+
+  pub(super) fn call_reassigns_nil_group(
+    &self,
+    pc: usize,
+    end: usize,
+    first: usize,
+    last: usize,
+  ) -> bool {
+    let count = last - first + 1;
+    let base = last + 1;
+    let start = pc + 1;
+    if !matches!(self.ins(start), Some((0 | 4..=6 | 11, dst, ..)) if dst == base) {
+      return false;
+    }
+    let call =
+      (start..end.min(start + 32)).find(|&at| !super::values::value_instruction(self.f.code[at]));
+    let Some(call) = call else {
+      return false;
+    };
+    matches!(self.ins(call), Some((28, dst, _, results, _)) if dst == base && results == count + 1)
+      && call + 1 + count <= end
+      && (0..count).all(|index| {
+        matches!(self.ins(call + 1 + index), Some((0, dst, src, ..))
+          if dst == last - index && src == base + count - 1 - index)
+      })
+  }
+
   // Solve liveness once per prototype. A later read can reach its producer
   // through arbitrarily many branches or loop visits. Only overwrites on the
   // traversed edge stop propagation.

@@ -5916,6 +5916,102 @@ fn generated_condition_loops_close_captures_after_their_tests() -> Result<()> {
 }
 
 #[test]
+fn generated_reassignments_preserve_compiler_local_boundaries() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(value) trace[#trace + 1] = value end
+    Dictionary = {names = {"oak", "pine", "ash"}, metrics = {3, 8, 13}}
+    Prefix, Suffix = "[", "]"
+    function Check(options) record("check:" .. options.key) end
+    function Normalize(key) record("lookup:" .. key); return key end
+    function Use(value)
+      if type(value) == "table" then value = value[1] .. "/" .. value.key end
+      if type(value) == "function" then value = value() end
+      record("use:" .. tostring(value))
+    end
+    function Finish(options) record("finish:" .. options.key) end
+    setmetatable(_G, {__index = function(_, name)
+      if name == "Extra" then record("extra"); return "unused" end
+    end})
+    for key = 1, 3 do
+      Probe(setmetatable({key = key, value = key, fallback = 9}, {
+        __newindex = function(t, name, value)
+          record("store:" .. name .. "=" .. tostring(value))
+          rawset(t, name, value)
+        end,
+      }))
+    end
+    return table.concat(trace, ",")
+  "#;
+  let verify = |body: &str| {
+    let sample = format!(
+      r#"
+      function Probe(options)
+        Check(options)
+        {body}
+        return Finish(options)
+      end
+      "#,
+    );
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+    check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())
+  };
+  for literal in ["''", "false", "71", "nil"] {
+    for expression in [
+      "options.value",
+      "Dictionary.names[Normalize(options.key)]",
+      "Dictionary.metrics[options.key] + options.fallback",
+      "Prefix .. options.key .. Suffix",
+      "#Dictionary.names",
+      "{key = options.key, Dictionary.names[options.key]}",
+      "options.value and Normalize(options.key) or Suffix",
+      "function() return options.key end",
+    ] {
+      verify(&format!(
+        "local value = {literal}\nvalue = {expression}\nUse(value)"
+      ))?;
+      if literal != "nil" {
+        verify(&format!(
+          "do local retired = {literal} end\nlocal value = {expression}\nUse(value)"
+        ))?;
+      }
+    }
+    for between in [
+      "options.visited = true",
+      "if options.key == 3 then Check(options) end",
+    ] {
+      verify(&format!(
+        "local value = {literal}\n{between}\nvalue = Dictionary.names[options.key]\nUse(value)"
+      ))?;
+    }
+    verify(&format!(
+      "options.visited = true, {literal}\nlocal value = Dictionary.names[options.key]\nUse(value)"
+    ))?;
+  }
+  for extra in ["Extra", "true, 7, nil"] {
+    verify(&format!(
+      "options.visited = true, {extra}\nlocal value = Dictionary.names[options.key]\nUse(value)"
+    ))?;
+  }
+  verify("local value, other\nvalue, other = Normalize(options.key)\nUse(value)\nUse(other)")?;
+  verify(
+    r#"
+    local first = ""
+    local second = false
+    local value = ""
+    if options.key == 3 then Check(options) end
+    value = Dictionary.names[options.key]
+    first = Normalize(options.key)
+    second = Normalize(options.key)
+    Use(value)
+    Use(first)
+    Use(second)
+    "#,
+  )?;
+  Ok(())
+}
+
+#[test]
 fn retains_the_source_local_of_a_single_testset_before_return() -> Result<()> {
   let sample = r#"
     function Convert(value)

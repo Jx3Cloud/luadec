@@ -29,6 +29,8 @@ pub(crate) enum Expr {
   K(usize),
   Bool(bool),
   Nil,
+  // The following computation allocates its operands above this original write.
+  RetainedLiteral(Box<Expr>),
   Field(Box<Expr>, Box<Expr>),
   Unary(&'static str, Box<Expr>),
   // A field update can retain the first slot of its prepared operands.
@@ -69,6 +71,7 @@ pub(crate) struct ConditionalScope {
 pub(crate) enum LocalScopeEnd {
   Inferred,
   Shared,
+  BeforeReuse,
 }
 
 #[derive(Debug)]
@@ -336,6 +339,7 @@ impl<'a> Node<'a> {
         optimization,
       );
       body.splice(..0, initial);
+      crate::simplify::restore_literal_initializers(body);
       // At entry Lua clears every non-argument stack slot. A captured slot
       // can be changed indirectly and the legacy vararg table is an input.
       crate::simplify::initial_nil(
@@ -1615,6 +1619,64 @@ impl<'a> Lift<'a> {
     };
     Some((yes, no))
   }
+  // With more values than targets Lua evaluates the entire expression
+  // list in consecutive slots, then stores only the assigned prefix.
+  fn retain_discarded_assignment_values(
+    &self,
+    pc: usize,
+    end: usize,
+    body: &mut Vec<Stmt>,
+    stmt: &mut Stmt,
+  ) -> Option<()> {
+    let Stmt::Set(to, from) = stmt else {
+      return None;
+    };
+    let ([target @ (Expr::Global(_) | Expr::Up(_) | Expr::Field(..))], [Reg(base)]) =
+      (to.as_slice(), from.as_slice())
+    else {
+      return None;
+    };
+    let (_, last, ..) = self.ins(pc.checked_sub(1)?)?;
+    if last <= *base || target.reads() & !Registers::below(*base) != Registers::EMPTY {
+      return None;
+    }
+    let count = last - *base + 1;
+    let first = pc.checked_sub(count)?;
+    let previous = body.len().checked_sub(count)?;
+    let next = pc + 1;
+    if next >= end
+      || !matches!(self.ins(next),
+        Some((4..=6 | 10 | 11, allocation, ..)) if allocation <= *base
+      )
+      || (self.live_at(next) | self.captured_at(pc)) & range(*base, last + 1) != Registers::EMPTY
+    {
+      return None;
+    }
+    let mut values = Vec::with_capacity(count);
+    for (offset, producer) in body[previous..].iter().enumerate() {
+      let register = *base + offset;
+      let (op, a, b, c, _) = self.ins(first + offset)?;
+      if a != register || !(matches!(op, 0 | 1 | 4..=6) || op == 2 && c == 0 || op == 3 && a == b) {
+        return None;
+      }
+      let Stmt::Set(lhs, rhs) = producer else {
+        return None;
+      };
+      let ([Reg(dst)], [value]) = (lhs.as_slice(), rhs.as_slice()) else {
+        return None;
+      };
+      if *dst != register || value.reads() & !Registers::below(*base) != Registers::EMPTY {
+        return None;
+      }
+      values.push(value.clone());
+    }
+    if self.has_external_entry(first, pc + 1) {
+      return None;
+    }
+    body.truncate(previous);
+    *from = values;
+    Some(())
+  }
   fn else_region(
     &mut self,
     start: usize,
@@ -2450,6 +2512,29 @@ impl<'a> Lift<'a> {
       };
       if next > end {
         return None;
+      }
+      let mut stmt = if self.optimization == OptimizationLevel::Roundtrip {
+        let single_literal = op == 1 || op == 2 && c == 0 || op == 3 && a == b;
+        if single_literal && self.releases_literal_slot(pc, end, a) {
+          Stmt::Locals(slot(a), vec![stmt], LocalScopeEnd::BeforeReuse)
+        } else if single_literal && self.guard_reserves_literal_slot(pc, end, a)
+          || op == 3 && a < b && self.call_reassigns_nil_group(pc, end, a, b)
+        {
+          let Stmt::Set(to, mut values) = stmt else {
+            unreachable!();
+          };
+          Stmt::Set(
+            to,
+            vec![Expr::RetainedLiteral(Box::new(values.pop().unwrap()))],
+          )
+        } else {
+          stmt
+        }
+      } else {
+        stmt
+      };
+      if self.optimization == OptimizationLevel::Roundtrip && matches!(op, 7..=9) {
+        self.retain_discarded_assignment_values(pc, end, &mut body, &mut stmt);
       }
       let terminates = matches!(stmt, Stmt::Return { .. } | Stmt::Break);
       body.push(stmt);

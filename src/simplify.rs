@@ -1493,6 +1493,35 @@ pub(super) fn scope_function_closes(body: &mut Vec<Stmt>, incoming: Live) {
   scope_closes(body, incoming, Live::EMPTY, ClosePosition::Function);
 }
 
+pub(super) fn restore_literal_initializers(body: &mut [Stmt]) {
+  for stmt in body {
+    match stmt {
+      Stmt::Set(_, values) => {
+        for value in values {
+          if let RetainedLiteral(inner) = value {
+            *value = std::mem::replace(inner.as_mut(), Nil);
+          }
+        }
+      }
+      Stmt::Locals(_, block, ..)
+      | Stmt::For(_, _, block, _)
+      | Stmt::Each(_, _, _, block, _)
+      | Stmt::Repeat(block, ..) => restore_literal_initializers(block),
+      Stmt::If(_, first, second) | Stmt::While(first, _, second, ..) => {
+        restore_literal_initializers(first);
+        restore_literal_initializers(second);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (_, arm) in arms {
+          restore_literal_initializers(arm);
+        }
+        restore_literal_initializers(tail);
+      }
+      _ => {}
+    }
+  }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ScopeReservations {
   pub nil: Live,
@@ -2288,6 +2317,7 @@ pub fn block(
       if let Stmt::Set(lhs, rhs) = stmt {
         starts_binding = closure_destination(lhs, rhs) & !prior_pins;
       }
+      let closure_slots = starts_binding;
       if let Some(Stmt::Set(lhs, rhs)) = i.checked_sub(1).and_then(|prior| body.get(prior)) {
         // An explicit nil initialization is still part of the original
         // local declaration when it immediately precedes the closure.
@@ -2301,7 +2331,17 @@ pub fn block(
       if segments.last().is_some_and(|(index, ..)| *index == start) {
         segments.pop();
       }
-      segments.push((start, pins, pins & !starts_binding));
+      let mut entry_pins = pins & !starts_binding;
+      if optimization == OptimizationLevel::Roundtrip && start == i {
+        if let Some(Stmt::Set(to, from)) = start.checked_sub(1).and_then(|at| body.get(at)) {
+          // Keep the preceding initializer available to the reassignment
+          // pass even when the two writes fall in different capture windows.
+          if let ([Reg(reg)], [K(_) | Bool(_) | Nil]) = (to.as_slice(), from.as_slice()) {
+            entry_pins |= closure_slots & bit(*reg);
+          }
+        }
+      }
+      segments.push((start, pins, entry_pins));
       previous = pins;
     }
     // Subsequent writes to this register can no longer affect the closure.
@@ -3599,6 +3639,7 @@ fn simplify(
         }
         simplify_arm(tail, None);
       }
+      Stmt::Locals(_, _, LocalScopeEnd::BeforeReuse) => {}
       Stmt::Locals(slots, b, ..) => {
         let captured = captures(b);
         simplify_capture_scope(
@@ -3778,7 +3819,7 @@ fn simplify(
                   if dst == first && live.contains(*last)
                     && matches!(receiver.as_ref(), Reg(table) | RetainedLocal(table) if table < first));
               let reserves_next_slot = matches!((slots.last(), to.as_slice(), from.as_slice()),
-                (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1);
+                (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | RetainedLiteral(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1);
               let before_table = matches!((slots.last(), to.as_slice(), from.as_slice()),
                 (Some(Reg(last)), [Reg(dst)], [Table { base, .. }]) if *dst == *last + 1 && base == dst);
               // Copies directly above the nil group can mark where the
@@ -3911,7 +3952,14 @@ fn simplify(
                     }
                     (
                       [Reg(next)],
-                      [K(_) | Bool(_) | Nil | Table { .. } | Field(..) | Unary(..) | Binary(..)],
+                      [K(_)
+                      | Bool(_)
+                      | Nil
+                      | RetainedLiteral(_)
+                      | Table { .. }
+                      | Field(..)
+                      | Unary(..)
+                      | Binary(..)],
                     ) => *next == *r + 1,
                     // A call's first result reveals the same boundary
                     // when its other results occupy adjacent slots.
@@ -3929,10 +3977,19 @@ fn simplify(
                   }
                   _ => false,
                 };
-              // Calls and constructors can assign back from a temporary.
-              // Scalar expressions can assign directly after a nil declaration.
-              let initialized_before_assignment = preserve_slot
-                && following_assignment.is_some_and(|stmt| {
+              // A lexical slot can be initialized and then assigned again
+              // before the first read. Keep the original initialization.
+              let next_write = rev
+                .iter()
+                .rev()
+                .find(|(stmt, _)| !uses_only_lower_registers(stmt, *r, cells))
+                .map(|(stmt, _)| stmt);
+              let initialized_before_assignment = preserve_slot && (
+                keep_unused_initializers && next_write.is_some_and(|stmt| {
+                  stmt.local_initializer() == Some(bit(*r))
+                    || matches!(stmt, Stmt::Set(to, from) if closure_destination(to, from) == bit(*r))
+                })
+                || following_assignment.is_some_and(|stmt| {
                   let Stmt::Set(to, from) = stmt else {
                     return false;
                   };
@@ -3943,20 +4000,9 @@ fn simplify(
                           .iter()
                           .any(|target| matches!(target, Reg(dst) if dst == r))
                     }
-                    ([Reg(next)], [source]) if next == r && keep_unused_initializers => {
-                      matches!(source, Binary("or" | "and", left, _, _)
-                        if matches!(&**left, Call(..) | Method(..)))
-                        || matches!(value, K(_) | Bool(_))
-                          && matches!(source, Reg(src) | RetainedLocal(src) if src < r)
-                        || matches!(value, Nil)
-                          && (matches!(
-                            source,
-                            Field(..) | Global(_) | Up(_) | Binary(..) | Unary(..) | K(_) | Bool(_)
-                          ) || matches!(source, Table { base, .. } if *base == *r + 1))
-                    }
                     _ => false,
                   }
-                });
+                }));
               // A nil write can clear an iterator or a local already read
               // by the guard or this block. A preceding write alone can
               // instead be a reused temporary.

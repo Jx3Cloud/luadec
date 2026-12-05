@@ -293,6 +293,7 @@ impl Render {
     let mut sub = |v: &Expr| self.expr(v, n, s, id, level);
     Ok(match e {
       Reg(r) | RetainedLocal(r) => s.register(*r)?.read(),
+      RetainedLiteral(value) => self.expr(value, n, s, id, level)?,
       Up(i) => s.up.get(*i).context("invalid IR upvalue")?.read(),
       K(k) => lua_literal(
         n.f.constants.get(*k).context("invalid constant")?,
