@@ -248,7 +248,11 @@ impl Lift<'_> {
     let roundtrip = self.optimization == OptimizationLevel::Roundtrip;
     let mut constructor_slots = Registers::EMPTY;
     let mut prepared = Registers::EMPTY;
+    let mut fallback_jump = None;
     for pc in start + 1..end.min(start + 32) {
+      if fallback_jump == Some(pc) {
+        continue;
+      }
       let (op, dest, count, other, _) = self.ins(pc)?;
       let call = matches!(first, 0 | 4..=6 | 11) && matches!(op, 28 | 29);
       let computed_return = op == 30 && count != 1;
@@ -268,6 +272,22 @@ impl Lift<'_> {
       }
       // Stores into fresh table arguments are still part of the setup.
       if constructor_slots.contains(dest) && (op == 9 || op == 34 && count != 0 && other != 0) {
+        continue;
+      }
+      // A truthy argument can skip a single default load into its own slot.
+      // The default and the value it replaces both leave the call base intact.
+      if roundtrip
+        && op == 26
+        && other == 1
+        && dest > base
+        && prepared.contains(dest)
+        && pc + 2 < end
+        && matches!(self.ins(pc + 1), Some((22, ..)))
+        && self.target(pc + 1) == Some(pc + 3)
+        && matches!(self.ins(pc + 2),
+          Some((1 | 4 | 5, fallback, ..) | (2, fallback, _, 0, _)) if fallback == dest)
+      {
+        fallback_jump = Some(pc + 1);
         continue;
       }
       if dest < base || !super::values::value_instruction(self.f.code[pc]) {

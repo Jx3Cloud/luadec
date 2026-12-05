@@ -9052,6 +9052,49 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn keeps_guard_locals_before_call_argument_defaults() -> Result<()> {
+  let sample = r#"
+    function Send(item, preset)
+      local rule = preset.rule or 0
+      if rule == item.requiredRule then
+        Publish(item.slot, preset.left or 0, preset.right or 0, 0)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(entry) trace[#trace + 1] = entry end
+      local function observe(label, fields)
+        return setmetatable({}, {__index = function(_, key)
+          record(label .. ':' .. key)
+          return fields[key]
+        end})
+      end
+      function Publish(...)
+        assert(select('#', ...) == 4)
+        record(table.concat({...}, '/'))
+      end
+
+      Send(observe('item', {requiredRule = 0, slot = 7}),
+           observe('preset', {rule = false, left = 0, right = 3}))
+      Send(observe('item', {requiredRule = 0, slot = 8}),
+           observe('preset', {rule = 0, left = false}))
+      Send(observe('item', {requiredRule = 1, slot = 9}),
+           observe('preset', {rule = nil}))
+      local actual = table.concat(trace, ',')
+      assert(actual == 'preset:rule,item:requiredRule,item:slot,preset:left,preset:right,7/0/3/0,'
+                     .. 'preset:rule,item:requiredRule,item:slot,preset:left,preset:right,8/0/0/0,'
+                     .. 'preset:rule,item:requiredRule')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn branch_locals_can_reuse_nil_slots_before_a_boolean_argument() -> Result<()> {
   let sample = r#"
     function Confirm(view, click)
