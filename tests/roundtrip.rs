@@ -1897,6 +1897,159 @@ fn preserves_the_old_binding_while_an_already_captured_table_is_replaced() -> Re
 }
 
 #[test]
+fn generated_loop_records_keep_fields_before_the_first_capture() -> Result<()> {
+  let exercise = r#"
+    local seen, trace = {}, {}
+    function Record(entry)
+      seen[#seen + 1] = entry
+      trace[#trace + 1] = 'entry:' .. entry.label .. ':' .. tostring(entry.selected)
+    end
+    SetConfig(setmetatable({}, {__index = function(_, key)
+      assert(key == 'current')
+      local previous = seen[#seen]
+      if previous and previous.update then
+        trace[#trace + 1] = 'update:' .. previous.update(-previous.label)
+      end
+      trace[#trace + 1] = 'lookup'
+      return 2
+    end}))
+    local entries = Choose({1, 2, 3})
+    assert(#entries == 3)
+    for index, entry in ipairs(entries) do
+      assert(entry == seen[index] and entry.label == index and entry.ready)
+      if entry.update then assert(entry.update() == (index < 3 and -index or index)) end
+    end
+    return table.concat(trace, ',')
+  "#;
+  let callback = "function(new) if new then item = new end; return item end";
+  for loop_header in CAPTURE_TEST_LOOPS {
+    for comparison in [
+      "item == threshold",
+      "item ~= threshold",
+      "item < threshold",
+      "threshold < item",
+    ] {
+      let inline = comparison.replace("threshold", "config.current");
+      for capture in [false, true] {
+        let field = if capture {
+          format!(", update = {callback}")
+        } else {
+          String::new()
+        };
+        let store = if capture {
+          format!("\n        entry.update = {callback}")
+        } else {
+          String::new()
+        };
+        for initialization in [
+          format!("local entry = {{label = item, ready = true, selected = {inline}{field}}}"),
+          format!(
+            "local threshold = config.current\n        local entry = {{label = item, ready = true, selected = {comparison}{field}}}"
+          ),
+          format!(
+            "local entry = {{label = item, ready = true}}\n        entry.selected = {inline}{store}"
+          ),
+        ] {
+          let sample = format!(
+            r#"
+    local config = {{}}
+    function SetConfig(value) config = value end
+    function Choose(items)
+      local results = {{}}
+      {loop_header}
+        {initialization}
+        Record(entry)
+        table.insert(results, entry)
+      end
+      return results
+    end
+  "#
+          );
+          check_executable_roundtrip(&sample)?;
+          check(&sample, exercise, &[]).with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+const CAPTURE_TEST_LOOPS: [&str; 3] = [
+  "for _, item in pairs(items) do",
+  "for _, item in ipairs(items) do",
+  "for item = 1, #items do",
+];
+
+#[test]
+fn generated_rk_operands_distinguish_open_captures_from_snapshots() -> Result<()> {
+  let callback = "function(new) if new then item = new end; return item end";
+  let publications = [
+    "local function update(new)\n          if new then item = new end\n          return item\n        end\n        Publish(update)".to_owned(),
+    format!("Publish({callback})"),
+    format!("Publish({{update = {callback}}})"),
+  ];
+  for loop_header in CAPTURE_TEST_LOOPS {
+    for (expression, live_result, snapshot_result) in [
+      ("operand == config.current", "false", "true"),
+      ("operand - config.current", "5", "0"),
+      ("config.current - operand", "-5", "0"),
+      ("(operand + config.current) % 2", "1", "0"),
+    ] {
+      for (declaration, operand, expected) in [
+        ("", "item", live_result),
+        ("local snapshot = item", "snapshot", snapshot_result),
+      ] {
+        let expression = expression.replace("operand", operand);
+        let exercise = format!(
+          r#"
+    local update, trace
+    trace = {{}}
+    function Publish(callback)
+      update = type(callback) == 'table' and callback.update or callback
+    end
+    SetConfig(setmetatable({{}}, {{__index = function(_, key)
+      assert(key == 'current')
+      local old = update()
+      update(old + 5)
+      trace[#trace + 1] = tostring(old)
+      return old
+    end}}))
+    local entries = Choose({{1, 2, 3}})
+    assert(#entries == 3)
+    for index, entry in ipairs(entries) do
+      assert(entry.label == index and entry.read() == index + 5)
+      assert(entry.selected == {expected})
+    end
+    return table.concat(trace, ',')
+  "#
+        );
+        for publication in &publications {
+          let sample = format!(
+            r#"
+    local config = {{}}
+    function SetConfig(value) config = value end
+    function Choose(items)
+      local results = {{}}
+      {loop_header}
+        {publication}
+        {declaration}
+        local entry = {{ label = item, selected = {expression}, read = function() return item end }}
+        table.insert(results, entry)
+      end
+      return results
+    end
+  "#
+          );
+          check_executable_roundtrip(&sample)?;
+          check(&sample, &exercise, &[]).with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn recovers_table_fields_before_a_loop_reuses_the_closure_slot() -> Result<()> {
   let sample = r#"
     local name

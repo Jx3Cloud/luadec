@@ -218,12 +218,21 @@ fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
 struct UseSite {
   reg: usize,
   captured: Live,
+  cells: Live,
+  delays_captured_read: bool,
   count: usize,
   earlier_effect: bool,
   ordered: bool,
   replacement: Option<Expr>,
 }
 impl UseSite {
+  fn native_register(&self, value: &Expr) -> Option<usize> {
+    match value {
+      Reg(slot) | RetainedLocal(slot) if !self.cells.contains(*slot) => Some(*slot),
+      _ => None,
+    }
+  }
+
   fn visit(&mut self, e: &mut Expr, level: usize) {
     if level > 55 {
       self.count = 2;
@@ -248,6 +257,30 @@ impl UseSite {
         self.visit(a, level + 1);
         self.earlier_effect = true; // the right operand can be skipped
         self.visit(b, level + 1);
+      }
+      Binary(
+        "==" | "~=" | "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%" | "^",
+        a,
+        b,
+        _,
+      ) => {
+        if let Some(lhs) = self.native_register(a) {
+          // An RK operand that names a native local has no load instruction.
+          // Its register is read after the other operand's setup completes.
+          if lhs != self.reg {
+            self.visit(b, level + 1);
+            self.visit(a, level + 1);
+          } else {
+            // Replacing a snapshot with a captured local would defer that
+            // read until after the other operand could change the binding.
+            self.ordered &= !self.delays_captured_read || b.inert();
+            self.visit(a, level + 1);
+            self.visit(b, level + 1);
+          }
+        } else {
+          self.visit(a, level + 1);
+          self.visit(b, level + 1);
+        }
       }
       Field(a, b) | Binary(_, a, b, _) => {
         self.visit(a, level + 1);
@@ -286,6 +319,16 @@ impl UseSite {
   }
 }
 pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live) -> bool {
+  substitute_with_cells(s, reg, value, captured, Live::ALL)
+}
+
+fn substitute_with_cells(
+  s: &mut Stmt,
+  reg: usize,
+  value: &Expr,
+  captured: Live,
+  cells: Live,
+) -> bool {
   if let Stmt::List(table, ..) = s {
     // SETLIST reads the destination after the VM has evaluated its elements.
     // The Lua helper takes the table as its first argument. Keep that order
@@ -297,6 +340,9 @@ pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live)
   let mut site = UseSite {
     reg,
     captured,
+    cells,
+    delays_captured_read: matches!(value, Reg(slot) | RetainedLocal(slot)
+      if captured.contains(*slot) && !cells.contains(*slot)),
     count: 0,
     earlier_effect: false,
     ordered: true,
@@ -637,21 +683,47 @@ fn staged_constructor(
   Some(after)
 }
 
-// Before propagation the only expression that captures slots is the RHS of
-// CLOSURE. A slot used as a temporary before its first capture is still free
-// to inline. Within a conditional or loop, conservatively pin it on entry.
+fn expression_captures(value: &Expr) -> Live {
+  match value {
+    Closure { .. } => value.reads(),
+    Field(left, right) | Binary(_, left, right, _) => {
+      expression_captures(left) | expression_captures(right)
+    }
+    Call(callee, args, _) | Method(callee, _, args, _) => {
+      expression_captures(callee) | operand_captures(args)
+    }
+    Unary(_, value) | Spread(value) => expression_captures(value),
+    Table { fields, .. } => fields.iter().fold(Live::EMPTY, |slots, (key, value)| {
+      slots | key.as_ref().map_or(Live::EMPTY, expression_captures) | expression_captures(value)
+    }),
+    _ => Live::EMPTY,
+  }
+}
+
+fn operand_captures(values: &[Expr]) -> Live {
+  values.iter().fold(Live::EMPTY, |slots, value| {
+    slots | expression_captures(value)
+  })
+}
+
+// A closure can already be folded into an expression when a scope is
+// simplified again. Its position still determines when the slot is exposed.
 fn new_captures(stmt: &Stmt) -> Live {
   match stmt {
-    Stmt::Set(_, rhs) => rhs
-      .iter()
-      .filter(|x| matches!(x, Closure { .. }))
-      .fold(Live::EMPTY, |m, x| m | x.reads()),
-    Stmt::If(_, a, b) | Stmt::While(a, _, b) => captures(a) | captures(b),
-    Stmt::ElseIf(arms, tail) => arms
-      .iter()
-      .fold(captures(tail), |m, (_, b)| m | captures(b)),
+    Stmt::Set(lhs, rhs) => operand_captures(lhs) | operand_captures(rhs),
+    Stmt::If(test, a, b) | Stmt::While(a, test, b) => {
+      expression_captures(test) | captures(a) | captures(b)
+    }
+    Stmt::ElseIf(arms, tail) => arms.iter().fold(captures(tail), |slots, (test, b)| {
+      slots | expression_captures(test) | captures(b)
+    }),
     Stmt::Locals(slots, b) => captures(b) & !*slots,
-    Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Repeat(b, _) => captures(b),
+    Stmt::For(_, bounds, b, _) | Stmt::Each(_, _, bounds, b, _) => {
+      operand_captures(bounds) | captures(b)
+    }
+    Stmt::Repeat(b, test) => captures(b) | expression_captures(test),
+    Stmt::Call { expression, .. } => expression_captures(expression),
+    Stmt::Return { values, .. } | Stmt::List(_, _, values) => operand_captures(values),
     _ => Live::EMPTY,
   }
 }
@@ -2767,6 +2839,32 @@ fn following_open_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
   false
 }
 
+fn simplify_capture_scope(
+  body: &mut Vec<Stmt>,
+  exit: Live,
+  on_break: Live,
+  pins: Live,
+  fresh_captures: Live,
+  settings: &Simplification<'_>,
+) {
+  if fresh_captures != Live::EMPTY {
+    if let Some(first) = body
+      .iter()
+      .position(|stmt| new_captures(stmt) & fresh_captures != Live::EMPTY)
+      .filter(|&index| index > 0)
+    {
+      // Finish initializers while fresh bindings are still private, then
+      // rejoin the scope with its open bindings protected.
+      let mut tail = body.split_off(first);
+      simplify(&mut tail, exit, on_break, pins, settings);
+      let required = before(&tail, exit, on_break);
+      simplify(body, required, on_break, pins & !fresh_captures, settings);
+      body.append(&mut tail);
+    }
+  }
+  simplify(body, exit, on_break, pins, settings);
+}
+
 fn simplify(
   body: &mut Vec<Stmt>,
   exit: Live,
@@ -2868,37 +2966,20 @@ fn simplify(
       }
       Stmt::Locals(slots, b) => {
         let captured = captures(b);
-        let scoped_pins = pins | captured;
-        let local_captures = captured & *slots & !pins;
-        let exit = live & !*slots;
-        let first_capture = (local_captures != Live::EMPTY)
-          .then(|| {
-            b.iter()
-              .position(|stmt| new_captures(stmt) & local_captures != Live::EMPTY)
-          })
-          .flatten();
-        if let Some(first) = first_capture.filter(|&index| index > 0) {
-          // Finish initializers before the bindings are captured, then fold
-          // the callable and its arguments together with the captures protected.
-          let mut tail = b.split_off(first);
-          simplify(&mut tail, exit, on_break, scoped_pins, settings);
-          let required = before(&tail, exit, on_break);
-          simplify(
-            b,
-            required,
-            on_break,
-            scoped_pins & !local_captures,
-            settings,
-          );
-          b.append(&mut tail);
-        }
-        simplify(b, exit, on_break, scoped_pins, settings);
+        simplify_capture_scope(
+          b,
+          live & !*slots,
+          on_break,
+          pins | captured,
+          captured & *slots & !pins,
+          settings,
+        );
       }
       Stmt::For(index, _, b, local) | Stmt::Each(index, _, _, b, local) => {
-        let pins = if keep_unused_initializers {
-          pins | *local
+        let local = if keep_unused_initializers {
+          *local
         } else {
-          pins
+          Live::EMPTY
         };
         // The three loop controls sit above the enclosing locals and
         // immediately below the first visible loop variable.
@@ -2907,7 +2988,7 @@ fn simplify(
           iterator_values: iterator_values | visible_iterators,
           ..*settings
         };
-        simplify(b, across, live, pins, &inner);
+        simplify_capture_scope(b, across, live, pins | local, local & !pins, &inner);
       }
       Stmt::Repeat(b, c) => {
         b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
@@ -3686,7 +3767,7 @@ fn simplify(
                 && !before_callback_setup
                 && through(next, *after, on_break) & bit(*r) == Live::EMPTY
                 && (store_field_function(next, *r, value, cells)
-                  || substitute(next, *r, value, pins))
+                  || substitute_with_cells(next, *r, value, pins, cells))
               {
                 live = live_in(next, *after, on_break) | pins;
                 changed = true;
