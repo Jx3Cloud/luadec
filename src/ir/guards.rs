@@ -388,9 +388,20 @@ impl Lift<'_> {
     end: usize,
     depth: usize,
     local_target: impl Fn(usize) -> usize,
+    loop_exit: Option<usize>,
   ) -> Option<(usize, Expr)> {
     let first_jump = local_target(self.target(first + 1)?);
-    if first_jump <= first + 2 || first_jump > end {
+    // The body region stops before the back jump. Terms of a while
+    // condition can share the exit immediately after that jump.
+    let last_target = if self.optimization == OptimizationLevel::Roundtrip
+      && loop_exit == Some(end + 1)
+      && self.unconditional_back_edge(end).is_some()
+    {
+      end + 1
+    } else {
+      end
+    };
+    if first_jump <= first + 2 || first_jump > last_target {
       return None;
     }
     let mut groups = vec![Guard {
@@ -405,7 +416,7 @@ impl Lift<'_> {
       };
       let jump = local_target(self.target(test + 1)?);
       let fallthrough = test + 2;
-      if jump <= fallthrough || jump > end || self.crosses_loop_header(first, fallthrough) {
+      if jump <= fallthrough || jump > last_target || self.crosses_loop_header(first, fallthrough) {
         break;
       }
       let Some(mut condition) = self.guard_operand(start, test, depth) else {

@@ -8580,6 +8580,60 @@ fn short_circuit_guards_keep_each_call_lazy() -> Result<()> {
 }
 
 #[test]
+fn reconstructs_compound_while_guards_with_a_shared_exit() -> Result<()> {
+  let sample = r#"
+    function Drain(queue)
+      local index = 1
+      local total = 0
+      while queue.Peek(index) and queue.Peek(index).ready ~= nil do
+        local entry = queue.Peek(index)
+        if entry.ready then
+          total = total + entry.value
+          index = index + 1
+        else
+          queue.Remove(index)
+        end
+      end
+      return total
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function record(name, fields)
+      return setmetatable({}, {__index = function(_, field)
+        trace[#trace + 1] = name .. "." .. field
+        return fields[field]
+      end})
+    end
+    local function queue(items)
+      return {
+        Peek = function(index)
+          trace[#trace + 1] = "peek:" .. index
+          return items[index]
+        end,
+        Remove = function(index)
+          trace[#trace + 1] = "remove:" .. index
+          table.remove(items, index)
+        end,
+      }
+    end
+    assert(Drain(queue({})) == 0)
+    assert(Drain(queue({
+      record("expired", {ready = false}),
+      record("ready", {ready = 0, value = 7}),
+      record("waiting", {}),
+      record("unread", {ready = true, value = 99}),
+    })) == 7)
+    local actual = table.concat(trace, ",")
+    assert(actual == "peek:1,peek:1,peek:1,expired.ready,peek:1,expired.ready,remove:1,"
+      .. "peek:1,peek:1,ready.ready,peek:1,ready.ready,ready.value,peek:2,peek:2,waiting.ready")
+    return actual
+  "#;
+  check(sample, exercise, &[" and ", ".ready ~= nil do"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn reconstructs_a_short_circuit_break_in_iterator_loops() -> Result<()> {
   let sample = r#"
     function CountNumbered(records, limit)
