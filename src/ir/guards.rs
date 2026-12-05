@@ -108,10 +108,31 @@ impl Lift<'_> {
         {
           test = jump;
         }
-        _ => return self.prepared_value_base(jump, self.f.code.len()),
+        _ => {
+          return self
+            .prepared_value_base(jump, self.f.code.len())
+            .or_else(|| self.field_local_before_call(jump));
+        }
       }
     }
     None
+  }
+
+  fn field_local_before_call(&self, start: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (4 | 5, base, ..) = self.ins(start)? else {
+      return None;
+    };
+    // The continuing path loads a field and passes its separate local to
+    // a call prepared above it. Its slot identifies the active locals.
+    (matches!(self.ins(start + 1), Some((6, dst, receiver, key, _))
+      if dst == base && receiver == base && key >= 256)
+      && matches!(self.ins(start + 2), Some((4 | 5, dst, ..)) if dst == base + 1)
+      && matches!(self.ins(start + 3), Some((0, dst, arg, ..)) if dst == base + 2 && arg == base)
+      && matches!(self.ins(start + 4), Some((28, dst, 2, 2, _)) if dst == base + 1))
+    .then_some(base)
   }
 
   fn boolean_choice_base(&self, test: usize, start: usize, jump: usize) -> Option<usize> {

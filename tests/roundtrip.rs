@@ -3346,6 +3346,112 @@ fn retains_the_guard_local_of_a_conditional_field_write() -> Result<()> {
 }
 
 #[test]
+fn retains_a_member_call_result_before_its_first_field_write() -> Result<()> {
+  let sample = r#"
+    function Update(owner, record, id)
+      if record.id == id then
+        local unlocked = owner.IsUnlocked(id)
+        record.unlocked = unlocked
+        return
+      end
+    end
+
+    function UpdateInline(owner, record, id)
+      if record.id == id then
+        record.unlocked = owner.IsUnlocked(id)
+        return
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, unlocked, stored
+      local owner = setmetatable({}, {__index = function(_, key)
+        assert(key == "IsUnlocked")
+        trace[#trace + 1] = "member"
+        return function(id)
+          assert(id == 18)
+          trace[#trace + 1] = "call"
+          return unlocked
+        end
+      end})
+      local record = setmetatable({id = 18}, {__newindex = function(_, key, value)
+        assert(key == "unlocked")
+        trace[#trace + 1] = "store"
+        stored = value
+      end})
+      for _, update in ipairs({Update, UpdateInline}) do
+        for _, value in ipairs({true, false, "unlocked"}) do
+          trace, unlocked = {}, value
+          update(owner, record, 99)
+          assert(#trace == 0)
+          update(owner, record, 18)
+          assert(stored == value and table.concat(trace, ",") == "member,call,store")
+        end
+      end
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_guard_local_below_continuing_field_and_call_locals() -> Result<()> {
+  let sample = r#"
+    function Handle()
+      local command = arg0
+      if command == 1 then return end
+      local kind = Style.Face
+      local id = FindAccessory(kind)
+      if id and id ~= 0 then SaveAccessory(kind, id) end
+    end
+
+    function HandleInline()
+      if arg0 == 1 then return end
+      local kind = Style.Face
+      local id = FindAccessory(kind)
+      if id and id ~= 0 then SaveAccessory(kind, id) end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, accessory
+      Style = setmetatable({}, {__index = function(_, key)
+        assert(key == "Face")
+        trace[#trace + 1] = "face"
+        return "face"
+      end})
+      function FindAccessory(kind)
+        assert(kind == "face")
+        trace[#trace + 1] = "find"
+        return accessory
+      end
+      function SaveAccessory(kind, id)
+        assert(kind == "face" and id == 28)
+        trace[#trace + 1] = "save"
+      end
+      for _, handle in ipairs({Handle, HandleInline}) do
+        trace, arg0 = {}, 1
+        handle()
+        assert(#trace == 0)
+        trace, arg0, accessory = {}, 0, 0
+        handle()
+        assert(table.concat(trace, ",") == "face,find")
+        trace, arg0, accessory = {}, nil, 28
+        handle()
+        assert(table.concat(trace, ",") == "face,find,save")
+      end
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_scalar_initializer_before_a_copy_into_the_same_local() -> Result<()> {
   let sample = r#"
     function Choose(panel, input)

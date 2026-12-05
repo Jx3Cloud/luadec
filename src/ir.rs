@@ -1059,16 +1059,19 @@ impl<'a> Lift<'a> {
     {
       return false;
     }
-    let Some((5, function, _, _, callee)) = self.ins(pc - 3) else {
-      return false;
+    let callee = match self.ins(pc - 3) {
+      Some((5, function, _, _, callee)) if function == result => callee,
+      Some((6, function, receiver, member, _))
+        if function == result && receiver < result && member >= 256 =>
+      {
+        member - 256
+      }
+      _ => return false,
     };
     // Parsing an inline assignment would intern the field before the callee.
     let key = key - 256;
     let first = self.first_constant_references();
-    function == result
-      && callee < key
-      && first.get(callee) == Some(&(pc - 3))
-      && first.get(key) == Some(&pc)
+    callee < key && first.get(callee) == Some(&(pc - 3)) && first.get(key) == Some(&pc)
   }
   fn retains_key_before_next_store(
     &self,
