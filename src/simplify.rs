@@ -2542,14 +2542,15 @@ fn simplify(
                   }
                   _ => false,
                 };
-              // The original initializer reserved an existing local. Calls
-              // assign back from a temporary, while a scalar expression can
-              // assign directly to the slot after its nil declaration.
+              // Calls and choices based on call results assign back from a
+              // temporary. Scalar expressions can assign directly after a nil declaration.
               let initialized_before_assignment = preserve_slot
                 && matches!(following_assignment, Some(Stmt::Set(to, from))
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(next)], [source]) if next == r
                       && (matches!(source, Call(..) | Method(..))
+                        || keep_unused_initializers && matches!(source,
+                          Binary("or" | "and", left, _) if matches!(&**left, Call(..) | Method(..)))
                         || keep_unused_initializers && matches!(value, Nil)
                           && matches!(source, Field(..) | Global(_) | Up(_) | Binary(..) | Unary(..) | K(_) | Bool(_)))));
               // A nil write can clear a local already used by this block.
@@ -2618,6 +2619,14 @@ fn simplify(
                   }
                   _ => false,
                 };
+              // A branch can overwrite an outer local with a concatenation
+              // built in the free slots above it.
+              let before_guard_concat = keep_unused_initializers
+                && matches!(value, K(_))
+                && matches!(rev.last(), Some((Stmt::If(test, yes, no), _)) if !test.reads().contains(*r)
+                  && [yes, no].iter().any(|arm| matches!(arm.first(), Some(Stmt::Set(to, from))
+                    if matches!((to.as_slice(), from.as_slice()),
+                      ([Reg(dst)], [Binary("..", _, _)]) if dst == r))));
               // A returning guard can leave a slot unread until both
               // branches of the next test assign a field into it.
               let before_returning_guard = keep_unused_initializers
@@ -2641,6 +2650,7 @@ fn simplify(
                 && !updates_local_after_call
                 && !before_iterator_or_results
                 && !before_guard_results
+                && !before_guard_concat
                 && !before_returning_guard
                 && (value.inert() || empty_table)
               {
@@ -2836,6 +2846,14 @@ fn simplify(
                 && matches!(&*next, Stmt::Set(to, from)
                   if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [choice @ Binary("and" | "or", ..)])
                     if *dst == *r + 1 && choice_tests_register(choice, *r)));
+              // The fallback can read the previous value of the destination.
+              let before_call_choice_reassignment = keep_unused_initializers
+                && matches!(value, K(_) | Bool(_) | Nil)
+                && matches!(&*next, Stmt::Set(to, from)
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(dst)], [Binary("or" | "and", left, right)])
+                      if dst == r && matches!(&**left, Call(..) | Method(..))
+                        && matches!(&**right, Reg(fallback) if fallback == r)));
               // Keep a separate result slot when the return reads a choice
               // that was compiled above its prepared operand.
               let before_choice_return = keep_unused_initializers
@@ -2847,6 +2865,7 @@ fn simplify(
               if !returned_early
                 && !returns_reassigned_local
                 && !before_choice
+                && !before_call_choice_reassignment
                 && !before_choice_return
                 && !before_constructor
                 && !before_branch_slot

@@ -9095,6 +9095,114 @@ fn keeps_guard_locals_before_call_argument_defaults() -> Result<()> {
 }
 
 #[test]
+fn keeps_initialized_locals_when_assigning_call_choices() -> Result<()> {
+  let sample = r#"
+    function Refresh(item)
+      local state = 0
+      state = tonumber(Read(item)) or 0
+      Clear(item)
+      Save(state)
+    end
+
+    function Offer(item)
+      if HasCard(item) then
+        Notify(item)
+        return
+      end
+      local state = 0
+      state = tonumber(Read(item)) or 0
+      Clear(item)
+      if not Add(item) then return end
+      Save(state)
+    end
+
+    function RefreshLive(item)
+      local state = 17
+      state = tonumber(Read(item)) or state
+      Clear(item)
+      Save(state)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      function Read(item) record('read:' .. item); return ({ari = '0', bo = '9'})[item] end
+      function HasCard(item) record('card:' .. item); return item == 'ari' end
+      function Notify(item) record('notify:' .. item) end
+      function Clear(item) record('clear:' .. item) end
+      function Add(item) record('add:' .. item); return item == 'bo' end
+      function Save(state) record('save:' .. state) end
+
+      Refresh('ari')
+      RefreshLive('missing')
+      RefreshLive('ari')
+      Offer('ari')
+      Offer('bo')
+      Offer('missing')
+      local actual = table.concat(trace, ',')
+      assert(actual == 'read:ari,clear:ari,save:0,read:missing,clear:missing,save:17,'
+                     .. 'read:ari,clear:ari,save:0,card:ari,notify:ari,'
+                     .. 'card:bo,read:bo,clear:bo,add:bo,save:9,'
+                     .. 'card:missing,read:missing,clear:missing,add:missing')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_an_initialized_key_across_concatenating_branches() -> Result<()> {
+  let sample = r#"
+    function Execute(map, key, pressed)
+      local name = ""
+      if pressed and IsDouble() then
+        name = key .. ";2"
+        if map[name] then
+          Emit(map[name], true)
+          return
+        end
+      end
+      if pressed then
+        name = key .. ";0"
+      else
+        name = key .. ";1"
+      end
+      if map[name] then Emit(map[name], false) end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, double = {}, true
+      local function record(value) trace[#trace + 1] = value end
+      local bindings = {['W;2'] = 'dash', ['W;0'] = 'run', ['W;1'] = 'stop', ['S;0'] = 'step'}
+      local map = setmetatable({}, {__index = function(_, key)
+        record('lookup:' .. key)
+        return bindings[key]
+      end})
+      function IsDouble() record('double'); return double end
+      function Emit(action, alternate) record(action .. ':' .. tostring(alternate)) end
+
+      Execute(map, 'W', true)
+      Execute(map, 'W', false)
+      Execute(map, 'S', true)
+      double = false
+      Execute(map, 'W', true)
+      local actual = table.concat(trace, ',')
+      assert(actual == 'double,lookup:W;2,lookup:W;2,dash:true,lookup:W;1,lookup:W;1,stop:false,'
+                     .. 'double,lookup:S;2,lookup:S;0,lookup:S;0,step:false,'
+                     .. 'double,lookup:W;0,lookup:W;0,run:false')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn branch_locals_can_reuse_nil_slots_before_a_boolean_argument() -> Result<()> {
   let sample = r#"
     function Confirm(view, click)
