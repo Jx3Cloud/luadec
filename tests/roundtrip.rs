@@ -1897,6 +1897,34 @@ fn retains_a_nil_group_before_an_adjacent_table() -> Result<()> {
 }
 
 #[test]
+fn retains_a_branch_local_nil_before_a_table_assignment() -> Result<()> {
+  let sample = r#"
+    function PostNotice(enabled, message)
+      if enabled then
+        local notice = nil
+        notice = {text = message}
+        PublishNotice(notice)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local notices = {}
+      function PublishNotice(notice) notices[#notices + 1] = notice end
+      PostNotice(false, "hidden")
+      PostNotice(true, "Ari")
+      PostNotice(true, "Bo")
+      assert(#notices == 2 and notices[1].text == "Ari" and notices[2].text == "Bo")
+      assert(notices[1] ~= notices[2])
+      return notices[1].text .. "," .. notices[2].text
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_locals_below_published_tables_and_functions() -> Result<()> {
   let sample = r#"
     local slots, reader = {}, false
@@ -6868,6 +6896,46 @@ fn keeps_a_nil_declaration_before_multiple_call_results() -> Result<()> {
       assert(marker == "marker" and x == 8 and y == nil and z == 4)
       local result = table.concat(trace, ",")
       assert(result == "begin,read,place")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_scalar_declarations_before_multiple_call_results() -> Result<()> {
+  let sample = r#"
+    function Reposition(window, rect, width, height)
+      if rect then
+        window:SetPos(rect[1], rect[2])
+      else
+        local x, y = 0, 0
+        local clientWidth, clientHeight = ScreenSize()
+        x = clientWidth - width
+        y = (clientHeight - height) / 2
+        window:SetPos(x, y)
+      end
+      window:AlignPosition()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local reads, positions = 0, {}
+      local window = {}
+      function ScreenSize() reads = reads + 1; return 720, 500 end
+      function window:SetPos(x, y)
+        assert(self == window)
+        positions[#positions + 1] = x .. "/" .. y
+      end
+      function window:AlignPosition() positions[#positions + 1] = "clamp" end
+      Reposition(window, {10, 20}, 280, 140)
+      assert(reads == 0)
+      Reposition(window, nil, 280, 140)
+      assert(reads == 1)
+      local result = table.concat(positions, ",")
+      assert(result == "10/20,clamp,440/180,clamp")
       return result
     "#,
     &[],

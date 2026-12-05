@@ -2644,8 +2644,8 @@ fn simplify(
                   }
                   _ => false,
                 };
-              // Calls and choices based on call results assign back from a
-              // temporary. Scalar expressions can assign directly after a nil declaration.
+              // Calls and constructors can assign back from a temporary.
+              // Scalar expressions can assign directly after a nil declaration.
               let initialized_before_assignment = preserve_slot
                 && matches!(following_assignment, Some(Stmt::Set(to, from))
                   if matches!((to.as_slice(), from.as_slice()),
@@ -2656,7 +2656,8 @@ fn simplify(
                         || keep_unused_initializers && matches!(value, K(_) | Bool(_))
                           && matches!(source, Reg(src) | RetainedLocal(src) if src < r)
                         || keep_unused_initializers && matches!(value, Nil)
-                          && matches!(source, Field(..) | Global(_) | Up(_) | Binary(..) | Unary(..) | K(_) | Bool(_)))));
+                          && (matches!(source, Field(..) | Global(_) | Up(_) | Binary(..) | Unary(..) | K(_) | Bool(_))
+                            || matches!(source, Table { base, .. } if *base == *r + 1)))));
               // A nil write can clear a local already used by this block.
               // A preceding write alone can instead be a reused temporary.
               let clears_local = keep_unused_initializers
@@ -2710,7 +2711,7 @@ fn simplify(
                     preserve_slot && index.checked_sub(3) == Some(*r + 1)
                   }
                   Some((Stmt::Set(to, from), _)) if to.len() > 1 => {
-                    matches!(value, Nil)
+                    matches!(value, Nil | K(_) | Bool(_))
                       && matches!(to.first(), Some(Reg(next)) if *next == *r + 1)
                       && matches!(from.as_slice(), [Call(..) | Method(..)])
                   }
