@@ -2219,6 +2219,23 @@ fn staged_field_assignment(body: &[Stmt], live: Live, parameters: Live) -> Optio
   Some((start, Stmt::Set(targets, values.to_vec())))
 }
 
+// Look for the register in the first test of the choice. A register used
+// inside an operand's computation does not get its own slot for the test.
+fn choice_tests_register(mut expression: &Expr, register: usize) -> bool {
+  loop {
+    match expression {
+      Binary("and" | "or", first, _) | Unary("not", first) => expression = first,
+      Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right) => {
+        return [left.as_ref(), right.as_ref()]
+          .into_iter()
+          .any(|operand| matches!(operand, Reg(r) | RetainedLocal(r) if *r == register));
+      }
+      Reg(r) | RetainedLocal(r) => return *r == register,
+      _ => return false,
+    }
+  }
+}
+
 fn simplify(
   body: &mut Vec<Stmt>,
   exit: Live,
@@ -2772,16 +2789,23 @@ fn simplify(
                 && matches!(&*next, Stmt::Set(_, values)
                   if matches!(values.as_slice(), [table @ Table { base, .. }]
                     if *base == *r + 1 && table.reads().contains(*r)));
-              // The choice is written one slot above the operand it reads.
+              // The choice is written one slot above its controlling operand.
               // Keep that operand reserved while the choice is evaluated.
               let before_choice = keep_unused_initializers
                 && (matches!(
                   value,
-                  Call(..) | Method(..) | Field(..) | Global(_) | Up(_) | Reg(_) | RetainedLocal(_)
+                  Call(..)
+                    | Method(..)
+                    | Field(..)
+                    | Global(_)
+                    | Up(_)
+                    | Reg(_)
+                    | RetainedLocal(_)
+                    | Binary("and" | "or", ..)
                 ) || value.is_boolean())
                 && matches!(&*next, Stmt::Set(to, from)
                   if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [choice @ Binary("and" | "or", ..)])
-                    if *dst == *r + 1 && choice.reads().contains(*r)));
+                    if *dst == *r + 1 && choice_tests_register(choice, *r)));
               // Keep a separate result slot when the return reads a choice
               // that was compiled above its prepared operand.
               let before_choice_return = keep_unused_initializers

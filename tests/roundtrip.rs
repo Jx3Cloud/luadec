@@ -8935,6 +8935,12 @@ fn keeps_short_circuit_operands_in_separate_local_slots() -> Result<()> {
       local value = enabled and panel.special or panel.regular
       return value
     end
+
+    function MarkEligibility(creditCount)
+      local level = GetActiveMember() and GetActiveMember().currentLevel or 0
+      local show = level >= OpenLevel and creditCount >= 6000 and not IsOpen()
+      SetVisible(show)
+    end
   "#;
   check(
     sample,
@@ -8978,6 +8984,27 @@ fn keeps_short_circuit_operands_in_separate_local_slots() -> Result<()> {
       assert(FromGlobal(panel) == 'normal')
       StyleAvailable, fields.special = true, 'special'
       assert(FromGlobal(panel) == 'special')
+
+      trace = {}
+      local member, open
+      OpenLevel = 80
+      function GetActiveMember()
+        record('member')
+        return member
+      end
+      function IsOpen()
+        record('open')
+        return open
+      end
+      function SetVisible(show) record('visible:' .. tostring(show)) end
+      MarkEligibility(6000)
+      member = {currentLevel = 90}
+      MarkEligibility(5999)
+      MarkEligibility(6000)
+      open = true
+      MarkEligibility(6000)
+      assert(table.concat(trace, ',') ==
+        'member,visible:false,member,member,visible:false,member,member,open,visible:true,member,member,open,visible:false')
       return table.concat(trace, ',')
     "#,
     &[],
