@@ -1363,6 +1363,7 @@ struct Simplification<'a> {
   parameters: Live,
   loop_outer_slots: Live,
   iterator_values: Live,
+  guard_slot: Option<usize>,
   optimization: OptimizationLevel,
 }
 
@@ -1564,6 +1565,7 @@ pub fn block(
     parameters,
     loop_outer_slots: Live::EMPTY,
     iterator_values: Live::EMPTY,
+    guard_slot: None,
     optimization,
   };
   let mut segments: Vec<(usize, Live, Live)> = Vec::new();
@@ -2333,6 +2335,7 @@ fn simplify(
     parameters,
     loop_outer_slots,
     iterator_values,
+    guard_slot,
     optimization,
   } = *settings;
   let keep_unused_initializers = optimization == OptimizationLevel::Roundtrip;
@@ -2344,7 +2347,7 @@ fn simplify(
       Stmt::Each(index, count, ..) => range(*index, *index + *count),
       _ => Live::EMPTY,
     };
-    let simplify_arm = |arm: &mut Vec<Stmt>| {
+    let simplify_arm = |arm: &mut Vec<Stmt>, test: Option<&Expr>| {
       // Keep an unused scalar write on a simple branch. A flag update
       // can share the arm with a write to a live outer local.
       if keep_unused_initializers {
@@ -2366,19 +2369,30 @@ fn simplify(
           _ => {}
         }
       }
-      simplify(arm, live, on_break, pins, settings);
+      let tested = match test {
+        Some(Unary("not", operand)) => Some(operand.as_ref()),
+        test => test,
+      };
+      let inner = Simplification {
+        guard_slot: match tested {
+          Some(Reg(slot) | RetainedLocal(slot)) => Some(*slot),
+          _ => None,
+        },
+        ..*settings
+      };
+      simplify(arm, live, on_break, pins, &inner);
     };
     match s {
-      Stmt::If(_, a, b) => {
-        simplify_arm(a);
-        simplify_arm(b);
+      Stmt::If(test, a, b) => {
+        simplify_arm(a, Some(test));
+        simplify_arm(b, Some(test));
       }
       Stmt::ElseIf(arms, tail) => {
         for (test, b) in arms {
           simplify_expr(test, pins, constants);
-          simplify_arm(b);
+          simplify_arm(b, Some(test));
         }
-        simplify_arm(tail);
+        simplify_arm(tail, None);
       }
       Stmt::Locals(slots, b) => {
         let captured = captures(b);
@@ -2495,6 +2509,14 @@ fn simplify(
       }
       // LOADNIL can fill several arguments or list fields in one instruction.
       // Keep any slots that are captured or still needed after this consumer.
+      // Consecutive scalar assignments can overwrite a whole local group.
+      let nil_group_reset = keep_unused_initializers
+        && matches!(&s, Stmt::Set(slots, values) if slots.len() > 1
+          && matches!(values.as_slice(), [Nil])
+          && rev.len() >= slots.len()
+          && slots.iter().zip(rev.iter().rev()).all(|(slot, (stmt, _))|
+            matches!(stmt, Stmt::Set(to, from) if matches!((slot, to.as_slice(), from.as_slice()),
+              (Reg(initial), [Reg(dst)], [K(_) | Bool(_)]) if initial == dst))));
       if let (Stmt::Set(slots, values), Some((next, after))) = (&mut s, rev.last_mut()) {
         let nil_group = slots.len() > 1 && matches!(values.as_slice(), [Nil]);
         // A following branch or adjacent initializer can mark the nil group
@@ -2533,7 +2555,7 @@ fn simplify(
             }
             _ => false,
           };
-        if nil_group && !declared_locals {
+        if nil_group && !declared_locals && !nil_group_reset {
           let across = through(next, *after, on_break) | pins | parameters;
           let count = slots.len();
           slots.retain(|slot| match slot {
@@ -2658,15 +2680,19 @@ fn simplify(
                         || keep_unused_initializers && matches!(value, Nil)
                           && (matches!(source, Field(..) | Global(_) | Up(_) | Binary(..) | Unary(..) | K(_) | Bool(_))
                             || matches!(source, Table { base, .. } if *base == *r + 1)))));
-              // A nil write can clear a local already used by this block.
-              // A preceding write alone can instead be a reused temporary.
+              // A nil write can clear an iterator or a local already read
+              // by the guard or this block. A preceding write alone can
+              // instead be a reused temporary.
               let clears_local = keep_unused_initializers
                 && matches!(value, Nil)
-                && remaining
-                  .iter()
-                  .rev()
-                  .find(|stmt| stmt.free_registers().contains(*r))
-                  .is_some_and(|stmt| live_in(stmt, Live::EMPTY, Live::EMPTY).contains(*r));
+                && (iterator_values.contains(*r)
+                  || match remaining
+                    .iter()
+                    .rfind(|stmt| stmt.free_registers().contains(*r))
+                  {
+                    Some(stmt) => live_in(stmt, Live::EMPTY, Live::EMPTY).contains(*r),
+                    None => guard_slot == Some(*r),
+                  });
               // Keep the declaration across the intervening call so both
               // calls use the original temporary range above the local.
               let initialized_before_effect = keep_unused_initializers

@@ -1897,6 +1897,40 @@ fn retains_a_nil_group_before_an_adjacent_table() -> Result<()> {
 }
 
 #[test]
+fn retains_a_nil_group_before_scalar_assignments_to_each_local() -> Result<()> {
+  let sample = r#"
+    function ApplyEffect(option, targetID)
+      local target = FindTarget(targetID)
+      if not target then return end
+      local left, main, right
+      left = 0
+      main = 0
+      right = 0
+      local scale = 0
+      SendEffect(target, option, left, main, right, scale)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local target, checks = {}, 0
+      function FindTarget(id) if id == 2 then return target end end
+      function SendEffect(actor, option, left, main, right, scale)
+        assert(actor == target and option == 7)
+        assert(left == 0 and main == 0 and right == 0 and scale == 0)
+        checks = checks + 1
+      end
+      ApplyEffect(5, 1)
+      ApplyEffect(7, 2)
+      assert(checks == 1)
+      return tostring(checks)
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_branch_local_nil_before_a_table_assignment() -> Result<()> {
   let sample = r#"
     function PostNotice(enabled, message)
@@ -4532,6 +4566,89 @@ fn retains_a_nil_clear_after_using_the_local_in_a_branch() -> Result<()> {
       HidePopup()
       assert(not PopupState.fading and table.concat(calls, ",") == "fade,hide")
       return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_nil_clear_of_the_local_tested_by_a_guard() -> Result<()> {
+  let sample = r#"
+    function ReopenWindow(id)
+      local frame = FindOpenWindow()
+      if frame then
+        ClosePanelView()
+        frame = nil
+      end
+      frame = OpenPanelView()
+      InitWindow(id, frame)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local frame, trace = nil, {}
+      function FindOpenWindow() return frame end
+      function ClosePanelView()
+        assert(frame)
+        frame.closed = true
+        frame = nil
+        trace[#trace + 1] = "closed"
+      end
+      function OpenPanelView()
+        assert(frame == nil)
+        frame = {}
+        trace[#trace + 1] = "opened"
+        return frame
+      end
+      function InitWindow(id, opened)
+        assert(opened == frame and not opened.closed)
+        trace[#trace + 1] = id
+      end
+      ReopenWindow("Ari")
+      local first = frame
+      ReopenWindow("Bo")
+      assert(first.closed and frame ~= first)
+      local result = table.concat(trace, ",")
+      assert(result == "opened,Ari,closed,opened,Bo")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_nil_clear_of_a_visible_iterator_value() -> Result<()> {
+  let sample = r#"
+    function ReadEntries(entries)
+      for _, value in pairs(entries) do
+        if type(value) ~= "function" then
+          value = nil
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local seen, originalType = {}, type
+      local callback = function() end
+      function type(value)
+        local kind = originalType(value)
+        seen[#seen + 1] = kind
+        return kind
+      end
+      local entries = {name = "Bo", count = 3, callback = callback}
+      ReadEntries(entries)
+      ReadEntries({})
+      type = originalType
+      assert(entries.name == "Bo" and entries.count == 3 and entries.callback == callback)
+      table.sort(seen)
+      local result = table.concat(seen, ",")
+      assert(result == "function,number,string")
+      return result
     "#,
     &[],
   )?;
