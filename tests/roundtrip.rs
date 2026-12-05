@@ -10038,6 +10038,96 @@ fn combines_guard_arms_before_a_call_with_open_arguments() -> Result<()> {
 }
 
 #[test]
+fn preserves_field_locals_across_guard_exits_and_stores() -> Result<()> {
+  let sample = r#"
+    function KindList() return {{color = 'pattern', sub = {{code = 'shade'}}}} end
+
+    function Describe(id)
+      local view = GetView()
+      if not view then return end
+      local name = GetName(id)
+      local viewId = view.id
+      if id ~= viewId then return name end
+      local copy = GetVariant(id)
+      local studio = GetWorkspaceInfo(id)
+      if not copy and not studio then return name end
+      if view.copy and view.copy ~= 0 then
+        name = name .. '[' .. view.copy .. ']'
+      end
+      return name
+    end
+
+    local kinds = KindList()
+    function StylesMatch(left, right)
+      for _, kind in ipairs(kinds) do
+        local lhs = left[kind.color]
+        local rhs = right[kind.color]
+        if lhs == rhs then
+          if lhs ~= 0 then
+            for _, sub in ipairs(kind.sub) do
+              local left = left[sub.code]
+              local right = right[sub.code]
+              if left ~= right then return false end
+            end
+          end
+        else
+          return false
+        end
+      end
+      return true
+    end
+
+    function CopyFields(target, source)
+      local id = source.id
+      target.id = id
+      target.label = source.label
+      target.caption = source.caption
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local view, trace = nil, {}
+      local function record(name) trace[#trace + 1] = name end
+      function GetView() return view end
+      function GetName(id) record('name/' .. id); return 'Map' end
+      function GetVariant(id) record('copy/' .. id); return true end
+      function GetWorkspaceInfo(id) record('studio/' .. id) end
+      assert(select('#', Describe(4)) == 0)
+      view = {id = 4, copy = 2}
+      assert(Describe(3) == 'Map' and Describe(4) == 'Map[2]')
+      assert(table.concat(trace, ',') == 'name/3,name/4,copy/4,studio/4')
+
+      trace = {}
+      local function style(name, pattern, shade)
+        local fields = {pattern = pattern, shade = shade}
+        return setmetatable({}, {__index = function(_, key)
+          record(name .. '/' .. key)
+          return fields[key]
+        end})
+      end
+      assert(not StylesMatch(style('left', 1, 3), style('right', 2, 3)))
+      assert(StylesMatch(style('left', 0, 3), style('right', 0, 4)))
+      assert(not StylesMatch(style('left', 1, 3), style('right', 1, 4)))
+      assert(StylesMatch(style('left', 1, 3), style('right', 1, 3)))
+      assert(table.concat(trace, ',') == 'left/pattern,right/pattern,left/pattern,right/pattern,left/pattern,right/pattern,left/shade,right/shade,left/pattern,right/pattern,left/shade,right/shade')
+
+      trace = {}
+      local source = setmetatable({}, {__index = function(_, key) record('read/' .. key); return key end})
+      local target = setmetatable({}, {__newindex = function(_, key, value)
+        assert(key == value)
+        record('store/' .. key)
+      end})
+      CopyFields(target, source)
+      assert(table.concat(trace, ',') == 'read/id,store/id,read/label,store/label,read/caption,store/caption')
+      return 'checked'
+    "#,
+    &[" = GetVariant(", " in ipairs(", ".id\n"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_result_locals_before_branch_index_updates() -> Result<()> {
   let sample = r#"
     function Pick(model, slot, offset)

@@ -110,7 +110,9 @@ impl Lift<'_> {
         test = start;
         continue;
       }
-      if jump != start + 1 || !matches!(self.ins(start), Some((30, _, 1, ..))) {
+      let returns_existing_value = matches!(self.ins(start), Some((30, _, count, ..))
+        if count == 1 || count > 1 && self.optimization == OptimizationLevel::Roundtrip);
+      if jump != start + 1 || !returns_existing_value {
         return self
           .prepared_value_base(start, jump)
           .or_else(|| self.reassigned_guard_base(test, start, jump))
@@ -122,8 +124,8 @@ impl Lift<'_> {
           .or_else(|| self.boolean_choice_base(test, start, jump));
       }
 
-      // A bare return has no operands to inspect. Follow the continuing
-      // path to find the first instruction that reveals the free slots.
+      // A direct return can use values already in registers. Look for the
+      // first new allocation on the continuing path.
       match self.ins(jump)? {
         (3, base, ..) => return Some(base),
         (23..=26, ..)
@@ -364,8 +366,9 @@ impl Lift<'_> {
     if self.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
-    let (28, result, _, 2, _) = self.ins(test.checked_sub(1)?)? else {
-      return None;
+    let result = match self.ins(test.checked_sub(1)?)? {
+      (28, result, _, 2, _) | (6, result, ..) => result,
+      _ => return None,
     };
     let tests_result = match self.ins(test)? {
       (26, tested, ..) => tested == result,
@@ -389,10 +392,20 @@ impl Lift<'_> {
       }
       let jump = self.target(start + 1)?;
       start += 2;
-      if jump <= start || jump > end {
+      if jump <= start {
         return None;
       }
-      end = jump;
+      if jump > end {
+        // The inner false edge can skip an outer else arm. Only use
+        // allocations before the outer then arm's jump to that join.
+        let exit = end.checked_sub(1)?;
+        if self.ins(exit)?.0 != 22 || self.target(exit)? != jump || exit <= start {
+          return None;
+        }
+        end = exit;
+      } else {
+        end = jump;
+      }
       if let Some(base) = self.prepared_value_base(start, end) {
         return (base == result + 1).then_some(base);
       }

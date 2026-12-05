@@ -1158,6 +1158,21 @@ impl<'a> Lift<'a> {
       && self.call_constant_before_store(pc, result, key - 256)
   }
 
+  fn retain_field_read_before_next_store(&self, pc: usize, table: usize, result: usize) -> bool {
+    if self.optimization != OptimizationLevel::Roundtrip || !(table < result && result < 255) {
+      return false;
+    }
+    // The next field read allocates above this store's value. Inlining the
+    // first read would free its slot and shift the second read down.
+    pc.checked_sub(1).is_some_and(|read| {
+      matches!(self.ins(read), Some((6, dst, receiver, key, _))
+        if dst == result && receiver < result && key >= 256)
+    }) && matches!(self.ins(pc + 1), Some((6, dst, receiver, key, _))
+      if dst == result + 1 && receiver < result && key >= 256)
+      && matches!(self.ins(pc + 2), Some((9, dst, key, value, _))
+        if dst < result && key >= 256 && value == result + 1)
+  }
+
   fn call_constant_before_store(&self, pc: usize, result: usize, target: usize) -> bool {
     if pc < 2 {
       return false;
@@ -1609,6 +1624,7 @@ impl<'a> Lift<'a> {
             && self.branch_value_base(pc + 1) == Some(c + 1);
           let value = if table_after_close
             || self.retain_call_before_direct_field_store(pc, a, b, c)
+            || self.retain_field_read_before_next_store(pc, a, c)
             || pc.checked_sub(1).is_some_and(|arithmetic| {
               matches!(
                 self.field_arithmetic(arithmetic, start, end),
