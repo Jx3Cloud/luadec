@@ -6345,6 +6345,51 @@ fn preserves_call_result_assignments_before_arithmetic() -> Result<()> {
 }
 
 #[test]
+fn preserves_a_computed_local_read_by_later_arithmetic() -> Result<()> {
+  let sample = r#"
+    function ApplyPadding(panel, measure)
+      local total = 0
+      local top = panel.top
+      if panel.visible then
+        local content = measure(panel)
+        top = top + content + 10
+        total = top + 35
+      end
+      return total
+    end
+
+    function InlinePadding(panel, measure)
+      local total = 0
+      local top = panel.top
+      if panel.visible then
+        local content = measure(panel)
+        total = top + content + 10 + 35
+      end
+      return total
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local panel, calls = {top = 23}, 0
+      local function measure(value)
+        assert(value == panel and panel.visible)
+        calls = calls + 1
+        return 19
+      end
+      assert(ApplyPadding(panel, measure) == 0)
+      assert(InlinePadding(panel, measure) == 0 and calls == 0)
+      panel.visible = true
+      assert(ApplyPadding(panel, measure) == 87)
+      assert(InlinePadding(panel, measure) == 87 and calls == 2)
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_field_results_before_arithmetic_reuses_the_slots() -> Result<()> {
   let sample = r#"
     function ScaleDirect(create)

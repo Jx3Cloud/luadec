@@ -1537,8 +1537,25 @@ impl<'a> Lift<'a> {
               && matches!(self.ins(pc - 1), Some((0, local, result, ..))
                 if local == a && result > a
                   && matches!(self.ins(pc - 2), Some((28, call, _, 2, _)) if call == result));
+          // A computation in a higher temporary can assign back to a local
+          // before a second expression reads it into a lower destination.
+          let reassigned = match self.ins(pc.saturating_sub(1)) {
+            Some((12..=17, local, temporary, constant, _))
+              if self.optimization == OptimizationLevel::Roundtrip
+                && pc >= start + 2
+                && local > a
+                && temporary > local
+                && temporary < 256
+                && constant >= 256
+                && matches!(self.ins(pc - 2), Some((12..=17, dst, left, right, _))
+                  if dst == temporary && (left == local || right == local)) =>
+            {
+              Some(local)
+            }
+            _ => None,
+          };
           let operand = |slot| {
-            if preserve_local && slot == a {
+            if (preserve_local && slot == a) || reassigned == Some(slot) {
               Expr::RetainedLocal(slot)
             } else {
               retain_local_operand(slot, a)
