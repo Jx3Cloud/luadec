@@ -5635,16 +5635,76 @@ fn early_loop_breaks_preserve_the_scope_of_later_captures() -> Result<()> {
     "key, item in pairs(items)",
   ] {
     for returned in ["value", "item, value"] {
-      for (begin, end) in [("", ""), ("do", "end")] {
+      for (before, after) in [
+        ("if item == stop then break end", ""),
+        ("", "if item == stop then break end"),
+        ("", "if item == stop then return end"),
+      ] {
+        for (begin, end) in [("", ""), ("do", "end")] {
+          let sample = format!(
+            r#"
+            function Probe(items, stop)
+              for {loop_header} do
+                {before}
+                {begin}
+                  local value = Lookup(item) or Load(item)
+                  Remember(function() return {returned} end)
+                  {after}
+                {end}
+              end
+              Finish(items)
+            end
+            "#,
+          );
+          check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+          check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn generated_loop_breaks_follow_the_lexical_order_of_captures() -> Result<()> {
+  let exercise = r#"
+    local callbacks, trace = {}, {}
+    function Lookup(item) return 10 * item end
+    function Remember(read) callbacks[#callbacks + 1] = read end
+    function Finish(items) trace[#trace + 1] = "finish:" .. #items end
+    for _, stop in ipairs({0, 1, 2, 4}) do Probe({1, 2, 3}, stop) end
+    for _, read in ipairs(callbacks) do
+      local first, second = read(5)
+      trace[#trace + 1] = tostring(first) .. "/" .. tostring(second)
+    end
+    return table.concat(trace, ",")
+  "#;
+  for header in [
+    "item = 1, #items",
+    "_, item in ipairs(items)",
+    "key, item in pairs(items)",
+  ] {
+    for returned in ["value", "item, value"] {
+      let keep = format!("Remember(function() return {returned} end)");
+      for body in [
+        format!("if item == stop then break end\n{keep}"),
+        format!("if item == stop then break end\n{keep}\nif item == stop + 1 then break end"),
+        format!("if item ~= stop then {keep} else break end"),
+        format!("if item == stop then break else {keep} end"),
+        format!(
+          "for pass = 1, 2 do if pass == stop then break end; {keep} end\nif item == stop then break end"
+        ),
+        format!(
+          "Remember(function(amount) value = value + amount; return {returned} end)\n\
+           if item == stop then break end\nvalue = value + 1"
+        ),
+      ] {
         let sample = format!(
           r#"
           function Probe(items, stop)
-            for {loop_header} do
-              if item == stop then break end
-              {begin}
-                local value = Lookup(item) or Load(item)
-                Remember(function() return {returned} end)
-              {end}
+            for {header} do
+              local value = Lookup(item)
+              {body}
             end
             Finish(items)
           end
@@ -13735,6 +13795,51 @@ fn break_that_keeps_an_iterator_capture_open_preserves_register_reuse() -> Resul
   "#;
   let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
   assert_eq!(expected, "1,2,1,70");
+  for mode in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+    let mut recovered = Vec::new();
+    reconstruct_with_optimization(&chunk, &mut recovered, mode)?;
+    assert_eq!(
+      run(&recovered, exercise)?,
+      expected,
+      "{}",
+      String::from_utf8_lossy(&recovered)
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn break_that_keeps_a_body_capture_open_preserves_later_writes() -> Result<()> {
+  let lua = Lua::new();
+  let bytes = lua
+    .load(
+      r#"
+      function Probe(stop)
+        local callbacks = {}
+        for item = 1, 3 do
+          local value = item * 10
+          callbacks[item] = function() return value end
+          if item == stop then break end
+        end
+        local a, b, c, d, replacement = 11, 22, 33, 44, 55
+        return callbacks, a, b, c, d, replacement
+      end
+      "#,
+    )
+    .into_function()?
+    .dump(false);
+  let mut chunk = Chunk::decode(&bytes)?;
+  let code = &mut chunk.main.children[0].code;
+  let break_close = code.iter().position(|word| word & 63 == 35).unwrap();
+  assert_eq!(code[break_close + 1] & 63, 22);
+  let body_slot = ((code[break_close] >> 6) & 255) + 4;
+  // The terminal close still exists. The taken break keeps the captured
+  // slot live until the parent returns, so the later assignment reaches it.
+  code[break_close] = abc(0, body_slot, body_slot, 0);
+  strip_debug(&mut chunk.main);
+  let exercise = "local out = Probe(2); return out[1]() .. ',' .. out[2]()";
+  let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+  assert_eq!(expected, "10,55");
   for mode in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
     let mut recovered = Vec::new();
     reconstruct_with_optimization(&chunk, &mut recovered, mode)?;

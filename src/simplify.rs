@@ -175,7 +175,7 @@ fn live_in(stmt: &Stmt, after: Live, on_break: Live) -> Live {
       Stmt::If(c, _, _) | Stmt::Call { expression: c, .. } => c.reads(),
       Stmt::ElseIf(arms, _) => arms[0].0.reads(),
       Stmt::List(r, _, v) => bit(*r) | reads(v),
-      Stmt::Close(slots) => *slots,
+      Stmt::Close { slots, .. } => *slots,
       Stmt::Break | Stmt::Empty | Stmt::Locals(..) | Stmt::While(..) | Stmt::Repeat(..) => {
         Live::EMPTY
       }
@@ -208,7 +208,7 @@ fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
     // Moving a definition into a repeated condition changes its frequency.
     Stmt::Break
     | Stmt::Empty
-    | Stmt::Close(_)
+    | Stmt::Close { .. }
     | Stmt::Locals(..)
     | Stmt::While(..)
     | Stmt::Repeat(..) => {}
@@ -908,7 +908,8 @@ pub(super) fn scope_terminal_captures(
       let inferred = initializers
         .iter()
         .fold(Live::EMPTY, |slots, (_, more)| slots | *more);
-      if matches!(arm.last(), Some(Stmt::Close(closes)) if *closes & !inferred == Live::EMPTY) {
+      if matches!(arm.last(), Some(Stmt::Close { slots: closes, .. }) if *closes & !inferred == Live::EMPTY)
+      {
         arm.pop();
       }
     }
@@ -963,7 +964,7 @@ pub fn trim_closes(body: &mut Vec<Stmt>, mut open: Live, exit: Live) -> Live {
   }
   for (stmt, after) in body.iter_mut().zip(exits.into_iter().rev()) {
     match stmt {
-      Stmt::Close(slots) => {
+      Stmt::Close { slots, .. } => {
         *slots &= open;
         open &= !*slots;
       }
@@ -1000,7 +1001,7 @@ pub fn trim_closes(body: &mut Vec<Stmt>, mut open: Live, exit: Live) -> Live {
       _ => open |= new_captures(stmt),
     }
   }
-  body.retain(|s| !matches!(s, Stmt::Close(Live::EMPTY)));
+  body.retain(|s| !matches!(s, Stmt::Close { slots, .. } if *slots == Live::EMPTY));
   open
 }
 
@@ -1066,16 +1067,89 @@ fn adjacent_close_locals(
   None
 }
 
+// Lua decides whether a break closes a local in source order, once parsing
+// a closure has marked the enclosing block as having upvalues.
+fn iteration_breaks_match(body: &[Stmt], slots: Live, captured: &mut Live) -> bool {
+  let mut preceding_close = Live::EMPTY;
+  for stmt in body {
+    match stmt {
+      Stmt::Break => {
+        if preceding_close & *captured != *captured
+          || (*captured == Live::EMPTY && preceding_close != Live::EMPTY)
+        {
+          return false;
+        }
+      }
+      Stmt::If(test, yes, no) => {
+        *captured |= expression_captures(test) & slots;
+        if !iteration_breaks_match(yes, slots, captured)
+          || !iteration_breaks_match(no, slots, captured)
+        {
+          return false;
+        }
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (test, arm) in arms {
+          *captured |= expression_captures(test) & slots;
+          if !iteration_breaks_match(arm, slots, captured) {
+            return false;
+          }
+        }
+        if !iteration_breaks_match(tail, slots, captured) {
+          return false;
+        }
+      }
+      Stmt::Locals(locals, body) => {
+        if *locals & slots != Live::EMPTY || !iteration_breaks_match(body, slots, captured) {
+          return false;
+        }
+      }
+      _ => *captured |= new_captures(stmt) & slots,
+    }
+    preceding_close = match stmt {
+      Stmt::Close {
+        slots: closed,
+        implicit_break,
+        ..
+      } => *closed & *implicit_break & slots,
+      _ => Live::EMPTY,
+    };
+  }
+  true
+}
+
+fn remove_implicit_break_closes(body: &mut Vec<Stmt>, bindings: Live) {
+  for stmt in body.iter_mut() {
+    match stmt {
+      Stmt::Close {
+        slots,
+        implicit_break,
+        ..
+      } => *slots &= !(*implicit_break & bindings),
+      Stmt::If(_, yes, no) => {
+        remove_implicit_break_closes(yes, bindings);
+        remove_implicit_break_closes(no, bindings);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (_, arm) in arms {
+          remove_implicit_break_closes(arm, bindings);
+        }
+        remove_implicit_break_closes(tail, bindings);
+      }
+      Stmt::Locals(slots, body) => remove_implicit_break_closes(body, bindings & !*slots),
+      _ => {}
+    }
+  }
+  body.retain(|stmt| !matches!(stmt, Stmt::Close { slots, .. } if *slots == Live::EMPTY));
+}
+
 // Explicit closes can belong to a local block whose enclosing arm or loop
 // continues. Only recover a block when its initializer and uses are private.
 fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePosition) -> Live {
   // At an iteration's end the caller knows which values can be read after
   // a break. A break before a declaration does not read its private slot.
-  let on_break = if position == ClosePosition::End {
-    after
-  } else {
-    Live::ALL
-  };
+  let ends_iteration = position == ClosePosition::End;
+  let on_break = if ends_iteration { after } else { Live::ALL };
   let mut scoped = Live::EMPTY;
   let mut next = if matches!(position, ClosePosition::End | ClosePosition::BranchEnd) {
     body.len().saturating_sub(1)
@@ -1084,7 +1158,7 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
   };
   while let Some(offset) = body[next..]
     .iter()
-    .position(|stmt| matches!(stmt, Stmt::Close(_)))
+    .position(|stmt| matches!(stmt, Stmt::Close { .. }))
   {
     let close = next + offset;
     next = close + 1;
@@ -1093,12 +1167,12 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
       break;
     }
     let (prefix, rest) = body.split_at(close);
-    let [Stmt::Close(slots), tail @ ..] = rest else {
+    let [Stmt::Close { slots, .. }, tail @ ..] = rest else {
       unreachable!()
     };
     let slots = *slots;
     let nested = prefix.iter().fold(open, |registers, stmt| {
-      registers | crate::ir::closed_slots(stmt)
+      registers | crate::ir::explicit_closes(stmt, ends_iteration)
     });
     let outside = nested | before(prefix, Live::EMPTY, on_break) | before(tail, after, on_break);
     if slots == Live::EMPTY || slots & outside != Live::EMPTY {
@@ -1138,11 +1212,19 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
         continue;
       }
     }
-    if captures(&prefix[capture..]) & slots != slots || crate::ir::has_free_break(&prefix[start..])
-    {
+    let leaves_scope = if ends_iteration {
+      let mut captured = Live::EMPTY;
+      iteration_breaks_match(&prefix[start..], slots, &mut captured)
+    } else {
+      !crate::ir::has_free_break(&prefix[start..])
+    };
+    if captures(&prefix[capture..]) & slots != slots || !leaves_scope {
       continue;
     }
     let mut local: Vec<_> = body.drain(start..close).collect();
+    if ends_iteration {
+      remove_implicit_break_closes(&mut local, slots);
+    }
     for (index, &bindings) in declarations.iter().enumerate().skip(1).rev() {
       let suffix = local.split_off(index);
       local.push(Stmt::Locals(bindings, suffix));
@@ -1157,7 +1239,7 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
 fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
   scope_closes(body, open, after, ClosePosition::BeforeEnd);
   scope_closes(body, open, after, ClosePosition::BranchEnd);
-  let Some((Stmt::Close(slots), prefix)) = body.split_last() else {
+  let Some((Stmt::Close { slots, .. }, prefix)) = body.split_last() else {
     return;
   };
   // A branch-local binding starts unobserved, is assigned before use,
@@ -1169,7 +1251,7 @@ fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
   if private == Live::EMPTY || crate::ir::has_free_break(prefix) {
     return;
   }
-  let Some(Stmt::Close(slots)) = body.last_mut() else {
+  let Some(Stmt::Close { slots, .. }) = body.last_mut() else {
     unreachable!()
   };
   *slots &= !private;
@@ -1878,7 +1960,7 @@ fn fold_captured_calls(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live
     .map(|stmt| {
       let before = open;
       open |= new_captures(stmt);
-      if let Stmt::Close(slots) = stmt {
+      if let Stmt::Close { slots, .. } = stmt {
         open &= !*slots;
       }
       before
@@ -1983,7 +2065,7 @@ pub fn block(
       previous = pins;
     }
     // Subsequent writes to this register can no longer affect the closure.
-    if let Stmt::Close(slots) = stmt {
+    if let Stmt::Close { slots, .. } = stmt {
       pins &= !*slots;
     }
   }
@@ -2053,16 +2135,16 @@ pub fn block(
       attach_exported_table(body);
     }
   }
-  if body.iter().any(|s| matches!(s, Stmt::Close(_))) {
+  if body.iter().any(|s| matches!(s, Stmt::Close { .. })) {
     let mut later = cells;
     for stmt in body.iter_mut().rev() {
-      if let Stmt::Close(slots) = stmt {
+      if let Stmt::Close { slots, .. } = stmt {
         *slots &= later;
       } else {
         later |= stmt.free_registers();
       }
     }
-    body.retain(|s| !matches!(s, Stmt::Close(Live::EMPTY)));
+    body.retain(|s| !matches!(s, Stmt::Close { slots, .. } if *slots == Live::EMPTY));
   }
   fold_returns(body, optimization == OptimizationLevel::Readable);
 }

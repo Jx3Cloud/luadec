@@ -334,6 +334,14 @@ impl Lift<'_> {
     })
   }
 
+  pub(super) fn live_at(&self, pc: usize) -> Registers {
+    self
+      .live_before()
+      .get(pc)
+      .copied()
+      .unwrap_or(Registers::ALL)
+  }
+
   // Solve liveness once per prototype. A later read can reach its producer
   // through arbitrarily many branches or loop visits. Only overwrites on the
   // traversed edge stop propagation.

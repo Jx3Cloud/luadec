@@ -68,7 +68,12 @@ pub(crate) enum Stmt {
   Break,
   // Retains a branch that contains no executable statements.
   Empty,
-  Close(Registers),
+  Close {
+    slots: Registers,
+    pc: usize,
+    // These slots can close at a source-level break if their scope is recovered.
+    implicit_break: Registers,
+  },
   Locals(Registers, Vec<Stmt>),
   List(usize, usize, Vec<Expr>),
   If(Expr, Vec<Stmt>, Vec<Stmt>),
@@ -118,7 +123,7 @@ impl Stmt {
       Stmt::Call { expression, .. } => expression.reads(),
       Stmt::Return { values: v, .. } => all(v),
       Stmt::Break | Stmt::Empty => Registers::EMPTY,
-      Stmt::Close(slots) => *slots,
+      Stmt::Close { slots, .. } => *slots,
       Stmt::Locals(slots, b) => block(b) & !*slots,
       Stmt::List(i, _, v) => slot(*i) | all(v),
       Stmt::If(c, a, b) => c.reads() | block(a) | block(b),
@@ -222,7 +227,7 @@ impl<'a> Node<'a> {
       }
       let mut shadows = 0;
       for stmt in body.iter() {
-        if let Stmt::Close(bits) = stmt {
+        if let Stmt::Close { slots: bits, .. } = stmt {
           shadows += bits.count();
         } else {
           cells |= closed_slots(stmt);
@@ -808,7 +813,7 @@ fn fits_wide_frame(f: &Function, body: &[Stmt], cells: Registers, entry_locals: 
     let mut peak = 0;
     for stmt in body {
       let nested = match stmt {
-        Stmt::Close(slots) => {
+        Stmt::Close { slots, .. } => {
           shadows += (*slots & !cells).count();
           0
         }
@@ -853,13 +858,36 @@ fn fits_wide_frame(f: &Function, body: &[Stmt], cells: Registers, entry_locals: 
 }
 
 pub(super) fn closed_slots(stmt: &Stmt) -> Registers {
-  let block = |b: &[Stmt]| b.iter().fold(Registers::EMPTY, |m, s| m | closed_slots(s));
+  explicit_closes(stmt, false)
+}
+
+pub(super) fn explicit_closes(stmt: &Stmt, allow_loop_breaks: bool) -> Registers {
+  let block = |b: &[Stmt], allow_loop_breaks| {
+    b.iter().fold(Registers::EMPTY, |m, s| {
+      m | explicit_closes(s, allow_loop_breaks)
+    })
+  };
   match stmt {
-    Stmt::Close(bits) => *bits,
-    Stmt::Locals(slots, b) => block(b) & !*slots,
-    Stmt::If(_, a, b) | Stmt::While(a, _, b) => block(a) | block(b),
-    Stmt::ElseIf(arms, tail) => arms.iter().fold(block(tail), |m, (_, b)| m | block(b)),
-    Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Repeat(b, _) => block(b),
+    Stmt::Close {
+      slots,
+      implicit_break,
+      ..
+    } => {
+      if allow_loop_breaks {
+        *slots & !*implicit_break
+      } else {
+        *slots
+      }
+    }
+    Stmt::Locals(slots, b) => block(b, allow_loop_breaks) & !*slots,
+    Stmt::If(_, a, b) => block(a, allow_loop_breaks) | block(b, allow_loop_breaks),
+    Stmt::ElseIf(arms, tail) => arms
+      .iter()
+      .fold(block(tail, allow_loop_breaks), |m, (_, b)| {
+        m | block(b, allow_loop_breaks)
+      }),
+    Stmt::While(a, _, b) => block(a, false) | block(b, false),
+    Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Repeat(b, _) => block(b, false),
     _ => Registers::EMPTY,
   }
 }
@@ -927,10 +955,17 @@ pub(super) fn has_free_break(body: &[Stmt]) -> bool {
 
 // A close at the end of a break arm can be implicit in the enclosing loop.
 // Breaks in nested loops do not exit this iteration's scope.
-fn loop_break_closes<'a>(body: &'a mut [Stmt], exits: &mut Vec<&'a mut Registers>) -> Registers {
+fn loop_break_closes<'a>(
+  body: &'a mut [Stmt],
+  exits: &mut Vec<(usize, &'a mut Registers, &'a mut Registers)>,
+) -> Registers {
   let body = match body {
-    [prefix @ .., Stmt::Close(slots), Stmt::Break] => {
-      exits.push(slots);
+    [prefix @ .., Stmt::Close {
+      slots,
+      pc,
+      implicit_break,
+    }, Stmt::Break] => {
+      exits.push((*pc, slots, implicit_break));
       prefix
     }
     _ => body,
@@ -1366,16 +1401,14 @@ impl<'a> Lift<'a> {
     depth: usize,
   ) -> Option<(Vec<Stmt>, Registers)> {
     let mut body = self.region(start, latch, depth, Some(exit))?;
-    let Some((Stmt::Close(tail), statements)) = body.split_last_mut() else {
+    let Some((Stmt::Close { slots: tail, .. }, statements)) = body.split_last_mut() else {
       return Some((body, Registers::EMPTY));
     };
     // Lua creates fresh lexical for variables on every iteration. Use them
     // directly if this loop accounts for the entire captured lifetime.
-    let mut native = *tail & bindings;
-    if native == Registers::EMPTY || self.ins(latch - 1)?.0 != 35 {
+    if self.ins(latch - 1)?.0 != 35 {
       return Some((body, Registers::EMPTY));
     }
-    native &= !(self.captured_at(start) | self.captured_at(latch));
 
     let targets = if self.graph_budget.is_some() {
       self.exit_targets(exit)
@@ -1385,33 +1418,35 @@ impl<'a> Lift<'a> {
     if targets.iter().any(|&target| target >= self.f.code.len()) {
       return Some((body, Registers::EMPTY));
     }
-    for &target in &targets {
-      native &= !self.captured_at(target);
-    }
+    let open = targets.iter().fold(
+      self.captured_at(start) | self.captured_at(latch),
+      |open, &target| open | self.captured_at(target),
+    );
+    let private = self.all_captures & !(open | self.live_at(exit));
+    let mut native = *tail & bindings & private;
     let (_, base, ..) = self.ins(latch)?;
-    for (pc, word) in self.f.code.iter().enumerate().take(latch - 1).skip(start) {
-      let (op, a, _, _, _) = fields(*word);
-      if op != 35 {
-        continue;
-      }
-      // Lua's breakstat closes at the base of the loop, including its
-      // hidden control registers, then jumps to the loop's exit.
-      let exits_loop = a == base
+    // Lua's breakstat closes at the base of the loop, including its
+    // hidden control registers, then jumps to the loop's exit.
+    let exits_loop = |pc| {
+      self.ins(pc).is_some_and(|i| i.0 == 35 && i.1 == base)
         && self.ins(pc + 1).is_some_and(|i| i.0 == 22)
         && self
           .target(pc + 1)
-          .is_some_and(|target| targets.contains(&target));
-      if !exits_loop {
+          .is_some_and(|target| targets.contains(&target))
+    };
+    for (pc, word) in self.f.code.iter().enumerate().take(latch - 1).skip(start) {
+      let (op, a, _, _, _) = fields(*word);
+      if op == 35 && !exits_loop(pc) {
         native &= !(self.captured_at(pc) & !Registers::below(a));
       }
     }
     let mut break_closes = Vec::new();
     native &= !loop_break_closes(statements, &mut break_closes);
-    if native == Registers::EMPTY || !self.dead_from(vec![(exit, native)]) {
-      return Some((body, Registers::EMPTY));
-    }
-    for slots in break_closes {
-      *slots &= !native;
+    for (pc, slots, implicit_break) in break_closes {
+      if exits_loop(pc) {
+        *slots &= !native;
+        *implicit_break = *slots & private & !bindings;
+      }
     }
     *tail &= !native;
     if *tail == Registers::EMPTY {
@@ -2223,7 +2258,11 @@ impl<'a> Lift<'a> {
             pc = next;
             continue;
           }
-          Stmt::Close(closes)
+          Stmt::Close {
+            slots: closes,
+            pc,
+            implicit_break: Registers::EMPTY,
+          }
         }
         36 => {
           let child = self.f.children.get(bx)?;

@@ -604,7 +604,7 @@ impl Render {
         self.block(std::slice::from_ref(stmt), n, s, id, d + 1)?;
         "end".into()
       }
-      Stmt::Close(slots) => {
+      Stmt::Close { slots, .. } => {
         for (r, name) in s.regs.iter().enumerate() {
           if !slots.contains(r) {
             continue;

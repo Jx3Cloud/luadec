@@ -51,7 +51,7 @@ pub(super) fn parameter_names<'a>(
           *rejected |= *slots;
           collect(f, b, names, rejected);
         }
-        Stmt::Close(slots) => *rejected |= *slots,
+        Stmt::Close { slots, .. } => *rejected |= *slots,
         Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
           collect(f, a, names, rejected);
           collect(f, b, names, rejected);
