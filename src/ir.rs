@@ -165,7 +165,7 @@ impl<'a> Node<'a> {
     }
     let mut lift = Lift::new(f, optimization);
     let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
-    let mut body = if f.signature[1] <= f.signature[3]
+    let lifted = if f.signature[1] <= f.signature[3]
       && (f.signature[2] & 4 == 0 || (f.signature[2] & 7 == 7 && f.signature[1] < f.signature[3]))
       && f.signature[1] <= 200
       // Large data initializers often contain only a handful of branches.
@@ -178,14 +178,18 @@ impl<'a> Node<'a> {
           .count()
           <= 12000)
     {
-      lift.region(0, f.code.len(), 0, None).or_else(|| {
+      lift.function_region().or_else(|| {
         // Shared branch tails may need to appear in more than one arm.
         // Bound the work and output when the graph is deeply interleaved.
         lift.graph_budget = Some(256 + 8 * f.code.len());
-        lift.region(0, f.code.len(), 0, None)
+        lift.function_region()
       })
     } else {
       None
+    };
+    let (mut body, retained_suffix) = match lifted {
+      Some((body, retained)) => (Some(body), retained),
+      None => (None, false),
     };
     // A straight-line close can shadow the old local. A close on one
     // branch must also change which storage subsequent branches capture.
@@ -430,9 +434,18 @@ impl<'a> Node<'a> {
         node.cells = Registers::EMPTY;
         node.entry_locals = Registers::EMPTY;
       } else {
-        trim_implicit_return(f, body, optimization);
-        if optimization == OptimizationLevel::Roundtrip {
-          retain_literal_return(f, body);
+        if retained_suffix {
+          // Lua requires an explicit return to be the end of its block.
+          // Wrap after simplifying so its operands can still be folded.
+          let last = body.len().saturating_sub(1);
+          for stmt in &mut body[..last] {
+            if matches!(stmt, Stmt::Return { .. }) {
+              let terminal = std::mem::replace(stmt, Stmt::Empty);
+              *stmt = Stmt::Locals(Registers::EMPTY, vec![terminal]);
+            }
+          }
+        } else {
+          trim_implicit_return(f, body, optimization);
         }
       }
     }
@@ -690,56 +703,6 @@ fn trim_implicit_return(f: &Function, body: &mut Vec<Stmt>, optimization: Optimi
     && flow::code_stays_in_prefix(f, f.code.len() - 1);
   if !explicit {
     body.pop();
-  }
-}
-
-fn retain_literal_return(f: &Function, body: &mut Vec<Stmt>) {
-  let [Stmt::Return {
-    values: returned, ..
-  }] = body.as_slice()
-  else {
-    return;
-  };
-  let Some((&implicit, code)) = f.code.split_last() else {
-    return;
-  };
-  let arity = returned.len();
-  let block_len = arity + 1;
-  if arity == 0 || code.len() != 2 * block_len || !matches!(fields(implicit), (30, 0, 1, 0, _)) {
-    return;
-  }
-  let (first, second) = code.split_at(block_len);
-  let (op, base, count, _, _) = fields(first[arity]);
-  if op != 30
-    || count != block_len
-    || !matches!(fields(second[arity]), (30, a, b, _, _) if a == base && b == count)
-  {
-    return;
-  }
-  let literal = |(offset, &word)| match fields(word) {
-    (2, a, b @ 0..=1, 0, _) if a == base + offset => Some(Expr::Bool(b != 0)),
-    (1, a, _, _, k) if a == base + offset && k < f.constants.len() => Some(Expr::K(k)),
-    _ => None,
-  };
-  // Only consecutive literal loads may precede the first return. That
-  // return makes the entire second block unreachable.
-  if !first[..arity]
-    .iter()
-    .enumerate()
-    .all(|load| literal(load).is_some())
-  {
-    return;
-  }
-  let values = second[..arity]
-    .iter()
-    .enumerate()
-    .map(literal)
-    .collect::<Option<Vec<_>>>();
-  if let Some(values) = values {
-    // Lua requires a return to be the last statement in its block.
-    let reachable = std::mem::take(body);
-    body.push(Stmt::Locals(Registers::EMPTY, reachable));
-    body.push(Stmt::Return { base: None, values });
   }
 }
 
@@ -1431,6 +1394,48 @@ impl<'a> Lift<'a> {
     depth: usize,
     loop_exit: Option<usize>,
   ) -> Option<Vec<Stmt>> {
+    self
+      .region_with_end(start, end, depth, loop_exit)
+      .map(|(body, _)| body)
+  }
+
+  fn function_region(&mut self) -> Option<(Vec<Stmt>, bool)> {
+    let end = self.f.code.len();
+    let (mut body, mut next) = self.region_with_end(0, end, 0, None)?;
+    let implicit_return = end.saturating_sub(1);
+    if self.optimization != OptimizationLevel::Roundtrip
+      || next >= implicit_return
+      || !matches!(body.last(), Some(Stmt::Return { .. }))
+      || !matches!(self.ins(implicit_return), Some((30, 0, 1, 0, _)))
+      || !flow::code_stays_in_prefix(self.f, next)
+    {
+      return Some((body, false));
+    }
+
+    // The compiler keeps code after `do return ... end`. Lift each remaining
+    // region in order, leaving the final implicit return for recompilation.
+    let mut suffix = Vec::new();
+    while next < implicit_return {
+      let Some((statements, after)) = self.region_with_end(next, implicit_return, 0, None) else {
+        return Some((body, false));
+      };
+      if after <= next {
+        return Some((body, false));
+      }
+      suffix.extend(statements);
+      next = after;
+    }
+    body.extend(suffix);
+    Some((body, true))
+  }
+
+  fn region_with_end(
+    &mut self,
+    start: usize,
+    end: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+  ) -> Option<(Vec<Stmt>, usize)> {
     if depth > 38 || end > self.f.code.len() || end < start {
       return None;
     }
@@ -2170,7 +2175,7 @@ impl<'a> Lift<'a> {
         break;
       }
     }
-    open.is_none().then_some(body)
+    open.is_none().then_some((body, pc))
   }
 }
 

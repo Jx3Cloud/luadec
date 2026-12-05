@@ -363,14 +363,19 @@ fn roundtrip_exports_in_the_original_layout_and_preserves_the_tree() -> Result<(
   fs::write(input.join("nested/entry.dat"), &package_bytes)?;
   fs::write(input.join("nested/labels.lua"), b"return '\xd2\xbb'\r\n")?;
   fs::write(input.join("resource.dat"), [0xff, 0, 1, 2, 3, 4, 5])?;
-  let run = |dest: &Path| {
+  let run = |dest: &Path, optimization| {
     Command::new(env!("CARGO_BIN_EXE_luadec"))
-      .args(["--roundtrip", "--require-identical", "--recompiled-dir"])
+      .args([
+        optimization,
+        "--roundtrip",
+        "--require-identical",
+        "--recompiled-dir",
+      ])
       .arg(dest)
       .arg(&input)
       .output()
   };
-  let result = run(&output)?;
+  let result = run(&output, "-O0")?;
   assert!(
     result.status.success(),
     "{}",
@@ -390,17 +395,21 @@ fn roundtrip_exports_in_the_original_layout_and_preserves_the_tree() -> Result<(
     assert_eq!(fs::read(input.join(path))?, fs::read(output.join(path))?);
   }
   assert!(output.join("nested/empty").is_dir());
-  assert!(!run(&input.join("inside"))?.status.success());
-  assert!(!run(&output)?.status.success());
+  assert!(!run(&input.join("inside"), "-O0")?.status.success());
+  assert!(!run(&output, "-O0")?.status.success());
   assert_eq!(fs::read(output.join("nested/entry.dat"))?, bytes);
 
-  let broken = dir.path().join("partial");
   let unreachable = lua
     .load("do return 17 end; return 11, 12")
     .into_function()?
     .dump(false);
   fs::write(input.join("z-unreachable.luac"), unreachable)?;
-  let result = run(&broken)?;
+  let retained = dir.path().join("retained");
+  assert!(run(&retained, "-O0")?.status.success());
+  assert!(retained.join("z-unreachable.luac").is_file());
+
+  let broken = dir.path().join("partial");
+  let result = run(&broken, "-O3")?;
   assert!(!result.status.success());
   assert!(!broken.exists());
   Ok(())

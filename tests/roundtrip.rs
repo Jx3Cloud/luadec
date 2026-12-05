@@ -9899,6 +9899,55 @@ fn keeps_explicit_short_circuit_return_branches_by_default() -> Result<()> {
 }
 
 #[test]
+fn preserves_unreachable_regions_after_an_explicit_return_in_roundtrip_mode() -> Result<()> {
+  let sample = r#"
+    function DisabledTaskCheck()
+      do return true end
+      local tasks = FindTasks(7)
+      local id = tasks[#tasks]
+      if not id then
+        Log('missing task')
+        return false
+      end
+      local task = ReadTask(id)
+      if task then return task.finished end
+      return false
+    end
+
+    function ReturnsInSeparateBlocks()
+      do return end
+      do
+        Log('second block')
+        return false
+      end
+      return ReadTask(12)
+    end
+
+    function LiveFallback(skip)
+      if skip then return true end
+      local task = ReadTask(12)
+      return task.finished
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      function FindTasks() error('unreachable task lookup') end
+      function Log() error('unreachable warning') end
+      local reads = 0
+      function ReadTask(id) assert(id == 12); reads = reads + 1; return {finished = false} end
+      assert(DisabledTaskCheck() == true and reads == 0)
+      assert(select('#', ReturnsInSeparateBlocks()) == 0 and reads == 0)
+      assert(LiveFallback(true) == true and reads == 0)
+      assert(LiveFallback(false) == false and reads == 1)
+      return 'checked'
+    "#,
+    &["FindTasks(7)", "missing task", "second block"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_empty_table_declarations_before_reassignment() -> Result<()> {
   let sample = r#"
     function Read(present)
