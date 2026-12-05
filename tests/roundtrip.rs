@@ -652,6 +652,63 @@ fn keeps_a_computed_store_key_below_a_short_circuit_assignment() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_nil_local_below_an_upvalue_write_and_call() -> Result<()> {
+  let sample = r#"
+    local busy = false
+    function InitProfile()
+      local member = GetActiveMember()
+      if not member then return end
+      local manager = GetFaceLiftManager()
+      if not manager then return end
+      local reserved
+      busy = true
+      local profile = member.GetRepresentID()
+      Refresh(profile)
+      busy = false
+      return profile
+    end
+    function IsBusy() return busy end
+  "#;
+  let exercise = r#"
+    local member, manager
+    local styleState = {}
+    local trace = {}
+    function GetActiveMember()
+      assert(not IsBusy())
+      trace[#trace + 1] = "member"
+      return member
+    end
+    function GetFaceLiftManager()
+      assert(not IsBusy())
+      trace[#trace + 1] = "manager"
+      return manager
+    end
+    function Refresh(profile)
+      assert(profile == styleState and IsBusy())
+      trace[#trace + 1] = "refresh"
+    end
+    assert(InitProfile() == nil)
+    member = {GetRepresentID = function()
+      assert(IsBusy())
+      trace[#trace + 1] = "styleState"
+      return styleState
+    end}
+    assert(InitProfile() == nil)
+    manager = {}
+    assert(InitProfile() == styleState and not IsBusy())
+    local result = table.concat(trace, ",")
+    assert(result == "member,member,manager,member,manager,styleState,refresh")
+    return result
+  "#;
+  let without_reservation = sample.replace("      local reserved\n", "");
+  for source in [sample, &without_reservation] {
+    check_executable_roundtrip(source)?;
+    check(source, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_call_before_the_first_reference_to_a_direct_field_key() -> Result<()> {
   let sample = r#"
     function UpdateBody(result, index)

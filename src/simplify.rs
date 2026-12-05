@@ -3184,13 +3184,25 @@ fn simplify(
                     Some(stmt) => live_in(stmt, Live::EMPTY, Live::EMPTY).contains(*r),
                     None => guard_slot == Some(*r),
                   });
-              // Keep the declaration across the intervening call so both
-              // calls use the original temporary range above the local.
+              // An intervening effect can leave the nil local reserved for
+              // the following call even when its initial value is unused.
               let initialized_before_effect = keep_unused_initializers
                 && matches!(value, Nil)
-                && matches!(rev.as_slice(), [.., (Stmt::Set(to, from), _), (Stmt::Call { .. }, _)]
-                  if matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(dst)], [Call(..) | Method(..)]) if dst == r));
+                && match rev.as_slice() {
+                  [.., (Stmt::Set(to, from), _), (Stmt::Call { .. }, _)] => {
+                    matches!((to.as_slice(), from.as_slice()),
+                      ([Reg(dst)], [Call(..) | Method(..)]) if dst == r)
+                  }
+                  [.., (Stmt::Set(to, from), _), (Stmt::Set(target, scalar), _)] => {
+                    matches!(
+                      (target.as_slice(), scalar.as_slice()),
+                      ([Up(_)], [K(_) | Bool(_)])
+                    ) && matches!((to.as_slice(), from.as_slice()),
+                        ([Reg(dst)], [Call(_, _, base) | Method(_, _, _, base)])
+                          if *dst == *r + 1 && base == dst)
+                  }
+                  _ => false,
+                };
               // After a call frees its base, a declaration can reserve that
               // slot and make the next call use the higher base.
               let between_calls = keep_unused_initializers
