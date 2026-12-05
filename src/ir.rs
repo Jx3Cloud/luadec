@@ -446,6 +446,9 @@ impl<'a> Node<'a> {
           }
         } else {
           trim_implicit_return(f, body, optimization);
+          if optimization == OptimizationLevel::Roundtrip && node.captured == Registers::EMPTY {
+            scope_locals_before_tail_call(f, body, &mut node.entry_locals);
+          }
         }
       }
     }
@@ -480,7 +483,8 @@ impl<'a> Node<'a> {
     returned_local: Registers,
     optimization: OptimizationLevel,
   ) -> Registers {
-    let entry = self.f.initial_write_base(0).or_else(|| {
+    let first_write = self.f.initial_write_base(0);
+    let entry = first_write.or_else(|| {
       if optimization == OptimizationLevel::Roundtrip {
         guarded_entry_write_base(self.f, body)
       } else {
@@ -513,23 +517,62 @@ impl<'a> Node<'a> {
         bare |= needed;
       }
     }
-    // Lua clears entry locals implicitly. In a fixed-arity function, an
-    // earlier bare local can share this prefix with locals first assigned
-    // later in the body. Declare the whole prefix to keep the first write
-    // in its original register.
+    // Lua clears entry locals implicitly. A first write above the parameters
+    // leaves an allocated prefix even if no later statement reads it.
     let bare = candidates & (bare | returned_local);
     let preserve_prefix = optimization == OptimizationLevel::Roundtrip && self.f.signature[2] == 0;
-    if bare == candidates
-      || (preserve_prefix
-        && (bare != Registers::EMPTY
-          || first_call_assigns_entry_locals(self.f, end, candidates)
-          || call_after_returning_guard_assigns_entry_local(body, end, candidates)))
+    if bare == candidates || preserve_prefix && (bare != Registers::EMPTY || first_write.is_some())
     {
       candidates
     } else {
       Registers::EMPTY
     }
   }
+}
+
+fn scope_locals_before_tail_call(f: &Function, body: &mut Vec<Stmt>, entry: &mut Registers) {
+  let incoming = Registers::below(usize::from(f.signature[1]));
+  let Some((
+    Stmt::Return {
+      base: Some(base),
+      values,
+    },
+    preceding,
+  )) = body.split_last()
+  else {
+    return;
+  };
+  let [Expr::Spread(call)] = values.as_slice() else {
+    return;
+  };
+  if f.signature[2] != 0
+    || *base != usize::from(f.signature[1])
+    || !matches!(call.as_ref(), Expr::Call(..) | Expr::Method(..))
+    || call.reads() & !incoming != Registers::EMPTY
+  {
+    return;
+  }
+  // The compiler puts a tail call above every active local. When it starts
+  // at the first non-parameter slot, preceding locals have left scope.
+  let mut declared = incoming | *entry;
+  let declarations: Vec<_> = preceding
+    .iter()
+    .enumerate()
+    .filter_map(|(index, stmt)| {
+      let locals = stmt.free_registers() & !declared;
+      declared |= locals;
+      (locals != Registers::EMPTY).then_some((index, locals))
+    })
+    .collect();
+  if declarations.is_empty() && *entry == Registers::EMPTY {
+    return;
+  }
+  let mut prefix: Vec<_> = body.drain(..body.len() - 1).collect();
+  for (index, locals) in declarations.into_iter().rev() {
+    let suffix = prefix.split_off(index);
+    prefix.push(Stmt::Locals(locals, suffix));
+  }
+  body.insert(0, Stmt::Locals(std::mem::take(entry), prefix));
 }
 
 // A first guard can compare parameters before either arm writes an existing
@@ -564,94 +607,6 @@ fn guarded_entry_write_base(f: &Function, body: &[Stmt]) -> Option<usize> {
   let target = 2usize.checked_add_signed(offset as isize - 131071)?;
   let first = f.initial_write_base(2)?;
   (target > 2 && *dest < first && f.initial_write_base(target) == Some(first)).then_some(first)
-}
-
-fn call_after_returning_guard_assigns_entry_local(
-  body: &[Stmt],
-  base: usize,
-  locals: Registers,
-) -> bool {
-  let [Stmt::If(Expr::Call(_, _, guard_base), yes, no), Stmt::Set(targets, values), ..] = body
-  else {
-    return false;
-  };
-  let ([Reg(target)], [Expr::Call(_, _, call_base)]) = (targets.as_slice(), values.as_slice())
-  else {
-    return false;
-  };
-  // The guard uses the same temporary slot as the later call. Copying that
-  // call's result below the temporary preserves an existing local binding.
-  *guard_base == base
-    && *call_base == base
-    && locals.contains(*target)
-    && no.is_empty()
-    && matches!(yes.as_slice(), [Stmt::Return { values, .. }] if values.is_empty())
-}
-
-// A call that prepares its operands above entry locals and copies the results
-// down uses existing bindings. Keep these declarations before the call.
-fn first_call_assigns_entry_locals(f: &Function, base: usize, locals: Registers) -> bool {
-  let mut code = f.code.iter().map(|&word| fields(word));
-  let Some((op, register, object, key, _)) = code.next() else {
-    return false;
-  };
-  if register != base {
-    return false;
-  }
-  let slots = f.signature[3] as usize;
-  let available_key = |key, top| key >= 256 || key < top;
-  let mut next = match op {
-    4 | 5 => base + 1,
-    0 if object < base => base + 1,
-    6 if object < base && available_key(key, base) => base + 1,
-    11 if object < base && available_key(key, base) => base + 2,
-    _ => return false,
-  };
-  if next > slots {
-    return false;
-  }
-  let first_argument = next;
-  // Each argument is prepared in the next free slot. SELF already prepared
-  // the receiver. Open calls and other argument expressions need more proof.
-  let results = loop {
-    match code.next() {
-      Some((28, register, args, count, _))
-        if register == base && args == next - base && count > 1 && base + count - 1 <= slots =>
-      {
-        break count - 1;
-      }
-      // A concatenation replaces its operands at the top of the stack
-      // with a single argument.
-      Some((21, register, first, last, _))
-        if register == first && first >= first_argument && first < last && last + 1 == next =>
-      {
-        next = register + 1;
-      }
-      Some((3, register, last, ..)) if register == next && last >= next && last < slots => {
-        next = last + 1;
-      }
-      Some((op, register, b, c, _)) if register == next && next < slots => match op {
-        0 if b < next => next += 1,
-        1 | 4 | 5 => next += 1,
-        2 if c == 0 => next += 1,
-        6 if b < next && available_key(c, next) => next += 1,
-        _ => return false,
-      },
-      _ => return false,
-    }
-  };
-  let mut destinations = Registers::EMPTY;
-  (base..base + results)
-    .rev()
-    .all(|result| match code.next() {
-      Some((0, dst, src, ..))
-        if src == result && locals.contains(dst) && !destinations.contains(dst) =>
-      {
-        destinations |= slot(dst);
-        true
-      }
-      _ => false,
-    })
 }
 
 fn entry_local_slots(f: &Function, optimization: OptimizationLevel) -> Registers {

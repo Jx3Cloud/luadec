@@ -2996,6 +2996,34 @@ fn simplify(
             }
             Stmt::Set(to, from) => {
               let used = next.free_registers();
+              let initial_values_unused = slots
+                .iter()
+                .all(|slot| matches!(slot, Reg(r) if !live.contains(*r)));
+              // A multi-value return packs its operands above the active
+              // locals. The return can read a member of this declaration
+              // while other members only reserve their slots.
+              let terminal = later.iter().find(
+                |(stmt, _)| !matches!(stmt, Stmt::Return { values, .. } if values.is_empty()),
+              );
+              let returned_from_group = initial_values_unused
+                && match (slots.last(), terminal) {
+                  (
+                    Some(Reg(last)),
+                    Some((
+                      Stmt::Return {
+                        base: Some(base),
+                        values,
+                      },
+                      _,
+                    )),
+                  ) if *base == *last + 1 && values.len() > 1 => {
+                    let returned = reads(values);
+                    slots
+                      .iter()
+                      .any(|slot| matches!(slot, Reg(reg) if returned.contains(*reg)))
+                  }
+                  _ => false,
+                };
               // A field can fill the first declared slot while another
               // member of the same group still carries its initial nil.
               let fills_first = matches!((slots.first(), slots.last(), to.as_slice(), from.as_slice()),
@@ -3015,9 +3043,7 @@ fn simplify(
                 && from
                   .iter()
                   .all(|value| matches!(value, Reg(_) | RetainedLocal(_)))
-                && slots
-                  .iter()
-                  .all(|slot| matches!(slot, Reg(r) if !live.contains(*r)));
+                && initial_values_unused;
               // Lower-slot updates leave the group reserved. If the next
               // branch writes the whole group before it is read, keep its
               // declaration at the original position.
@@ -3029,6 +3055,7 @@ fn simplify(
                     if slots.iter().all(|slot| matches!(slot,
                       Reg(r) if after_branch.contains(*r) && !live.contains(*r)))));
               fills_first
+                || returned_from_group
                 || before_branch_results
                 || (reserves_next_slot || before_table || before_copies)
                   && slots

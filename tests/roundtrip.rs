@@ -750,6 +750,125 @@ fn keeps_an_entry_local_assigned_after_a_returning_guard() -> Result<()> {
 }
 
 #[test]
+fn generated_nil_declarations_roundtrip_with_register_reuse() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(name, value)
+      trace[#trace + 1] = name
+      return value
+    end
+    local function view(enabled)
+      local function load(value) return enabled and value + 11 or nil end
+      return setmetatable({
+        Open = function(value) return record('function:' .. value, load(value)) end,
+        Load = function(_, value) return record('method:' .. value, load(value)) end,
+        Offset = function(_, value) return record('offset method:' .. value, value + 40) end,
+      }, {__index = function(_, key)
+        if key == 'enabled' then return record('enabled', enabled) end
+        if key == 'offset' then return record('offset field', 30) end
+        error(key)
+      end})
+    end
+    function Open(panel, value)
+      return record('global:' .. value, panel.enabled and value + 9 or nil)
+    end
+    if SetFactory then
+      SetFactory({Open = function(panel, value)
+        return record('upvalue:' .. value, panel.enabled and value + 8 or nil)
+      end})
+    end
+    function Use(value) record('use:' .. tostring(value)) end
+    function Final(value)
+      return record('final:' .. value, value * 2), nil, value * 3
+    end
+    local function summarize(...)
+      local n, fields = select('#', ...), {}
+      for index = 1, n do fields[index] = tostring(select(index, ...)) end
+      return n .. ':' .. table.concat(fields, ',')
+    end
+    local first = summarize(Step(view(false), 2))
+    local second = summarize(Step(view(true), 7))
+    return first .. '|' .. second .. '|' .. table.concat(trace, ',')
+  "#;
+  let initializers = [
+    ("", "Open(view, value)"),
+    ("", "view.Open(value)"),
+    ("", "view:Load(value)"),
+    (
+      "local factory = {}\n    function SetFactory(value) factory = value end",
+      "factory.Open(view, value)",
+    ),
+    ("", "view.enabled"),
+    ("", "value + 3"),
+  ];
+  for (setup, init) in initializers {
+    let declarations = ["local saved", "local saved, spare"];
+    for declaration in ["", declarations[0], declarations[1]] {
+      for body in [
+        format!("{declaration}\n      local data = {init}\n      if not data then return end\n      return data"),
+        format!("do\n        {declaration}\n        local data = {init}\n        if not data then return end\n        Use(data)\n      end\n      return Final(value)"),
+      ] {
+        let source = format!("{setup}\n    function Step(view, value)\n      {body}\n    end");
+        check_executable_roundtrip(&source)?;
+        check(&source, exercise, &[]).with_context(|| source.clone())?;
+      }
+    }
+    for declaration in declarations {
+      for (before, after) in [(declaration, ""), ("", declaration)] {
+        for assignment in ["view.offset", "view:Offset(value)"] {
+          let source = format!(
+            r#"
+    {setup}
+    function Step(view, value)
+      {before}
+      local data = {init}
+      if not data then return end
+      {after}
+      saved = {assignment}
+      return saved, data
+    end
+  "#
+          );
+          check_executable_roundtrip(&source)?;
+          check(&source, exercise, &[]).with_context(|| source.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_nil_arguments_in_a_call_before_return_slot_reuse() -> Result<()> {
+  let sample = r#"
+    local baseX, baseY, limit = 3, 5, 16
+    function Measure(px, py, scale)
+      local x, y = Map.Convert(px, py, nil, nil, scale)
+      local dx = math.abs(x - baseX)
+      local dy = math.abs(y - baseY)
+      local distance = dx ^ 2 + dy ^ 2
+      return distance <= limit, distance
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    Map = {Convert = function(...)
+      assert(select('#', ...) == 5)
+      local x, y, ox, oy, scale = ...
+      assert(ox == nil and oy == nil)
+      trace[#trace + 1] = x .. ':' .. y .. ':' .. scale
+      return x * scale, y * scale
+    end}
+    local first, near = Measure(3, 5, 1)
+    local second, far = Measure(5, 5, 2)
+    assert(first and near == 0 and not second and far == 74)
+    return table.concat(trace, ',')
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
 fn keeps_a_call_result_copied_before_field_arithmetic() -> Result<()> {
   let sample = r#"
     local minH, padding = 96, 32
