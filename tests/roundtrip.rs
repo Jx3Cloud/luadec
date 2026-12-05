@@ -5502,6 +5502,181 @@ fn keeps_entry_parameter_copies_before_direct_constant_stores() -> Result<()> {
 }
 
 #[test]
+fn generated_short_circuit_choices_preserve_register_scopes() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(event) trace[#trace + 1] = event end
+    local found = false
+    local frame = setmetatable({}, {__index = function(_, key)
+      record("lookup:" .. key)
+      if key == "Lookup" then
+        return function() record("call:Lookup"); return found end
+      end
+      return found
+    end})
+    function Find(target) assert(target == frame); record("find"); return found end
+    function Get(target) assert(target == frame); record("get"); return {} end
+    function Finish(target, data) assert(target == frame); record("finish:" .. tostring(data.enabled)) end
+    for _, enabled in ipairs({false, true}) do
+      for _, value in ipairs({false, true, 0}) do
+        found = value
+        local data = setmetatable({}, {__index = function(_, key)
+          record("data:" .. key)
+          return enabled
+        end})
+        Probe(frame, data, 2)
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  for operand in ["frame:Lookup()", "Find(frame)", "frame.child"] {
+    for declare_outside in [false, true] {
+      let (outside, prefix) = if declare_outside {
+        ("local child", "")
+      } else {
+        ("", "local ")
+      };
+      for initializer in [
+        format!("{prefix}child = {operand} or Get(frame)"),
+        format!("{prefix}child = {operand}\nif not child then child = Get(frame) end"),
+      ] {
+        for (scope, tail) in [
+          ("if data.enabled then", ""),
+          ("do", ""),
+          ("for i = 1, limit do", "if data.enabled then break end"),
+        ] {
+          let sample = format!(
+            r#"
+            function Probe(frame, data, limit)
+              {outside}
+              {scope}
+                {initializer}
+                {tail}
+              end
+              Finish(frame, data)
+            end
+            "#,
+          );
+          check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+          check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn generated_constant_elseif_arms_roundtrip_with_unreachable_code() -> Result<()> {
+  let exercise = r#"
+    local events = {}
+    local function record(event) events[#events + 1] = event end
+    function Refresh() record("refresh") end
+    function Resize() record("resize") end
+    function End() record("end") end
+    local box = {
+      Show = function() record("show"); return 1, 2 end,
+      Hide = function() record("hide"); return 3, 4 end,
+    }
+    for _, event in ipairs({"refresh", "resize", "hidden", "shown", "other"}) do
+      local a, b = Update(event, box)
+      if a then record(a .. "/" .. b) end
+    end
+    return table.concat(events, ",")
+  "#;
+  for preceding in ["", "elseif event == 'resize' then Resize(box)"] {
+    for ladder in [
+      "elseif 'shown' then box:Show()",
+      "elseif 'shown' then box:Show()\nelseif 'hidden' then box:Hide()",
+      "elseif 'shown' and 'always' then box:Show()\nelseif 'hidden' then box:Hide()",
+      "elseif 'shown' then box:Show()\nelseif 'hidden' then box:Hide()\nelseif 'finally' then End(box)",
+      "elseif true then box:Show()\nelseif false then box:Hide()",
+      "elseif 'shown' then box:Show()\nelseif event == 'hidden' then box:Hide()\nelse End(box)",
+      "elseif 'shown' then return box:Show()\nelseif 'hidden' then return box:Hide()",
+    ] {
+      let sample = format!(
+        r#"
+        function Update(event, box)
+          if event == 'refresh' then Refresh(box)
+          {preceding}
+          {ladder}
+          end
+        end
+        "#,
+      );
+      check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+      check(&sample, exercise, &["function Update("]).with_context(|| sample.clone())?;
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn early_loop_breaks_preserve_the_scope_of_later_captures() -> Result<()> {
+  let exercise = r#"
+    local callbacks, trace = {}, {}
+    function Lookup(item)
+      trace[#trace + 1] = "lookup:" .. item
+      if item % 2 == 1 then return "found:" .. item end
+    end
+    function Load(item) trace[#trace + 1] = "load:" .. item; return "loaded:" .. item end
+    function Remember(read) callbacks[#callbacks + 1] = read end
+    function Finish(items) trace[#trace + 1] = "finish:" .. #items end
+    for _, stop in ipairs({1, 2, 0}) do Probe({1, 2, 3}, stop) end
+    for _, read in ipairs(callbacks) do
+      local first, second = read()
+      trace[#trace + 1] = tostring(first) .. "/" .. tostring(second)
+    end
+    return table.concat(trace, ",")
+  "#;
+  for loop_header in [
+    "item = 1, #items",
+    "_, item in ipairs(items)",
+    "key, item in pairs(items)",
+  ] {
+    for returned in ["value", "item, value"] {
+      for (begin, end) in [("", ""), ("do", "end")] {
+        let sample = format!(
+          r#"
+          function Probe(items, stop)
+            for {loop_header} do
+              if item == stop then break end
+              {begin}
+                local value = Lookup(item) or Load(item)
+                Remember(function() return {returned} end)
+              {end}
+            end
+            Finish(items)
+          end
+          "#,
+        );
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn retains_the_source_local_of_a_single_testset_before_return() -> Result<()> {
+  let sample = r#"
+    function Convert(value)
+      if not value then return 0 end
+      local small = value.large * 10000 + value.medium * 100 + value.small
+      local result = small or 0
+      return result
+    end
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(
+    sample,
+    "return Convert({large = 5, medium = 3, small = 6}) .. ',' .. Convert(nil)",
+    &["function Convert("],
+  )
+}
+
+#[test]
 fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
   let sample = r#"
     function Compare(api)

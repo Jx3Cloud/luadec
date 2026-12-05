@@ -1069,6 +1069,13 @@ fn adjacent_close_locals(
 // Explicit closes can belong to a local block whose enclosing arm or loop
 // continues. Only recover a block when its initializer and uses are private.
 fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePosition) -> Live {
+  // At an iteration's end the caller knows which values can be read after
+  // a break. A break before a declaration does not read its private slot.
+  let on_break = if position == ClosePosition::End {
+    after
+  } else {
+    Live::ALL
+  };
   let mut scoped = Live::EMPTY;
   let mut next = if matches!(position, ClosePosition::End | ClosePosition::BranchEnd) {
     body.len().saturating_sub(1)
@@ -1093,7 +1100,7 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
     let nested = prefix.iter().fold(open, |registers, stmt| {
       registers | crate::ir::closed_slots(stmt)
     });
-    let outside = nested | before(prefix, Live::EMPTY, Live::ALL) | before(tail, after, Live::ALL);
+    let outside = nested | before(prefix, Live::EMPTY, on_break) | before(tail, after, on_break);
     if slots == Live::EMPTY || slots & outside != Live::EMPTY {
       continue;
     }
@@ -1185,26 +1192,58 @@ pub(super) struct ScopeReservations {
   pub keep_nil_declarations: bool,
 }
 
-fn scope_discarded_choices(body: &mut [Stmt], occupied: Live) {
+fn scope_discarded_choices(body: &mut Vec<Stmt>, occupied: Live) {
+  let mut earlier = occupied;
+  let occupied_before: Vec<_> = body
+    .iter()
+    .map(|stmt| {
+      let prior = earlier;
+      earlier |= stmt.free_registers();
+      prior
+    })
+    .collect();
   let mut live = Live::EMPTY;
-  let mut following_call = None;
-  for stmt in body.iter_mut().rev() {
-    if let (Stmt::Set(to, from), Some(next_base)) = (&*stmt, following_call) {
-      let call_at = |value: &Expr, slot| matches!(value, Call(_, _, base) | Method(_, _, _, base) if *base == slot);
-      if matches!((to.as_slice(), from.as_slice()),
-        ([Reg(result)], [choice @ Binary("and" | "or", left, right, _)])
-          if *result == next_base && !(occupied | live).contains(*result)
-            && !choice.reads().contains(*result) && call_at(left, *result) && call_at(right, *result))
+  let mut next_base = None;
+  let mut index = body.len();
+  while index > 0 {
+    index -= 1;
+    if let Some(base) = next_base {
+      let slot = bit(base);
+      let start = match &body[index] {
+        Stmt::Set(_, from)
+          if body[index].local_initializer() == Some(slot)
+            && matches!(from.as_slice(), [Binary("and" | "or", ..)]) =>
+        {
+          Some(index)
+        }
+        Stmt::If(test, ..) if choice_tests_register(test, base) => {
+          index.checked_sub(1).filter(|&start| {
+            body[start].local_initializer() == Some(slot)
+              && matches!(&body[start], Stmt::Set(_, values)
+              if matches!(values.as_slice(), [Call(..) | Method(..) | Field(..)]))
+          })
+        }
+        _ => None,
+      };
+      if let Some(start) =
+        start.filter(|&start| (occupied_before[start] | live) & slot == Live::EMPTY)
       {
-        // A following call can only reuse this base if the choice's
-        // unused result is already out of scope.
-        let choice = std::mem::replace(stmt, Stmt::Empty);
-        *stmt = Stmt::Locals(bit(next_base), vec![choice]);
+        // The following statement starts its temporaries in this slot.
+        // End the choice's lexical scope before that reuse.
+        let scope = body.drain(start..=index).collect();
+        body.insert(start, Stmt::Locals(slot, scope));
+        index = start;
       }
     }
+    let stmt = &body[index];
     live = live_in(stmt, live, Live::ALL);
-    following_call = match stmt {
+    next_base = match stmt {
       Stmt::Call { base, .. } => Some(*base),
+      Stmt::For(first, ..) | Stmt::Each(first, ..) => first.checked_sub(3),
+      Stmt::Set(_, values) => match values.as_slice() {
+        [Call(_, _, base) | Method(_, _, _, base) | Table { base, .. }] => Some(*base),
+        _ => None,
+      },
       _ => None,
     };
   }

@@ -1431,9 +1431,62 @@ impl<'a> Lift<'a> {
     let no = if otherwise == join {
       vec![Stmt::Empty]
     } else {
-      self.region(otherwise, join, depth, loop_exit)?
+      self.else_region(otherwise, join, depth, loop_exit)?
     };
     Some((yes, no))
+  }
+  fn else_region(
+    &mut self,
+    start: usize,
+    join: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+  ) -> Option<Vec<Stmt>> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return self.region(start, join, depth, loop_exit);
+    }
+    let (body, next) = self.region_with_end(start, join, depth, loop_exit)?;
+    let skips_suffix = next + 1 < join
+      && self.ins(next).is_some_and(|i| i.0 == 22)
+      && self.target(next) == Some(join)
+      && !self.has_external_entry(next, join);
+    if !skips_suffix && next < join {
+      return Some(body);
+    }
+    // Truthy string conditions are interned before the arm even when
+    // the compiler emits no instructions for the test.
+    let references = self.first_constant_references();
+    let literal = references
+      .iter()
+      .position(|&pc| (start..next).contains(&pc))
+      .and_then(|first| {
+        let count = (0..first)
+          .rev()
+          .take_while(|&index| {
+            references[index] == usize::MAX
+              && matches!(self.f.constants[index], Constant::String(_))
+          })
+          .count();
+        (first - count..first)
+          .map(Expr::K)
+          .reduce(|a, b| binary("and", a, b))
+      });
+    if skips_suffix {
+      // An elseif with an always-true condition still ends with a jump
+      // over the subsequent arms, which Lua keeps in the prototype.
+      let budget = self.graph_budget;
+      if let Some(tail) = self.else_region(next + 1, join, depth + 1, loop_exit) {
+        return Some(vec![Stmt::If(
+          literal.unwrap_or(Expr::Bool(true)),
+          body,
+          tail,
+        )]);
+      }
+      self.graph_budget = budget;
+    } else if let Some(literal) = literal {
+      return Some(vec![Stmt::If(literal, body, Vec::new())]);
+    }
+    Some(body)
   }
   fn region(
     &mut self,
@@ -1887,13 +1940,8 @@ impl<'a> Lift<'a> {
           // The source of a returned TESTSET value occupies its own local
           // slot below the result. Keep the operand there when folding the
           // short-circuit copy and fallback into a single expression.
-          let retained_choice = op == 27
-            && self.optimization == OptimizationLevel::Roundtrip
-            && b < a
-            && dest > pc + 2
-            && matches!(self.ins(dest), Some((30, register, 2, _, _)) if register == a);
-          let tested = if retained_choice {
-            let local = Expr::RetainedLocal(b);
+          let tested = if let Some(source) = self.retained_testset_source(pc, dest) {
+            let local = Expr::RetainedLocal(source);
             cond = if c != 0 {
               negate(local.clone())
             } else {

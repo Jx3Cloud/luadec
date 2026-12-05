@@ -224,6 +224,17 @@ impl Lift<'_> {
     Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![value])))
   }
 
+  pub(super) fn retained_testset_source(&self, test: usize, join: usize) -> Option<usize> {
+    let (27, dst, source, ..) = self.ins(test)? else {
+      return None;
+    };
+    (self.optimization == OptimizationLevel::Roundtrip
+      && source < dst
+      && join > test + 2
+      && matches!(self.ins(join), Some((30, register, 2, ..)) if register == dst))
+    .then_some(source)
+  }
+
   // Recover a value expression from the true and false successors of each
   // operand. Edges to the common join must carry that operand's exact value.
   pub(super) fn logical_value(
@@ -255,7 +266,7 @@ impl Lift<'_> {
         return None;
       }
     }
-    if tests.len() < 2 || self.crosses_loop_header(first, join) {
+    if (tests.len() < 2 && self.ins(first)?.0 != 27) || self.crosses_loop_header(first, join) {
       return None;
     }
     let join_test = tests.iter().find(|(_, _, to)| *to == join)?.1;
@@ -263,7 +274,21 @@ impl Lift<'_> {
     if !matches!(op, 26 | 27) || dst >= self.f.signature[3] as usize {
       return None;
     }
+    let retained = (tests.len() == 1)
+      .then(|| self.retained_testset_source(first, join))
+      .flatten();
     let result = slot(dst);
+    if self.optimization == OptimizationLevel::Roundtrip
+      && matches!(self.ins(join - 1), Some((0, local, value, ..)) if local == dst && value > dst
+        && matches!(self.ins(join - 2), Some((28, base, _, 2, _)) if base == value))
+      && tests.iter().any(|&(_, test, target)| {
+        target == join && matches!(self.ins(test), Some((26, local, _, 1, _)) if local == dst)
+      })
+    {
+      // The fallback call starts above a reserved local and copies back
+      // into it. A value expression would allocate that call in dst.
+      return None;
+    }
     let mut work = Vec::new();
     let mut groups = Vec::new();
     for (start, test, target) in tests {
@@ -276,7 +301,10 @@ impl Lift<'_> {
         if r >= self.f.signature[3] as usize || (op == 27 && a >= self.f.signature[3] as usize) {
           return None;
         }
-        (Expr::Reg(r), sense != 0)
+        (
+          retained.map_or(Expr::Reg(r), Expr::RetainedLocal),
+          sense != 0,
+        )
       } else {
         (self.predicate(test)?, false)
       };

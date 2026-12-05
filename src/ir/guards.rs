@@ -54,7 +54,7 @@ impl Lift<'_> {
     }
     Some((
       join,
-      Stmt::ElseIf(arms, self.region(start, join, depth + 1, loop_exit)?),
+      Stmt::ElseIf(arms, self.else_region(start, join, depth + 1, loop_exit)?),
     ))
   }
 
