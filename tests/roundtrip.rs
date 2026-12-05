@@ -10128,6 +10128,33 @@ fn preserves_field_locals_across_guard_exits_and_stores() -> Result<()> {
 }
 
 #[test]
+fn clears_a_contiguous_group_of_existing_locals_directly() -> Result<()> {
+  let sample = r#"
+    function Normalize(scope, value, detail, quiet)
+      if type(scope) == 'boolean' then
+        quiet = scope
+        scope = nil
+        value = nil
+        detail = nil
+      end
+      return scope, value, detail, quiet
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local scope, value, detail, quiet = Normalize(true, 23, 'effects', false)
+      assert(scope == nil and value == nil and detail == nil and quiet == true)
+      scope, value, detail, quiet = Normalize('ui', 71, 'effects', false)
+      assert(scope == 'ui' and value == 71 and detail == 'effects' and quiet == false)
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_methods_before_capturing_their_reused_slots() -> Result<()> {
   let sample = r#"
     function Pick()

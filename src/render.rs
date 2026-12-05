@@ -552,6 +552,19 @@ impl Render {
     use Expr::*;
     let text = match stmt {
       Stmt::Set(lhs, rhs) => {
+        // Lua 5.1 coalesces consecutive ascending local clears into LOADNIL.
+        // A parallel assignment clears temporary slots before copying them.
+        if !local
+          && matches!(rhs.as_slice(), [Nil])
+          && matches!(lhs.as_slice(), [Reg(first), _, ..] if lhs.iter().enumerate().all(
+            |(offset, target)| matches!(target, Reg(r) if *r == *first + offset && !s.cells.contains_key(r))
+          ))
+        {
+          for target in self.values(lhs, n, s, id, d, true)? {
+            self.line(d, &format!("{target} = nil"));
+          }
+          return Ok(());
+        }
         let lhs_text = self.values(lhs, n, s, id, d, true)?.join(", ");
         if let [Closure {
           prototype: i,
