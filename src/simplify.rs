@@ -2298,12 +2298,12 @@ fn staged_field_assignment(
   }
   let (producer, values) = staged_call_values(&body[..body.len() - count], base, count)?;
   let occupied = live | reads(&values);
-  // A new table can reuse the first result slot, followed by the loop's
-  // three hidden controls. That placement rules out reserved result locals.
+  // The next call can reuse the first result slot. A table declaration there
+  // followed by the loop's three hidden controls also rules out reserved result locals.
   let reused_for_loop = matches!(following,
     [.., (Stmt::For(index, ..) | Stmt::Each(index, ..), _), (next, _)]
       if next.table_destination() == Some(base) && index.checked_sub(3) == Some(base + 1));
-  let receivers = if reused_for_loop {
+  let receivers = if reused_for_loop || following_call_at(following, base) {
     !cells
   } else {
     parameters & !cells

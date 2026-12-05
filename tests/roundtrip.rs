@@ -6057,6 +6057,48 @@ fn recovers_parallel_field_results_before_a_table_and_loop_reuse_the_slots() -> 
 }
 
 #[test]
+fn recovers_parallel_field_results_before_the_next_call_reuses_the_slots() -> Result<()> {
+  let sample = r#"
+    function Update(read, notify)
+      local row = {}
+      row.first, row.second = read()
+      notify(row)
+    end
+
+    function Explicit(read, notify)
+      local row = {}
+      local first, second = read()
+      row.second = second
+      row.first = first
+      notify(row)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local function read()
+        calls = calls + 1
+        if calls == 1 then return false, 73, 'discarded' end
+        return 76, nil, 'discarded'
+      end
+      Update(read, function(row, ...)
+        assert(calls == 1 and select('#', ...) == 0)
+        assert(row.first == false and row.second == 73)
+      end)
+      Explicit(read, function(row, ...)
+        assert(calls == 2 and select('#', ...) == 0)
+        assert(row.first == 76 and row.second == nil)
+      end)
+      assert(calls == 2)
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
   let sample = r#"
     local last
