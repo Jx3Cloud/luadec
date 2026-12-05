@@ -9985,6 +9985,62 @@ fn keeps_first_use_member_keys_before_the_field_store() -> Result<()> {
 }
 
 #[test]
+fn keeps_result_locals_before_branch_index_updates() -> Result<()> {
+  let sample = r#"
+    function Pick(model, slot, offset)
+      local handler = GetHandler()
+      local first, count = handler.GetCounts(model)
+      local value, state
+      slot = slot - 1
+      slot = slot - offset
+      if slot < count then
+        slot = count - 1 - slot
+        value, state = handler.Read(model, slot, false)
+      else
+        slot = slot - count
+        value, state = handler.Read(model, slot, true)
+      end
+      return value, state
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local model = {}
+      function GetHandler()
+        return {
+          GetCounts = function(input)
+            assert(input == model)
+            trace[#trace + 1] = 'counts'
+            return 3, 2
+          end,
+          Read = function(input, index, remote)
+            assert(input == model)
+            trace[#trace + 1] = (remote and 'remote/' or 'cache/') .. index
+            if remote then return nil, 'ready' end
+            return 'message', false
+          end,
+        }
+      end
+      local slot = setmetatable({}, {__sub = function(_, amount)
+        assert(amount == 1)
+        trace[#trace + 1] = 'adjust'
+        return 1
+      end})
+      local value, state = Pick(model, slot, 1)
+      assert(value == 'message' and state == false)
+      value, state = Pick(model, 4, 1)
+      assert(value == nil and state == 'ready')
+      assert(table.concat(trace, ',') == 'counts,adjust,cache/1,counts,remote/0')
+      return 'checked'
+    "#,
+    &[" = handler.Read(", " = GetHandler()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_slots_around_guarded_assignments() -> Result<()> {
   let sample = r#"
     function Open(id)

@@ -2841,7 +2841,9 @@ fn simplify(
           && slots.iter().zip(rev.iter().rev()).all(|(slot, (stmt, _))|
             matches!(stmt, Stmt::Set(to, from) if matches!((slot, to.as_slice(), from.as_slice()),
               (Reg(initial), [Reg(dst)], [K(_) | Bool(_)]) if initial == dst))));
-      if let (Stmt::Set(slots, values), Some((next, after))) = (&mut s, rev.last_mut()) {
+      if let (Stmt::Set(slots, values), Some(((next, after), later))) =
+        (&mut s, rev.split_last_mut())
+      {
         let nil_group = slots.len() > 1 && matches!(values.as_slice(), [Nil]);
         // A following branch or adjacent initializer can mark the nil group
         // as a local declaration whose slots affect later register allocation.
@@ -2878,7 +2880,18 @@ fn simplify(
                 && slots
                   .iter()
                   .all(|slot| matches!(slot, Reg(r) if !live.contains(*r)));
+              // Lower-slot updates leave the group reserved. If the next
+              // branch writes the whole group before it is read, keep its
+              // declaration at the original position.
+              let before_branch_results = matches!(slots.first(), Some(Reg(first))
+                if uses_only_lower_registers(next, *first, cells)
+                  && matches!(later.iter().rev().find(|(stmt, _)|
+                    !uses_only_lower_registers(stmt, *first, cells)),
+                    Some((Stmt::If(..) | Stmt::ElseIf(..), after_branch))
+                    if slots.iter().all(|slot| matches!(slot,
+                      Reg(r) if after_branch.contains(*r) && !live.contains(*r)))));
               fills_first
+                || before_branch_results
                 || (reserves_next_slot || before_table || before_copies)
                   && slots
                     .iter()
