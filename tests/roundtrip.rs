@@ -709,6 +709,47 @@ fn keeps_a_nil_local_below_an_upvalue_write_and_call() -> Result<()> {
 }
 
 #[test]
+fn keeps_an_entry_local_assigned_after_a_returning_guard() -> Result<()> {
+  let sample = r#"
+    function OnShow()
+      local frame
+      if IsActive() then return end
+      frame = Windows.OpenPanelView("Queue")
+      frame:SelectPage("Enter")
+      RequestEntries()
+    end
+  "#;
+  let exercise = r#"
+    local frame
+    local trace = {}
+    function IsActive() return frame ~= nil end
+    Windows = {OpenPanelView = function(name)
+      assert(name == "Queue" and not frame)
+      trace[#trace + 1] = "open"
+      frame = {SelectPage = function(self, page)
+        assert(self == frame and page == "Enter")
+        trace[#trace + 1] = "select"
+      end}
+      return frame
+    end}
+    function RequestEntries() trace[#trace + 1] = "request" end
+    OnShow()
+    OnShow()
+    local outcome = table.concat(trace, ",")
+    assert(outcome == "open,select,request")
+    return outcome
+  "#;
+  let later = sample
+    .replace("      local frame\n", "")
+    .replace("      frame = Windows", "      local frame = Windows");
+  for source in [sample, &later] {
+    check_executable_roundtrip(source)?;
+    check(source, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_call_before_the_first_reference_to_a_direct_field_key() -> Result<()> {
   let sample = r#"
     function UpdateBody(result, index)

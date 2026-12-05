@@ -521,7 +521,9 @@ impl<'a> Node<'a> {
     let preserve_prefix = optimization == OptimizationLevel::Roundtrip && self.f.signature[2] == 0;
     if bare == candidates
       || (preserve_prefix
-        && (bare != Registers::EMPTY || first_call_assigns_entry_locals(self.f, end, candidates)))
+        && (bare != Registers::EMPTY
+          || first_call_assigns_entry_locals(self.f, end, candidates)
+          || call_after_returning_guard_assigns_entry_local(body, end, candidates)))
     {
       candidates
     } else {
@@ -562,6 +564,28 @@ fn guarded_entry_write_base(f: &Function, body: &[Stmt]) -> Option<usize> {
   let target = 2usize.checked_add_signed(offset as isize - 131071)?;
   let first = f.initial_write_base(2)?;
   (target > 2 && *dest < first && f.initial_write_base(target) == Some(first)).then_some(first)
+}
+
+fn call_after_returning_guard_assigns_entry_local(
+  body: &[Stmt],
+  base: usize,
+  locals: Registers,
+) -> bool {
+  let [Stmt::If(Expr::Call(_, _, guard_base), yes, no), Stmt::Set(targets, values), ..] = body
+  else {
+    return false;
+  };
+  let ([Reg(target)], [Expr::Call(_, _, call_base)]) = (targets.as_slice(), values.as_slice())
+  else {
+    return false;
+  };
+  // The guard uses the same temporary slot as the later call. Copying that
+  // call's result below the temporary preserves an existing local binding.
+  *guard_base == base
+    && *call_base == base
+    && locals.contains(*target)
+    && no.is_empty()
+    && matches!(yes.as_slice(), [Stmt::Return { values, .. }] if values.is_empty())
 }
 
 // A call that prepares its operands above entry locals and copies the results
