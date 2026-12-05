@@ -214,6 +214,42 @@ fn keeps_nested_records_in_a_large_table_constructor() -> Result<()> {
 }
 
 #[test]
+fn folds_a_call_with_a_final_closure_before_its_slots_are_captured_later() -> Result<()> {
+  let sample = r#"
+    function Initialize()
+      local function enter()
+        Report("entered")
+      end
+      Register("ready", function() enter() end)
+      local modes = {"gallery", "workspace"}
+      local current = 1
+      return function(index)
+        current = index
+        return modes[current]
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local registered, report = nil, nil
+      function Register(name, callback)
+        assert(name == "ready" and registered == nil)
+        registered = callback
+      end
+      function Report(value) report = value end
+      local selectMode = Initialize()
+      assert(selectMode(2) == "workspace" and selectMode(1) == "gallery")
+      registered()
+      assert(report == "entered")
+      return report
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn folds_the_field_receiver_before_a_later_capture_of_its_slot() -> Result<()> {
   let sample = r#"
     function Install()
@@ -3012,6 +3048,47 @@ fn while_setup_initializers_stay_with_their_iteration() -> Result<()> {
     );
   }
   Ok(())
+}
+
+#[test]
+fn keeps_iterator_captures_lexical_after_a_preceding_branch_closes() -> Result<()> {
+  let sample = r#"
+    function BuildMenu(includeFirst, entries)
+      local menu
+      if includeFirst then
+        local announce = function() Report("first") end
+        local action = function() announce() end
+        menu = {{activate = action}}
+      end
+      for name, value in pairs(entries) do
+        menu = menu or {}
+        table.insert(menu, {activate = function() Report(name, value) end})
+      end
+      return menu
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local collected = {}
+      function Report(key, value)
+        assert(collected[key] == nil)
+        collected[key] = value or true
+      end
+      local menu = BuildMenu(true, {Ari = 10, Bo = 20})
+      assert(#menu == 3)
+      for _, item in ipairs(menu) do item.activate() end
+      assert(collected.first and collected.Ari == 10 and collected.Bo == 20)
+      collected = {}
+      local later = BuildMenu(false, {Bo = 30})
+      assert(#later == 1)
+      later[1].activate()
+      assert(collected.first == nil and collected.Bo == 30)
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]

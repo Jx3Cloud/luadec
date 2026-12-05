@@ -1227,7 +1227,47 @@ fn attach_exported_table(body: &mut Vec<Stmt>) {
   }
 }
 
-fn field_closure_receiver_start(body: &[Stmt], capture: usize, pins: Live) -> usize {
+fn final_closure_argument_start(body: &[Stmt], capture: usize, pins: Live) -> Option<usize> {
+  let [Stmt::Set(result, value), Stmt::Call {
+    base,
+    expression: Call(callee, args),
+  }] = body.get(capture..capture + 2)?
+  else {
+    return None;
+  };
+  let ([Reg(slot)], [closure @ Closure(..)], Reg(callable)) =
+    (result.as_slice(), value.as_slice(), callee.as_ref())
+  else {
+    return None;
+  };
+  if base != callable
+    || *slot != base + args.len()
+    || !args
+      .iter()
+      .enumerate()
+      .all(|(i, arg)| matches!(arg, Reg(r) if *r == base + i + 1))
+    || (pins | closure.reads()) & range(*base, *slot + 1) != Live::EMPTY
+  {
+    return None;
+  }
+  // Keep the callable and argument setup with the final closure. The
+  // ordinary substitution checks still control evaluation order.
+  let start = capture.checked_sub(args.len())?;
+  body[start..capture]
+    .iter()
+    .enumerate()
+    .all(|(i, stmt)| {
+      new_captures(stmt) == Live::EMPTY
+        && matches!(stmt, Stmt::Set(to, from)
+      if matches!((to.as_slice(), from.as_slice()), ([Reg(r)], [_]) if *r == base + i))
+    })
+    .then_some(start)
+}
+
+fn capture_setup_start(body: &[Stmt], capture: usize, pins: Live) -> usize {
+  if let Some(start) = final_closure_argument_start(body, capture, pins) {
+    return start;
+  }
   let Some(start) = capture.checked_sub(1) else {
     return capture;
   };
@@ -1288,7 +1328,15 @@ pub fn block(
     let captures_changed = previous != Some(pins);
     if captures_changed || periodic {
       let start = if captures_changed {
-        field_closure_receiver_start(body, i, pins)
+        let setup = capture_setup_start(body, i, pins);
+        if segments
+          .last()
+          .is_some_and(|(previous, ..)| setup < *previous)
+        {
+          i
+        } else {
+          setup
+        }
       } else {
         i
       };

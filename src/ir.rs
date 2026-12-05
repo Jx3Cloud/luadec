@@ -978,7 +978,9 @@ impl<'a> Lift<'a> {
       if native != Registers::EMPTY && self.ins(latch - 1)?.0 == 35 && !has_free_break(&body) {
         native &= !(flow::captures_in(self.f, 0..start)
           | flow::captures_in(self.f, latch..self.f.code.len()));
-        for (pc, word) in self.f.code.iter().enumerate() {
+        // A prior close cannot close a binding of this iteration. Any
+        // captures used before the loop were excluded above.
+        for (pc, word) in self.f.code.iter().enumerate().skip(start) {
           let (op, a, _, _, _) = fields(*word);
           if pc != latch - 1 && op == 35 {
             native &= Registers::below(a);
