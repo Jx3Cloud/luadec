@@ -1451,6 +1451,86 @@ fn scopes_repeated_branch_locals_and_locals_before_a_loop_break() -> Result<()> 
 }
 
 #[test]
+fn keeps_guard_locals_across_tests_of_lower_registers() -> Result<()> {
+  let sample = r#"
+    function ResetLocal(settings)
+      if not settings then return end
+      local aim = settings.aim
+      local reset = settings.reset
+      if reset and aim and aim ~= "" then TeachingAim.Reset() end
+    end
+
+    function ResetInline(settings)
+      if not settings then return end
+      local aim = settings.aim
+      if settings.reset and aim and aim ~= "" then TeachingAim.Reset() end
+    end
+
+    local recording = true
+    function SetRecording(value) recording = value end
+    function RecordLocal()
+      if not recording then return end
+      local button = arg0
+      local pressed = arg1
+      if pressed and (button == "Left" or button == "Right" or button == "Middle") then
+        SaveCursor()
+      end
+    end
+
+    function RecordInline()
+      if not recording then return end
+      local button = arg0
+      if arg1 and (button == "Left" or button == "Right" or button == "Middle") then
+        SaveCursor()
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, aim, reset
+      local settings = setmetatable({}, {__index = function(_, key)
+        trace[#trace + 1] = key
+        if key == "aim" then return aim end
+        assert(key == "reset")
+        return reset
+      end})
+      TeachingAim = {Reset = function() trace[#trace + 1] = "reset!" end}
+      for _, run in ipairs({ResetLocal, ResetInline}) do
+        trace, aim, reset = {}, "first", true
+        run(settings)
+        assert(table.concat(trace, ",") == "aim,reset,reset!")
+        trace, aim = {}, ""
+        run(settings)
+        assert(table.concat(trace, ",") == "aim,reset")
+        trace, aim, reset = {}, "first", false
+        run(settings)
+        assert(table.concat(trace, ",") == "aim,reset")
+      end
+
+      function SaveCursor() trace[#trace + 1] = arg0 end
+      for _, run in ipairs({RecordLocal, RecordInline}) do
+        trace = {}
+        SetRecording(true)
+        for _, button in ipairs({"Left", "Right", "Middle", "Other"}) do
+          arg0, arg1 = button, true
+          run()
+        end
+        arg0, arg1 = "Left", false
+        run()
+        arg1 = true
+        SetRecording(false)
+        run()
+        assert(table.concat(trace, ",") == "Left,Right,Middle")
+      end
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_guard_local_when_the_next_guard_uses_a_higher_slot() -> Result<()> {
   let sample = r#"
     function LocalGuard(read)

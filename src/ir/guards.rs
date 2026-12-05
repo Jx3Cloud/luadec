@@ -531,7 +531,7 @@ impl Lift<'_> {
       return None;
     }
     let result = match self.ins(test.checked_sub(1)?)? {
-      (28, result, _, 2, _) | (6, result, ..) => result,
+      (28, result, _, 2, _) | (4..=6, result, ..) => result,
       _ => return None,
     };
     let tests_result = match self.ins(test)? {
@@ -542,22 +542,37 @@ impl Lift<'_> {
     if !tests_result {
       return None;
     }
+    // These tests need no setup and leave the guard result untouched.
+    let lower_operand = |operand| operand < result || operand >= 256;
+    let direct_test = |pc| {
+      self.ins(pc + 1).is_some_and(|(op, ..)| op == 22)
+        && match self.ins(pc) {
+          Some((26, input, ..)) => input < result,
+          Some((23..=25, _, left, right, _)) => lower_operand(left) && lower_operand(right),
+          _ => false,
+        }
+    };
     for _ in 0..8 {
-      let (23..=25, _, left, right, _) = self.ins(start)? else {
-        return None;
-      };
-      // These comparisons need no setup and leave the guard result untouched.
-      if [left, right]
-        .into_iter()
-        .any(|r| (result..256).contains(&r))
-        || self.ins(start + 1)?.0 != 22
-      {
+      if !direct_test(start) {
         return None;
       }
       let jump = self.target(start + 1)?;
       start += 2;
       if jump <= start {
         return None;
+      }
+      // A true edge can skip other direct tests to enter the same arm.
+      // All paths to that arm start above the original guard local.
+      if jump < end
+        && jump - start <= 16
+        && (jump - start) % 2 == 0
+        && (start..jump).step_by(2).all(|pc| {
+          direct_test(pc)
+            && matches!(self.target(pc + 1), Some(target) if target == jump || target == end)
+        })
+        && self.prepared_value_base(jump, end) == Some(result + 1)
+      {
+        return Some(result + 1);
       }
       if jump > end {
         // The inner false edge can skip an outer else arm. Only use
