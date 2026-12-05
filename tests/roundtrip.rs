@@ -6147,6 +6147,58 @@ fn finishes_callback_lists_before_reused_slots_are_captured() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_captured_vararg_table_in_its_branch_before_return() -> Result<()> {
+  let sample = r#"
+    local current
+    function SetCurrentPacket(packet)
+      current = packet
+    end
+    local queued
+    function Schedule(active, packet, ...)
+      if active then
+        if current and current ~= packet then
+          ScheduleCallback("packet", false)
+          current = packet
+        end
+        local args = {packet, ...}
+        ScheduleCallback("packet", 500, function()
+          return Deliver(unpack(args, 1, 4))
+        end)
+        queued = true
+      end
+      return active
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local callbacks, cancellations = {}, 0
+      function ScheduleCallback(name, delay, callback)
+        assert(name == "packet")
+        if delay == false then
+          cancellations = cancellations + 1
+        else
+          assert(delay == 500)
+          callbacks[#callbacks + 1] = callback
+        end
+      end
+      function Deliver(packet, count, missing, last)
+        assert(missing == nil)
+        return table.concat({packet, count, last}, ":")
+      end
+      SetCurrentPacket("Ari")
+      assert(Schedule(true, "Ari", 11, nil, "west"))
+      assert(not Schedule(false, "unused"))
+      assert(Schedule(true, "Bo", 29, nil, "east"))
+      assert(cancellations == 1 and #callbacks == 2)
+      return callbacks[2]() .. "," .. callbacks[1]()
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn list_write_uses_the_destination_left_by_the_element_call() -> Result<()> {
   let lua = Lua::new();
   let sample = "function Fill() local t={}; return function() t={}; return 'written' end end";

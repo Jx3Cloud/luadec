@@ -95,6 +95,16 @@ impl Stmt {
     .then_some(slots)
   }
 
+  pub(super) fn table_destination(&self) -> Option<usize> {
+    let Self::Set(to, from) = self else {
+      return None;
+    };
+    match (to.as_slice(), from.as_slice()) {
+      ([Expr::Reg(dst)], [Expr::Table { .. }]) => Some(*dst),
+      _ => None,
+    }
+  }
+
   pub fn free_registers(&self) -> Registers {
     let all = |v: &[Expr]| v.iter().fold(Registers::EMPTY, |m, v| m | v.reads());
     let block = |b: &[Stmt]| {
@@ -1704,14 +1714,24 @@ impl<'a> Lift<'a> {
         }
         35 => {
           let closes = self.all_captures & !Registers::below(a);
-          // A branch-local capture can retain its explicit close before the
-          // function's implicit return. Other returns already close upvalues.
+          // Keep a branch-local constructor's explicit close at the join.
+          // Its register may have held temporaries before the table existed.
           let ends_lexical_arm = self.optimization == OptimizationLevel::Roundtrip
             && next == end
-            && matches!(self.ins(next), Some((30, _, 1, _, _)))
-            && next + 1 == self.f.code.len()
             && closes == slot(a)
-            && body.first().and_then(Stmt::local_initializer) == Some(slot(a));
+            && match self.ins(next) {
+              Some((30, _, 1, _, _))
+                if next + 1 == self.f.code.len()
+                  && body.first().and_then(Stmt::local_initializer) == Some(slot(a)) =>
+              {
+                true
+              }
+              Some((30, ..)) => {
+                self.dead_from(vec![(next, closes)])
+                  && body.iter().any(|stmt| stmt.table_destination() == Some(a))
+              }
+              _ => false,
+            };
           if closes == Registers::EMPTY
             || (self.ins(next).is_some_and(|i| i.0 == 30) && !ends_lexical_arm)
           {

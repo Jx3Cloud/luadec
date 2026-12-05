@@ -900,15 +900,27 @@ fn scope_iteration(
   let inside = captures(body);
   trim_closes(body, open | inside, Live::ALL);
   // Slots below the ended iterator scope still belong to enclosing code.
-  scoped |= scope_closes(body, open | Live::below(first + count), after, true);
+  scoped |= scope_closes(
+    body,
+    open | Live::below(first + count),
+    after,
+    ClosePosition::End,
+  );
   inside & !scoped
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ClosePosition {
+  BeforeEnd,
+  End,
+  BranchTable,
 }
 
 // Explicit closes can belong to a local block whose enclosing arm or loop
 // continues. Only recover a block when its initializer and uses are private.
-fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, terminal_only: bool) -> Live {
+fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePosition) -> Live {
   let mut scoped = Live::EMPTY;
-  let mut next = if terminal_only {
+  let mut next = if position != ClosePosition::BeforeEnd {
     body.len().saturating_sub(1)
   } else {
     0
@@ -919,7 +931,7 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, terminal_only: bo
   {
     let close = next + offset;
     next = close + 1;
-    if next == body.len() && !terminal_only {
+    if next == body.len() && position == ClosePosition::BeforeEnd {
       break;
     }
     let (prefix, rest) = body.split_at(close);
@@ -947,6 +959,13 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, terminal_only: bo
     else {
       continue;
     };
+    if position == ClosePosition::BranchTable
+      && !prefix[start]
+        .table_destination()
+        .is_some_and(|slot| slots == bit(slot))
+    {
+      continue;
+    }
     if captures(&prefix[capture..]) & slots != slots || crate::ir::has_free_break(&prefix[start..])
     {
       continue;
@@ -960,7 +979,8 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, terminal_only: bo
 }
 
 fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
-  scope_closes(body, open, after, false);
+  scope_closes(body, open, after, ClosePosition::BeforeEnd);
+  scope_closes(body, open, after, ClosePosition::BranchTable);
   let Some((Stmt::Close(slots), prefix)) = body.split_last() else {
     return;
   };
