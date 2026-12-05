@@ -1,0 +1,616 @@
+//! Recognize a sequence of predicates with common true and false successors.
+//! Operand preparation can move into a short-circuit expression only if its
+//! temporary writes cannot be observed after either edge.
+use super::{binary, negate, rk, Expr, Lift, OptimizationLevel, Stmt};
+use crate::registers::{slot, Registers};
+
+impl Lift<'_> {
+  // An elseif ladder is a sequence of sibling arms. The compiler ends each
+  // successful arm with a jump to one continuation. Lift them at a common
+  // nesting depth, even for an event handler with hundreds of clauses.
+  pub(super) fn elseif_chain(
+    &mut self,
+    first: usize,
+    end: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+  ) -> Option<(usize, Stmt)> {
+    let next_arm = |this: &Self, test| {
+      let next = this.target(test + 1)?;
+      if next <= test + 2 || next >= end || this.ins(next - 1)?.0 != 22 {
+        return None;
+      }
+      Some((next, this.target(next - 1)?))
+    };
+    let (_, join) = next_arm(self, first)?;
+    if join > end {
+      return None;
+    }
+    let mut clauses = Vec::new();
+    let mut start = first;
+    while let Some(test) = self.next_guard_test(start, join) {
+      let Some((next, exit)) = next_arm(self, test) else {
+        break;
+      };
+      if next >= join || exit != join || self.crosses_loop_header(start, test + 2) {
+        break;
+      }
+      let Some(cond) = (if test == start {
+        self.branch_predicate(test)
+      } else {
+        self.guard_operand(start, test, depth)
+      }) else {
+        break;
+      };
+      clauses.push((cond, test + 2, next - 1));
+      start = next;
+    }
+    if clauses.len() < 2 {
+      return None;
+    }
+    let mut arms = Vec::with_capacity(clauses.len());
+    for (cond, begin, stop) in clauses {
+      arms.push((cond, self.region(begin, stop, depth + 1, loop_exit)?));
+    }
+    Some((
+      join,
+      Stmt::ElseIf(arms, self.region(start, join, depth + 1, loop_exit)?),
+    ))
+  }
+
+  pub(super) fn predicate(&self, pc: usize) -> Option<Expr> {
+    self.predicate_with_base(pc, 0)
+  }
+
+  pub(super) fn branch_predicate(&self, pc: usize) -> Option<Expr> {
+    self.predicate_with_base(pc, self.branch_value_base(pc).unwrap_or(0))
+  }
+
+  // Expressions prepared for a call, return or store use free slots. If
+  // the fallthrough starts above a tested register, it can still be a local.
+  fn branch_value_base(&self, mut test: usize) -> Option<usize> {
+    for _ in 0..8 {
+      let start = test + 2;
+      let jump = self.target(test + 1)?;
+      // An empty arm leaves the next expression as evidence of the free slots.
+      if jump == start && self.optimization == OptimizationLevel::Roundtrip {
+        return self.prepared_value_base(start, self.f.code.len());
+      }
+      // A comparison of existing operands leaves the tested call slot intact.
+      if self.optimization == OptimizationLevel::Roundtrip
+        && start < jump
+        && matches!((self.ins(test), test.checked_sub(1).and_then(|pc| self.ins(pc)), self.ins(start)),
+          (Some((26, tested, ..)), Some((28, result, _, 2, _)), Some((23..=25, _, left, right, _)))
+            if tested == result && (left < tested || left >= 256) && (right < tested || right >= 256))
+        && matches!(self.ins(start + 1), Some((22, ..)))
+        && self.target(start + 1) == Some(jump)
+      {
+        test = start;
+        continue;
+      }
+      if jump != start + 1 || !matches!(self.ins(start), Some((30, _, 1, ..))) {
+        return self
+          .prepared_value_base(start, jump)
+          .or_else(|| self.reassigned_guard_base(test, start, jump))
+          .or_else(|| self.disjunction_value_base(test, start, jump))
+          .or_else(|| self.comparison_base_after_update(test, start, jump))
+          .or_else(|| self.branch_base_after_writes(test, start, jump))
+          .or_else(|| self.returned_choice_base(test, start, jump));
+      }
+
+      // A bare return has no operands to inspect. Follow the continuing
+      // path to find the first instruction that reveals the free slots.
+      match self.ins(jump)? {
+        (3, base, ..) => return Some(base),
+        (23..=26, ..)
+          if self.optimization == OptimizationLevel::Roundtrip
+            && matches!(self.ins(jump + 1), Some((22, ..))) =>
+        {
+          test = jump;
+        }
+        _ => return self.prepared_value_base(jump, self.f.code.len()),
+      }
+    }
+    None
+  }
+
+  fn returned_choice_base(&self, test: usize, start: usize, jump: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    // The comparison can jump to either boolean load. The selected
+    // expression skips both loads and returns from their common result slot.
+    let fallback = match self.ins(jump)? {
+      (2, _, 1, 0, _) => jump.checked_sub(1)?,
+      _ => jump,
+    };
+    if start >= fallback || self.ins(fallback - 1)?.0 != 22 {
+      return None;
+    }
+    let join = self.target(fallback - 1)?;
+    let (30, result, 2, _, _) = self.ins(join)? else {
+      return None;
+    };
+    (join == fallback + 2
+      && left.min(right) < result
+      && matches!(self.ins(fallback), Some((2, dest, 0, 1, _)) if dest == result)
+      && matches!(self.ins(fallback + 1), Some((2, dest, 1, 0, _)) if dest == result)
+      && self.f.code[start..fallback - 1]
+        .iter()
+        .copied()
+        .all(super::values::value_instruction))
+    .then_some(result)
+  }
+
+  fn reassigned_guard_base(&self, test: usize, start: usize, join: usize) -> Option<usize> {
+    let (26, tested, ..) = self.ins(test)? else {
+      return None;
+    };
+    let (28, result, _, 2, _) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    if result != tested {
+      return None;
+    }
+    let nested_test = self.next_guard_test(start, join)?;
+    let then_start = nested_test + 2;
+    let else_start = self.target(nested_test + 1)?;
+    if else_start <= then_start || else_start >= join {
+      return None;
+    }
+    let then_end = else_start - 1;
+    if !matches!(self.ins(then_end), Some((22, ..))) || self.target(then_end)? != join {
+      return None;
+    }
+    let base = tested + 1;
+    let reassigns = |first, end| {
+      self.prepared_value_base(first, end) == Some(base)
+        && (first + 1..end.min(first + 24)).any(|pc| {
+          matches!((self.ins(pc - 1), self.ins(pc)),
+            (Some((28, call, _, 2, _)), Some((0, to, from, ..)))
+              if to == tested && from == call && call >= base)
+        })
+    };
+    // Both nested arms assign later call results into the tested local.
+    (reassigns(then_start, then_end) && reassigns(else_start, join)).then_some(base)
+  }
+
+  fn disjunction_value_base(&self, test: usize, next_test: usize, arm: usize) -> Option<usize> {
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let (28, result, _, 2, _) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    let (26, other, ..) = self.ins(next_test)? else {
+      return None;
+    };
+    if (result != left && result != right)
+      || other >= result
+      || arm != next_test + 2
+      || !matches!(self.ins(next_test + 1), Some((22, ..)))
+    {
+      return None;
+    }
+    // Both true edges enter the same arm. Its first expression uses the
+    // free slots after the tests, even when the second test has no setup.
+    self
+      .prepared_value_base(arm, self.target(next_test + 1)?)
+      .filter(|&base| base > result)
+  }
+
+  fn comparison_base_after_update(&self, test: usize, start: usize, end: usize) -> Option<usize> {
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let (6, tested, table, key, _) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    if table >= tested
+      || key < 256
+      || !((left == tested && right >= 256) || (right == tested && left >= 256))
+    {
+      return None;
+    }
+    let (12..=17, dest, source, value, _) = self.ins(start)? else {
+      return None;
+    };
+    if dest >= tested || source != dest || value < 256 {
+      return None;
+    }
+    // Updating an older local uses no new slot. The next expression shows
+    // whether the field value is still reserved as a local in the arm.
+    self
+      .prepared_value_base(start + 1, end)
+      .filter(|&base| base == tested + 1)
+  }
+
+  fn branch_base_after_writes(&self, test: usize, start: usize, end: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (26, tested, ..) = self.ins(test)? else {
+      return None;
+    };
+    let (28, result, _, 2, _) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    if result != tested {
+      return None;
+    }
+
+    // A direct write below the call result can update an older local before
+    // the branch needs expressions again. Look for their allocation base.
+    let next = (start..end.min(start + 8)).find(|&pc| match self.ins(pc) {
+      Some((1, dest, ..) | (2, dest, _, 0, _) | (3, _, dest, ..)) => dest >= tested,
+      _ => true,
+    })?;
+    if next == start {
+      return None;
+    }
+    self
+      .prepared_value_base(next, end)
+      .filter(|&base| base > tested)
+  }
+
+  fn prepared_value_base(&self, start: usize, end: usize) -> Option<usize> {
+    let (first, base, ..) = self.ins(start)?;
+    if !super::values::value_instruction(self.f.code[start]) {
+      return None;
+    }
+    let roundtrip = self.optimization == OptimizationLevel::Roundtrip;
+    let mut constructor_slots = Registers::EMPTY;
+    let mut prepared = Registers::EMPTY;
+    let mut fallback_jump = None;
+    for pc in start + 1..end.min(start + 32) {
+      if fallback_jump == Some(pc) {
+        continue;
+      }
+      let (op, dest, count, other, _) = self.ins(pc)?;
+      let call = matches!(first, 0 | 4..=6 | 11) && matches!(op, 28 | 29);
+      let computed_return = op == 30 && count != 1;
+      let store = matches!(op, 7..=9);
+      // A comparison or indexed store can use two operands prepared after
+      // the guard. Its first temporary still shows where the free slots start.
+      let ready = |operand| operand < base || operand >= 256 || prepared.contains(operand);
+      let uses_base = (count == base && ready(other)) || (other == base && ready(count));
+      let nested_comparison = roundtrip && matches!(op, 23..=25) && uses_base;
+      // A captured table can start the next test above an existing guard local.
+      let tested = (matches!(first, 5 | 6) || roundtrip && first == 4)
+        && (op == 26 && dest == base || nested_comparison)
+        && matches!(self.ins(pc + 1), Some((22, ..)));
+      let indexed_store = roundtrip && op == 9 && dest < base && uses_base;
+      if tested || indexed_store || dest == base && (call || computed_return || store) {
+        return Some(base);
+      }
+      // Stores into fresh table arguments are still part of the setup.
+      if constructor_slots.contains(dest) && (op == 9 || op == 34 && count != 0 && other != 0) {
+        continue;
+      }
+      // A truthy argument can skip a single default load into its own slot.
+      // The default and the value it replaces both leave the call base intact.
+      if roundtrip
+        && op == 26
+        && other == 1
+        && dest > base
+        && prepared.contains(dest)
+        && pc + 2 < end
+        && matches!(self.ins(pc + 1), Some((22, ..)))
+        && self.target(pc + 1) == Some(pc + 3)
+        && matches!(self.ins(pc + 2),
+          Some((1 | 4 | 5, fallback, ..) | (2, fallback, _, 0, _)) if fallback == dest)
+      {
+        fallback_jump = Some(pc + 1);
+        continue;
+      }
+      if dest < base || !super::values::value_instruction(self.f.code[pc]) {
+        break;
+      }
+      if (op != 28 || other == 2) && (op != 37 || count == 2) {
+        prepared |= slot(dest);
+      }
+      // A lower destination can reuse the temporaries above it.
+      constructor_slots &= Registers::below(dest);
+      if op == 10 && dest > base {
+        constructor_slots |= slot(dest);
+      }
+    }
+    None
+  }
+
+  pub(super) fn predicate_with_base(&self, pc: usize, branch_base: usize) -> Option<Expr> {
+    let (op, a, b, c, _) = self.ins(pc)?;
+    let assigned = if self.optimization == OptimizationLevel::Roundtrip && op != 27 && pc >= 2 {
+      match (self.ins(pc - 2), self.ins(pc - 1)) {
+        (Some((28, result, _, 2, _)), Some((0, local, source, _, _)))
+          if local < result && source == result =>
+        {
+          // An ordinary predicate can test a result assigned to an existing
+          // local. TESTSET already accounts for the short-circuit copy.
+          Some(local)
+        }
+        _ => None,
+      }
+    } else {
+      None
+    };
+    let operand_expr = |r: usize| {
+      if Some(r) == assigned || (self.f.signature[1] as usize..branch_base).contains(&r) {
+        Expr::RetainedLocal(r)
+      } else {
+        rk(r)
+      }
+    };
+    let operand = |r: usize| {
+      if r < 256 {
+        r < self.f.signature[3] as usize
+      } else {
+        r - 256 < self.f.constants.len()
+      }
+    };
+    let (test, inverted) = match op {
+      24 | 25 if operand(b) && operand(c) && b > c => {
+        // Lua encodes x > y as LT y x. At this instruction both operands
+        // are already values. Try the lower register first, which matches
+        // the compiler's usual order of temporary allocation. Substitution
+        // separately checks whether each producer can move into that order.
+        (
+          binary([">", ">="][op - 24], operand_expr(c), operand_expr(b)),
+          a != 0,
+        )
+      }
+      23..=25 if operand(b) && operand(c) => (
+        binary(["==", "<", "<="][op - 23], operand_expr(b), operand_expr(c)),
+        a != 0,
+      ),
+      26 | 27 => {
+        let r = if op == 26 { a } else { b };
+        if r >= self.f.signature[3] as usize {
+          return None;
+        }
+        (operand_expr(r), c != 0)
+      }
+      _ => return None,
+    };
+    Some(if inverted { negate(test) } else { test })
+  }
+
+  // A predicate jumps over its fallthrough arm when it is false. Adjacent
+  // groups with a common exit form a short-circuit expression. Reducing a
+  // group keeps the two exits of its rightmost test, so an earlier jump can
+  // skip an entire parenthesized operand.
+  pub(super) fn compound_guard(
+    &mut self,
+    first: usize,
+    end: usize,
+    depth: usize,
+    local_target: impl Fn(usize) -> usize,
+  ) -> Option<(usize, Expr)> {
+    let first_jump = local_target(self.target(first + 1)?);
+    if first_jump <= first + 2 || first_jump > end {
+      return None;
+    }
+    let mut groups = vec![Guard {
+      condition: self.branch_predicate(first)?,
+      jump: first_jump,
+    }];
+    let mut start = first + 2;
+    let mut best = None;
+    for _ in 1..24 {
+      let Some(test) = self.next_guard_test(start, end) else {
+        break;
+      };
+      let jump = local_target(self.target(test + 1)?);
+      let fallthrough = test + 2;
+      if jump <= fallthrough || jump > end || self.crosses_loop_header(first, fallthrough) {
+        break;
+      }
+      let Some(mut condition) = self.guard_operand(start, test, depth) else {
+        break;
+      };
+      while let Some(left) = groups.last() {
+        if left.jump != fallthrough && left.jump != jump {
+          break;
+        }
+        let left = groups.pop().unwrap();
+        condition = if left.jump == jump {
+          binary("and", left.condition, condition)
+        } else {
+          binary("or", invert_guard(left.condition), condition)
+        };
+      }
+      if groups.is_empty() {
+        best = Some((test, condition.clone()));
+      }
+      groups.push(Guard { condition, jump });
+      start = fallthrough;
+    }
+    best
+  }
+
+  // Lua emits direct jumps to the loop exit for the early terms of a
+  // negated conjunction. Its last term skips the explicit break jump.
+  pub(super) fn compound_break(
+    &mut self,
+    first: usize,
+    end: usize,
+    exit: usize,
+    depth: usize,
+    local_target: impl Fn(usize) -> usize,
+  ) -> Option<(usize, Expr)> {
+    // A while loop can also jump directly to its exit from its header.
+    // The iterator instructions identify a break inside a for loop.
+    if self.iterator_latch(exit).is_none() || local_target(self.target(first + 1)?) != exit {
+      return None;
+    }
+    let mut condition = self.branch_predicate(first)?;
+    let mut start = first + 2;
+    for _ in 1..24 {
+      let test = self.next_guard_test(start, end)?;
+      let fallthrough = test + 2;
+      let jump = local_target(self.target(test + 1)?);
+      if self.crosses_loop_header(first, fallthrough) {
+        return None;
+      }
+      if jump == exit {
+        condition = binary("and", condition, self.guard_operand(start, test, depth)?);
+        start = fallthrough;
+      } else if jump == fallthrough + 1
+        && jump <= end
+        && matches!(self.ins(fallthrough), Some((22, ..)))
+        && local_target(self.target(fallthrough)?) == exit
+      {
+        let last = negate(self.guard_operand(start, test, depth)?);
+        return Some((jump, negate(binary("and", condition, last))));
+      } else {
+        return None;
+      }
+    }
+    None
+  }
+
+  fn iterator_latch(&self, exit: usize) -> Option<usize> {
+    let last = exit.checked_sub(1)?;
+    match self.ins(last)?.0 {
+      31 => Some(last),
+      22 => {
+        let iter = last.checked_sub(1)?;
+        matches!(self.ins(iter), Some((33, ..))).then_some(iter)
+      }
+      _ => None,
+    }
+  }
+
+  pub(super) fn terminal_else_break(
+    &mut self,
+    start: usize,
+    end: usize,
+    exit: usize,
+    depth: usize,
+  ) -> Option<Vec<Stmt>> {
+    let then_end = end.checked_sub(2)?;
+    let jump_to =
+      |pc, target| matches!(self.ins(pc), Some((22, ..))) && self.target(pc) == Some(target);
+    // Lua can send the test straight to the exit while leaving the
+    // skipped else-break and the jump over it before the iterator.
+    if self.iterator_latch(exit) != Some(end)
+      || start >= then_end
+      || !jump_to(then_end, end)
+      || !jump_to(end - 1, exit)
+      || (start..then_end)
+        .any(|pc| matches!(self.ins(pc), Some((23..=27, ..))) && jump_to(pc + 1, exit))
+    {
+      return None;
+    }
+    // Leave a later guard that also jumps to the exit to claim the arm.
+    let budget = self.graph_budget;
+    let body = self.region(start, then_end, depth, Some(exit));
+    if body.is_none() {
+      self.graph_budget = budget;
+    }
+    body
+  }
+
+  // A failed guard can jump directly to the iterator exit when the
+  // guarded code and the skipped arm share the same final break.
+  pub(super) fn terminal_shared_break(
+    &mut self,
+    start: usize,
+    end: usize,
+    exit: usize,
+    depth: usize,
+  ) -> Option<Vec<Stmt>> {
+    let last = end.checked_sub(1)?;
+    if self.iterator_latch(exit) != Some(end)
+      || start >= last
+      || !matches!(self.ins(last), Some((22, ..)))
+      || self.target(last) != Some(exit)
+    {
+      return None;
+    }
+    let budget = self.graph_budget;
+    let body = self.region(start, last, depth, Some(exit));
+    if body.is_none() {
+      self.graph_budget = budget;
+    }
+    body
+  }
+
+  fn next_guard_test(&self, start: usize, end: usize) -> Option<usize> {
+    for pc in start..end.saturating_sub(1).min(start + 32) {
+      let (op, _, _, _, _) = self.ins(pc)?;
+      if matches!(op, 23..=26) {
+        return (self.ins(pc + 1)?.0 == 22).then_some(pc);
+      }
+      if !super::values::value_instruction(self.f.code[pc]) {
+        break;
+      }
+    }
+    None
+  }
+
+  fn guard_operand(&mut self, start: usize, test: usize, depth: usize) -> Option<Expr> {
+    // A later test can use a local introduced inside the preceding arm.
+    let predicate = self.branch_predicate(test)?;
+    let (cond, written) = self.inline_operand(start, test, predicate, depth)?;
+    self.dead_on_edges(test, written).then_some(cond)
+  }
+
+  pub(super) fn inline_operand(
+    &mut self,
+    start: usize,
+    end: usize,
+    operand: Expr,
+    depth: usize,
+  ) -> Option<(Expr, Registers)> {
+    let setup = self.region(start, end, depth + 1, None)?;
+    let mut consumer = Stmt::Return {
+      base: None,
+      values: vec![operand],
+    };
+    let mut written = Registers::EMPTY;
+    let captured = self.captured_at(start);
+    for stmt in setup.into_iter().rev() {
+      let Stmt::Set(lhs, rhs) = stmt else {
+        return None;
+      };
+      let ([Expr::Reg(r)], [value]) = (&lhs[..], &rhs[..]) else {
+        return None;
+      };
+      if !crate::simplify::substitute(&mut consumer, *r, value, captured) {
+        return None;
+      }
+      // SELF saved the receiver for both lookup and the first argument.
+      // Merge that pair before substituting the receiver's producer.
+      if matches!(value, Expr::Field(..)) {
+        let Stmt::Return { values, .. } = &mut consumer else {
+          unreachable!()
+        };
+        crate::simplify::simplify_expr(&mut values[0], captured, &self.f.constants);
+      }
+      written |= slot(*r);
+    }
+    let Stmt::Return { mut values, .. } = consumer else {
+      unreachable!()
+    };
+    Some((values.pop()?, written))
+  }
+}
+
+struct Guard {
+  condition: Expr,
+  jump: usize,
+}
+
+// Only used in truth tests. Push the inversion down to the leaves so a
+// grouped pair of comparisons can render as e.g. "a == b and c == d".
+pub(crate) fn invert_guard(e: Expr) -> Expr {
+  match e {
+    Expr::Binary("and", a, b) => binary("or", invert_guard(*a), invert_guard(*b)),
+    Expr::Binary("or", a, b) => binary("and", invert_guard(*a), invert_guard(*b)),
+    e => negate(e),
+  }
+}

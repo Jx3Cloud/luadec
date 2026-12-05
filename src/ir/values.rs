@@ -1,0 +1,290 @@
+//! Reconstruct short-circuit expressions that return the selected Lua value.
+use super::guards::invert_guard;
+use super::{binary, boolean, negate, Expr, Lift, OptimizationLevel, Stmt};
+use crate::registers::{slot, Registers};
+use crate::source::fields;
+
+pub(super) fn value_instruction(word: u32) -> bool {
+  let (op, _, b, c, _) = fields(word);
+  matches!(op, 0 | 1 | 3..=6 | 10..=21)
+    || op == 2 && c == 0
+    || op == 28 && matches!(c, 0 | 2)
+    || op == 37 && matches!(b, 0 | 2)
+}
+
+// A false fallback can normalize nil or false. Every truthy result must
+// already be true, since the original bytecode writes a boolean literal.
+fn truthy_result_is_true(value: &Expr) -> bool {
+  match value {
+    Expr::Binary("and", _, right) => truthy_result_is_true(right),
+    Expr::Binary("or", left, right) => truthy_result_is_true(left) && truthy_result_is_true(right),
+    _ => value.is_boolean(),
+  }
+}
+
+impl Lift<'_> {
+  // Different edges can reach a boolean literal through forwarding jumps.
+  // LOADBOOL can itself skip the literal for the opposite result.
+  fn bool_arm(&self, start: usize, end: usize) -> Option<(usize, bool, usize, bool)> {
+    let forward = |mut pc: usize| -> Option<usize> {
+      for _ in 0..8 {
+        if pc >= end || self.ins(pc)?.0 != 22 {
+          return Some(pc);
+        }
+        let next = self.target(pc)?;
+        if next <= pc || next > end {
+          return Some(pc);
+        }
+        pc = next;
+      }
+      None
+    };
+    let pc = forward(start)?;
+    if pc >= end {
+      return None;
+    }
+    let (op, reg, value, skip, _) = self.ins(pc)?;
+    if op != 2 || reg >= self.f.signature[3] as usize {
+      return None;
+    }
+    let join = forward(pc + 1 + usize::from(skip != 0))?;
+    (join <= end).then_some((reg, value != 0, join, pc == start && skip == 0))
+  }
+
+  pub(super) fn boolean_value(
+    &self,
+    fall: usize,
+    jump: usize,
+    end: usize,
+    cond: &Expr,
+    test: Option<usize>,
+  ) -> Option<(usize, Stmt)> {
+    let (reg, on_fall, join, direct_fall) = self.bool_arm(fall, end)?;
+    let (other, on_jump, exit, direct_jump) = self.bool_arm(jump, end)?;
+    if reg != other || join != exit || on_fall == on_jump {
+      return None;
+    }
+    // A separate result slot can sit above locals used by a single test.
+    let cond = if let Some(test) = test {
+      self.predicate_with_base(test, reg)?
+    } else {
+      cond.clone()
+    };
+    if self.optimization == OptimizationLevel::Roundtrip && direct_fall && direct_jump {
+      // Explicit arms also use two direct writes. An "or false" expression
+      // leaves a second false load that skips the true load at the join.
+      if on_fall
+        || jump != fall + 3
+        || join != fall + 4
+        || self.ins(fall + 1)?.0 != 22
+        || self.target(fall + 1)? != join
+        || !matches!(self.ins(fall + 2), Some((2, dst, 0, 1, _)) if dst == reg)
+      {
+        return None;
+      }
+      let choice = invert_guard(cond);
+      if !truthy_result_is_true(&choice) {
+        return None;
+      }
+      let value = binary("or", choice, Expr::Bool(false));
+      return Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![value])));
+    }
+    let value = if on_fall { cond } else { negate(cond) };
+    Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![boolean(value)])))
+  }
+
+  // Recover a value expression from the true and false successors of each
+  // operand. Edges to the common join must carry that operand's exact value.
+  pub(super) fn logical_value(
+    &mut self,
+    first: usize,
+    end: usize,
+    depth: usize,
+  ) -> Option<(usize, Stmt)> {
+    let mut tests = Vec::new();
+    let (mut start, mut test, mut join) = (first, first, first);
+    loop {
+      if tests.len() >= 24 || self.ins(test + 1)?.0 != 22 {
+        return None;
+      }
+      let target = self.target(test + 1)?;
+      if target <= test + 2 || target > end || target - first > 192 {
+        return None;
+      }
+      join = join.max(target);
+      tests.push((start, test, target));
+      start = test + 2;
+      test = (start..join)
+        .find(|&pc| !value_instruction(self.f.code[pc]))
+        .unwrap_or(join);
+      if test == join {
+        break;
+      }
+      if !matches!(self.ins(test)?.0, 23..=27) {
+        return None;
+      }
+    }
+    if tests.len() < 2 || self.crosses_loop_header(first, join) {
+      return None;
+    }
+    let join_test = tests.iter().find(|(_, _, to)| *to == join)?.1;
+    let (op, dst, _, _, _) = self.ins(join_test)?;
+    if !matches!(op, 26 | 27) || dst >= self.f.signature[3] as usize {
+      return None;
+    }
+    let result = slot(dst);
+    let mut work = Vec::new();
+    let mut groups = Vec::new();
+    for (start, test, target) in tests {
+      let (op, a, b, sense, _) = self.ins(test)?;
+      if target == join && (!matches!(op, 26 | 27) || a != dst) {
+        return None;
+      }
+      let (operand, jump_on_true) = if matches!(op, 26 | 27) {
+        let r = if op == 26 { a } else { b };
+        if r >= self.f.signature[3] as usize || (op == 27 && a >= self.f.signature[3] as usize) {
+          return None;
+        }
+        (Expr::Reg(r), sense != 0)
+      } else {
+        (self.predicate(test)?, false)
+      };
+      let (value, writes) = self.inline_operand(start, test, operand, depth)?;
+      let on_jump = writes | if op == 27 { slot(a) } else { Registers::EMPTY };
+      if on_jump & self.captured_at(first) != Registers::EMPTY {
+        return None;
+      }
+      work.push((test + 2, writes));
+      work.push((
+        target,
+        if target == join {
+          on_jump & !result
+        } else {
+          on_jump
+        },
+      ));
+      let (yes, no) = if jump_on_true {
+        (target, test + 2)
+      } else {
+        (test + 2, target)
+      };
+      ValueGroup {
+        start,
+        yes,
+        no,
+        value,
+      }
+      .merge(&mut groups);
+    }
+    let (value, writes) = self.inline_operand(start, join, Expr::Reg(dst), depth)?;
+    if writes & result == Registers::EMPTY || writes & self.captured_at(first) != Registers::EMPTY {
+      return None;
+    }
+    ValueGroup {
+      start,
+      yes: join,
+      no: join,
+      value,
+    }
+    .merge(&mut groups);
+    let group = groups.pop()?;
+    work.push((join, writes & !result));
+    if !groups.is_empty() || group.yes != join || group.no != join || !self.dead_from(work) {
+      return None;
+    }
+    Some((join, Stmt::Set(vec![Expr::Reg(dst)], vec![group.value])))
+  }
+
+  // In "guard and value or default", the failed guard jumps straight
+  // to the default. The value's own test jumps past it, carrying the
+  // selected value in the result register. The dual form ends in "and".
+  pub(super) fn guarded_value(
+    &mut self,
+    pc: usize,
+    default: usize,
+    end: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+    guard: &Expr,
+  ) -> Option<(usize, [Stmt; 2])> {
+    if default < pc + 4 || default >= end || self.target(pc + 1)? != default {
+      return None;
+    }
+    let (test, dst, src, sense, _) = self.ins(default - 2)?;
+    if !matches!(test, 26 | 27) || self.ins(default - 1)?.0 != 22 {
+      return None;
+    }
+    let join = self.target(default - 1)?;
+    let tested = if test == 26 { dst } else { src };
+    let registers = self.f.signature[3] as usize;
+    if join <= default
+      || join > end
+      || dst >= registers
+      || tested >= registers
+      || self.crosses_loop_header(pc, default)
+    {
+      return None;
+    }
+    // Restrict the candidate to a straight-line calculation of one value.
+    // The default can be another choice, a table constructor or a call.
+    if default - pc > 36
+      || !self.f.code[pc + 2..default - 2]
+        .iter()
+        .copied()
+        .all(value_instruction)
+    {
+      return None;
+    }
+    let (value, written) = self.inline_operand(pc + 2, default - 2, Expr::Reg(tested), depth)?;
+    // On the skipped path the VM has not written dst. Materializing the
+    // choice there is safe only if the default cannot observe its old value.
+    if (written | slot(dst)) & self.captured_at(pc) != Registers::EMPTY
+      || !self.dead_from(vec![
+        (default, written | slot(dst)),
+        (join, written & !slot(dst)),
+      ])
+    {
+      return None;
+    }
+    let fallback = self.region(default, join, depth + 1, loop_exit)?;
+    let (selected, use_default) = if sense != 0 {
+      (binary("and", guard.clone(), value), negate(Expr::Reg(dst)))
+    } else {
+      (
+        binary("or", invert_guard(guard.clone()), value),
+        Expr::Reg(dst),
+      )
+    };
+    Some((
+      join,
+      [
+        Stmt::Set(vec![Expr::Reg(dst)], vec![selected]),
+        Stmt::If(use_default, fallback, Vec::new()),
+      ],
+    ))
+  }
+}
+
+struct ValueGroup {
+  start: usize,
+  yes: usize,
+  no: usize,
+  value: Expr,
+}
+impl ValueGroup {
+  fn merge(mut self, groups: &mut Vec<Self>) {
+    while let Some(left) = groups.last() {
+      let op = if left.yes == self.start && left.no == self.no {
+        "and"
+      } else if left.no == self.start && left.yes == self.yes {
+        "or"
+      } else {
+        break;
+      };
+      let left = groups.pop().unwrap();
+      self.start = left.start;
+      self.value = binary(op, left.value, self.value);
+    }
+    groups.push(self);
+  }
+}

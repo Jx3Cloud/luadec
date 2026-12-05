@@ -1,0 +1,1766 @@
+//! Lift Lua 5.1 instructions into expressions, statements and single-entry regions.
+//! Registers remain explicit until the value/liveness pass can eliminate them.
+pub(crate) mod flow;
+mod guards;
+mod names;
+mod values;
+pub(crate) use guards::invert_guard;
+
+use crate::func::{Constant, Function};
+use crate::registers::{range, slot, Registers};
+use crate::source::{fields, OptimizationLevel};
+use std::collections::HashSet;
+
+const FIELDS_PER_SETLIST: usize = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Capture {
+  Local(usize),
+  Up(usize),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Expr {
+  Reg(usize),
+  // This operand occupies a local slot in the original register allocation.
+  RetainedLocal(usize),
+  Up(usize),
+  Global(usize),
+  K(usize),
+  Bool(bool),
+  Nil,
+  Field(Box<Expr>, Box<Expr>),
+  Unary(&'static str, Box<Expr>),
+  Binary(&'static str, Box<Expr>, Box<Expr>),
+  Call(Box<Expr>, Vec<Expr>),
+  Method(Box<Expr>, String, Vec<Expr>),
+  Varargs,
+  LegacyArgs,
+  Spread(Box<Expr>),
+  Table {
+    base: usize,
+    fields: Vec<(Option<Expr>, Expr)>,
+    remaining_records: u64,
+  },
+  Closure {
+    // Retain the allocation slot when a store consumes this closure.
+    base: usize,
+    prototype: usize,
+    captures: Vec<Capture>,
+  },
+}
+
+#[derive(Debug)]
+pub(crate) enum Stmt {
+  Set(Vec<Expr>, Vec<Expr>),
+  // Operand folding can erase the register that held the original callable.
+  Call {
+    base: usize,
+    expression: Expr,
+  },
+  // Synthesized returns do not have an original operand base.
+  Return {
+    base: Option<usize>,
+    values: Vec<Expr>,
+  },
+  Break,
+  // Retains a branch that contains no executable statements.
+  Empty,
+  Close(Registers),
+  Locals(Registers, Vec<Stmt>),
+  List(usize, usize, Vec<Expr>),
+  If(Expr, Vec<Stmt>, Vec<Stmt>),
+  ElseIf(Vec<(Expr, Vec<Stmt>)>, Vec<Stmt>),
+  // The last operand records captures that the source-level loop closes.
+  For(usize, Vec<Expr>, Vec<Stmt>, Registers),
+  Each(usize, usize, Vec<Expr>, Vec<Stmt>, Registers),
+  While(Vec<Stmt>, Expr, Vec<Stmt>),
+  Repeat(Vec<Stmt>, Expr),
+}
+
+impl Stmt {
+  pub fn local_initializer(&self) -> Option<Registers> {
+    let Self::Set(targets, values) = self else {
+      return None;
+    };
+    let slots = targets.iter().try_fold(Registers::EMPTY, |slots, target| {
+      let Expr::Reg(slot) = target else {
+        return None;
+      };
+      Some(slots | crate::registers::slot(*slot))
+    })?;
+    (slots != Registers::EMPTY
+      && slots.count() == targets.len()
+      && values.iter().all(|v| v.reads() & slots == Registers::EMPTY))
+    .then_some(slots)
+  }
+
+  pub fn free_registers(&self) -> Registers {
+    let all = |v: &[Expr]| v.iter().fold(Registers::EMPTY, |m, v| m | v.reads());
+    let block = |b: &[Stmt]| {
+      b.iter()
+        .fold(Registers::EMPTY, |m, s| m | s.free_registers())
+    };
+    match self {
+      Stmt::Set(l, r) => all(l) | all(r),
+      Stmt::Call { expression, .. } => expression.reads(),
+      Stmt::Return { values: v, .. } => all(v),
+      Stmt::Break | Stmt::Empty => Registers::EMPTY,
+      Stmt::Close(slots) => *slots,
+      Stmt::Locals(slots, b) => block(b) & !*slots,
+      Stmt::List(i, _, v) => slot(*i) | all(v),
+      Stmt::If(c, a, b) => c.reads() | block(a) | block(b),
+      Stmt::ElseIf(arms, tail) => arms
+        .iter()
+        .fold(block(tail), |m, (c, b)| m | c.reads() | block(b)),
+      Stmt::For(i, v, b, _) => all(v) | (block(b) & !slot(*i)),
+      Stmt::Each(i, n, v, b, _) => all(v) | (block(b) & !range(*i, *i + *n)),
+      Stmt::While(a, c, b) => block(a) | c.reads() | block(b),
+      Stmt::Repeat(b, c) => block(b) | c.reads(),
+    }
+  }
+}
+
+pub(crate) struct Node<'a> {
+  pub f: &'a Function,
+  pub body: Option<Vec<Stmt>>,
+  pub children: Vec<Node<'a>>,
+  pub cells: Registers,
+  // Registers captured by child prototypes in the original instructions.
+  pub captured: Registers,
+  pub entry_locals: Registers,
+  pub parameter_names: Vec<Option<&'a str>>,
+  // A local in this function must leave these global accesses visible in
+  // its own body and in every closure it encloses.
+  pub globals: HashSet<&'a str>,
+}
+impl<'a> Node<'a> {
+  pub fn lift(f: &'a Function, optimization: OptimizationLevel) -> Self {
+    let children: Vec<_> = f
+      .children
+      .iter()
+      .map(|child| Self::lift(child, optimization))
+      .collect();
+    let mut globals: HashSet<_> = children
+      .iter()
+      .flat_map(|child| child.globals.iter().copied())
+      .collect();
+    for word in &f.code {
+      let (op, _, _, _, k) = fields(*word);
+      if matches!(op, 5 | 7) {
+        globals.extend(global_name(f, k));
+      }
+    }
+    let mut lift = Lift::new(f, optimization);
+    let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
+    let mut body = if f.signature[1] <= f.signature[3]
+      && (f.signature[2] & 4 == 0 || (f.signature[2] & 7 == 7 && f.signature[1] < f.signature[3]))
+      && f.signature[1] <= 200
+      // Large data initializers often contain only a handful of branches.
+      && (f.code.len() <= 12000
+        || f
+          .code
+          .iter()
+          .filter(|word| matches!(**word & 63,22..=27|31..=33))
+          .take(12001)
+          .count()
+          <= 12000)
+    {
+      lift.region(0, f.code.len(), 0, None).or_else(|| {
+        // Shared branch tails may need to appear in more than one arm.
+        // Bound the work and output when the graph is deeply interleaved.
+        lift.graph_budget = Some(256 + 8 * f.code.len());
+        lift.region(0, f.code.len(), 0, None)
+      })
+    } else {
+      None
+    };
+    // A straight-line close can shadow the old local. A close on one
+    // branch must also change which storage subsequent branches capture.
+    let mut cells = Registers::EMPTY;
+    if let Some(body) = &mut body {
+      if f.signature[2] & 4 != 0 {
+        body.insert(
+          0,
+          Stmt::Set(vec![Reg(f.signature[1] as usize)], vec![Expr::LegacyArgs]),
+        );
+      }
+      if lift.all_captures != Registers::EMPTY && f.code.iter().any(|word| word & 63 == 35) {
+        // Recover the nested local declarations before close trimming can
+        // wrap a whole arm in the scope of its innermost capture.
+        if matches!(f.code.as_slice(), [.., inner, outer, ret]
+          if matches!((fields(*inner), fields(*outer), fields(*ret)),
+            ((35, nested, ..), (35, enclosing, ..), (30, _, 1, _, _)) if nested > enclosing))
+        {
+          crate::simplify::scope_terminal_captures(
+            body,
+            Registers::below(incoming),
+            &f.constants,
+            optimization,
+          );
+        }
+        crate::simplify::trim_closes(body, Registers::EMPTY, Registers::EMPTY);
+      }
+      let mut shadows = 0;
+      for stmt in body.iter() {
+        if let Stmt::Close(bits) = stmt {
+          shadows += bits.count();
+        } else {
+          cells |= closed_slots(stmt);
+        }
+      }
+      // Leave room below Lua 5.1's 200-local limit for parameters with
+      // cells, hidden loop controls and the chunk prelude.
+      if shadows + f.signature[3] as usize > 145 {
+        cells |= body
+          .iter()
+          .fold(Registers::EMPTY, |m, s| m | closed_slots(s));
+      }
+    }
+    // Record field stores while constructors still consist of individual writes.
+    let parameter_names = body
+      .as_deref()
+      .map(|b| names::parameter_names(f, b, lift.all_captures))
+      .unwrap_or_default();
+    let mut node = Self {
+      f,
+      body,
+      children,
+      cells,
+      captured: lift.all_captures,
+      entry_locals: Registers::EMPTY,
+      parameter_names,
+      globals,
+    };
+    let returned_local = if optimization == OptimizationLevel::Roundtrip {
+      returned_entry_local(f)
+    } else {
+      Registers::EMPTY
+    };
+    if let Some(body) = &mut node.body {
+      if let Some(length) = entry_method_setup(f, incoming)
+        .filter(|&length| length <= body.len() && lift.all_captures.contains(incoming + 1))
+      {
+        // Fold the receiver copy before scoping branches that reuse its slot.
+        let mut setup = body.drain(..length).collect();
+        crate::simplify::block(
+          &mut setup,
+          &f.constants,
+          cells,
+          Registers::below(incoming),
+          optimization,
+        );
+        body.splice(..0, setup);
+      }
+      // Close trimming can already have put a capture inside a lexical
+      // scope. A sibling arm is free to reuse that register.
+      let unscoped_captures = crate::simplify::captures(body);
+      let branch_captures = crate::simplify::scope_terminal_captures(
+        body,
+        Registers::below(incoming),
+        &f.constants,
+        optimization,
+      );
+      let count = unused_entry_locals(f, body, incoming, optimization);
+      let initial = body.drain(..count).collect::<Vec<_>>();
+      crate::simplify::block(
+        body,
+        &f.constants,
+        cells,
+        Registers::below(f.signature[1] as usize) | returned_local,
+        optimization,
+      );
+      body.splice(..0, initial);
+      // At entry Lua clears every non-argument stack slot. A captured slot
+      // can be changed indirectly and the legacy vararg table is an input.
+      crate::simplify::initial_nil(
+        body,
+        range(incoming, f.signature[3] as usize) & !lift.all_captures,
+      );
+      // A reserved slot can mark an outer local even when its initial value
+      // is dead. Lua clears entry locals implicitly and later locals explicitly.
+      // An entry comparison can precede the first temporary allocation.
+      let mut prefix = 0;
+      while matches!(f.code.get(prefix..prefix + 2), Some([test, jump])
+        if matches!(test & 63, 23..=26) && jump & 63 == 22)
+      {
+        prefix += 2;
+      }
+      let entry_nil = range(incoming, f.initial_write_base(prefix).unwrap_or(incoming));
+      let missing_entry = if prefix == 0 {
+        Registers::EMPTY
+      } else {
+        body
+          .iter()
+          .fold(entry_nil, |missing, stmt| missing & !stmt.free_registers())
+      };
+      let mut implicit_nil = entry_nil;
+      let mut nil_writes = [0; 256];
+      let explicit_nil = f
+        .code
+        .iter()
+        .enumerate()
+        .fold(Registers::EMPTY, |slots, (pc, word)| {
+          let (op, a, b, _, _) = fields(*word);
+          match op {
+            3 if lift.nil_expression_operands(pc, a, b) => slots,
+            // Nil values passed directly to a return or a single store
+            // are temporary operands. Other branches can reuse their slots.
+            3 if f.code.get(pc + 1).is_some_and(|next| {
+              let (op, start, count, ..) = fields(*next);
+              start == a
+                && ((a == b && matches!(op, 7 | 8))
+                  || (op == 30
+                    && b >= a
+                    && count == b - a + 2
+                    && (a == b || optimization == OptimizationLevel::Roundtrip)))
+            }) =>
+            {
+              slots
+            }
+            3 => {
+              if let Some(writes) = nil_writes.get_mut(a..=b.min(255)) {
+                writes.iter_mut().for_each(|count| *count += 1);
+              }
+              slots | range(a, b + 1)
+            }
+            // A propagated move can leave only its source register in the IR.
+            0 if missing_entry.contains(a) => {
+              implicit_nil |= slot(b);
+              slots
+            }
+            _ => slots,
+          }
+        });
+      let reserved_nil = explicit_nil | implicit_nil;
+      // Parallel writes to outer locals take multiple results from a
+      // higher temporary range. Keep that range distinguishable from
+      // a declaration, even after simplification propagates the moves.
+      let copied_results = f
+        .code
+        .iter()
+        .enumerate()
+        .fold(Registers::EMPTY, |slots, (pc, word)| {
+          let (op, base, b, c, _) = fields(*word);
+          let results = match op {
+            28 if c > 2 => c - 1,
+            37 if b > 2 => b - 1,
+            _ => return slots,
+          };
+          let copied = f.code.get(pc + 1..pc + 1 + results).is_some_and(|moves| {
+            moves.iter().enumerate().all(|(index, word)| {
+              let (op, dst, src, _, _) = fields(*word);
+              op == 0
+                && dst < base
+                && reserved_nil.contains(dst)
+                && src == base + results - 1 - index
+            })
+          });
+          if copied {
+            slots | range(base, base + results)
+          } else {
+            slots
+          }
+        });
+      let outer = Registers::below(incoming) | (unscoped_captures & !branch_captures) | cells;
+      let reservations = crate::simplify::ScopeReservations {
+        nil: reserved_nil,
+        copied_results,
+        captured: lift.all_captures,
+        keep_nil_declarations: optimization == OptimizationLevel::Roundtrip,
+      };
+      crate::simplify::scope_initializers(body, outer, reservations);
+      if explicit_nil & !implicit_nil != Registers::EMPTY {
+        // A slot whose nil writes all became lexical declarations can
+        // be reused outside those scopes. Keep any implicit entry slots.
+        let mut scoped_nil = [0; 256];
+        crate::simplify::count_scoped_nil(body, &mut scoped_nil);
+        let reusable = nil_writes.iter().zip(scoped_nil).enumerate().fold(
+          Registers::EMPTY,
+          |slots, (reg, (writes, scoped))| {
+            if *writes > 0 && *writes == scoped && !implicit_nil.contains(reg) {
+              slots | slot(reg)
+            } else {
+              slots
+            }
+          },
+        );
+        if reusable != Registers::EMPTY {
+          crate::simplify::scope_initializers(
+            body,
+            outer,
+            crate::simplify::ScopeReservations {
+              nil: reserved_nil & !reusable,
+              ..reservations
+            },
+          );
+        }
+      }
+    }
+    if let Some(body) = &node.body {
+      node.entry_locals = node.entry_nil_slots(body, returned_local, optimization);
+    }
+    if let Some(body) = &mut node.body {
+      if f.signature[3] > 100 && !fits_wide_frame(f, body, cells, node.entry_locals) {
+        node.body = None;
+        node.cells = Registers::EMPTY;
+        node.entry_locals = Registers::EMPTY;
+      } else {
+        trim_implicit_return(f, body, optimization);
+        if optimization == OptimizationLevel::Roundtrip {
+          retain_literal_return(f, body);
+        }
+      }
+    }
+    node
+  }
+
+  pub fn can_declare(&self, captures: &[Capture], is_cell: impl Fn(usize) -> bool) -> bool {
+    self.body.is_some()
+      && !captures
+        .iter()
+        .any(|c| matches!(c, Capture::Local(r) if is_cell(*r)))
+  }
+
+  pub fn can_initialize(&self, stmt: &Stmt, slots: Registers) -> bool {
+    let Stmt::Set(lhs, rhs) = stmt else {
+      return false;
+    };
+    slots != Registers::EMPTY
+      && lhs.len() == slots.count()
+      && lhs
+        .iter()
+        .all(|v| matches!(v, Expr::Reg(r) if slots.contains(*r)))
+      && (rhs.iter().all(|v| v.reads() & slots == Registers::EMPTY)
+        // A local function can capture its own name from its declaration.
+        || matches!((&lhs[..], &rhs[..]), ([Expr::Reg(_)], [Expr::Closure { prototype: i, captures, .. }])
+          if self.children[*i].can_declare(captures, |r| self.cells.contains(r))))
+  }
+
+  fn entry_nil_slots(
+    &self,
+    body: &[Stmt],
+    returned_local: Registers,
+    optimization: OptimizationLevel,
+  ) -> Registers {
+    let Some(end) = self.f.initial_write_base(0) else {
+      return Registers::EMPTY;
+    };
+    let parameters = self.f.signature[1] as usize;
+    // Lua 5.1 can reserve the compatibility `arg` slot even when `...`
+    // disables the argument table. The compiler supplies that unused slot
+    // when it recompiles the function, so it is not a source declaration.
+    let unused_compat_arg = optimization == OptimizationLevel::Roundtrip
+      && self.f.signature[2] == 3
+      && !self.captured.contains(parameters)
+      && body
+        .iter()
+        .all(|stmt| !stmt.free_registers().contains(parameters));
+    let mut declared = Registers::below(parameters + usize::from(unused_compat_arg));
+    let candidates = Registers::below(end) & !declared;
+    if self.cells != Registers::EMPTY || candidates == Registers::EMPTY {
+      return Registers::EMPTY;
+    }
+    let mut bare = Registers::EMPTY;
+    for stmt in body {
+      let needed = stmt.free_registers() & !declared;
+      declared |= needed;
+      if !self.can_initialize(stmt, needed) {
+        bare |= needed;
+      }
+    }
+    // Lua clears entry locals implicitly. In a fixed-arity function, an
+    // earlier bare local can share this prefix with locals first assigned
+    // later in the body. Declare the whole prefix to keep the first write
+    // in its original register.
+    let bare = candidates & (bare | returned_local);
+    let preserve_prefix = optimization == OptimizationLevel::Roundtrip && self.f.signature[2] == 0;
+    if bare == candidates
+      || (preserve_prefix
+        && (bare != Registers::EMPTY || first_call_assigns_entry_locals(self.f, end, candidates)))
+    {
+      candidates
+    } else {
+      Registers::EMPTY
+    }
+  }
+}
+
+// A call that prepares its operands above entry locals and copies the results
+// down uses existing bindings. Keep these declarations before the call.
+fn first_call_assigns_entry_locals(f: &Function, base: usize, locals: Registers) -> bool {
+  let mut code = f.code.iter().map(|&word| fields(word));
+  let Some((op, register, object, key, _)) = code.next() else {
+    return false;
+  };
+  if register != base {
+    return false;
+  }
+  let slots = f.signature[3] as usize;
+  let available_key = |key, top| key >= 256 || key < top;
+  let mut next = match op {
+    4 | 5 => base + 1,
+    0 if object < base => base + 1,
+    6 if object < base && available_key(key, base) => base + 1,
+    11 if object < base && available_key(key, base) => base + 2,
+    _ => return false,
+  };
+  if next > slots {
+    return false;
+  }
+  // Each argument is prepared in the next free slot. SELF already prepared
+  // the receiver. Open calls and other argument expressions need more proof.
+  let results = loop {
+    match code.next() {
+      Some((28, register, args, count, _))
+        if register == base && args == next - base && count > 1 && base + count - 1 <= slots =>
+      {
+        break count - 1;
+      }
+      Some((3, register, last, ..)) if register == next && last >= next && last < slots => {
+        next = last + 1;
+      }
+      Some((op, register, b, c, _)) if register == next && next < slots => match op {
+        0 if b < next => next += 1,
+        1 | 4 | 5 => next += 1,
+        2 if c == 0 => next += 1,
+        6 if b < next && available_key(c, next) => next += 1,
+        _ => return false,
+      },
+      _ => return false,
+    }
+  };
+  let mut destinations = Registers::EMPTY;
+  (base..base + results)
+    .rev()
+    .all(|result| match code.next() {
+      Some((0, dst, src, ..))
+        if src == result && locals.contains(dst) && !destinations.contains(dst) =>
+      {
+        destinations |= slot(dst);
+        true
+      }
+      _ => false,
+    })
+}
+
+// A call can copy its single result into a local that was implicitly nil
+// at entry. Keep the declaration and assignment before returning that slot.
+fn returned_entry_local(f: &Function) -> Registers {
+  if f.signature[2] != 0 {
+    return Registers::EMPTY;
+  }
+  let params = f.signature[1] as usize;
+  let entry = range(params, f.initial_write_base(0).unwrap_or(params));
+  let [.., call, store, ret, implicit] = f.code.as_slice() else {
+    return Registers::EMPTY;
+  };
+  match (
+    fields(*call),
+    fields(*store),
+    fields(*ret),
+    fields(*implicit),
+  ) {
+    ((28, base, _, 2, _), (0, dst, copied, _, _), (30, returned, 2, _, _), (30, _, 1, _, _))
+      if dst + 1 == base && copied == base && returned == dst && entry.contains(dst) =>
+    {
+      slot(dst)
+    }
+    _ => Registers::EMPTY,
+  }
+}
+
+fn trim_implicit_return(f: &Function, body: &mut Vec<Stmt>, optimization: OptimizationLevel) {
+  let Some((Stmt::Return { values, .. }, preceding)) = body.split_last() else {
+    return;
+  };
+  if !values.is_empty() {
+    return;
+  }
+  fn ends_with_return(body: &[Stmt]) -> bool {
+    match body.last() {
+      Some(Stmt::Return { .. }) => true,
+      Some(Stmt::If(_, yes, no)) => ends_with_return(yes) && ends_with_return(no),
+      Some(Stmt::ElseIf(arms, tail)) => {
+        ends_with_return(tail) && arms.iter().all(|(_, arm)| ends_with_return(arm))
+      }
+      Some(Stmt::Locals(_, scoped)) => ends_with_return(scoped),
+      _ => false,
+    }
+  }
+  let is_bare_return = |word| {
+    let (op, _, results, _, _) = fields(word);
+    op == 30 && results == 1
+  };
+  // Lua appends an implicit return even after an explicit bare return.
+  let explicit = optimization == OptimizationLevel::Roundtrip
+    && matches!(f.code.as_slice(), [.., a, b] if is_bare_return(*a) && is_bare_return(*b))
+    && !ends_with_return(preceding)
+    && flow::code_stays_in_prefix(f, f.code.len() - 1);
+  if !explicit {
+    body.pop();
+  }
+}
+
+fn retain_literal_return(f: &Function, body: &mut Vec<Stmt>) {
+  let [Stmt::Return {
+    values: returned, ..
+  }] = body.as_slice()
+  else {
+    return;
+  };
+  let Some((&implicit, code)) = f.code.split_last() else {
+    return;
+  };
+  let arity = returned.len();
+  let block_len = arity + 1;
+  if arity == 0 || code.len() != 2 * block_len || !matches!(fields(implicit), (30, 0, 1, 0, _)) {
+    return;
+  }
+  let (first, second) = code.split_at(block_len);
+  let (op, base, count, _, _) = fields(first[arity]);
+  if op != 30
+    || count != block_len
+    || !matches!(fields(second[arity]), (30, a, b, _, _) if a == base && b == count)
+  {
+    return;
+  }
+  let literal = |(offset, &word)| match fields(word) {
+    (2, a, b @ 0..=1, 0, _) if a == base + offset => Some(Expr::Bool(b != 0)),
+    (1, a, _, _, k) if a == base + offset && k < f.constants.len() => Some(Expr::K(k)),
+    _ => None,
+  };
+  // Only consecutive literal loads may precede the first return. That
+  // return makes the entire second block unreachable.
+  if !first[..arity]
+    .iter()
+    .enumerate()
+    .all(|load| literal(load).is_some())
+  {
+    return;
+  }
+  let values = second[..arity]
+    .iter()
+    .enumerate()
+    .map(literal)
+    .collect::<Option<Vec<_>>>();
+  if let Some(values) = values {
+    // Lua requires a return to be the last statement in its block.
+    let reachable = std::mem::take(body);
+    body.push(Stmt::Locals(Registers::EMPTY, reachable));
+    body.push(Stmt::Return { base: None, values });
+  }
+}
+
+fn entry_method_setup(f: &Function, incoming: usize) -> Option<usize> {
+  if f.signature[2] & 4 != 0 {
+    return None;
+  }
+  let (op, dest, ..) = fields(*f.code.first()?);
+  let loads_receiver = matches!(op, 4..=6) && dest == incoming;
+  let start = usize::from(loads_receiver);
+  let [method, call] = f.code.get(start..start + 2)? else {
+    return None;
+  };
+  let (11, base, receiver, ..) = fields(*method) else {
+    return None;
+  };
+  let (28, called, 2, 2, _) = fields(*call) else {
+    return None;
+  };
+  let receiver_ready = if loads_receiver {
+    receiver == base
+  } else {
+    receiver < base
+  };
+  (base == incoming && called == base && receiver_ready).then_some(start + 3)
+}
+
+// Consecutive entry assignments may reserve low local slots even when only
+// higher slots are used by the rest of the function.
+fn unused_entry_locals(
+  f: &Function,
+  body: &[Stmt],
+  incoming: usize,
+  optimization: OptimizationLevel,
+) -> usize {
+  let parameters = f.signature[1] as usize;
+  let mut preserve = 0;
+  for (pc, (stmt, word)) in body.iter().zip(&f.code).enumerate() {
+    let register = incoming + pc;
+    let (op, dest, b, c, _) = fields(*word);
+    let inert = (op == 0 && b < register) || op == 1 || (op == 2 && c == 0);
+    // A direct constant store into a parameter allocates no temporaries.
+    // The preceding parameter copy still has its own slot.
+    let direct_store_after_copy = optimization == OptimizationLevel::Roundtrip
+      && op == 0
+      && b < parameters
+      && f.code.get(pc + 1).is_some_and(|word| {
+        matches!(fields(*word), (9, table, key, value, _)
+          if table < parameters && key >= 256 && value >= 256)
+      });
+    let before_closure_or_return = optimization == OptimizationLevel::Roundtrip
+      && inert
+      && f.code.get(pc + 1).is_some_and(|word| match fields(*word) {
+        (36, base, ..) => base > register,
+        (30, _, 1, _, _) => true,
+        _ => false,
+      });
+    if dest != register
+      || !(inert || matches!(op, 5 | 6))
+      || stmt.local_initializer() != Some(slot(register))
+      || !(direct_store_after_copy
+        || before_closure_or_return
+        || f
+          .initial_write_base(pc + 1)
+          .is_some_and(|next| next > register))
+      || body[pc + 1..]
+        .iter()
+        .any(|stmt| stmt.free_registers().contains(register))
+    {
+      break;
+    }
+    if inert {
+      preserve = pc + 1;
+    }
+  }
+  preserve
+}
+
+// The VM can reuse stack slots that become distinct locals or temporary
+// argument lists in source. Check wide frames after eliminating temporaries.
+fn fits_wide_frame(f: &Function, body: &[Stmt], cells: Registers, entry_locals: Registers) -> bool {
+  fn scoped_locals(body: &[Stmt], cells: Registers) -> usize {
+    let mut shadows = 0;
+    let mut peak = 0;
+    for stmt in body {
+      let nested = match stmt {
+        Stmt::Close(slots) => {
+          shadows += (*slots & !cells).count();
+          0
+        }
+        Stmt::Locals(slots, b) => slots.count() + scoped_locals(b, cells & !*slots),
+        Stmt::For(_, _, b, _) => 4 + scoped_locals(b, cells),
+        Stmt::Each(_, n, _, b, _) => 3 + n + scoped_locals(b, cells),
+        Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
+          scoped_locals(a, cells).max(scoped_locals(b, cells))
+        }
+        Stmt::ElseIf(arms, tail) => arms.iter().fold(scoped_locals(tail, cells), |n, (_, b)| {
+          n.max(scoped_locals(b, cells))
+        }),
+        Stmt::Repeat(b, _) => scoped_locals(b, cells),
+        _ => 0,
+      };
+      peak = peak.max(shadows + nested);
+    }
+    peak
+  }
+  let params = Registers::below(f.signature[1] as usize);
+  let declared = body.iter().fold(params | cells | entry_locals, |set, s| {
+    set | s.free_registers()
+  });
+  // A captured parameter can have both an incoming name and a cell.
+  // Reserve three locals for the chunk prelude and one for implicit arg.
+  let locals = declared.count() + (params & cells).count() + scoped_locals(body, cells) + 4;
+  let span = f
+    .code
+    .iter()
+    .map(|w| {
+      let (op, _, b, c, _) = fields(*w);
+      match op {
+        28 => b.max(c.saturating_sub(1)),
+        29 | 30 | 37 => b,
+        34 => b + 3, // the list helper also receives the table and offset
+        _ => 0,
+      }
+    })
+    .max()
+    .unwrap_or(0);
+  locals <= 200 && locals + span < 250
+}
+
+pub(super) fn closed_slots(stmt: &Stmt) -> Registers {
+  let block = |b: &[Stmt]| b.iter().fold(Registers::EMPTY, |m, s| m | closed_slots(s));
+  match stmt {
+    Stmt::Close(bits) => *bits,
+    Stmt::Locals(slots, b) => block(b) & !*slots,
+    Stmt::If(_, a, b) | Stmt::While(a, _, b) => block(a) | block(b),
+    Stmt::ElseIf(arms, tail) => arms.iter().fold(block(tail), |m, (_, b)| m | block(b)),
+    Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Repeat(b, _) => block(b),
+    _ => Registers::EMPTY,
+  }
+}
+
+use Expr::{Reg, K};
+fn rk(x: usize) -> Expr {
+  if x < 256 {
+    Reg(x)
+  } else {
+    K(x - 256)
+  }
+}
+fn retain_local_operand(operand: usize, dest: usize) -> Expr {
+  if operand < dest {
+    Expr::RetainedLocal(operand)
+  } else {
+    rk(operand)
+  }
+}
+fn regs(start: usize, n: usize) -> Vec<Expr> {
+  (start..start + n).map(Reg).collect()
+}
+pub(crate) fn binary(op: &'static str, a: Expr, b: Expr) -> Expr {
+  Expr::Binary(op, Box::new(a), Box::new(b))
+}
+fn field(t: Expr, k: Expr) -> Expr {
+  Expr::Field(Box::new(t), Box::new(k))
+}
+pub(crate) fn negate(e: Expr) -> Expr {
+  match e {
+    Expr::Unary("not", x) => *x,
+    Expr::Binary("==", a, b) => Expr::Binary("~=", a, b),
+    Expr::Binary("~=", a, b) => Expr::Binary("==", a, b),
+    e => Expr::Unary("not", Box::new(e)),
+  }
+}
+impl Expr {
+  pub(super) fn is_boolean(&self) -> bool {
+    match self {
+      Expr::Bool(_)
+      | Expr::Unary("not", _)
+      | Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", _, _) => true,
+      Expr::Binary("and" | "or", left, right) => left.is_boolean() && right.is_boolean(),
+      _ => false,
+    }
+  }
+}
+pub(super) fn boolean(e: Expr) -> Expr {
+  if e.is_boolean() {
+    e
+  } else {
+    Expr::Unary("not", Box::new(Expr::Unary("not", Box::new(e))))
+  }
+}
+// A backwards branch can wrap statements already lifted in the outer loop.
+pub(super) fn has_free_break(body: &[Stmt]) -> bool {
+  body.iter().any(|stmt| match stmt {
+    Stmt::Break => true,
+    Stmt::If(_, yes, no) => has_free_break(yes) || has_free_break(no),
+    Stmt::ElseIf(arms, tail) => has_free_break(tail) || arms.iter().any(|(_, b)| has_free_break(b)),
+    Stmt::Locals(_, b) => has_free_break(b),
+    _ => false,
+  })
+}
+
+// A loop with several back edges can still have one entry condition.
+// Peel its first break guard, keeping any receiver or call setup inside
+// the loop so it runs again on every iteration.
+fn while_loop(mut body: Vec<Stmt>) -> Stmt {
+  fn break_guard(stmt: &Stmt) -> Option<Expr> {
+    let Stmt::If(test, yes, no) = stmt else {
+      return None;
+    };
+    let (test, arm) = match (&yes[..], &no[..]) {
+      ([inner], []) => (test.clone(), inner),
+      ([], [inner]) => (negate(test.clone()), inner),
+      _ => return None,
+    };
+    if matches!(arm, Stmt::Break) {
+      Some(test)
+    } else {
+      Some(binary("and", test, break_guard(arm)?))
+    }
+  }
+  if let Some(i) = body
+    .iter()
+    .position(|stmt| !matches!(stmt, Stmt::Set(..) | Stmt::Call { .. }))
+  {
+    if let Some(guard) = break_guard(&body[i]) {
+      let rest = body.split_off(i + 1);
+      body.pop();
+      return Stmt::While(body, guards::invert_guard(guard), rest);
+    }
+  }
+  Stmt::While(Vec::new(), Expr::Bool(true), body)
+}
+struct Lift<'a> {
+  f: &'a Function,
+  optimization: OptimizationLevel,
+  all_captures: Registers,
+  open_at: std::cell::OnceCell<Vec<Registers>>,
+  loop_headers: std::cell::OnceCell<std::collections::BTreeMap<usize, usize>>,
+  next_control: std::cell::OnceCell<Vec<usize>>,
+  live_before: std::cell::OnceCell<Vec<Registers>>,
+  first_constant_reference: std::cell::OnceCell<Vec<usize>>,
+  graph_budget: Option<usize>,
+}
+impl<'a> Lift<'a> {
+  fn new(f: &'a Function, optimization: OptimizationLevel) -> Self {
+    Self {
+      f,
+      optimization,
+      all_captures: flow::captures(f),
+      open_at: std::cell::OnceCell::new(),
+      loop_headers: std::cell::OnceCell::new(),
+      next_control: std::cell::OnceCell::new(),
+      live_before: std::cell::OnceCell::new(),
+      first_constant_reference: std::cell::OnceCell::new(),
+      graph_budget: None,
+    }
+  }
+  fn ins(&self, pc: usize) -> Option<(usize, usize, usize, usize, usize)> {
+    Some(fields(*self.f.code.get(pc)?))
+  }
+  fn first_constant_references(&self) -> &[usize] {
+    self.first_constant_reference.get_or_init(|| {
+      let mut references = vec![usize::MAX; self.f.constants.len()];
+      let mut code = self.f.code.iter().copied().enumerate();
+      while let Some((pc, word)) = code.next() {
+        let (op, _, b, c, bx) = fields(word);
+        let mut mark = |index: usize| {
+          if let Some(first) = references.get_mut(index) {
+            *first = (*first).min(pc);
+          }
+        };
+        match op {
+          1 | 5 | 7 => mark(bx),
+          6 | 11 if c >= 256 => mark(c - 256),
+          9 | 12..=17 | 23..=25 => {
+            if b >= 256 {
+              mark(b - 256);
+            }
+            if c >= 256 {
+              mark(c - 256);
+            }
+          }
+          34 if c == 0 => {
+            code.next(); // An extended SETLIST block number is data.
+          }
+          _ => {}
+        }
+      }
+      references
+    })
+  }
+  fn retain_call_before_global_store(&self, pc: usize, slot: usize, target: usize) -> bool {
+    if self.optimization != OptimizationLevel::Roundtrip
+      || pc < 2
+      || !matches!(self.ins(pc - 1), Some((28, a, 2, 2, _)) if a == slot)
+    {
+      return false;
+    }
+    let reference = match self.ins(pc - 2) {
+      Some((5, argument_slot, _, _, argument)) if argument_slot == slot + 1 => {
+        Some((argument, pc - 2))
+      }
+      Some((0, argument_slot, _, _, _)) if argument_slot == slot + 1 && pc >= 3 => {
+        match self.ins(pc - 3) {
+          Some((5, callee_slot, _, _, callee)) if callee_slot == slot => Some((callee, pc - 3)),
+          _ => None,
+        }
+      }
+      _ => None,
+    };
+    let Some((constant, reference_pc)) = reference else {
+      return false;
+    };
+    // A direct assignment interns its global target before parsing the call.
+    // Keep the result in a local when these first references show the reverse order.
+    let first = self.first_constant_references();
+    constant < target
+      && first.get(constant) == Some(&reference_pc)
+      && first.get(target) == Some(&pc)
+  }
+  fn retains_assigned_field_receiver(&self, pc: usize, table: usize, result: usize) -> bool {
+    // The first call assigns its result to an existing local. The next
+    // call reuses the temporary for the field value.
+    table < result
+      && result < 256
+      && pc >= 4
+      && matches!(self.ins(pc - 4), Some((28, slot, _, 2, _)) if slot == result)
+      && matches!(self.ins(pc - 3), Some((0, dst, src, ..)) if dst == table && src == result)
+      && matches!(self.ins(pc - 2), Some((4 | 5, slot, ..)) if slot == result)
+      && matches!(self.ins(pc - 1), Some((28, slot, 1, 2, _)) if slot == result)
+  }
+
+  fn retain_call_before_direct_field_store(
+    &self,
+    pc: usize,
+    table: usize,
+    key: usize,
+    result: usize,
+  ) -> bool {
+    if self.optimization != OptimizationLevel::Roundtrip
+      || key < 256
+      || result <= table
+      || result >= 256
+      || pc < 3
+      || !matches!(self.ins(pc - 1), Some((28, a, 2, 2, _)) if a == result)
+      || !matches!(self.ins(pc - 2), Some((0, a, b, _, _)) if a == result + 1 && b < result)
+    {
+      return false;
+    }
+    let Some((5, function, _, _, callee)) = self.ins(pc - 3) else {
+      return false;
+    };
+    // Parsing an inline assignment would intern the field before the callee.
+    let key = key - 256;
+    let first = self.first_constant_references();
+    function == result
+      && callee < key
+      && first.get(callee) == Some(&(pc - 3))
+      && first.get(key) == Some(&pc)
+  }
+  fn retains_key_before_next_store(
+    &self,
+    pc: usize,
+    table: usize,
+    key: usize,
+    value: usize,
+  ) -> bool {
+    // The second store still uses the slot above the first key after the
+    // first assignment has completed. Keep that key's slot reserved.
+    self.optimization == OptimizationLevel::Roundtrip
+      && key < 256
+      && key > table
+      && value == key + 1
+      && pc >= 2
+      && matches!(self.ins(pc - 2), Some((28, a, _, 2, _)) if a == key)
+      && matches!(self.ins(pc - 1), Some((6, a, _, _, _)) if a == value)
+      && matches!(self.ins(pc + 1), Some((5, a, _, _, _)) if a == value)
+      && matches!(self.ins(pc + 2), Some((6, a, b, _, _)) if a == value && b == value)
+      && matches!(self.ins(pc + 3), Some((9, a, b, _, _)) if a == table && b == value)
+  }
+  fn target(&self, pc: usize) -> Option<usize> {
+    (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)
+  }
+  fn nil_expression_operands(&self, pc: usize, first: usize, last: usize) -> bool {
+    // The false operand of `value or nil` writes into the tested slot.
+    if first == last
+      && pc >= 2
+      && matches!(self.ins(pc - 2), Some((26, test, _, 1, _)) if test == first)
+      && matches!(self.ins(pc - 1), Some((22, ..)))
+      && self.target(pc - 1) == Some(pc + 1)
+    {
+      return true;
+    }
+    // One LOADNIL can supply several argument slots. The argument setup
+    // above the range can end in a nested call with open results.
+    let mut call = pc + 1;
+    while self.ins(call).is_some_and(|(op, dst, _, skip, _)| {
+      dst > last && (matches!(op, 0 | 1 | 4..=6 | 11..=21) || op == 2 && skip == 0)
+    }) {
+      call += 1;
+    }
+    let consumer = match self.ins(call) {
+      Some((28 | 29, base, b, _, _)) if base < first && last < base + b => Some(call),
+      Some((28, base, b, 0, _))
+        if base == last + 1
+          && b != 0
+          && matches!(self.ins(pc + 1), Some((0 | 4 | 5 | 6 | 11, dst, ..)) if dst == base)
+          && matches!(self.ins(call + 1), Some((28 | 29, outer, 0, _, _)) if outer < first) =>
+      {
+        Some(call + 1)
+      }
+      _ => None,
+    };
+    let slots = range(first, last + 1);
+    if slots & self.captured_at(pc) == Registers::EMPTY
+      && consumer.is_some_and(|end| self.dead_from(vec![(end + 1, slots)]))
+    {
+      return true;
+    }
+    // The first operand of `x, y = nil, table.field[key]` stays in a
+    // temporary until the indexed second value has been stored into `y`.
+    first == last
+      && matches!(
+        (self.ins(pc + 1), self.ins(pc + 2), self.ins(pc + 3)),
+        (Some((6, scratch, table, key, _)), Some((6, lookup, base, index, _)),
+          Some((0, clear, source, ..)))
+          if scratch == first + 1 && base == scratch && source == first
+            && clear < first && lookup < first && clear != lookup
+            && table != first && key != first && index != first
+      )
+  }
+  fn for_body(
+    &mut self,
+    start: usize,
+    latch: usize,
+    exit: usize,
+    bindings: Registers,
+    depth: usize,
+  ) -> Option<(Vec<Stmt>, Registers)> {
+    let mut body = self.region(start, latch, depth, Some(exit))?;
+    let mut lexical_captures = Registers::EMPTY;
+    // Lua creates fresh lexical for variables on every iteration. Use them
+    // directly if this loop accounts for the entire captured lifetime.
+    if let Some(Stmt::Close(slots)) = body.last() {
+      let mut native = *slots & bindings;
+      if native != Registers::EMPTY && self.ins(latch - 1)?.0 == 35 && !has_free_break(&body) {
+        native &= !(flow::captures_in(self.f, 0..start)
+          | flow::captures_in(self.f, latch..self.f.code.len()));
+        // A prior close cannot close a binding of this iteration. Any
+        // captures used before the loop were excluded above.
+        for (pc, word) in self.f.code.iter().enumerate().skip(start) {
+          let (op, a, _, _, _) = fields(*word);
+          if pc != latch - 1 && op == 35 {
+            native &= Registers::below(a);
+          }
+        }
+        if native != Registers::EMPTY && self.dead_from(vec![(exit, native)]) {
+          let Some(Stmt::Close(slots)) = body.last_mut() else {
+            unreachable!()
+          };
+          *slots &= !native;
+          lexical_captures = native;
+          if *slots == Registers::EMPTY {
+            body.pop();
+          }
+        }
+      }
+    }
+    Some((body, lexical_captures))
+  }
+  fn else_arms(
+    &mut self,
+    fallthrough: usize,
+    otherwise: usize,
+    join: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+  ) -> Option<(Vec<Stmt>, Vec<Stmt>)> {
+    let yes = self.region(fallthrough, otherwise - 1, depth, loop_exit)?;
+    let no = if otherwise == join {
+      vec![Stmt::Empty]
+    } else {
+      self.region(otherwise, join, depth, loop_exit)?
+    };
+    Some((yes, no))
+  }
+  fn region(
+    &mut self,
+    start: usize,
+    end: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+  ) -> Option<Vec<Stmt>> {
+    if depth > 38 || end > self.f.code.len() || end < start {
+      return None;
+    }
+    let mut body = Vec::new();
+    let mut pc = start;
+    let mut open: Option<(usize, Expr)> = None;
+    // A then-arm ends at the JMP over its else-arm. A nested test can jump
+    // directly to the same join instead of landing on that final JMP.
+    let join = if self.ins(end).is_some_and(|i| i.0 == 22) {
+      self.target(end).filter(|&target| target > end)
+    } else {
+      None
+    };
+    // An early jump to this loop's head has the same effect as reaching
+    // its final back edge. Numeric and generic for loops have distinct
+    // iterator instructions and keep their original targets.
+    let back_edge = loop_exit
+      .and_then(|exit| {
+        let latch = exit.checked_sub(1)?;
+        Some((self.unconditional_back_edge(latch)?, latch))
+      })
+      .filter(|_| self.graph_budget.is_some());
+    let exit_targets = loop_exit
+      .filter(|_| self.graph_budget.is_some())
+      .map(|exit| self.exit_targets(exit))
+      .unwrap_or_default();
+    let local_target = |target| {
+      if exit_targets.contains(&target) {
+        return exit_targets[0];
+      }
+      if Some(target) == join {
+        return end;
+      }
+      if let Some((head, latch)) = back_edge {
+        if target == head {
+          return latch;
+        }
+      }
+      target
+    };
+    // Identify the start of repeated condition evaluation, including its operands.
+    let mut offsets = std::collections::BTreeMap::new();
+    while pc < end {
+      if let Some(remaining) = &mut self.graph_budget {
+        *remaining = remaining.checked_sub(1)?;
+        if let Some(&latch) = self.loop_headers().get(&pc) {
+          if open.is_none() && latch < end && self.ins(latch)?.0 == 22 {
+            let repeated = if self.unconditional_back_edge(latch) == Some(pc) {
+              let inner = self.region(pc, latch, depth + 1, Some(latch + 1))?;
+              Some(while_loop(inner))
+            } else if latch > pc && matches!(self.ins(latch - 1)?.0, 23..=26) {
+              let condition = self.predicate(latch - 1)?;
+              let inner = self.region(pc, latch - 1, depth + 1, Some(latch + 1))?;
+              Some(Stmt::Repeat(inner, condition))
+            } else {
+              None
+            };
+            if let Some(stmt) = repeated {
+              body.push(stmt);
+              pc = latch + 1;
+              continue;
+            }
+          }
+        }
+      }
+      if self.loop_headers().contains_key(&pc) {
+        offsets.insert(pc, body.len());
+      }
+      let (op, a, b, c, bx) = self.ins(pc)?;
+      // Check every register operand before using it as a lexical slot.
+      let slots = self.f.signature[3] as usize;
+      let r = |x: usize| x < slots;
+      let operand = |x: usize| {
+        if x < 256 {
+          r(x)
+        } else {
+          x - 256 < self.f.constants.len()
+        }
+      };
+      let valid = match op {
+        0 | 18..=20 => r(a) && r(b),
+        1 | 5 | 7 => r(a) && bx < self.f.constants.len(),
+        2 | 10 | 26 | 35 | 36 => r(a),
+        3 | 21 => r(a) && r(b) && (op != 21 || r(c)),
+        4 | 8 => r(a) && b < self.f.signature[0] as usize,
+        6 | 11 => r(a) && r(b) && operand(c) && (op != 11 || r(a + 1)),
+        9 | 12..=17 => r(a) && operand(b) && operand(c),
+        23..=25 => operand(b) && operand(c),
+        27 => r(a) && r(b),
+        28 | 29 => r(a) && (b == 0 || r(a + b - 1)) && (c < 2 || r(a + c - 2)),
+        30 | 37 => (b == 1 || r(a)) && (b < 2 || r(a + b - 2)),
+        31 | 32 => r(a + 3),
+        33 => c > 0 && r(a + 2 + c),
+        34 => r(a) && r(a + b),
+        22 => true,
+        _ => false,
+      };
+      if !valid {
+        return None;
+      }
+      if open.is_some() && !(matches!(op, 28..=30 | 34) && b == 0) {
+        return None;
+      }
+      let mut values = |first: usize, count: usize| -> Option<Vec<Expr>> {
+        if count != 0 {
+          return Some(regs(first, count - 1));
+        }
+        let (last, e) = open.take()?;
+        let mut args = regs(first, last.checked_sub(first)?);
+        args.push(Expr::Spread(Box::new(e)));
+        Some(args)
+      };
+      let mut next = pc + 1;
+      let assign = |e| Stmt::Set(vec![Reg(a)], vec![e]);
+      let stmt = match op {
+        0 => {
+          // A copy from below its destination can identify a lexical local.
+          // Keep copies into a SETLIST batch available to constructor folding.
+          let list_slot = b < a
+            && self.f.code[pc + 1..]
+              .iter()
+              .take(FIELDS_PER_SETLIST)
+              .map(|word| fields(*word))
+              .find(|&(op, ..)| op != 0)
+              .is_some_and(|(op, first, count, ..)| op == 34 && first < a && a <= first + count);
+          assign(if list_slot {
+            Reg(b)
+          } else {
+            retain_local_operand(b, a)
+          })
+        }
+        1 => assign(K(bx)),
+        2 => {
+          next += usize::from(c != 0);
+          assign(Expr::Bool(b != 0))
+        }
+        3 => Stmt::Set(regs(a, b.checked_sub(a)? + 1), vec![Expr::Nil]),
+        4 => assign(Expr::Up(b)),
+        5 => assign(Expr::Global(bx)),
+        6 => assign(field(
+          retain_local_operand(b, a),
+          retain_local_operand(c, a),
+        )),
+        7 => {
+          let value = if self.retain_call_before_global_store(pc, a, bx) {
+            Expr::RetainedLocal(a)
+          } else {
+            Reg(a)
+          };
+          Stmt::Set(vec![Expr::Global(bx)], vec![value])
+        }
+        8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
+        9 => {
+          let before_method = self.optimization == OptimizationLevel::Roundtrip
+            && pc
+              .checked_sub(1)
+              .and_then(|prev| self.ins(prev))
+              .is_some_and(|(op, dest, _, _, _)| op == 6 && dest == a)
+            && matches!(self.ins(pc + 1), Some((11, base, receiver, _, _)) if base == a + 1 && receiver < a);
+          let receiver = if before_method || self.retains_assigned_field_receiver(pc, a, c) {
+            Expr::RetainedLocal(a)
+          } else {
+            Reg(a)
+          };
+          let key = if self.retains_key_before_next_store(pc, a, b, c) {
+            Expr::RetainedLocal(b)
+          } else {
+            retain_local_operand(b, a)
+          };
+          let value = if self.retain_call_before_direct_field_store(pc, a, b, c) {
+            Expr::RetainedLocal(c)
+          } else {
+            retain_local_operand(c, a)
+          };
+          Stmt::Set(vec![field(receiver, key)], vec![value])
+        }
+        10 => {
+          // NEWTABLE's C operand is Lua's floating-byte hash capacity. The
+          // compiler leaves it zero when source code assigns fields later.
+          let remaining_records = match c >> 3 {
+            0 => c as u64,
+            exponent => (1u64 << (exponent - 1)).saturating_mul((8 + (c & 7)) as u64),
+          };
+          assign(Expr::Table {
+            base: a,
+            fields: Vec::new(),
+            remaining_records,
+          })
+        }
+        11 => {
+          // Lua releases a temporary receiver before reserving the call
+          // slots. A receiver below the call base retains its local slot.
+          let receiver = retain_local_operand(b, a);
+          body.push(Stmt::Set(vec![Reg(a + 1)], vec![receiver]));
+          assign(field(Reg(a + 1), rk(c)))
+        }
+        12..=17 => assign(binary(
+          ["+", "-", "*", "/", "%", "^"][op - 12],
+          retain_local_operand(b, a),
+          retain_local_operand(c, a),
+        )),
+        18..=20 => assign(Expr::Unary(
+          ["-", "not", "#"][op - 18],
+          Box::new(retain_local_operand(b, a)),
+        )),
+        21 if c > b => {
+          let mut e = Reg(c);
+          for i in (b..c).rev() {
+            e = binary("..", Reg(i), e)
+          }
+          assign(e)
+        }
+        22 if loop_exit.is_some_and(|exit| self.target(pc).map(local_target) == Some(exit)) => {
+          Stmt::Break
+        }
+        22 => {
+          let iter = local_target(self.target(pc)?);
+          if iter == end {
+            break;
+          }
+          if self.graph_budget.is_some() && pc < iter && iter < end && self.ins(iter)?.0 != 33 {
+            pc = iter;
+            continue;
+          }
+          if iter <= pc || iter + 2 > end {
+            return None;
+          }
+          let (op, base, _, count, _) = self.ins(iter)?;
+          if op != 33
+            || count == 0
+            || base + 2 + count >= slots
+            || self.ins(iter + 1)?.0 != 22
+            || self.target(iter + 1)? != pc + 1
+          {
+            return None;
+          }
+          let bindings = range(base + 3, base + 3 + count);
+          let (loop_body, captures) = self.for_body(pc + 1, iter, iter + 2, bindings, depth + 1)?;
+          next = iter + 2;
+          Stmt::Each(base + 3, count, regs(base, 3), loop_body, captures)
+        }
+        23..=27 => {
+          if pc + 1 >= end || self.ins(pc + 1)?.0 != 22 {
+            return None;
+          }
+          if self.graph_budget.is_some() && op != 27 {
+            if let Some((join, chain)) = self.elseif_chain(pc, end, depth, loop_exit) {
+              body.push(chain);
+              pc = join;
+              continue;
+            }
+          }
+          if let Some((join, value)) = self.logical_value(pc, end, depth) {
+            body.push(value);
+            pc = join;
+            continue;
+          }
+          if let Some(exit) = loop_exit.filter(|_| op != 27) {
+            let budget = self.graph_budget;
+            if let Some((after, test)) = self.compound_break(pc, end, exit, depth, local_target) {
+              body.push(Stmt::If(test, vec![Stmt::Break], vec![]));
+              pc = after;
+              continue;
+            }
+            self.graph_budget = budget;
+          }
+          let compound = if op == 27 {
+            None
+          } else {
+            self.compound_guard(pc, end, depth, local_target)
+          };
+          let single_test = compound.is_none();
+          let mut cond = if let Some((last, cond)) = compound {
+            pc = last;
+            cond
+          } else {
+            self.predicate(pc)?
+          };
+          let dest = local_target(self.target(pc + 1)?);
+          if dest > end {
+            if op != 27 && Some(dest) == loop_exit {
+              if let Some(yes) = self.terminal_else_break(pc + 2, end, dest, depth + 1) {
+                body.push(Stmt::If(cond, yes, vec![Stmt::Break]));
+                pc = end;
+                continue;
+              }
+              if let Some(yes) = self.terminal_shared_break(pc + 2, end, dest, depth + 1) {
+                body.push(Stmt::If(cond, yes, vec![]));
+                body.push(Stmt::Break);
+                pc = end;
+                continue;
+              }
+              body.push(Stmt::If(negate(cond), vec![Stmt::Break], vec![]));
+              pc += 2;
+              continue;
+            }
+            return None;
+          }
+          if dest <= pc && op != 27 {
+            let repeated = body.split_off(*offsets.get(&dest)?);
+            offsets.retain(|&offset, _| offset < dest);
+            if has_free_break(&repeated) {
+              return None;
+            }
+            body.push(Stmt::Repeat(repeated, cond));
+            pc += 2;
+            continue;
+          }
+          if dest < pc + 2 {
+            return None;
+          }
+          // The source of a returned TESTSET value occupies its own local
+          // slot below the result. Keep the operand there when folding the
+          // short-circuit copy and fallback into a single expression.
+          let retained_choice = op == 27
+            && self.optimization == OptimizationLevel::Roundtrip
+            && b < a
+            && dest > pc + 2
+            && matches!(self.ins(dest), Some((30, register, 2, _, _)) if register == a);
+          let tested = if retained_choice {
+            let local = Expr::RetainedLocal(b);
+            cond = if c != 0 {
+              negate(local.clone())
+            } else {
+              local.clone()
+            };
+            local
+          } else {
+            Reg(b)
+          };
+          // A truthy literal after an equality test can be interned by the
+          // compiler even though both edges reach the same instruction.
+          if self.optimization == OptimizationLevel::Roundtrip
+            && op == 23
+            && a == 1
+            && single_test
+            && b.max(c) >= 256
+            && self.target(pc + 1) == Some(pc + 2)
+          {
+            let index = b.max(c) - 256;
+            let references = self.first_constant_references();
+            let unused = index + 1;
+            if references.get(index) == Some(&pc)
+              && references.get(unused) == Some(&usize::MAX)
+              && matches!(self.f.constants.get(unused), Some(Constant::String(_)))
+            {
+              body.push(Stmt::If(
+                binary("or", negate(cond), Expr::K(unused)),
+                vec![],
+                vec![],
+              ));
+              pc += 2;
+              continue;
+            }
+          }
+          if op == 27 && dest == pc + 2 {
+            // Both edges rejoin here. TESTSET copies the selected operand
+            // only on its jump edge, and otherwise keeps the destination.
+            let operator = if c != 0 { "or" } else { "and" };
+            body.push(assign(binary(operator, Reg(b), Reg(a))));
+            pc = dest;
+            continue;
+          }
+          if op != 27 {
+            if let Some((join, value)) =
+              self.boolean_value(pc + 2, dest, end, &cond, single_test.then_some(pc))
+            {
+              body.push(value);
+              pc = join;
+              continue;
+            }
+            if let Some((join, value)) = self.guarded_value(pc, dest, end, depth, loop_exit, &cond)
+            {
+              body.extend(value);
+              pc = join;
+              continue;
+            }
+          }
+          if op != 27 && single_test {
+            cond = self.branch_predicate(pc)?;
+          }
+          if self.graph_budget.is_some() {
+            // A then-arm can return before its jump over the else-arm, so
+            // finding joins through reachable paths alone can miss that split.
+            if self.optimization == OptimizationLevel::Roundtrip
+              && op != 27
+              && dest > pc + 2
+              && matches!(self.ins(dest - 1), Some((22, ..)))
+              && !matches!(
+                self.ins(dest - 2),
+                Some((23..=27 | 33, ..) | (34, _, _, 0, _))
+              )
+            {
+              if let Some(exit) = self.target(dest - 1).map(local_target).filter(|&exit| {
+                exit >= dest && exit <= end && Some(exit) != loop_exit && !self.cuts_loop(pc, exit)
+              }) {
+                let budget = self.graph_budget;
+                if let Some((yes, no)) = self.else_arms(pc + 2, dest, exit, depth + 1, loop_exit) {
+                  body.push(Stmt::If(cond, yes, no));
+                  pc = exit;
+                  continue;
+                }
+                self.graph_budget = budget;
+              }
+            }
+            if let Some(join) = self
+              .forward_join(pc + 2, dest, end, loop_exit, local_target)
+              .filter(|&join| !self.cuts_loop(pc, join))
+            {
+              let yes = self.region(pc + 2, join, depth + 1, loop_exit)?;
+              let mut no = self.region(dest, join, depth + 1, loop_exit)?;
+              if op == 27 {
+                no.insert(0, assign(tested));
+              }
+              body.push(Stmt::If(cond, yes, no));
+              pc = join;
+              continue;
+            }
+          }
+          if op == 27 {
+            body.push(Stmt::If(
+              cond,
+              self.region(pc + 2, dest, depth + 1, loop_exit)?,
+              vec![assign(tested)],
+            ));
+            pc = dest;
+            continue;
+          }
+          let jump = if dest > pc + 2 && self.ins(dest - 1)?.0 == 22 {
+            Some(local_target(self.target(dest - 1)?))
+          } else {
+            None
+          };
+          next = dest;
+          match jump {
+            Some(head) if head <= pc => {
+              let setup = body.split_off(*offsets.get(&head)?);
+              offsets.retain(|&offset, _| offset < head);
+              if has_free_break(&setup) {
+                return None;
+              }
+              Stmt::While(
+                setup,
+                cond,
+                self.region(pc + 2, dest - 1, depth + 1, Some(dest))?,
+              )
+            }
+            Some(exit) if exit == dest && Some(exit) != loop_exit => {
+              // An explicit empty else can leave a jump to the next instruction.
+              let budget = self.graph_budget;
+              if let Some((yes, no)) = self.else_arms(pc + 2, dest, exit, depth + 1, loop_exit) {
+                Stmt::If(cond, yes, no)
+              } else {
+                // Nested edges can still need the final jump to identify their join.
+                self.graph_budget = budget;
+                Stmt::If(
+                  cond,
+                  self.region(pc + 2, dest, depth + 1, loop_exit)?,
+                  Vec::new(),
+                )
+              }
+            }
+            Some(exit) if exit > dest && exit <= end && Some(exit) != loop_exit => {
+              next = exit;
+              let (yes, no) = self.else_arms(pc + 2, dest, exit, depth + 1, loop_exit)?;
+              Stmt::If(cond, yes, no)
+            }
+            _ => Stmt::If(
+              cond,
+              self.region(pc + 2, dest, depth + 1, loop_exit)?,
+              Vec::new(),
+            ),
+          }
+        }
+        28 | 29 => {
+          let call = Expr::Call(Box::new(Reg(a)), values(a + 1, b)?);
+          if op == 29 {
+            if self.ins(next).is_some_and(|i| i.0 == 30 && i.2 == 0) && next < end {
+              next += 1
+            }
+            Stmt::Return {
+              base: Some(a),
+              values: vec![Expr::Spread(Box::new(call))],
+            }
+          } else if c == 0 {
+            open = Some((a, call));
+            pc = next;
+            continue;
+          } else if c == 1 {
+            Stmt::Call {
+              base: a,
+              expression: call,
+            }
+          } else {
+            Stmt::Set(regs(a, c - 1), vec![call])
+          }
+        }
+        30 => {
+          // A concatenation or copied call result can update an existing
+          // local. Returning the expression inline would reuse the temporary.
+          let updated_local = self.optimization == OptimizationLevel::Roundtrip
+            && b == 2
+            && pc
+              .checked_sub(1)
+              .and_then(|prev| self.ins(prev))
+              .is_some_and(|(op, dest, source, _, _)| {
+                dest == a
+                  && source > a
+                  && (op == 21
+                    || op == 0
+                      && pc >= 2
+                      && matches!(self.ins(pc - 2), Some((28, call, _, 2, _)) if call == source))
+              });
+          Stmt::Return {
+            base: Some(a),
+            values: if updated_local {
+              vec![Expr::RetainedLocal(a)]
+            } else {
+              values(a, b)?
+            },
+          }
+        }
+        32 => {
+          let latch = self.target(pc)?;
+          let (op, reg, _, _, _) = self.ins(latch)?;
+          if latch <= pc || latch >= end || op != 31 || reg != a || self.target(latch)? != pc + 1 {
+            return None;
+          }
+          next = latch + 1;
+          let (loop_body, captures) =
+            self.for_body(pc + 1, latch, latch + 1, slot(a + 3), depth + 1)?;
+          Stmt::For(a + 3, regs(a, 3), loop_body, captures)
+        }
+        34 => {
+          let block = if c == 0 {
+            next += 1;
+            *self.f.code.get(pc + 1)? as usize
+          } else {
+            c
+          };
+          Stmt::List(
+            a,
+            block.checked_sub(1)?.checked_mul(FIELDS_PER_SETLIST)?,
+            if b == 0 {
+              values(a + 1, 0)?
+            } else {
+              regs(a + 1, b)
+            },
+          )
+        }
+        35 => {
+          let closes = self.all_captures & !Registers::below(a);
+          // A branch-local capture can retain its explicit close before the
+          // function's implicit return. Other returns already close upvalues.
+          let ends_lexical_arm = self.optimization == OptimizationLevel::Roundtrip
+            && next == end
+            && matches!(self.ins(next), Some((30, _, 1, _, _)))
+            && next + 1 == self.f.code.len()
+            && closes == slot(a)
+            && body.first().and_then(Stmt::local_initializer) == Some(slot(a));
+          if closes == Registers::EMPTY
+            || (self.ins(next).is_some_and(|i| i.0 == 30) && !ends_lexical_arm)
+          {
+            pc = next;
+            continue;
+          }
+          Stmt::Close(closes)
+        }
+        36 => {
+          let child = self.f.children.get(bx)?;
+          let mut up = Vec::new();
+          for _ in 0..child.signature[0] {
+            let (op, _, index, _, _) = self.ins(next)?;
+            up.push(match op {
+              0 if r(index) => Capture::Local(index),
+              4 if index < self.f.signature[0] as usize => Capture::Up(index),
+              _ => return None,
+            });
+            next += 1;
+          }
+          assign(Expr::Closure {
+            base: a,
+            prototype: bx,
+            captures: up,
+          })
+        }
+        37 if b == 0 => {
+          open = Some((a, Expr::Varargs));
+          pc = next;
+          continue;
+        }
+        37 if b == 1 => {
+          pc = next;
+          continue;
+        }
+        37 => Stmt::Set(regs(a, b - 1), vec![Expr::Varargs]),
+        _ => return None,
+      };
+      if next > end {
+        return None;
+      }
+      let terminates = matches!(stmt, Stmt::Return { .. } | Stmt::Break);
+      body.push(stmt);
+      pc = next;
+      if terminates {
+        // The region has a single entry. Other branches entering later
+        // instructions are lifted separately by the enclosing region.
+        break;
+      }
+    }
+    open.is_none().then_some(body)
+  }
+}
+
+pub(crate) fn global_name(f: &Function, k: usize) -> Option<&str> {
+  let Constant::String(s) = f.constants.get(k)? else {
+    return None;
+  };
+  crate::source::identifier(s)
+}

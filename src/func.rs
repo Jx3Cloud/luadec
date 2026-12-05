@@ -1,355 +1,369 @@
-use std::mem::size_of;
+use anyhow::{bail, ensure, Context, Result};
 
-use super::{LuaError, Result};
+mod boolean;
 
-macro_rules! ensure_len {
-  ($input:expr, $expect:expr, $context:expr) => {{
-    let input = $input;
-    let expect = $expect;
-    if input.len() < expect {
-      return Err(LuaError::NotEnoughLength {
-        pos: input.len(),
-        expect,
-        parsing: $context,
-      });
-    }
-  }};
+pub const LUA: &[u8; 4] = b"\x1bLua";
+
+/// The six scalar settings in the Lua 5.1 chunk header. Sizes are bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+  pub little_endian: bool,
+  pub int: u8,
+  pub size_t: u8,
+  pub instruction: u8,
+  pub number: u8,
+  pub integral: bool,
 }
 
-pub trait LuaParse: Sized {
-  fn parse_with_header<'i>(input: &'i [u8], header: &Header) -> Result<(&'i [u8], Self)>;
-}
-impl LuaParse for i64 {
-  fn parse_with_header<'i>(input: &'i [u8], header: &Header) -> Result<(&'i [u8], Self)> {
-    header.parse_int(input)
-  }
-}
-
-// https://gist.github.com/seanjensengrey/e198380afc64f0eb17a47512b48f040f
-// http://underpop.free.fr/l/lua/docs/a-no-frills-introduction-to-lua-5.1-vm-instructions.pdf
-// https://blog.tst.sh/lua-5-2-5-3-bytecode-reference-incomplete/
-#[derive(Debug)]
-#[repr(C, packed)]
-pub struct Header {
-  pub sign: [u8; 4],  // 1B4C7561 or "\27Lua"
-  pub version: u8,    // 'Q' or 0x51 for lua5.1
-  pub format: u8,     // 00 for official
-  pub endianness: u8, // 1=little endian
-  pub size_int: u8,
-  pub size_usize: u8,
-  pub size_inst: u8,
-  pub size_number: u8,
-  pub integral: u8, // 1=integral
-}
-
-impl Header {
-  const SIGNATURE: [u8; 4] = [0x1b, 0x4c, 0x75, 0x61];
-  const EOL_SIGNATURE: [u8; 6] = [0x19, 0x93, 0x0D, 0x0A, 0x1A, 0x0A];
-  pub fn parse(input: &[u8]) -> Result<(&[u8], Self)> {
-    ensure_len!(input, size_of::<Self>(), "Header");
-    let result = unsafe { std::ptr::read(input.as_ptr() as *const Self) };
-    if result.sign != Self::SIGNATURE {
-      return Err(LuaError::Signature {
-        pos: input.len(),
-        found: result.sign.clone(),
-      });
-    }
-    let input = &input[size_of::<Self>()..];
-    let input = if result.version > 0x51 {
-      ensure_len!(input, size_of::<Self>(), "Header:eol");
-      if input[..6] != Self::EOL_SIGNATURE {
-        return Err(LuaError::Signature {
-          pos: input.len(),
-          found: Self::SIGNATURE.clone(),
-        });
-      }
-      &input[6..]
-    } else {
-      input
-    };
-    Ok((input, result))
+impl Layout {
+  pub fn parse(input: &[u8]) -> Result<Self> {
+    ensure!(input.starts_with(LUA), "missing Lua signature");
+    let h = input.get(4..12).context("truncated Lua header")?;
+    ensure!(
+      h[0] == 0x51 && h[1] == 0,
+      "unsupported Lua version/format {:02x}/{}",
+      h[0],
+      h[1]
+    );
+    ensure!(h[2] <= 1 && h[7] <= 1, "invalid Lua header flags");
+    ensure!(
+      [2, 4, 8].contains(&h[3]) && [2, 4, 8].contains(&h[4]),
+      "unsupported int/size_t widths {}/{}",
+      h[3],
+      h[4]
+    );
+    ensure!(
+      [4, 8].contains(&h[5]),
+      "unsupported instruction width {}",
+      h[5]
+    );
+    ensure!(
+      [4, 8].contains(&h[6]) || (h[7] == 1 && [1, 2].contains(&h[6])),
+      "unsupported number width {}",
+      h[6]
+    );
+    Ok(Self {
+      little_endian: h[2] == 1,
+      int: h[3],
+      size_t: h[4],
+      instruction: h[5],
+      number: h[6],
+      integral: h[7] == 1,
+    })
   }
 
-  pub fn parse_string<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], Vec<u8>)> {
-    let (input, len) = self.parse_usize(input)?;
-    ensure_len!(input, len, "string:content");
-    Ok((&input[len..], input[..len].to_owned()))
-  }
-  pub fn parse_int<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], i64)> {
-    match self.size_int {
-      4 => {
-        let (input, u) = self.parse_u32(input)?;
-        Ok((input, u as i32 as i64))
-      }
-      8 => {
-        let (input, u) = self.parse_u64(input)?;
-        Ok((input, u as i64))
-      }
-      _ => todo!(),
-    }
-  }
-  pub fn parse_usize<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], usize)> {
-    match self.size_usize {
-      4 => {
-        let (input, u) = self.parse_u32(input)?;
-        Ok((input, u as usize))
-      }
-      8 => {
-        let (input, u) = self.parse_u64(input)?;
-        Ok((input, u as usize))
-      }
-      _ => todo!(),
-    }
-  }
-  pub fn parse_number<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], f64)> {
-    if self.integral == 0 {
-      match self.size_number {
-        4 => {
-          let (input, u) = self.parse_f32(input)?;
-          Ok((input, u as f64))
-        }
-        8 => {
-          let (input, u) = self.parse_f64(input)?;
-          Ok((input, u as f64))
-        }
-        _ => todo!(),
-      }
-    } else {
-      match self.size_number {
-        4 => {
-          let (input, u) = self.parse_u32(input)?;
-          Ok((input, u as i32 as f64))
-        }
-        8 => {
-          let (input, u) = self.parse_u64(input)?;
-          Ok((input, u as i64 as f64))
-        }
-        _ => todo!(),
-      }
-    }
-  }
-
-  pub fn parse_u8<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], u8)> {
-    ensure_len!(input, size_of::<u8>(), "u8");
-    let u = input[0];
-    Ok((&input[1..], u))
-  }
-  pub fn parse_u32<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], u32)> {
-    ensure_len!(input, size_of::<u32>(), "u32");
-    let bytes = [input[0], input[1], input[2], input[3]];
-    let u = if self.endianness == 0 {
-      u32::from_be_bytes(bytes)
-    } else {
-      u32::from_le_bytes(bytes)
-    };
-    Ok((&input[4..], u))
-  }
-  pub fn parse_u64<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], u64)> {
-    ensure_len!(input, size_of::<u64>(), "u64");
-    let bytes = [
-      input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7],
-    ];
-    let u = if self.endianness == 0 {
-      u64::from_be_bytes(bytes)
-    } else {
-      u64::from_le_bytes(bytes)
-    };
-    Ok((&input[8..], u))
-  }
-  pub fn parse_f32<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], f32)> {
-    ensure_len!(input, size_of::<f32>(), "f32");
-    let bytes = [input[0], input[1], input[2], input[3]];
-    let u = if self.endianness == 0 {
-      f32::from_be_bytes(bytes)
-    } else {
-      f32::from_le_bytes(bytes)
-    };
-    Ok((&input[4..], u))
-  }
-  pub fn parse_f64<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], f64)> {
-    ensure_len!(input, size_of::<f64>(), "f64");
-    let bytes = [
-      input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7],
-    ];
-    let u = if self.endianness == 0 {
-      f64::from_be_bytes(bytes)
-    } else {
-      f64::from_le_bytes(bytes)
-    };
-    Ok((&input[8..], u))
-  }
-  pub fn parse_instruction<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], Instruction)> {
-    match self.size_inst {
-      4 => {
-        let (input, u) = self.parse_u32(input)?;
-        Ok((input, Instruction { data: u }))
-      }
-      _ => todo!(),
-    }
-  }
-  pub fn parse_constant<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], Constant)> {
-    let (input, ty) = self.parse_u8(input)?;
-    let result = match ty {
-      0 => (input, Constant::Nil),
-      1 => {
-        let (input, v) = self.parse_u8(input)?;
-        (input, Constant::Bool(v))
-      }
-      3 => {
-        let (input, v) = self.parse_number(input)?;
-        (input, Constant::Number(v))
-      }
-      4 => {
-        let (input, v) = self.parse_string(input)?;
-        (input, Constant::String(v))
-      }
-      _ => todo!("unknown constant type {ty}"),
-    };
-    Ok(result)
-  }
-
-  pub fn parse_vec<'i, T: LuaParse>(&self, input: &'i [u8]) -> Result<(&'i [u8], Vec<T>)> {
-    let (mut input, len) = self.parse_int(input)?;
-    let mut result = Vec::with_capacity(len as usize);
-    for _ in 0..len {
-      let (next, t) = T::parse_with_header(input, self)?;
-      result.push(t);
-      input = next;
-    }
-    Ok((input, result))
-  }
-
-  pub fn parse_function<'i>(&self, input: &'i [u8]) -> Result<(&'i [u8], Function)> {
-    let (input, name) = self.parse_string(input)?;
-    let (input, first_line) = self.parse_int(input)?;
-    let (input, last_line) = self.parse_int(input)?;
-    let (input, upvalue_count) = self.parse_u8(input)?;
-    let (input, args_count) = self.parse_u8(input)?;
-    let (input, vargs_count) = self.parse_u8(input)?;
-    let (input, max_stack_size) = self.parse_u8(input)?;
-    let (input, instructions) = self.parse_vec::<Instruction>(input)?;
-    let (input, constants) = self.parse_vec::<Constant>(input)?;
-    let (input, functions) = self.parse_vec::<Function>(input)?;
-    if self.version >= 0x52 {
-      todo!(); // nupvals, source
-    }
-    let (input, debug_lines) = self.parse_vec::<DebugLine>(input)?;
-    let (input, debug_locals) = self.parse_vec::<DebugLocal>(input)?;
-    let (input, debug_upvalues) = self.parse_vec::<DebugUpvalueName>(input)?;
-    Ok((
-      input,
-      Function {
-        name,
-        first_line,
-        last_line,
-        upvalue_count,
-        args_count,
-        vargs_count,
-        max_stack_size,
-        instructions,
-        constants,
-        functions,
-        debug_lines,
-        debug_locals,
-        debug_upvalues,
-      },
-    ))
+  fn header(self) -> [u8; 12] {
+    [
+      27,
+      76,
+      117,
+      97,
+      81,
+      0,
+      self.little_endian as u8,
+      self.int,
+      self.size_t,
+      self.instruction,
+      self.number,
+      self.integral as u8,
+    ]
   }
 }
 
-#[derive(Debug)]
-pub struct Instruction {
-  pub data: u32,
-}
-impl LuaParse for Instruction {
-  fn parse_with_header<'i>(input: &'i [u8], header: &Header) -> Result<(&'i [u8], Self)> {
-    header.parse_instruction(input)
-  }
+pub struct Chunk {
+  pub layout: Layout,
+  pub main: Function,
 }
 
-#[derive(Debug)]
 pub struct Function {
-  pub name: Vec<u8>,
-  pub first_line: i64,
-  pub last_line: i64,
-  pub upvalue_count: u8,
-  pub args_count: u8,
-  pub vargs_count: u8, // only 0 or 1
-  pub max_stack_size: u8,
-  pub instructions: Vec<Instruction>,
+  pub source: Vec<u8>, // serialized bytes including the terminator, empty means inherited
+  pub first_line: u64,
+  pub last_line: u64,
+  pub signature: [u8; 4], // upvalues, parameters, vararg flags, stack
+  pub code: Vec<u32>,
   pub constants: Vec<Constant>,
-  pub functions: Vec<Function>,
-  pub debug_lines: Vec<i64>,
-  pub debug_locals: Vec<DebugLocal>,
-  pub debug_upvalues: Vec<DebugUpvalueName>,
+  pub children: Vec<Function>,
+  pub lines: Vec<u64>,
+  pub locals: Vec<(Vec<u8>, u64, u64)>,
+  pub upvalues: Vec<Vec<u8>>,
 }
-impl LuaParse for Function {
-  fn parse_with_header<'i>(input: &'i [u8], header: &Header) -> Result<(&'i [u8], Self)> {
-    header.parse_function(input)
+
+impl Function {
+  pub(super) fn initial_write_base(&self, pc: usize) -> Option<usize> {
+    let (op, a, ..) = crate::source::fields(*self.code.get(pc)?);
+    // An eligible entry instruction writes at A or above. Earlier slots
+    // can hold locals initialized to nil by the VM on function entry.
+    (self.signature[2] & 4 == 0 && matches!(op, 0..=6 | 10..=21 | 37)).then_some(a)
+  }
+
+  /// Compare executable instructions while allowing a differing suffix that
+  /// control flow cannot reach. Callers must also compare Lua number models.
+  pub fn differs_only_after_last_reachable_instruction(&self, other: &Self) -> bool {
+    self.signature == other.signature
+      && self.constants == other.constants
+      && self.children.len() == other.children.len()
+      && (self.code == other.code
+        || crate::ir::flow::code_stays_in_prefix(
+          self,
+          self
+            .code
+            .iter()
+            .zip(&other.code)
+            .take_while(|(a, b)| a == b)
+            .count(),
+        ))
+      && self
+        .children
+        .iter()
+        .zip(&other.children)
+        .all(|(a, b)| a.differs_only_after_last_reachable_instruction(b))
   }
 }
 
-#[derive(Debug)]
+#[derive(PartialEq, Eq)]
 pub enum Constant {
   Nil,
-  Bool(u8),
-  Number(f64),
+  Bool(bool),
+  Number(u64), // original bits, including integer and NaN payloads
   String(Vec<u8>),
 }
-impl LuaParse for Constant {
-  fn parse_with_header<'i>(input: &'i [u8], header: &Header) -> Result<(&'i [u8], Self)> {
-    header.parse_constant(input)
-  }
+
+struct Reader<'a> {
+  data: &'a [u8],
+  layout: Layout,
 }
-impl Constant {
-  pub fn display(&self) -> String {
-    match self {
-      Constant::Nil => "nil".into(),
-      Constant::Bool(b) => if *b == 0 { "false" } else { "true" }.into(),
-      Constant::Number(i) => {
-        if *i as u64 as f64 == *i {
-          format!("{}", *i as u64)
-        } else {
-          format!("{i}")
-        }
-      }
-      Constant::String(v) => {
-        let Ok(i) = std::str::from_utf8(v) else {
-          return format!("{v:02x?}");
-        };
-        format!("{i:?}")
-      }
+
+impl<'a> Reader<'a> {
+  fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    let (head, tail) = self.data.split_at_checked(n).context("truncated chunk")?;
+    self.data = tail;
+    Ok(head)
+  }
+
+  fn byte(&mut self) -> Result<u8> {
+    Ok(self.take(1)?[0])
+  }
+
+  fn unsigned(&mut self, width: u8) -> Result<u64> {
+    let le = self.layout.little_endian;
+    let raw = self.take(width as usize)?;
+    let mut bytes = [0; 8];
+    if le {
+      bytes[..raw.len()].copy_from_slice(raw);
+      Ok(u64::from_le_bytes(bytes))
+    } else {
+      bytes[8 - raw.len()..].copy_from_slice(raw);
+      Ok(u64::from_be_bytes(bytes))
     }
+  }
+
+  fn int(&mut self) -> Result<u64> {
+    let width = self.layout.int;
+    let n = self.unsigned(width)?;
+    ensure!(n >> (width * 8 - 1) == 0, "negative Lua int in chunk");
+    Ok(n)
+  }
+
+  fn string(&mut self) -> Result<Vec<u8>> {
+    let n = self.unsigned(self.layout.size_t)?;
+    let data = self.take(n.try_into()?)?;
+    ensure!(
+      data.is_empty() || data.last() == Some(&0),
+      "unterminated Lua string"
+    );
+    Ok(data.to_vec())
+  }
+
+  fn list<T>(&mut self, mut read: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+    let n = self.int()?;
+    ensure!(n <= self.data.len() as u64, "invalid Lua vector count {n}");
+    // Grow with the elements actually decoded.
+    let mut values = Vec::new();
+    for _ in 0..n {
+      values.push(read(self)?);
+    }
+    Ok(values)
+  }
+
+  fn function(&mut self, depth: usize) -> Result<Function> {
+    ensure!(depth < 200, "excessive Lua prototype nesting");
+    let source = self.string()?;
+    let first_line = self.int()?;
+    let last_line = self.int()?;
+    let signature = self.take(4)?.try_into()?;
+    let code = self.list(|r| Ok(r.unsigned(r.layout.instruction)?.try_into()?))?;
+    let constants = self.list(|r| {
+      Ok(match r.byte()? {
+        0 => Constant::Nil,
+        1 => Constant::Bool(r.byte()? != 0),
+        3 => Constant::Number(r.unsigned(r.layout.number)?),
+        4 => {
+          let s = r.string()?;
+          ensure!(!s.is_empty(), "null string constant");
+          Constant::String(s)
+        }
+        t => bail!("unknown constant type {t}"),
+      })
+    })?;
+    let children = self.list(|r| r.function(depth + 1))?;
+    let lines = self.list(Self::int)?;
+    let locals = self.list(|r| Ok((r.string()?, r.int()?, r.int()?)))?;
+    let upvalues = self.list(Self::string)?;
+    Ok(Function {
+      source,
+      first_line,
+      last_line,
+      signature,
+      code,
+      constants,
+      children,
+      lines,
+      locals,
+      upvalues,
+    })
   }
 }
 
-pub type DebugLine = i64;
-#[derive(Debug, Clone)]
-pub struct DebugLocal {
-  pub name: Vec<u8>,
-  pub start_pc: i64,
-  pub end_pc: i64,
-}
-impl LuaParse for DebugLocal {
-  fn parse_with_header<'i>(input: &'i [u8], header: &Header) -> Result<(&'i [u8], Self)> {
-    let (input, name) = header.parse_string(input)?;
-    let (input, start_pc) = header.parse_int(input)?;
-    let (input, end_pc) = header.parse_int(input)?;
-    Ok((
-      input,
-      Self {
-        name,
-        start_pc,
-        end_pc,
-      },
-    ))
+impl Chunk {
+  pub fn decode(input: &[u8]) -> Result<Self> {
+    let layout = Layout::parse(input)?;
+    let mut reader = Reader {
+      data: &input[12..],
+      layout,
+    };
+    let main = reader
+      .function(0)
+      .with_context(|| format!("decoding Lua at byte {}", input.len() - reader.data.len()))?;
+    ensure!(
+      reader.data.is_empty(),
+      "{} trailing bytes in Lua chunk",
+      reader.data.len()
+    );
+    Ok(Self { layout, main })
+  }
+
+  /// Serialize for an explicitly supplied Lua VM layout. Never derive field
+  /// sizes from Rust types. Different arithmetic models need a matching VM.
+  pub fn encode(&self, target: Layout) -> Result<Vec<u8>> {
+    let layout = Layout::parse(&target.header())?;
+    ensure!(
+      (self.layout.number, self.layout.integral) == (layout.number, layout.integral),
+      "Lua number model differs: chunk {:?}, VM {:?}",
+      self.layout,
+      layout
+    );
+    let mut writer = Writer {
+      data: layout.header().to_vec(),
+      layout,
+    };
+    writer.function(&self.main)?;
+    Ok(writer.data)
   }
 }
-#[derive(Debug, Clone)]
-pub struct DebugUpvalueName(pub Vec<u8>);
-impl LuaParse for DebugUpvalueName {
-  fn parse_with_header<'i>(input: &'i [u8], header: &Header) -> Result<(&'i [u8], Self)> {
-    let (input, name) = header.parse_string(input)?;
-    Ok((input, Self(name)))
+
+struct Writer {
+  data: Vec<u8>,
+  layout: Layout,
+}
+impl Writer {
+  fn unsigned(&mut self, width: u8, n: u64) -> Result<()> {
+    ensure!(
+      width == 8 || n < (1u64 << (8 * width)),
+      "{n} exceeds target width {width}"
+    );
+    let width = width as usize;
+    if self.layout.little_endian {
+      self.data.extend_from_slice(&n.to_le_bytes()[..width]);
+    } else {
+      self.data.extend_from_slice(&n.to_be_bytes()[8 - width..]);
+    }
+    Ok(())
+  }
+
+  fn int(&mut self, n: u64) -> Result<()> {
+    let width = self.layout.int;
+    ensure!(
+      n >> (8 * width - 1) == 0,
+      "{n} exceeds target signed int width {width}"
+    );
+    self.unsigned(width, n)
+  }
+
+  fn string(&mut self, bytes: &[u8]) -> Result<()> {
+    self.unsigned(self.layout.size_t, bytes.len() as u64)?;
+    self.data.extend_from_slice(bytes);
+    Ok(())
+  }
+
+  fn function(&mut self, f: &Function) -> Result<()> {
+    self.string(&f.source)?;
+    self.int(f.first_line)?;
+    self.int(f.last_line)?;
+    self.data.extend_from_slice(&f.signature);
+    self.int(f.code.len() as u64)?;
+    for &word in &f.code {
+      self.unsigned(self.layout.instruction, u64::from(word))?;
+    }
+    self.int(f.constants.len() as u64)?;
+    for constant in &f.constants {
+      match constant {
+        Constant::Nil => self.data.push(0),
+        Constant::Bool(b) => self.data.extend_from_slice(&[1, *b as u8]),
+        Constant::Number(bits) => {
+          self.data.push(3);
+          self.unsigned(self.layout.number, *bits)?;
+        }
+        Constant::String(s) => {
+          self.data.push(4);
+          self.string(s)?;
+        }
+      }
+    }
+    self.int(f.children.len() as u64)?;
+    for child in &f.children {
+      self.function(child)?;
+    }
+    self.int(f.lines.len() as u64)?;
+    for &line in &f.lines {
+      self.int(line)?;
+    }
+    self.int(f.locals.len() as u64)?;
+    for (name, start, end) in &f.locals {
+      self.string(name)?;
+      self.int(*start)?;
+      self.int(*end)?;
+    }
+    self.int(f.upvalues.len() as u64)?;
+    for name in &f.upvalues {
+      self.string(name)?;
+    }
+    Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::listing::listing;
+
+  #[test]
+  fn independent_big_endian_fixture_preserves_integral_constant() -> Result<()> {
+    // 16-bit counts, 64-bit string lengths, 64-bit signed lua_Number.
+    let mut bytes = b"\x1bLua\x51\x00\x00\x02\x08\x04\x08\x01".to_vec();
+    bytes.extend([0; 12]); // inherited source and both line numbers
+    bytes.extend([0, 0, 2, 2, 0, 1, 0, 128, 0, 30, 0, 1, 3]);
+    bytes.extend(i64::MIN.to_be_bytes());
+    bytes.extend([0; 8]);
+    let chunk = Chunk::decode(&bytes)?;
+    assert_eq!(chunk.encode(chunk.layout)?, bytes);
+    let mut text = Vec::new();
+    listing(&chunk, None, &mut text)?;
+    assert!(String::from_utf8(text)?.contains("-9223372036854775808"));
+    for end in 0..bytes.len() {
+      assert!(Chunk::decode(&bytes[..end]).is_err());
+    }
+    bytes[28..30].fill(255);
+    assert!(Chunk::decode(&bytes).is_err());
+    Ok(())
   }
 }

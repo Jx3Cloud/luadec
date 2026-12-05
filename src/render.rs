@@ -1,0 +1,986 @@
+//! Render structured IR in lexical scopes. A prototype with unstructured
+//! edges shares upvalue cells with its surrounding lexical functions.
+use crate::func::{Chunk, Constant, Layout};
+use crate::ir::{global_name, Capture, Expr, Node, Stmt};
+use crate::registers::Registers;
+use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
+use anyhow::{Context, Result};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::Write;
+
+struct Render {
+  layout: Layout,
+  encoding: TextEncoding,
+  out: String,
+  helpers: bool,
+  env: bool,
+  setlist: bool,
+  legacy_args: bool,
+}
+#[derive(Clone)]
+struct Scope {
+  regs: Vec<String>,
+  cells: HashMap<usize, String>,
+  up: Vec<Binding>,
+  consecutive_closes: bool,
+}
+#[derive(Clone)]
+enum Binding {
+  Value(String),
+  Cell(String),
+}
+impl Binding {
+  fn name(&self) -> &str {
+    match self {
+      Self::Value(name) | Self::Cell(name) => name,
+    }
+  }
+  fn read(&self) -> String {
+    match self {
+      Self::Value(value) => value.clone(),
+      Self::Cell(cell) => format!("{cell}[1]"),
+    }
+  }
+}
+impl Scope {
+  fn register(&self, r: usize) -> Result<Binding> {
+    if let Some(cell) = self.cells.get(&r) {
+      Ok(Binding::Cell(cell.clone()))
+    } else {
+      Ok(Binding::Value(
+        self.regs.get(r).context("invalid IR register")?.clone(),
+      ))
+    }
+  }
+
+  fn iterator_bindings(
+    &self,
+    n: &Node,
+    slots: std::ops::Range<usize>,
+    iter: &[Expr],
+    body: &[Stmt],
+  ) -> Result<(String, Scope)> {
+    let mut names = self
+      .regs
+      .get(slots.clone())
+      .context("invalid iterator registers")?
+      .to_vec();
+    let mut inner = self.clone();
+    if n.f.locals.is_empty() {
+      let mut taken = reserved_names(n);
+      taken.extend(self.regs.iter().chain(self.cells.values()).cloned());
+      taken.extend(self.up.iter().map(|u| u.name().to_owned()));
+      let discard = !taken.contains("_");
+      let used = body
+        .iter()
+        .fold(Registers::EMPTY, |r, stmt| r | stmt.free_registers());
+      let roles = iterator_roles(n, iter);
+      for (i, (slot, name)) in slots.zip(&mut names).enumerate() {
+        if discard && !used.contains(slot) && !self.cells.contains_key(&slot) {
+          // Only the loop header discards this value. A nested local can
+          // reuse the same register and still needs its own binding.
+          *name = "_".into();
+        } else if let Some(role) = roles.get(i) {
+          *name = allocate((*role).to_owned(), &mut taken);
+          inner.regs[slot] = name.clone();
+        }
+      }
+    }
+    Ok((names.join(", "), inner))
+  }
+}
+
+fn iterator_roles(n: &Node, iter: &[Expr]) -> &'static [&'static str] {
+  let [Expr::Spread(call)] = iter else {
+    return &[];
+  };
+  let Expr::Call(func, _) = call.as_ref() else {
+    return &[];
+  };
+  let Expr::Global(k) = func.as_ref() else {
+    return &[];
+  };
+  match global_name(n.f, *k) {
+    Some("ipairs") => &["index", "item"],
+    Some("pairs") => &["key", "value"],
+    _ => &[],
+  }
+}
+fn allocate(base: String, names: &mut HashSet<String>) -> String {
+  if names.insert(base.clone()) {
+    return base;
+  }
+  for n in 2.. {
+    let s = format!("{base}_{n}");
+    if names.insert(s.clone()) {
+      return s;
+    }
+  }
+  unreachable!()
+}
+fn id_for(parent: &str, i: usize) -> String {
+  format!("{parent}.{i}")
+}
+impl Render {
+  fn scope(&self, node: &Node, up: Vec<Binding>) -> Scope {
+    let mut used = reserved_names(node);
+    used.extend(up.iter().map(|u| u.name().to_owned()));
+    let f = node.f;
+    let mut names: HashMap<usize, HashSet<&str>> = HashMap::new();
+    let mut active = Vec::new();
+    for (name, start, end) in &f.locals {
+      active.retain(|to| to > start);
+      if let Some(name) = identifier(name) {
+        names.entry(active.len()).or_default().insert(name);
+      }
+      active.push(*end);
+    }
+    let mut inferred = HashMap::new();
+    if let Some(body) = &node.body {
+      infer_names(node, body, &mut inferred)
+    }
+    let regs: Vec<_> = (0..f.signature[3] as usize)
+      .map(|r| {
+        let base = names
+          .get(&r)
+          .filter(|v| v.len() == 1)
+          .and_then(|v| v.iter().next())
+          .map(|s| s.to_string())
+          .or_else(|| {
+            if r < usize::from(f.signature[1]) {
+              node
+                .parameter_names
+                .get(r)
+                .copied()
+                .flatten()
+                .map(str::to_owned)
+            } else {
+              inferred.get(&r).cloned().flatten()
+            }
+          })
+          .unwrap_or_else(|| {
+            if r < (f.signature[1] as usize) {
+              format!("arg{}", r + 1)
+            } else {
+              format!("value{}", r + 1)
+            }
+          });
+        let base = if crate::source::valid_identifier(&base) {
+          base
+        } else {
+          format!("value{}", r + 1)
+        };
+        allocate(base, &mut used)
+      })
+      .collect();
+    let cells = regs
+      .iter()
+      .enumerate()
+      .filter(|(r, _)| node.cells.contains(*r))
+      .map(|(r, name)| (r, allocate(format!("{name}Cell"), &mut used)))
+      .collect();
+    let consecutive_closes = f
+      .code
+      .windows(2)
+      .any(|pair| pair.iter().all(|word| word & 63 == 35));
+    Scope {
+      regs,
+      cells,
+      up,
+      consecutive_closes,
+    }
+  }
+  fn line(&mut self, indent: usize, s: &str) {
+    self.out.push_str(&"  ".repeat(indent));
+    self.out.push_str(s);
+    self.out.push('\n')
+  }
+  fn global(&mut self, node: &Node, k: usize) -> Result<String> {
+    if let Some(n) = global_name(node.f, k) {
+      if !RESERVED.contains(&n) {
+        return Ok(n.into());
+      }
+    }
+    self.env = true;
+    Ok(format!(
+      "__lua_env(1)[{}]",
+      lua_literal(
+        node.f.constants.get(k).context("unknown global")?,
+        self.layout,
+        self.encoding
+      )
+    ))
+  }
+  fn binding(&self, s: &Scope, c: &Capture) -> Result<Binding> {
+    match c {
+      Capture::Local(i) => s.register(*i),
+      Capture::Up(i) => s.up.get(*i).cloned().context("invalid closure capture"),
+    }
+  }
+  fn closure(
+    &mut self,
+    child: &Node,
+    s: &Scope,
+    child_id: &str,
+    bindings: &[Capture],
+    indent: usize,
+    name: Option<&str>,
+  ) -> Result<String> {
+    let up = bindings
+      .iter()
+      .map(|c| self.binding(s, c))
+      .collect::<Result<Vec<_>>>()?;
+    if child.body.is_none() {
+      self.env = true;
+      let cells = up
+        .iter()
+        .enumerate()
+        .map(|(i, u)| {
+          if let Binding::Cell(cell) = u {
+            return format!("[{i}] = {{{cell}, 1}}");
+          }
+          let u = u.name();
+          let get = format!("function() return {u} end");
+          let set = format!("function(__captured) {u} = __captured end");
+          format!("[{i}] = H.reference({get}, {set})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+      return Ok(format!(
+        "H.closure(\"{child_id}\", {{{cells}}}, __lua_env(1))"
+      ));
+    }
+    // Capture the current cell by value. A later CLOSE rebinds the
+    // parent's cell while sibling closures keep sharing its old contents.
+    let mut frozen = Vec::new();
+    for capture in bindings {
+      if let Capture::Local(r) = capture {
+        if let Some(cell) = s.cells.get(r) {
+          if !frozen.contains(&cell.as_str()) {
+            frozen.push(cell.as_str());
+          }
+        }
+      }
+    }
+    let scope = self.scope(child, up);
+    let buffer = std::mem::take(&mut self.out);
+    if !frozen.is_empty() {
+      writeln!(self.out, "(function({})", frozen.join(", "))?;
+      write!(self.out, "{}return ", "  ".repeat(indent + 1))?;
+    }
+    let inner = indent + usize::from(!frozen.is_empty());
+    writeln!(
+      self.out,
+      "function{}({})",
+      name.map(|n| format!(" {n}")).unwrap_or_default(),
+      params(child, &scope)
+    )?;
+    self.body(child, &scope, child_id, inner + 1)?;
+    write!(self.out, "{}end", "  ".repeat(inner))?;
+    if !frozen.is_empty() {
+      write!(
+        self.out,
+        "\n{}end)({})",
+        "  ".repeat(indent),
+        frozen.join(", ")
+      )?;
+    }
+    Ok(std::mem::replace(&mut self.out, buffer))
+  }
+  fn expr(&mut self, e: &Expr, n: &Node, s: &Scope, id: &str, level: usize) -> Result<String> {
+    use Expr::*;
+    let mut sub = |v: &Expr| self.expr(v, n, s, id, level);
+    Ok(match e {
+      Reg(r) | RetainedLocal(r) => s.register(*r)?.read(),
+      Up(i) => s.up.get(*i).context("invalid IR upvalue")?.read(),
+      K(k) => lua_literal(
+        n.f.constants.get(*k).context("invalid constant")?,
+        self.layout,
+        self.encoding,
+      ),
+      Global(k) => self.global(n, *k)?,
+      Bool(v) => v.to_string(),
+      Nil => "nil".into(),
+      Varargs => "...".into(),
+      LegacyArgs => {
+        self.legacy_args = true;
+        "{ n = __lua_select('#', ...), ... }".into()
+      }
+      Spread(v) => sub(v)?,
+      Unary(op, v) => {
+        let rhs = operand(v, sub(v)?, 7, false);
+        let space = if *op == "not" || (*op == "-" && rhs.starts_with('-')) {
+          " "
+        } else {
+          ""
+        };
+        format!("{op}{space}{rhs}")
+      }
+      Binary(op, l, r) => {
+        let prec = precedence(e);
+        let right_assoc = matches!(*op, ".." | "^");
+        let left = operand(l, sub(l)?, prec, right_assoc || prec == 3);
+        let right = operand(
+          r,
+          sub(r)?,
+          if *op == "^" { 7 } else { prec },
+          !right_assoc && !matches!(*op, "and" | "or"),
+        );
+        format!("{left} {op} {right}")
+      }
+      Field(t, k) => {
+        let table = prefix(t, sub(t)?);
+        if let Some(name) = key(n, k) {
+          format!("{table}.{name}")
+        } else {
+          format!("{table}[{}]", sub(k)?)
+        }
+      }
+      Call(f, args) => {
+        let func = prefix(f, sub(f)?);
+        format!(
+          "{func}({})",
+          self.values(args, n, s, id, level, false)?.join(", ")
+        )
+      }
+      Method(obj, name, args) => {
+        let obj = prefix(obj, sub(obj)?);
+        format!(
+          "{obj}:{name}({})",
+          self.values(args, n, s, id, level, false)?.join(", ")
+        )
+      }
+      Table {
+        fields: entries, ..
+      } => {
+        let mut items = Vec::new();
+        for (k, v) in entries {
+          let key = match k {
+            Some(k) => {
+              if let Some(name) = key(n, k) {
+                format!("{name} = ")
+              } else {
+                format!("[{}] = ", self.expr(k, n, s, id, level + 1)?)
+              }
+            }
+            None => String::new(),
+          };
+          let mut vstr = self.expr(v, n, s, id, level + 1)?;
+          if k.is_none() && matches!(v, Call(..) | Method(..) | Varargs) {
+            vstr = format!("({vstr})")
+          }
+          items.push(format!("{key}{vstr}"));
+        }
+        if items.is_empty() {
+          "{}".into()
+        } else if items.iter().map(String::len).sum::<usize>() + items.len() * 2 < 85
+          && !items.iter().any(|s| s.contains('\n'))
+        {
+          format!("{{ {} }}", items.join(", "))
+        } else {
+          let sep = format!(",\n{}", "  ".repeat(level + 1));
+          format!(
+            "{{\n{}{}\n{}}}",
+            "  ".repeat(level + 1),
+            items.join(&sep),
+            "  ".repeat(level)
+          )
+        }
+      }
+      Closure {
+        prototype: i,
+        captures: up,
+        ..
+      } => self.closure(&n.children[*i], s, &id_for(id, *i), up, level, None)?,
+    })
+  }
+  fn values(
+    &mut self,
+    v: &[Expr],
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+    multiple: bool,
+  ) -> Result<Vec<String>> {
+    v.iter()
+      .enumerate()
+      .map(|(i, e)| {
+        let text = self.expr(e, n, s, id, level)?;
+        Ok(
+          if i + 1 == v.len()
+            && !multiple
+            && matches!(e, Expr::Call(..) | Expr::Method(..) | Expr::Varargs)
+          {
+            format!("({text})")
+          } else {
+            text
+          },
+        )
+      })
+      .collect()
+  }
+  fn body(&mut self, n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
+    let body = n.body.as_ref().context("missing structured body")?;
+    let mut declared = Registers::below(n.f.signature[1] as usize) | n.cells;
+    for (i, name) in s.regs.iter().enumerate() {
+      if let Some(cell) = s.cells.get(&i) {
+        let initial = if i < n.f.signature[1] as usize {
+          name.as_str()
+        } else {
+          ""
+        };
+        self.line(level, &format!("local {cell} = {{{initial}}}"));
+      }
+    }
+    let declare = |render: &mut Self, slots: Registers| {
+      if slots != Registers::EMPTY {
+        let vars = s
+          .regs
+          .iter()
+          .enumerate()
+          .filter(|(i, _)| slots.contains(*i))
+          .map(|(_, v)| v.as_str())
+          .collect::<Vec<_>>();
+        render.line(level, &format!("local {}", vars.join(", ")));
+      }
+    };
+    declare(self, n.entry_locals);
+    declared |= n.entry_locals;
+    for stmt in body {
+      let needed = stmt.free_registers() & !declared;
+      declared |= needed;
+      let inline = n.can_initialize(stmt, needed);
+      if !inline {
+        declare(self, needed);
+      }
+      self.statement(stmt, n, s, id, level, inline)?;
+    }
+    Ok(())
+  }
+  fn block(&mut self, b: &[Stmt], n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
+    if let [Stmt::Locals(slots, body)] = b {
+      let mut inner = s.clone();
+      let mut names = Vec::new();
+      for (r, name) in s.regs.iter().enumerate() {
+        if slots.contains(r) {
+          names.push(name.as_str());
+          inner.cells.remove(&r);
+        }
+      }
+      if let Some((first, rest)) = body.split_first() {
+        if first.local_initializer() == Some(*slots) {
+          self.statement(first, n, &inner, id, level, true)?;
+          // Suffix locals share the same end unless the original compiler
+          // emitted distinct closes for nested captures.
+          if !s.consecutive_closes || n.captured & *slots == Registers::EMPTY {
+            return self.branch(rest, n, &inner, id, level);
+          }
+          if let [nested @ Stmt::Locals(..)] = rest {
+            return self.statement(nested, n, &inner, id, level, false);
+          }
+          return self.block(rest, n, &inner, id, level);
+        }
+      }
+      if !names.is_empty() {
+        self.line(level, &format!("local {}", names.join(", ")));
+      }
+      return self.block(body, n, &inner, id, level);
+    }
+    for stmt in b {
+      self.statement(stmt, n, s, id, level, false)?
+    }
+    Ok(())
+  }
+  fn branch(&mut self, b: &[Stmt], n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
+    // A local introduced in the branch's suffix goes out of scope at the
+    // end of the branch, so it needs no separate do block.
+    let Some((scope @ Stmt::Locals(..), prefix)) = b.split_last() else {
+      return self.block(b, n, s, id, level);
+    };
+    for stmt in prefix {
+      self.statement(stmt, n, s, id, level, false)?;
+    }
+    self.block(std::slice::from_ref(scope), n, s, id, level)
+  }
+  fn condition(&mut self, e: &Expr, n: &Node, s: &Scope, id: &str, d: usize) -> Result<String> {
+    let Expr::Binary(op @ ("and" | "or"), _, _) = e else {
+      return self.expr(e, n, s, id, d);
+    };
+    fn terms<'a>(e: &'a Expr, op: &str, out: &mut Vec<&'a Expr>) {
+      if let Expr::Binary(inner, a, b) = e {
+        if *inner == op {
+          terms(a, op, out);
+          terms(b, op, out);
+          return;
+        }
+      }
+      out.push(e);
+    }
+    let mut operands = Vec::new();
+    terms(e, op, &mut operands);
+    let parts = operands
+      .into_iter()
+      .map(|term| {
+        Ok(operand(
+          term,
+          self.condition(term, n, s, id, d + 2)?,
+          precedence(e),
+          false,
+        ))
+      })
+      .collect::<Result<Vec<_>>>()?;
+    let width =
+      2 * d + 8 + parts.iter().map(String::len).sum::<usize>() + (parts.len() - 1) * (op.len() + 2);
+    let separator = if width > 100 {
+      format!("\n{}{op} ", "  ".repeat(d + 2))
+    } else {
+      format!(" {op} ")
+    };
+    Ok(parts.join(&separator))
+  }
+  fn statement(
+    &mut self,
+    stmt: &Stmt,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    d: usize,
+    local: bool,
+  ) -> Result<()> {
+    use Expr::*;
+    let text = match stmt {
+      Stmt::Set(lhs, rhs) => {
+        let lhs_text = self.values(lhs, n, s, id, d, true)?.join(", ");
+        if let [Closure {
+          prototype: i,
+          captures: up,
+          ..
+        }] = &rhs[..]
+        {
+          // Lua's function declaration grammar accepts only a name or a
+          // dotted name. Dynamic keys and cell accesses stay assignments.
+          if n.children[*i].can_declare(up, |r| s.cells.contains_key(&r))
+            && lhs_text.split('.').all(crate::source::valid_identifier)
+          {
+            let function =
+              self.closure(&n.children[*i], s, &id_for(id, *i), up, d, Some(&lhs_text))?;
+            if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+              self.out.push('\n')
+            }
+            if local {
+              self.line(d, &format!("local {function}"));
+            } else {
+              self.line(d, &function);
+            }
+            return Ok(());
+          }
+        }
+        let rhs_text = self.values(rhs, n, s, id, d, true)?.join(", ");
+        format!(
+          "{}{lhs_text} = {rhs_text}",
+          if local { "local " } else { "" }
+        )
+      }
+      Stmt::Call { expression, .. } => self.expr(expression, n, s, id, d)?,
+      Stmt::Break => "break".into(),
+      Stmt::Empty => return Ok(()),
+      Stmt::Locals(..) => {
+        self.line(d, "do");
+        self.block(std::slice::from_ref(stmt), n, s, id, d + 1)?;
+        "end".into()
+      }
+      Stmt::Close(slots) => {
+        for (r, name) in s.regs.iter().enumerate() {
+          if !slots.contains(r) {
+            continue;
+          }
+          if let Some(cell) = s.cells.get(&r) {
+            self.line(d, &format!("{cell} = {{{cell}[1]}}"));
+          } else {
+            self.line(d, &format!("local {name} = {name}"));
+          }
+        }
+        return Ok(());
+      }
+      Stmt::Return { values: v, .. } => {
+        if v.is_empty() {
+          "return".into()
+        } else {
+          format!("return {}", self.values(v, n, s, id, d, false)?.join(", "))
+        }
+      }
+      Stmt::List(r, offset, v) => {
+        self.setlist = true;
+        let args = self.values(v, n, s, id, d, false)?.join(", ");
+        format!(
+          "__lua_setlist({}, {offset}, {args})",
+          s.register(*r)?.read()
+        )
+      }
+      Stmt::If(..) | Stmt::ElseIf(..) => {
+        let mut keyword = "if";
+        let mut arm = |test: &Expr, branch: &[Stmt]| -> Result<()> {
+          let c = self.condition(test, n, s, id, d)?;
+          self.line(d, &format!("{keyword} {c} then"));
+          keyword = "elseif";
+          self.branch(branch, n, s, id, d + 1)
+        };
+        let mut tail = std::slice::from_ref(stmt);
+        loop {
+          match tail {
+            [Stmt::If(test, branch, rest)] => {
+              arm(test, branch)?;
+              tail = rest;
+            }
+            [Stmt::ElseIf(arms, rest)] => {
+              for (test, branch) in arms {
+                arm(test, branch)?;
+              }
+              tail = rest;
+            }
+            _ => break,
+          }
+        }
+        if !tail.is_empty() {
+          self.line(d, "else");
+          self.branch(tail, n, s, id, d + 1)?
+        }
+        "end".into()
+      }
+      Stmt::For(r, bounds, body, _) => {
+        let mut vals = self.values(bounds, n, s, id, d, false)?;
+        if vals.last().is_some_and(|x| x == "1") {
+          vals.pop();
+        }
+        self.line(d, &format!("for {} = {} do", s.regs[*r], vals.join(", ")));
+        if let Some(cell) = s.cells.get(r) {
+          self.line(d + 1, &format!("{cell}[1] = {}", s.regs[*r]));
+        }
+        self.block(body, n, s, id, d + 1)?;
+        "end".into()
+      }
+      Stmt::Each(r, count, iter, body, _) => {
+        let (vars, inner) = s.iterator_bindings(n, *r..r + count, iter, body)?;
+        let vals = self.values(iter, n, s, id, d, true)?.join(", ");
+        self.line(d, &format!("for {vars} in {vals} do"));
+        for i in *r..r + count {
+          if let Some(cell) = inner.cells.get(&i) {
+            self.line(d + 1, &format!("{cell}[1] = {}", inner.regs[i]));
+          }
+        }
+        self.block(body, n, &inner, id, d + 1)?;
+        "end".into()
+      }
+      Stmt::Repeat(b, cond) => {
+        self.line(d, "repeat");
+        self.block(b, n, s, id, d + 1)?;
+        format!("until {}", self.condition(cond, n, s, id, d)?)
+      }
+      Stmt::While(setup, cond, b) => {
+        let c = self.condition(cond, n, s, id, d + usize::from(!setup.is_empty()))?;
+        if setup.is_empty() {
+          self.line(d, &format!("while {c} do"))
+        } else {
+          self.line(d, "while true do");
+          self.block(setup, n, s, id, d + 1)?;
+          self.line(d + 1, &format!("if not ({c}) then break end"))
+        }
+        self.block(b, n, s, id, d + 1)?;
+        "end".into()
+      }
+    };
+    if text.starts_with('(') {
+      self.line(d, &format!("do {text} end"))
+    } else {
+      self.line(d, &text)
+    }
+    Ok(())
+  }
+  fn factories(&mut self, n: &Node, id: &str, parent_uses_blocks: bool) -> Result<()> {
+    if n.body.is_none() {
+      self.helpers = true;
+      let mut bytes = Vec::new();
+      prototype(
+        n.f,
+        id,
+        "basic blocks",
+        self.layout,
+        self.encoding,
+        &mut bytes,
+      )?;
+      self.out.push_str(std::str::from_utf8(&bytes)?);
+    } else if parent_uses_blocks {
+      let up = (0..n.f.signature[0])
+        .map(|i| Binding::Value(format!("__lua_up[{i}][1][__lua_up[{i}][2]]")))
+        .collect();
+      let scope = self.scope(n, up);
+      self.line(0, &format!("functions[\"{id}\"] = function(__lua_up)"));
+      self.line(1, &format!("return function({})", params(n, &scope)));
+      self.body(n, &scope, id, 2)?;
+      self.line(1, "end");
+      self.line(0, "end");
+    }
+    for (i, child) in n.children.iter().enumerate() {
+      self.factories(child, &id_for(id, i), n.body.is_none())?
+    }
+    Ok(())
+  }
+}
+const RESERVED: &[&str] = &[
+  "H",
+  "functions",
+  "__lua_env",
+  "__lua_setlist",
+  "__lua_select",
+  "__lua_up",
+  "__captured",
+  "__lua_main",
+  "arg",
+];
+fn reserved_names(n: &Node) -> HashSet<String> {
+  RESERVED
+    .iter()
+    .chain(&n.globals)
+    .map(|s| (*s).to_owned())
+    .collect()
+}
+fn params(n: &Node, s: &Scope) -> String {
+  let mut params = s.regs[..n.f.signature[1] as usize].to_vec();
+  if n.f.signature[2] & 2 != 0 {
+    params.push("...".into())
+  }
+  params.join(", ")
+}
+fn key<'a>(n: &'a Node, k: &Expr) -> Option<&'a str> {
+  let Expr::K(i) = k else { return None };
+  let Constant::String(s) = n.f.constants.get(*i)? else {
+    return None;
+  };
+  identifier(s)
+}
+fn precedence(e: &Expr) -> u8 {
+  match e {
+    Expr::Binary(op, _, _) => match *op {
+      "or" => 1,
+      "and" => 2,
+      "==" | "~=" | "<" | "<=" | ">" | ">=" => 3,
+      ".." => 4,
+      "+" | "-" => 5,
+      "*" | "/" | "%" => 6,
+      "^" => 8,
+      _ => unreachable!(),
+    },
+    Expr::Unary(..) => 7,
+    _ => 9,
+  }
+}
+fn operand(e: &Expr, text: String, level: u8, group_equal: bool) -> String {
+  // The VM stores negative numbers as constants. In source the minus is
+  // a unary operator, so e.g. a negative base must be grouped before '^'.
+  let child = if matches!(e, Expr::K(_)) && text.starts_with('-') {
+    7
+  } else {
+    precedence(e)
+  };
+  if child < level || (group_equal && child == level) {
+    format!("({text})")
+  } else {
+    text
+  }
+}
+fn call_result_name(name: &str) -> Option<String> {
+  // Keep the verb for predicates, including package APIs such as UI_IsDrawerOpen.
+  let (namespace, predicate) = name.split_once('_').unwrap_or(("", name));
+  if namespace.bytes().all(|b| b.is_ascii_uppercase())
+    && !name.starts_with('_')
+    && ["Is", "Has", "Can"].iter().any(|verb| {
+      predicate
+        .strip_prefix(verb)
+        .and_then(|s| s.as_bytes().first())
+        .is_some_and(u8::is_ascii_uppercase)
+    })
+  {
+    return Some(if namespace.is_empty() {
+      format!("{}{}", predicate[..1].to_ascii_lowercase(), &predicate[1..])
+    } else {
+      format!("{}{predicate}", namespace.to_ascii_lowercase())
+    });
+  }
+  let suffix = name.strip_prefix("Get")?;
+  let capitals = suffix.bytes().take_while(u8::is_ascii_uppercase).count();
+  if capitals == 0 {
+    return None;
+  }
+  // Lowercase the initial word or acronym: GetName, GetID, GetUIScale.
+  let word = if capitals > 1
+    && suffix
+      .as_bytes()
+      .get(capitals)
+      .is_some_and(u8::is_ascii_lowercase)
+  {
+    capitals - 1
+  } else {
+    capitals
+  };
+  Some(format!(
+    "{}{}",
+    suffix[..word].to_ascii_lowercase(),
+    &suffix[word..]
+  ))
+}
+// Use a call or field as a hint only when every surviving assignment to
+// this slot agrees. Reused VM slots otherwise keep a neutral name.
+fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String>>) {
+  fn record(hints: &mut HashMap<usize, Option<String>>, r: usize, hint: Option<String>) {
+    hints
+      .entry(r)
+      .and_modify(|old| {
+        if *old != hint {
+          *old = None
+        }
+      })
+      .or_insert(hint);
+  }
+  for stmt in body {
+    match stmt {
+      Stmt::Set(to, v) => {
+        for (i, lhs) in to.iter().enumerate() {
+          if let Expr::Reg(r) = lhs {
+            let hint = match v.get(i) {
+              Some(Expr::Call(f, _)) => match f.as_ref() {
+                Expr::Global(k) => global_name(n.f, *k).and_then(call_result_name),
+                Expr::Field(_, k) => key(n, k).and_then(call_result_name),
+                _ => None,
+              },
+              Some(Expr::Method(_, name, _)) => call_result_name(name),
+              Some(Expr::Field(_, k)) => key(n, k).map(str::to_owned),
+              _ => None,
+            };
+            record(hints, *r, hint);
+          }
+        }
+      }
+      Stmt::For(r, _, b, _) => {
+        record(hints, *r, Some("index".into()));
+        infer_names(n, b, hints)
+      }
+      Stmt::Each(r, count, _, b, _) => {
+        for i in *r..r + count {
+          record(hints, i, None);
+        }
+        infer_names(n, b, hints)
+      }
+      Stmt::Repeat(b, _) | Stmt::Locals(_, b) => infer_names(n, b, hints),
+      Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
+        infer_names(n, a, hints);
+        infer_names(n, b, hints)
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (_, b) in arms {
+          infer_names(n, b, hints);
+        }
+        infer_names(n, tail, hints);
+      }
+      _ => {}
+    }
+  }
+}
+fn prefix(e: &Expr, s: String) -> String {
+  if matches!(
+    e,
+    Expr::Global(_)
+      | Expr::Reg(_)
+      | Expr::RetainedLocal(_)
+      | Expr::Up(_)
+      | Expr::Call(..)
+      | Expr::Method(..)
+      | Expr::Field(..)
+  ) {
+    s
+  } else {
+    format!("({s})")
+  }
+}
+pub fn write_chunk(c: &Chunk, out: &mut impl Write, optimization: OptimizationLevel) -> Result<()> {
+  let root = Node::lift(&c.main, optimization);
+  let mut r = Render {
+    layout: c.layout,
+    encoding: TextEncoding::infer(&c.main),
+    out: String::new(),
+    helpers: false,
+    env: false,
+    setlist: false,
+    legacy_args: false,
+  };
+  r.factories(&root, "0", false)?;
+  let factories = std::mem::take(&mut r.out);
+  if root.body.is_some() {
+    let mut taken = reserved_names(&root);
+    let up = (0..root.f.signature[0])
+      .map(|i| allocate(format!("upvalue{}", i + 1), &mut taken))
+      .collect::<Vec<_>>();
+    let scope = r.scope(&root, up.iter().cloned().map(Binding::Value).collect());
+    if !up.is_empty() {
+      r.line(0, &format!("local {}", up.join(", ")))
+    }
+    if r.helpers || root.f.signature[1] > 0 {
+      r.line(
+        0,
+        &format!("local function __lua_main({})", params(&root, &scope)),
+      );
+      r.body(&root, &scope, "0", 1)?;
+      r.line(0, "end");
+      if !r.helpers {
+        r.line(0, "return __lua_main(...)")
+      }
+    } else {
+      r.body(&root, &scope, "0", 0)?;
+    }
+  } else {
+    r.env = true;
+    let cells = (0..root.f.signature[0])
+      .map(|i| format!("[{i}] = {{{{}}, 1}}"))
+      .collect::<Vec<_>>()
+      .join(", ");
+    r.line(
+      0,
+      &format!("return H.closure(\"0\", {{{cells}}}, __lua_env(1))(...)"),
+    );
+  }
+  writeln!(out, "-- Reconstructed Lua 5.1 source.")?;
+  if r.legacy_args {
+    writeln!(out, "local __lua_select = select")?;
+  }
+  if r.env || r.helpers {
+    writeln!(out, "local __lua_env = getfenv")?
+  }
+  if r.setlist {
+    out.write_all(
+      br##"local __lua_setlist
+do
+  local rawset, select = rawset, select
+  function __lua_setlist(t, offset, ...)
+    for i = select("#", ...), 1, -1 do rawset(t, offset + i, (select(i, ...))) end
+  end
+end
+"##,
+    )?;
+  }
+  if r.helpers {
+    writeln!(out, "local functions, H = {{}}, {{}}")?;
+    if root.body.is_some() {
+      out.write_all(r.out.as_bytes())?;
+      r.out.clear();
+      r.line(0, "return __lua_main(...)");
+    }
+    out.write_all(factories.as_bytes())?;
+    // Isolate helper locals from package globals such as 'type' and 'unpack'.
+    writeln!(out, "do")?;
+    out.write_all(include_bytes!("source_runtime.lua"))?;
+    writeln!(out, "end\n")?;
+  }
+  out.write_all(r.out.as_bytes())?;
+  Ok(())
+}

@@ -1,0 +1,9994 @@
+use anyhow::{Context, Result};
+use mlua::Lua;
+use luadec::func::{Chunk, Constant, Function, Layout};
+use luadec::source::{reconstruct, reconstruct_with_optimization, OptimizationLevel};
+
+fn abc(op: u32, a: u32, b: u32, c: u32) -> u32 {
+  op | (a << 6) | (b << 23) | (c << 14)
+}
+
+fn strip_debug(f: &mut Function) {
+  f.source.clear();
+  f.locals.clear();
+  f.upvalues.clear();
+  f.lines.clear();
+  f.children.iter_mut().for_each(strip_debug);
+}
+
+fn run(source: &[u8], exercise: &str) -> Result<String> {
+  let lua = Lua::new();
+  lua.load(source).exec()?;
+  Ok(lua.load(exercise).eval()?)
+}
+
+fn check_executable_roundtrip(sample: &str) -> Result<()> {
+  fn compare(before: &Function, after: &Function, source: &str) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+    assert_eq!(before.children.len(), after.children.len(), "{source}");
+    for (left, right) in before.children.iter().zip(&after.children) {
+      compare(left, right, source);
+    }
+  }
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  compare(
+    &original.main,
+    &rebuilt.main,
+    &String::from_utf8_lossy(&recovered),
+  );
+  Ok(())
+}
+
+// Compile the sample with the bundled Lua 5.1 compiler. Exercise original
+// bytecode and reconstructed source in separate VMs so globals cannot leak.
+fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(false);
+  let expected = run(&original, exercise)?;
+  let mut chunk = Chunk::decode(&original)?;
+  let foreign = Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..chunk.layout
+  };
+  for strip in [false, true] {
+    if strip {
+      strip_debug(&mut chunk.main);
+    }
+    for layout in [chunk.layout, foreign] {
+      let chunk = Chunk::decode(&chunk.encode(layout)?)?;
+      let mut bytes = Vec::new();
+      reconstruct(&chunk, &mut bytes)?;
+      let source = String::from_utf8(bytes)?;
+      assert_eq!(
+        run(source.as_bytes(), exercise).with_context(|| source.clone())?,
+        expected,
+        "{source}"
+      );
+      assert!(!source.contains("local code ="), "{source}");
+      for needle in readable {
+        assert!(source.contains(needle), "missing {needle} in {source}");
+      }
+
+      let mut optimized = Vec::new();
+      reconstruct_with_optimization(&chunk, &mut optimized, OptimizationLevel::Readable)?;
+      let source = String::from_utf8(optimized)?;
+      assert_eq!(
+        run(source.as_bytes(), exercise).with_context(|| source.clone())?,
+        expected,
+        "{source}"
+      );
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn recovers_the_else_join_after_a_return_in_a_loop() -> Result<()> {
+  let sample = r#"
+    function ChooseUnit(bytes)
+      local factor, index = 1, 1
+      while true do
+        local value = bytes / factor
+        if index >= 4 then
+          return value, index
+        else
+          if value < 1024 then return value, index end
+          factor = factor * 1024
+          index = index + 1
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local kb, unitsKB = ChooseUnit(2500)
+      local gb, unitsGB = ChooseUnit(2048 * 1024 ^ 3)
+      local bytes, unitsBytes = ChooseUnit(32)
+      assert(kb == 2500 / 1024 and unitsKB == 2)
+      assert(gb == 2048 and unitsGB == 4)
+      assert(bytes == 32 and unitsBytes == 1)
+      return table.concat({unitsKB, unitsGB, unitsBytes}, "/")
+    "#,
+    &["while true do", "else\n"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn ends_local_scope_before_reusing_iterator_slots() -> Result<()> {
+  let sample = r#"
+    function CheckGroups(groups, report)
+      local found = nil
+      do
+        local needle = ReadNeedle()
+        ObserveNeedle(needle)
+        local result = ReadResult(needle)
+        for key, group in pairs(groups) do
+          for _, value in pairs(group) do
+            if value == needle then
+              found = key
+              break
+            end
+          end
+        end
+        if found then report(found, result) end
+      end
+      found = false
+      for _, group in pairs(groups) do
+        for _, _ in pairs(group) do found = true end
+      end
+      return found
+    end
+
+    function CheckLimit(values, emit)
+      local count = 0
+      do
+        local needle = ReadNeedle()
+        for i = 1, #values do
+          if values[i] == needle then count = count + 1 end
+        end
+        if count > 0 then emit(needle, count) end
+      end
+      for i = 1, #values do
+        if values[i] ~= 0 then count = count + 1 end
+      end
+      return count
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events, reports = {}, {}
+      function ReadNeedle()
+        events[#events + 1] = "read"
+        return 7
+      end
+      function ObserveNeedle(value) events[#events + 1] = "observe:" .. value end
+      function ReadResult(value)
+        events[#events + 1] = "result:" .. value
+        return "selected"
+      end
+      local function report(key, result) reports[#reports + 1] = key .. ":" .. result end
+      assert(CheckGroups({ari = {7}}, report))
+      assert(CheckGroups({bo = {3}}, report))
+      assert(not CheckGroups({empty = {}}, report))
+      assert(CheckLimit({7, 0, 7, 2}, report) == 5)
+      assert(table.concat(reports, ",") == "ari:selected,7:2")
+      return table.concat(events, ",")
+    "#,
+    &["\n  do\n", "ObserveNeedle("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_a_capture_when_a_later_loop_reuses_the_slot() -> Result<()> {
+  check(
+    r#"
+      function KeepCapture(values)
+        local read
+        do
+          local needle = ReadNeedle()
+          for _, value in ipairs(values) do
+            if value == needle then
+              read = function() return needle end
+              break
+            end
+          end
+        end
+        for i = 1, #values do values[i] = values[i] + 1 end
+        return read
+      end
+    "#,
+    r#"
+      local nextNeedle = 7
+      function ReadNeedle() return nextNeedle end
+      local values = {2, 7, 9}
+      local first = assert(KeepCapture(values))
+      nextNeedle = 3
+      local second = assert(KeepCapture(values))
+      assert(not KeepCapture({0}))
+      assert(first() == 7 and second() == 3 and values[2] == 9)
+      return table.concat({first(), second(), values[2]}, "/")
+    "#,
+    &[],
+  )
+}
+
+#[test]
+fn keeps_a_computed_store_key_below_the_next_assignment() -> Result<()> {
+  let sample = r#"
+    function Update(slots, owner)
+      local item = Fetch(owner)
+      local offset = GetOffset(item.kind, item.style)
+      slots[offset] = item.value
+      slots[Indices.sample] = 0
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local item = {kind = 5, style = 8, value = 13}
+    function Fetch(owner)
+      assert(owner == "Ari")
+      trace[#trace + 1] = "item"
+      return setmetatable({}, {__index = function(_, key)
+        trace[#trace + 1] = key
+        return item[key]
+      end})
+    end
+    function GetOffset(kind, style)
+      trace[#trace + 1] = "offset"
+      return kind + style
+    end
+    Indices = setmetatable({}, {__index = function(_, key)
+      assert(key == "sample")
+      trace[#trace + 1] = "index"
+      return 21
+    end})
+    local slots = setmetatable({}, {__newindex = function(target, key, value)
+      trace[#trace + 1] = "store" .. key
+      rawset(target, key, value)
+    end})
+    Update(slots, "Ari")
+    assert(slots[13] == 13 and slots[21] == 0)
+    assert(table.concat(trace, ",") == "item,kind,style,offset,value,store13,index,store21")
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_call_before_the_first_reference_to_a_direct_field_key() -> Result<()> {
+  let sample = r#"
+    function UpdateBody(result, index)
+      if index <= 0 then return end
+      local body = GetBody(index)
+      result.payload = body
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function GetBody(index)
+      trace[#trace + 1] = "fetch:" .. index
+      return 13
+    end
+    local result = setmetatable({}, {__newindex = function(target, key, value)
+      trace[#trace + 1] = "store:" .. key .. "=" .. value
+      rawset(target, key, value)
+    end})
+    UpdateBody(result, 0)
+    UpdateBody(result, 7)
+    assert(result.payload == 13)
+    local calls = table.concat(trace, ",")
+    assert(calls == "fetch:7,store:payload=13")
+    return calls
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_nested_records_in_a_large_table_constructor() -> Result<()> {
+  use std::fmt::Write;
+
+  let mut constructor = String::from("{\n");
+  let record = |base| {
+    format!(
+      "{{ base={base}, spread=0, heal=0, healSpread=0, size=10, mode=4, damage=1, healing=1 }}"
+    )
+  };
+  for id in 1..2250 {
+    writeln!(
+      constructor,
+      "[{id}] = {{ {}, {} }},",
+      record(id + 3000),
+      record(id + 6000)
+    )?;
+  }
+  constructor.push('}');
+  let lua = Lua::new();
+  for sample in [
+    format!("local target = _G\nlocal options = {constructor}\ntarget.generatedOptions = options"),
+    format!("local target = _G\ntarget.generatedOptions = {constructor}"),
+    format!("generatedOptions = {constructor}"),
+  ] {
+    let mut original = Chunk::decode(&lua.load(&sample).into_function()?.dump(false))?;
+    strip_debug(&mut original.main);
+    let foreign = Layout {
+      little_endian: !original.layout.little_endian,
+      int: 8,
+      size_t: 4,
+      ..original.layout
+    };
+    for layout in [original.layout, foreign] {
+      let chunk = Chunk::decode(&original.encode(layout)?)?;
+      let mut recovered = Vec::new();
+      reconstruct(&chunk, &mut recovered)?;
+      let mut rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+      strip_debug(&mut rebuilt.main);
+      assert!(!recovered.windows(13).any(|text| text == b"__lua_setlist"));
+      assert!(
+        rebuilt.encode(layout)? == chunk.encode(layout)?,
+        "nested constructor changed executable bytecode"
+      );
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn folds_a_call_with_a_final_closure_before_its_slots_are_captured_later() -> Result<()> {
+  let sample = r#"
+    function Initialize()
+      local function enter()
+        Report("entered")
+      end
+      Register("ready", function() enter() end)
+      local modes = {"gallery", "workspace"}
+      local current = 1
+      return function(index)
+        current = index
+        return modes[current]
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local registered, report = nil, nil
+      function Register(name, callback)
+        assert(name == "ready" and registered == nil)
+        registered = callback
+      end
+      function Report(value) report = value end
+      local selectMode = Initialize()
+      assert(selectMode(2) == "workspace" and selectMode(1) == "gallery")
+      registered()
+      assert(report == "entered")
+      return report
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn folds_the_field_receiver_before_a_later_capture_of_its_slot() -> Result<()> {
+  let sample = r#"
+    function Install()
+      local shared = Fetch()
+      function Directory.Read()
+        return shared
+      end
+      function Directory.Ping()
+        return 1
+      end
+      local later = FetchLater()
+      function ReadLater()
+        return later
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, receiver = {}, {}
+    setmetatable(_G, {__index = function(_, key)
+      assert(key == "Directory")
+      trace[#trace + 1] = key
+      return receiver
+    end})
+    function Fetch() trace[#trace + 1] = "shared"; return 7 end
+    function FetchLater() trace[#trace + 1] = "later"; return 11 end
+    Install()
+    assert(receiver.Read() == 7 and receiver.Ping() == 1 and ReadLater() == 11)
+    local result = table.concat(trace, ",")
+    assert(result == "shared,Directory,Directory,later")
+    return result
+  "#;
+  check(sample, exercise, &["function Directory.Read()"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
+  let sample = r#"
+    function Arrive(world, guest)
+      local flag = guest.ReadFlag()
+      if flag == 0 then
+        if guest.division ~= 214 then
+          world.Spawn("first")
+        else
+          world.Spawn("second")
+        end
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local flag, division = 1, 213
+    local guest = setmetatable({ReadFlag = function()
+      trace[#trace + 1] = "flag"
+      return flag
+    end}, {__index = function(_, key)
+      assert(key == "division")
+      trace[#trace + 1] = key
+      return division
+    end})
+    local world = {Spawn = function(name) trace[#trace + 1] = name end}
+    Arrive(world, guest)
+    flag = 0
+    Arrive(world, guest)
+    division = 214
+    Arrive(world, guest)
+    local result = table.concat(trace, ",")
+    assert(result == "flag,flag,division,first,flag,division,second")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_fixed_method_results_together_before_capturing_them() -> Result<()> {
+  let sample = r#"
+    function SelectMenu()
+      local name = Current:GetName()
+      if name == "friend" then
+        local x, y = Current:GetAbsolutePosition()
+        local width, height = Current:GetSize()
+        Remember(function() return x, y, height end)
+        return true
+      elseif name == "self" then
+        local menu = {
+          onClose = function() return not IsOpen() end,
+          {optionName = Labels.copy, fnAction = CopyAccount(Current.info)},
+        }
+        Popup(menu)
+        return true
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, remembered, menu = {}, nil, nil
+    local function record(value) trace[#trace + 1] = value end
+    local function window(name, x, y, width, height)
+      return setmetatable({info = name}, {__index = function(_, key)
+        record("lookup:" .. key)
+        if key == "GetName" then return function(self) assert(self.info == name); return name end end
+        if key == "GetAbsolutePosition" then return function(self) assert(self.info == name); return x,y end end
+        if key == "GetSize" then return function(self) assert(self.info == name); return width,height end end
+      end})
+    end
+    function Remember(fn) record("remember"); remembered = fn end
+    function IsOpen() return false end
+    function CopyAccount(info) record("copy:" .. info); return function() return info end end
+    function Popup(entries) record("popup"); menu = entries end
+    Labels = {copy = "Copy"}
+    Current = window("friend", 20, 35, 50, 15)
+    assert(SelectMenu())
+    Current = window("self", 60, 70, 90, 10)
+    assert(SelectMenu())
+    local x, y, height = remembered()
+    assert(x == 20 and y == 35 and height == 15)
+    assert(menu.onClose() and menu[1].optionName == "Copy" and menu[1].fnAction() == "self")
+    local result = table.concat(trace, ",")
+    assert(result == "lookup:GetName,lookup:GetAbsolutePosition,lookup:GetSize,remember,lookup:GetName,copy:self,popup")
+    return result
+  "#;
+  check(sample, exercise, &[":GetAbsolutePosition()", ":GetSize()"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_terminal_branch_captures_after_temporary_method_operands() -> Result<()> {
+  let terminal = r#"
+    function Play(panel, enabled)
+      if panel and enabled then
+        local handle = panel:Lookup("", "")
+        local effect = handle:Lookup("effect")
+        effect:Play()
+        effect:Show()
+        local image = handle:Lookup("image")
+        Later(40, function()
+          if image then image:Show() end
+          if effect then effect:Hide() end
+        end)
+      end
+    end
+  "#;
+  let nested = r#"
+    function PlayNested(panel, enabled)
+      if panel and enabled then
+        local handle = panel:Lookup("", "")
+        local effect = handle:Lookup("effect")
+        effect:Play()
+        do
+          local image = handle:Lookup("image")
+          Later(40, function()
+            if image then image:Show() end
+            if effect then effect:Hide() end
+          end)
+        end
+      end
+    end
+  "#;
+  let sample = format!("{terminal}\n{nested}");
+  check(
+    &sample,
+    r#"
+      local trace, pending = {}, {}
+      local function panel(label)
+        local effect, image, handle, root = {}, {}, {}, {}
+        local function record(action) trace[#trace + 1] = label .. ":" .. action end
+        function effect:Play() assert(self == effect); record("play") end
+        function effect:Show() assert(self == effect); record("effect show") end
+        function effect:Hide() assert(self == effect); record("effect hide") end
+        function image:Show() assert(self == image); record("image show") end
+        function handle:Lookup(name)
+          assert(self == handle and (name == "effect" or name == "image"))
+          record(name)
+          if name == "effect" then return effect end
+          return image
+        end
+        function root:Lookup(path, name)
+          assert(self == root and path == "" and name == "")
+          return handle
+        end
+        return root
+      end
+      function Later(delay, callback)
+        assert(delay == 40)
+        pending[#pending + 1] = callback
+      end
+      Play(panel("skipped"), false)
+      Play(panel("Ari"), true)
+      PlayNested(panel("Bo"), true)
+      assert(#pending == 2)
+      pending[2]()
+      pending[1]()
+      local actual = table.concat(trace, ",")
+      assert(actual == "Ari:effect,Ari:play,Ari:effect show,Ari:image,Bo:effect,Bo:play,Bo:image,Bo:image show,Bo:effect hide,Ari:image show,Ari:effect hide", actual)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(&sample)
+}
+
+#[test]
+fn restores_captures_that_close_inside_branches_and_iterations() -> Result<()> {
+  let sample = r#"
+    function RememberBranch(enabled)
+      if enabled then
+        local label = First()
+        do
+          local inner = Second()
+          Remember(function() return label, inner end)
+        end
+        label = Third()
+        do
+          local inner = Fourth()
+          Remember(function() return label, inner end)
+        end
+        label = Fifth()
+      end
+    end
+
+    function RememberNumeric(limit)
+      for index = 1, limit do
+        local copy = index
+        Remember(function() return copy, index end)
+      end
+    end
+
+    function RememberEach(values)
+      for index, value in ipairs(values) do
+        local copy = value
+        Remember(function() return copy, index end)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local pending, trace = {}, {}
+      function First() return "initial" end
+      function Second() return "inner one" end
+      function Third() return "updated" end
+      function Fourth() return "inner two" end
+      function Fifth() return "final" end
+      function Remember(callback) pending[#pending + 1] = callback end
+      RememberBranch(false)
+      RememberBranch(true)
+      RememberNumeric(2)
+      RememberEach({"Ari", "Bo"})
+      assert(#pending == 6)
+      for index = #pending, 1, -1 do
+        local first, second = pending[index]()
+        trace[#trace + 1] = first .. ":" .. second
+      end
+      local actual = table.concat(trace, ",")
+      assert(actual == "Bo:2,Ari:1,2:2,1:1,final:inner two,final:inner one", actual)
+      return actual
+    "#,
+    &["for ", "do\n      local "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn releases_the_entry_method_receiver_copy_before_branch_captures() -> Result<()> {
+  let template = r#"
+    function ShowMenu(PARAMETER)
+      local name = RECEIVER:GetName()
+      if name == "friend" then
+        local info = FetchAccount()
+        local note = FetchNote(info)
+        Remember(function() return info, note end)
+        return true
+      elseif name == "self" then
+        local menu = {
+          onClose = function() return not IsOpen() end,
+          {optionName = Labels.copy, fnAction = CopyAccount(Current.info)},
+        }
+        Popup(menu)
+        return true
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, alias, captured, menu = {}
+    local function record(value) trace[#trace + 1] = value end
+    local name = "friend"
+    Current = setmetatable({info = "self"}, {__index = function(_, key)
+      assert(key == "GetName")
+      record("lookup")
+      return function(self)
+        assert(self == Current)
+        record("name:" .. name)
+        return name
+      end
+    end})
+    alias = Current
+    function FetchAccount() record("fetch"); return "friend" end
+    function FetchNote(info) record("note:" .. info); return "remembered" end
+    function Remember(fn) record("remember"); captured = fn end
+    function IsOpen() record("open"); return true end
+    function CopyAccount(info) record(info); return function() return info end end
+    function Popup(value) record("popup"); menu = value end
+    Labels = {copy = "Copy"}
+    assert(ShowMenu(alias) and captured() == "friend")
+    assert(select(2, captured()) == "remembered")
+    name = "self"
+    assert(ShowMenu(alias) and captured() == "friend")
+    assert(menu[1].optionName == "Copy" and menu[1].fnAction() == "self" and not menu.onClose())
+    local result = table.concat(trace, ",")
+    assert(result == "lookup,name:friend,fetch,note:friend,remember,lookup,name:self,self,popup,open")
+    return result
+  "#;
+  for (parameter, receiver) in [("", "Current"), ("window", "window")] {
+    let sample = template
+      .replace("PARAMETER", parameter)
+      .replace("RECEIVER", receiver);
+    check(&sample, exercise, &["onClose = function("])?;
+    check_executable_roundtrip(&sample)?;
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_captured_locals_inside_their_returning_arms() -> Result<()> {
+  let sample = r#"
+    function ShowMenu(name)
+      if name == "friend" then
+        local info = FetchAccount()
+        Remember(function() return info end)
+        return true
+      elseif name == "self" then
+        local menu = {
+          onClose = function()
+            if IsOpen() then return false else return true end
+          end,
+          {optionName = Labels.copy, fnAction = CopyAccount(Current.info)},
+        }
+        Popup(menu)
+        return true
+      end
+    end
+
+    function UpdateBeforeReturn(choose)
+      local shared = FetchAccount()
+      Remember(function() return shared end)
+      if choose then
+        shared = "updated"
+        Observe(function() return shared end)
+        return true
+      end
+      return false
+    end
+  "#;
+  let exercise = r#"
+    local trace, menu, remember, observe = {}
+    local function record(value) trace[#trace + 1] = value end
+    function FetchAccount() record("fetch"); return "friend" end
+    function Observe(callback) record("observe"); observe = callback end
+    function IsOpen() record("open"); return true end
+    function CopyAccount(info)
+      record(info)
+      return function() return info end
+    end
+    function Popup(value) record("popup"); menu = value end
+    Labels, Current = {copy = "Copy"}, {info = "self"}
+    setmetatable(_G, {__index = function(_, key)
+      assert(key == "Remember")
+      record("lookup")
+      return function(callback) record("remember"); remember = callback end
+    end})
+    assert(ShowMenu("unknown") == nil)
+    assert(ShowMenu("friend") and remember() == "friend")
+    assert(ShowMenu("self") and remember() == "friend")
+    assert(menu[1].optionName == "Copy" and menu[1].fnAction() == "self" and not menu.onClose())
+    assert(UpdateBeforeReturn(true) and remember() == "updated" and observe() == "updated")
+    local result = table.concat(trace, ",")
+    assert(result == "fetch,lookup,remember,self,popup,open,fetch,lookup,remember,observe")
+    return result
+  "#;
+  check(sample, exercise, &["onClose = function("])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_explicit_boolean_writes_distinct_from_a_boolean_expression() -> Result<()> {
+  let sample = r#"
+    function Eligible(member, limit, allowed)
+      if not allowed and limit then
+        local score = member.GetScore()
+        if score and score >= limit then
+          allowed = true
+        else
+          allowed = false
+        end
+      end
+      return allowed
+    end
+
+    function AlreadyFolded(member, limit, allowed)
+      if not allowed and limit then
+        local score = member.GetScore()
+        allowed = not not (score and score >= limit)
+      end
+      return allowed
+    end
+  "#;
+  let exercise = r#"
+    local trace, score = {}, false
+    local member = {GetScore = function()
+      trace[#trace + 1] = tostring(score)
+      return score
+    end}
+    for _, evaluate in ipairs{Eligible, AlreadyFolded} do
+      score = false
+      assert(evaluate(member, 4, nil) == false)
+      score = 3
+      assert(evaluate(member, 4, false) == false)
+      score = 4
+      assert(evaluate(member, 4, false) == true)
+      assert(evaluate(member, 4, true) == true)
+      assert(evaluate(member, nil, nil) == nil)
+    end
+    local result = table.concat(trace, ",")
+    assert(result == "false,3,4,false,3,4")
+    return result
+  "#;
+  check(sample, exercise, &[" = false", " = not not ("])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_tested_call_local_after_a_write_to_an_older_local() -> Result<()> {
+  let sample = r#"
+    function Evaluate(member, task, points)
+      if task.task then
+        local eligible = IsEligible(member, task.task)
+        if eligible then
+          points = 1
+          if State(task.id) == 2 then points = Gain(task.id) end
+        else
+          points = 0
+        end
+      end
+      return points
+    end
+    function EvaluateInline(member, task, points)
+      if task.task then
+        if IsEligible(member, task.task) then
+          points = 1
+          if State(task.id) == 2 then points = Gain(task.id) end
+        else
+          points = 0
+        end
+      end
+      return points
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function IsEligible(member, task)
+      trace[#trace + 1] = "check:" .. member
+      return task == "task" and member == "Ari"
+    end
+    function State(id)
+      trace[#trace + 1] = "state:" .. id
+      return id
+    end
+    function Gain(id)
+      trace[#trace + 1] = "gain:" .. id
+      return 12
+    end
+    for _, evaluate in ipairs{Evaluate, EvaluateInline} do
+      assert(evaluate("Ari", {task = "task", id = 2}, 8) == 12)
+      assert(evaluate("Ari", {task = "task", id = 1}, 8) == 1)
+      assert(evaluate("Bo", {task = "task", id = 2}, 8) == 0)
+      assert(evaluate("Bo", {}, 8) == 8)
+    end
+    local result = table.concat(trace, ",")
+    local expected = "check:Ari,state:2,gain:2,check:Ari,state:1,check:Bo"
+    assert(result == expected .. "," .. expected)
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_reassigned_local_in_a_compound_loop_guard() -> Result<()> {
+  let sample = r#"
+    function Update(actor, party, shared)
+      local phase = actor.GetPhase()
+      if phase == 1 or phase == 2 then
+        if shared then
+          local map = actor.GetView().map
+          for index = 1, #party do
+            local member = party[index]
+            if member then
+              local other = member.GetView().map
+              phase = member.GetPhase()
+              if phase == 1 and map == other then
+                member.AddCredit()
+              end
+            end
+          end
+        elseif phase == 1 then
+          actor.AddCredit()
+        end
+      end
+    end
+    function Read(useFirst)
+      local target
+      if useFirst then
+        target = FindFirst()
+      else
+        target = FindSecond()
+      end
+      local flag = target and target.GetFlag()
+      return flag
+    end
+  "#;
+  let exercise = r#"
+    local log = {}
+    local function actor(name, phase, map)
+      return {
+        GetPhase = function()
+          log[#log + 1] = name .. ":phase"
+          return phase
+        end,
+        GetView = function() return {map = map} end,
+        AddCredit = function() log[#log + 1] = name .. ":credit" end,
+      }
+    end
+    local owner = actor("owner", 1, 145)
+    local peer = actor("peer", 1, 145)
+    local otherMap = actor("other", 1, 146)
+    local differentPhase = actor("phase", 2, 145)
+    Update(owner, {peer, otherMap, differentPhase}, true)
+    Update(owner, {}, false)
+    function FindFirst() return false end
+    function FindSecond() return {GetFlag = function() return 7 end} end
+    assert(Read(true) == false and Read(false) == 7)
+    local trace = table.concat(log, ",")
+    assert(trace == "owner:phase,peer:phase,peer:credit,other:phase,phase:phase,owner:phase,owner:credit")
+    return trace
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn completes_a_constructor_before_its_first_capture() -> Result<()> {
+  let sample = r#"
+    local function report(x) return x * 2 end
+    local scale = 5
+    local definitions = {
+      make = function(n) return report(n) end,
+      default = function() return scale end,
+      empty = function() return 0 end,
+    }
+    function LookupDefinition(key) return definitions[key] end
+  "#;
+  let exercise = r#"
+    assert(LookupDefinition("make")(9) == 18)
+    assert(LookupDefinition("default")() == 5)
+    return tostring(LookupDefinition("empty")())
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_the_old_binding_while_an_already_captured_table_is_replaced() -> Result<()> {
+  let sample = r#"
+    function ReplaceTable(remember, observe)
+      local binding = { old = true }
+      remember(function() return binding end)
+      binding = {
+        observed = observe(),
+        read = function() return binding end,
+      }
+      return binding
+    end
+  "#;
+  let exercise = r#"
+    local saved
+    local result = ReplaceTable(function(read) saved = read end, function()
+      assert(saved().old)
+      return 12
+    end)
+    assert(result.read() == result and saved() == result)
+    return tostring(result.observed)
+  "#;
+  check(sample, exercise, &[])
+}
+
+#[test]
+fn recovers_table_fields_before_a_loop_reuses_the_closure_slot() -> Result<()> {
+  let sample = r#"
+    local name
+    local function choose(key) name = key end
+
+    function CraftFilter(region)
+      local label = region:Lookup("image")
+      local menu = {
+        width = label:GetWidth(),
+        x = label:GetAbsoluteX(),
+        y = label:GetAbsoluteY() + label:GetHeight(),
+      }
+      table.insert(menu, {
+        title = "all",
+        checked = name == nil,
+        action = function() choose(nil) end,
+        autoclose = function() return true end,
+      })
+      for key in pairs(region.filters) do
+        table.insert(menu, {
+          title = key,
+          checked = name == key,
+          action = function() choose(key) end,
+          autoclose = function() return true end,
+        })
+      end
+      return menu
+    end
+  "#;
+  let exercise = r#"
+    local label = {
+      GetWidth = function() return 12 end,
+      GetAbsoluteX = function() return 3 end,
+      GetAbsoluteY = function() return 4 end,
+      GetHeight = function() return 5 end,
+    }
+    local region = {
+      Lookup = function(_, key) assert(key == "image"); return label end,
+      filters = { iron = true, silk = true },
+    }
+    local menu = CraftFilter(region)
+    assert(menu.width == 12 and menu.x == 3 and menu.y == 9)
+    assert(menu[1].title == "all" and menu[1].checked and menu[1].autoclose())
+    for index = 2, #menu do
+      assert(menu[index].autoclose())
+      menu[index].action()
+      for _, item in ipairs(CraftFilter(region)) do
+        assert(item.checked == (item.title == menu[index].title))
+      end
+    end
+    menu[1].action()
+    assert(CraftFilter(region)[1].checked)
+    return "checked"
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_explicit_table_choices_and_short_circuit_expressions() -> Result<()> {
+  let sample = r#"
+    function BuildExplicit(mark, suffix)
+      local parts
+      if mark == "" then
+        parts = { "label", suffix }
+      else
+        parts = { "label", mark, suffix }
+      end
+      local result = table.concat(parts, "_")
+      return result
+    end
+    function BuildInline(mark, suffix)
+      local parts = mark == "" and { "label", suffix } or { "label", mark, suffix }
+      local result = table.concat(parts, "_")
+      return result
+    end
+  "#;
+  let exercise = r#"
+    assert(BuildExplicit("", "end") == "label_end")
+    assert(BuildExplicit("mid", "end") == "label_mid_end")
+    assert(BuildInline("", "end") == "label_end")
+    return BuildInline("mid", "end")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_an_unused_table_before_an_iterator() -> Result<()> {
+  let sample = r#"
+    function Visit(rows, save)
+      local unused = {}
+      for index, value in pairs(rows) do
+        save(index, value)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local seen = 0
+    Visit({ alpha = 7 }, function(key, value) assert(key == "alpha"); seen = value end)
+    return tostring(seen)
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_locals_used_as_table_assignment_operands() -> Result<()> {
+  let sample = r#"
+    function SetCached(readKey, readValue)
+      local key = readKey()
+      local value = readValue()
+      local result = {stable = 5}
+      result[key] = value
+      return result
+    end
+    function SetInline(readKey, readValue)
+      local result = {stable = 5}
+      result[readKey()] = readValue()
+      return result
+    end
+    function CreateCached(readKey, readValue)
+      local key = readKey()
+      local value = readValue()
+      return {stable = 5, [key] = value}
+    end
+    function CreateInline(readKey, readValue)
+      return {stable = 5, [readKey()] = readValue()}
+    end
+  "#;
+  check(
+    sample,
+    r#"
+    local calls = {}
+    local function key() calls[#calls + 1] = 'key'; return 'selected' end
+    local function value() calls[#calls + 1] = 'value'; return 7 end
+    for _, build in ipairs({SetCached, SetInline, CreateCached, CreateInline}) do
+      local result = build(key, value)
+      assert(result.stable == 5 and result.selected == 7)
+    end
+    assert(table.concat(calls, ',') == 'key,value,key,value,key,value,key,value')
+    return 'checked'
+  "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_a_scalar_declared_in_a_single_statement_branch() -> Result<()> {
+  let sample = r#"
+    function Guard(read)
+      if read() > 0 then
+        local unused = 1
+      end
+    end
+    function Choose(read)
+      if read() then return true end
+      return false
+    end
+  "#;
+  check(
+    sample,
+    r#"
+    local calls = 0
+    Guard(function() calls = calls + 1; return 1 end)
+    Guard(function() calls = calls + 1; return 0 end)
+    assert(Choose(function() return 0 end))
+    assert(not Choose(function() return nil end))
+    assert(calls == 2)
+    return 'checked'
+  "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_the_local_initializer_when_every_branch_overwrites_it() -> Result<()> {
+  let sample = r#"
+    function ReadTotal(modern)
+      local member = GetActiveMember()
+      if not member then return end
+      local total = 0
+      if modern then
+        local first, second = member.GetNewValues()
+        total = first + second
+      else
+        local first, second = member.GetOldValues()
+        total = first + second
+      end
+      return total
+    end
+  "#;
+  check(
+    sample,
+    r#"
+    GetActiveMember = function() return nil end
+    assert(ReadTotal(true) == nil)
+    local calls = {}
+    local member = {
+      GetNewValues = function() calls[#calls + 1] = 'new'; return 3, 4 end,
+      GetOldValues = function() calls[#calls + 1] = 'old'; return 5, 6 end,
+    }
+    GetActiveMember = function() return member end
+    assert(ReadTotal(true) == 7 and ReadTotal(false) == 11)
+    assert(table.concat(calls, ',') == 'new,old')
+    return 'checked'
+  "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  let before = &original.main.children[0];
+  let after = &compiled.main.children[0];
+  assert_eq!(before.signature, after.signature, "{source}");
+  assert_eq!(before.code, after.code, "{source}");
+  assert!(before.constants == after.constants, "{source}");
+  Ok(())
+}
+
+#[test]
+fn scopes_repeated_branch_locals_and_locals_before_a_loop_break() -> Result<()> {
+  let sample = r#"
+    function ShowChanges(frame, info)
+      if info.image and info.image ~= "" then
+        local image = frame.Image
+        image:Show(info.image)
+      end
+      if info.cover and info.cover ~= "" then
+        local cover = frame.Cover
+        cover:Show(info.cover)
+        cover:Play()
+      end
+    end
+    function FindLast(items, emit)
+      for _, item in ipairs(items) do
+        if item.active then
+          local row = item:Read()
+          emit(row.id)
+        end
+        if item.last then break end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+    local seen = {}
+    local function emit(item) seen[#seen + 1] = item end
+    local frame = {
+      Image = {Show = function(_, image) emit(image) end},
+      Cover = {Show = function(_, cover) emit(cover) end, Play = function() emit("play") end},
+    }
+    ShowChanges(frame, {image = "one", cover = "two"})
+    ShowChanges(frame, {image = ""})
+    FindLast({
+      {active = true, Read = function() return {id = "first"} end},
+      {last = true},
+      {active = true, Read = function() error("passed stop item") end},
+    }, emit)
+    assert(table.concat(seen, ",") == "one,two,play,first")
+    return "checked"
+  "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_a_guard_local_when_the_next_guard_uses_a_higher_slot() -> Result<()> {
+  let sample = r#"
+    function LocalGuard(read)
+      local value = read()
+      if not value then return end
+      if not nextGate then return end
+    end
+    function InlineGuard(read)
+      if not read() then return end
+      if not nextGate then return end
+    end
+    function TableGuard(read, context)
+      local value = read()
+      if not value then return end
+      if not context.gate then return end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local checks = 0
+      setmetatable(_G, {__index = function(_, key)
+        assert(key == 'nextGate')
+        checks = checks + 1
+        return false
+      end})
+      local context = setmetatable({}, {__index = function(_, key)
+        assert(key == 'gate')
+        checks = checks + 1
+        return true
+      end})
+      for _, guard in ipairs({LocalGuard, InlineGuard, TableGuard}) do
+        guard(function() return false end, context)
+        assert(checks == 0)
+      end
+      for _, guard in ipairs({LocalGuard, InlineGuard, TableGuard}) do
+        guard(function() return true end, context)
+      end
+      assert(checks == 3)
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn preserves_constant_order_for_an_empty_branch_and_a_global_call_result() -> Result<()> {
+  let sample = r#"
+    function Mark(event)
+      if event == "ready" or "timeout" then Close() end
+    end
+    function Store()
+      local unused = InputA
+      local current = InputB
+      local result = Convert(current)
+      Saved = result
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(step) trace[#trace + 1] = step end
+      function Close() record("close") end
+      setmetatable(_G, {
+        __index = function(_, key)
+          record(key)
+          if key == "InputA" then return false end
+          if key == "InputB" then return 12 end
+          if key == "Convert" then
+            return function(value) record("convert"); return value + 5 end
+          end
+        end,
+        __newindex = function(env, key, value)
+          record(key)
+          rawset(env, key, value)
+        end,
+      })
+      Mark("ready")
+      Mark("other")
+      Store()
+      local steps = table.concat(trace, ",")
+      assert(Saved == 17 and steps == "close,close,InputA,InputB,Convert,convert,Saved")
+      return steps
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_nil_initialized_locals_before_assignment() -> Result<()> {
+  let sample = r#"
+    function ReadPanel(panel, sink)
+      if panel.MenuEnabled() then
+        local owner = panel.GetOwner()
+        if not owner then
+          if panel.Visible() then
+            local record = nil
+            record = panel.Read()
+            local score = nil
+            score = record.total
+            if score then sink("branch score", score) end
+          end
+        end
+      end
+      local state = panel.State()
+      if not state then return end
+      if panel.Ready() then
+        local first = panel.Read()
+        local second = panel.Read()
+        if first and second then sink("ready records", first.total, second.total) end
+      end
+    end
+
+    function ReadLimit(selection)
+      local panel = FindPanel()
+      if not panel then return end
+      local limit = nil
+      limit = 999999
+      if panel.Full() then
+        panel.SetLimit(limit)
+      elseif selection == 1 then
+        panel.SetLimit(limit, true)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local function run(owner, state, expected)
+        local trace, index = {}, 0
+        local panel = {
+          MenuEnabled = function() return true end,
+          GetOwner = function() return owner end,
+          Visible = function() return true end,
+          State = function() return state end,
+          Ready = function() return true end,
+          Read = function()
+            index = index + 1
+            local total = index - 1
+            return setmetatable({}, {__index = function(_, key)
+              assert(key == "total")
+              trace[#trace + 1] = tostring(total)
+              return total
+            end})
+          end,
+        }
+        ReadPanel(panel, function(label, first, second)
+          trace[#trace + 1] = label .. " " .. first .. (second and " " .. second or "")
+        end)
+        local actual = table.concat(trace, ",")
+        assert(actual == expected, actual)
+        return actual
+      end
+      local calls, full = 0, false
+      function FindPanel()
+        return {
+          Full = function() return full end,
+          SetLimit = function(limit, alternate)
+            calls = calls + 1
+            assert(limit == 999999 and alternate == (not full or nil))
+          end,
+        }
+      end
+      ReadLimit(0)
+      assert(calls == 0)
+      ReadLimit(1)
+      full = true
+      ReadLimit(0)
+      assert(calls == 2)
+      return run(false, true, "0,branch score 0,1,2,ready records 1 2"),
+        run(true, true, "0,1,ready records 0 1"),
+        run(false, false, "0,branch score 0")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_unused_local_copies_in_roundtrip_mode() -> Result<()> {
+  let sample = r#"
+    function Pick(useCurrent)
+      local entry, owner
+      if useCurrent then
+        entry = GetCurrent()
+        owner = entry
+      else
+        entry = GetFallback()
+        owner = entry.Owner
+      end
+      return entry
+    end
+
+    function Send(target, mode)
+      if not target then return end
+      target.Default(mode)
+      local count = math.floor(target.Value)
+      local spare = mode
+      if count >= 109 then target.Alert(mode) end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      local current = {label = "current"}
+      local fallback = setmetatable({label = "fallback"}, {__index = function(_, key)
+        assert(key == "Owner")
+        record("owner")
+        return nil
+      end})
+      function GetCurrent() record("current"); return current end
+      function GetFallback() record("fallback"); return fallback end
+      assert(Pick(true) == current and Pick(false) == fallback)
+      local target = {
+        Default = function(mode) record("default " .. mode) end,
+        Alert = function(mode) record("alert " .. mode) end,
+      }
+      Send(nil, "skipped")
+      target.Value = 108.9
+      Send(target, "below")
+      target.Value = 109.2
+      Send(target, "above")
+      local result = table.concat(trace, ",")
+      assert(result == "current,fallback,owner,default below,default above,alert above", result)
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct_with_optimization(&original, &mut recovered, OptimizationLevel::Readable)?;
+  let optimized = Chunk::decode(&lua.load(&recovered).into_function()?.dump(true))?;
+  for (prototype, copy) in [(0, abc(0, 2, 1, 0)), (1, abc(0, 3, 1, 0))] {
+    let occurrences = |f: &Function| {
+      f.code
+        .iter()
+        .filter(|&&instruction| instruction == copy)
+        .count()
+    };
+    assert_eq!(
+      occurrences(&original.main.children[prototype]),
+      occurrences(&optimized.main.children[prototype]) + 1,
+      "{}",
+      String::from_utf8_lossy(&recovered),
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_unused_copies_until_a_parallel_call_assignment_is_recovered() -> Result<()> {
+  let sample = r#"
+    function Update(actor)
+      if actor.CanCarry() then
+        local activity = 730
+        local current, metadata, total = nil
+        local bonus = 100
+        current, metadata = actor.GetProgress(activity)
+        if current then
+          total = current + bonus
+          actor.SetProgress(activity, total)
+        end
+      end
+    end
+
+    function Attach(bank, locker)
+      local x, y = bank:GetAbsolutePosition()
+      local width, height = locker:GetSize()
+      locker:SetAbsolutePosition(x, y - height)
+      locker:AlignPosition()
+      x, y = locker:GetAbsolutePosition()
+      width, height = locker:GetSize()
+      bank:SetAbsolutePosition(x, y + height)
+    end
+
+    function ChooseRow(panel, selected)
+      local width = nil
+      local row = panel.default
+      if selected then
+        width, row = Choose(panel.default)
+      end
+      panel:SetRow(row)
+    end
+
+    function UseInput(panel, selected, ...)
+      local width = nil
+      local row = panel.default
+      if selected then
+        width, row = ...
+      end
+      panel:SetRow(row)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local actor = {
+        CanCarry = function() return true end,
+        GetProgress = function(id)
+          assert(id == 730)
+          trace[#trace + 1] = "get"
+          return 17, 621
+        end,
+        SetProgress = function(id, value)
+          assert(id == 730 and value == 117)
+          trace[#trace + 1] = "set"
+        end,
+      }
+      Update(actor)
+      actor.GetProgress = function(id) assert(id == 730); return nil, 571 end
+      Update(actor)
+
+      local function record(action) trace[#trace + 1] = action end
+      local bank = {
+        GetAbsolutePosition = function() record("bank position"); return 2, 8 end,
+        SetAbsolutePosition = function(_, x, y) assert(x == 2 and y == 9); record("bank moved") end,
+      }
+      local locker = {
+        GetSize = function() record("locker size"); return 10, 9 end,
+        SetAbsolutePosition = function(_, x, y) assert(x == 2 and y == -1); record("locker moved") end,
+        AlignPosition = function() record("clamp") end,
+        GetAbsolutePosition = function() record("locker position"); return 2, 0 end,
+      }
+      Attach(bank, locker)
+      function Choose(default) assert(default == 4); record("choose"); return 17, 15 end
+      local panel = {default = 4, SetRow = function(_, row) record("row " .. tostring(row)) end}
+      ChooseRow(panel, false)
+      ChooseRow(panel, true)
+      UseInput(panel, false, nil, 23)
+      UseInput(panel, true, nil, 23)
+      UseInput(panel, true, 8)
+      local actual = table.concat(trace, ",")
+      assert(actual == "get,set,bank position,locker size,locker moved,clamp,locker position,locker size,bank moved,row 4,choose,row 15,row 4,row 23,row nil", actual)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn nil_call_arguments_leave_later_branch_locals_in_their_own_scope() -> Result<()> {
+  let template = r#"
+    function Check(actor, warn)
+      local view = actor.GetView()
+      if not view then return end
+      if warn then
+        Notify(actor, 1, 2, nil, PAYLOAD)
+      end
+      local main = actor.GetMarker(37)
+      if not main then return end
+      if main.markerCount == 8 then
+        local mark = actor.GetMarker(41)
+        local target, id = actor.GetTarget()
+        if not mark or mark.markerCount < 5 then
+          if id and target == TARGET.PEER then
+            local peer = GetPeer(id)
+            if peer and peer.schemaId == 53 then Use(view, peer) end
+          end
+        elseif target == TARGET.PEER and id and GetPeer(id).schemaId == 53 then
+          Full(view, id)
+        end
+      end
+    end
+  "#;
+  let exercise = r##"
+    TARGET = {PEER = 3}
+    local view, peer = {}, {schemaId = 53}
+    local count, full, trace = 8, false, {}
+    local actor = {
+      GetView = function() return view end,
+      GetMarker = function(id)
+        if id == 37 then return {markerCount = count} end
+        if full then return {markerCount = 5} end
+      end,
+      GetTarget = function() return TARGET.PEER, 17 end,
+    }
+    function Message(group, field)
+      assert(group == 29 and field == 67)
+      return "caption", 7
+    end
+    function Notify(...)
+      assert(select("#", ...) == 6)
+      local who, id, level, missing, caption, marker = ...
+      assert(who == actor and id == 1 and level == 2 and missing == nil)
+      assert(caption == "caption" and marker == 7)
+      trace[#trace + 1] = "notify"
+    end
+    function GetPeer(id) assert(id == 17); return peer end
+    function Use(room, target)
+      assert(room == view and target == peer)
+      trace[#trace + 1] = "use"
+    end
+    function Full(room, id)
+      assert(room == view and id == 17)
+      trace[#trace + 1] = "full"
+    end
+    Check(actor, true)
+    full = true
+    Check(actor, false)
+    count = 0
+    Check(actor, false)
+    assert(table.concat(trace, ",") == "notify,use,full")
+    return "ok"
+  "##;
+  for payload in ["Message(29, 67)", r#""caption", 7"#] {
+    let sample = template.replace("PAYLOAD", payload);
+    check(&sample, exercise, &[])?;
+    check_executable_roundtrip(&sample)?;
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_consecutive_locals_before_publishing_a_capturing_function() -> Result<()> {
+  let sample = r#"
+    local reader = false
+    function PublishReader(owner)
+      BeforePublish("global")
+      local heading = "reader"
+      local version = 2
+      function LoadCase(member)
+        return owner.id + member.id
+      end
+    end
+    function PublishUpvalueReader(owner)
+      BeforePublish("upvalue")
+      local heading = "upvalue reader"
+      local entered = false
+      reader = function(member)
+        return owner.id + member.id
+      end
+    end
+    function ReadLocals(member)
+      return reader(member)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local order = {}
+      function BeforePublish(name) order[#order + 1] = name end
+      local first, second = {id = 10}, {id = 20}
+      PublishReader(first)
+      local saved = LoadCase
+      PublishReader(second)
+      assert(saved({id = 1}) == 11 and LoadCase({id = 1}) == 21)
+      PublishUpvalueReader(second)
+      second.id = 30
+      assert(saved({id = 1}) == 11 and ReadLocals({id = 2}) == 32)
+      return table.concat(order, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_nil_group_below_an_adjacent_scalar() -> Result<()> {
+  let sample = r#"
+    local layout = "progress.ini"
+    local kind = 1
+    local value, spare1, spare2 = nil
+    local cap = 4
+    function Configure(amount)
+      value = math.min(amount, cap)
+      return layout, kind
+    end
+    function Amount()
+      return value, cap
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local value, cap = Amount()
+      assert(value == nil and cap == 4)
+      local layout, kind = Configure(7)
+      assert(layout == "progress.ini" and kind == 1 and Amount() == 4)
+      Configure(2)
+      assert(Amount() == 2)
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_locals_below_published_tables_and_functions() -> Result<()> {
+  let sample = r#"
+    local slots, reader = {}, false
+
+    function PublishTables()
+      BeforePublish("tables")
+      local marker = "items"
+      Values = {{id = 7}, {id = 9}}
+    end
+
+    function PublishUpvalueTable()
+      BeforePublish("upvalue table")
+      local marker = "other items"
+      slots = {{id = 11}, {id = 13}}
+    end
+
+    function PublishReader()
+      BeforePublish("reader")
+      local marker = "caseload"
+      function LoadCase(member)
+        return member.id + 2
+      end
+    end
+
+    function PublishUpvalueReader()
+      BeforePublish("upvalue reader")
+      local marker = "upvalue caseload"
+      reader = function(member)
+        return member.id + 3
+      end
+    end
+
+    function ReadLocals(member)
+      return slots[2].id + reader(member)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local order = {}
+      function BeforePublish(name)
+        order[#order + 1] = name
+      end
+      PublishTables()
+      PublishUpvalueTable()
+      PublishReader()
+      PublishUpvalueReader()
+      assert(Values[1].id == 7 and Values[2].id == 9)
+      assert(LoadCase({id = 5}) == 7)
+      assert(ReadLocals({id = 5}) == 21)
+      return table.concat(order, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
+  let sample = r#"
+    function ReadWithFlag(option)
+      local configured = false
+      local level = option.rank
+      return true
+    end
+    function ReadWithNumber(option)
+      local unused = 23
+      local level = option.rank
+      return true
+    end
+    function ReadWithoutPrefix(option)
+      local level = option.rank
+      return true
+    end
+    function ReadAfterNamedSlot(option)
+      local level = option.rank
+      local unused = 1
+      option.radius = 20 * UNIT_SCALE
+      return true
+    end
+    function ReadAfterTwoLocals(option, member)
+      local configured = false
+      local unused = member
+      local level = option.rank
+      return true
+    end
+    function ReadWithInlineArguments(option, send)
+      return send(1, option.rank)
+    end
+    function ReadWithArgument(option, member)
+      local copy = member
+      local level = option.rank
+      return true
+    end
+    function CallWithoutResult(option)
+      option.clear()
+    end
+    function CallWithUnusedResult(option)
+      local result = option.clear()
+    end
+    function CallAboveUnusedNumber(option)
+      local level = option.rank
+      local unused = 87
+      option.apply(level)
+      option.apply(level + 1)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local option = setmetatable({}, {__index = function(_, field)
+        trace[#trace+1] = field
+        if field == "clear" then
+          return function() trace[#trace+1] = "called"; return nil, 7 end
+        end
+        if field == "apply" then
+          return function(level) trace[#trace+1] = tostring(level) end
+        end
+        return 4
+      end})
+      assert(ReadWithFlag(option) and ReadWithNumber(option) and ReadWithoutPrefix(option))
+      assert(ReadWithArgument(option, {}))
+      CallWithoutResult(option)
+      CallWithUnusedResult(option)
+      UNIT_SCALE = 4
+      assert(ReadAfterNamedSlot(option) and option.radius == 80)
+      assert(ReadAfterTwoLocals(option, {}))
+      assert(ReadWithInlineArguments(option, function(code, level)
+        return code == 1 and level == 4
+      end))
+      CallAboveUnusedNumber(option)
+      assert(table.concat(trace, ",") == "rank,rank,rank,rank,clear,called,clear,called,rank,rank,rank,rank,apply,4,apply,5")
+      return "read"
+    "#,
+    &[" = false", " = 23", " = 87", ".rank"],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+    assert!(
+      before.constants == after.constants,
+      "constant order changed"
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn recovers_boolean_returns_with_a_false_fallback() -> Result<()> {
+  let sample = r#"
+    function IsPanelReset(region)
+      local state = ReadState(region)
+      return state and state.group == 0 or false
+    end
+    function HasOptionsPreview(region)
+      local skin = ReadState(region)
+      return skin and skin.view > 0 or false
+    end
+    function IsZero(value) return value == 0 or false end
+    function HasValue(value) return not not value or false end
+  "#;
+  let exercise = r#"
+    local access = {}
+    local function record(key) table.insert(access, key) end
+    local function recordFields(fields)
+      return setmetatable({}, {__index = function(_, key)
+        record(key)
+        return fields[key]
+      end})
+    end
+    local states = {
+      blocked = false,
+      open = recordFields({group = 0, view = 19}),
+      owned = recordFields({group = 41, view = 0}),
+    }
+    function ReadState(region)
+      record(region)
+      return states[region]
+    end
+    assert(IsPanelReset("missing") == false and IsPanelReset("blocked") == false)
+    assert(IsPanelReset("open") == true and IsPanelReset("owned") == false)
+    assert(HasOptionsPreview("open") == true and HasOptionsPreview("owned") == false)
+    assert(table.concat(access, ",") == "missing,blocked,open,group,owned,group,open,view,owned,view")
+    assert(IsZero(0) == true and IsZero(nil) == false)
+    assert(HasValue(false) == false and HasValue(nil) == false and HasValue({}) == true)
+    return "boolean"
+  "#;
+  check(sample, exercise, &[" or false"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_assignments_to_outer_locals_before_returning_from_loops() -> Result<()> {
+  let sample = r#"
+    function ReadSlot(remote, kind)
+      local value = 0
+      if not remote.Ready() then
+        remote.Request()
+        return value
+      end
+      for _, entry in pairs(Slots) do
+        if entry.kind == kind then
+          value = remote.Read(entry.index)
+          return value
+        end
+      end
+      return value
+    end
+    function ReadFirstOdd(remote, limit)
+      local value = 0
+      for index = 2, limit do
+        if index % 2 == 1 then
+          value = remote.Read(index)
+          return value
+        end
+      end
+      return value
+    end
+  "#;
+  let exercise = r##"
+    local requests, reads, ready = 0, {}, false
+    local remote = {
+      Ready = function() return ready end,
+      Request = function() requests = requests + 1 end,
+      Read = function(index)
+        table.insert(reads, index)
+        return nil, "only the first result should escape"
+      end,
+    }
+    local function checkSingleNil(...)
+      assert(select("#", ...) == 1 and (...) == nil)
+    end
+    Slots = {{kind = "main", index = 7}}
+    assert(ReadSlot(remote, "main") == 0 and requests == 1 and #reads == 0)
+    ready = true
+    assert(ReadSlot(remote, "missing") == 0 and #reads == 0)
+    checkSingleNil(ReadSlot(remote, "main"))
+    assert(ReadFirstOdd(remote, 2) == 0 and #reads == 1)
+    checkSingleNil(ReadFirstOdd(remote, 4))
+    assert(table.concat(reads, ",") == "7,3")
+    return "one result"
+  "##;
+  check(sample, exercise, &[".Read("])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn scopes_locals_to_each_arm_when_siblings_initialize_the_same_slot() -> Result<()> {
+  let sample = r#"
+    function ObserveMode(mode, enabled)
+      Trace(mode)
+      if mode == 1 then
+        local label = "first"
+        local previous, active
+        local now = GetTime()
+        if enabled then active = true end
+        RecordFirst(label, previous, active, now)
+      elseif mode == 2 then
+        local label = "second"
+        local now = GetTime()
+        if now > 0 then Notify(label) end
+        RecordSecond(label, now)
+      elseif mode == 3 then
+        local label = "third"
+        local previous, active
+        local now = GetTime()
+        if enabled then active = false end
+        RecordFirst(label, previous, active, now)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local time = 0
+    function Trace(mode) trace[#trace + 1] = mode end
+    function GetTime() return time end
+    function Notify(label) trace[#trace + 1] = label .. ":notify" end
+    function RecordFirst(label, previous, active, now)
+      assert(previous == nil and now == time)
+      trace[#trace + 1] = label .. ":" .. tostring(active)
+    end
+    function RecordSecond(label, now)
+      trace[#trace + 1] = label .. ":" .. now
+    end
+    ObserveMode(1, true)
+    ObserveMode(2, true)
+    time = 5
+    ObserveMode(2, false)
+    ObserveMode(3, true)
+    ObserveMode(3, false)
+    ObserveMode(4, true)
+    local events = table.concat(trace, ",")
+    assert(events == "1,first:true,2,second:0,2,second:notify,second:5,3,third:false,3,third:nil,4")
+    return events
+  "#;
+  check(sample, exercise, &["elseif", " = GetTime()"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_guard_locals_before_list_and_record_call_arguments() -> Result<()> {
+  let sample = r#"
+    function CollectList(records, key, target)
+      for index, entry in ipairs(records) do
+        if entry and entry.enabled then
+          local group = entry.group
+          if group == key then
+            table.insert(target, {index, entry})
+          end
+        end
+      end
+    end
+
+    function CollectRecord(records, key, target)
+      for index, entry in ipairs(records) do
+        if entry and entry.enabled then
+          local group = entry.group
+          if group == key then
+            table.insert(target, {slot = index, record = entry})
+          end
+        end
+      end
+    end
+  "#;
+  let exercise = r#"
+    local reads = {}
+    local function record(name, enabled, group)
+      return setmetatable({}, {__index = function(_, field)
+        reads[#reads + 1] = name .. "." .. field
+        if field == "enabled" then return enabled end
+        assert(enabled and field == "group")
+        return group
+      end})
+    end
+    local chosen = record("chosen", true, "alpha")
+    local absent = record("absent", true, "beta")
+    local disabled = record("disabled", false, "alpha")
+    local records = {disabled, chosen, absent}
+    local list, entries = {}, {}
+    CollectList(records, "alpha", list)
+    CollectRecord(records, "alpha", entries)
+    assert(#list == 1 and list[1][1] == 2 and list[1][2] == chosen)
+    assert(#entries == 1 and entries[1].slot == 2 and entries[1].record == chosen)
+    local oneLoop = "disabled.enabled,chosen.enabled,chosen.group,absent.enabled,absent.group"
+    local trace = table.concat(reads, ",")
+    assert(trace == oneLoop .. "," .. oneLoop)
+    return trace
+  "#;
+  check(sample, exercise, &["table.insert"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_call_result_when_a_later_guard_uses_its_flag() -> Result<()> {
+  let sample = r#"
+    function CheckVisible(view)
+      local found = false
+      local entry = view.Fetch()
+      if entry then
+        found = true
+      end
+      if found == false then
+        Notify()
+        return "missing"
+      end
+      return "visible"
+    end
+  "#;
+  let exercise = r#"
+    local result, trace = nil, {}
+    local view = {Fetch = function()
+      trace[#trace + 1] = "fetch"
+      return result
+    end}
+    function Notify() trace[#trace + 1] = "notify" end
+    assert(CheckVisible(view) == "missing")
+    result = false
+    assert(CheckVisible(view) == "missing")
+    result = 0
+    assert(CheckVisible(view) == "visible")
+    result = {}
+    assert(CheckVisible(view) == "visible")
+    local events = table.concat(trace, ",")
+    assert(events == "fetch,notify,fetch,notify,fetch,fetch")
+    return events
+  "#;
+  check(sample, exercise, &[".Fetch()", "Notify()"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_field_receiver_below_the_next_call() -> Result<()> {
+  let sample = r#"
+    function Update(actor, score)
+      local profile = actor.profile
+      profile.score = score
+      Publish(actor)
+    end
+
+    function Apply(score)
+      local profile = Fetch()
+      profile.score = score
+      Publish()
+    end
+
+    function UpdateMethod(actor, score)
+      local profile = actor.profile
+      profile.score = score
+      actor:Publish("profile")
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local log, observed = {}, nil
+      local function record(value) log[#log + 1] = tostring(value) end
+      local profile = setmetatable({}, {__newindex = function(_, key, value)
+        assert(key == "score")
+        observed = value
+        record(value)
+      end})
+      local actor = setmetatable({}, {__index = function(_, key)
+        assert(key == "profile")
+        record("lookup")
+        return profile
+      end})
+      function actor:Publish(kind)
+        assert(self == actor and kind == "profile")
+        record("method " .. observed)
+      end
+      function Fetch() record("fetch"); return profile end
+      function Publish(current)
+        assert(current == actor or current == nil)
+        record("published " .. observed)
+      end
+      Update(actor, 33)
+      Apply(57)
+      UpdateMethod(actor, 71)
+      local trace = table.concat(log, ",")
+      assert(trace == "lookup,33,published 33,fetch,57,published 57,lookup,71,method 71")
+      return trace
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_entry_locals_before_a_closure_and_a_bare_return() -> Result<()> {
+  let sample = r#"
+    local unused = 83
+    function Complete(key)
+      local ready = false
+      local previous = key
+      return
+    end
+  "#;
+  check(
+    sample,
+    "assert(select('#', Complete('done')) == 0); return 'ok'",
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn returns_the_local_assigned_from_a_call_after_a_guard() -> Result<()> {
+  let sample = r#"
+    function EnsurePanel()
+      local panel = FindPanel()
+      if panel then return end
+      panel = OpenPanel()
+      return panel
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local current, opened = nil, 0
+      function FindPanel() return current end
+      function OpenPanel()
+        opened = opened + 1
+        current = {}
+        return current, "ignored"
+      end
+      local panel, extra = EnsurePanel()
+      assert(panel == current and extra == nil and opened == 1)
+      assert(select('#', EnsurePanel()) == 0 and opened == 1)
+      return 'ok'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_entry_declarations_before_call_assignments() -> Result<()> {
+  let sample = r#"
+    function Apply(id)
+      local member, view, mark
+      member = ReadMember(id)
+      if not member then return end
+      view = member.GetView()
+      if not view then return end
+      mark = view.CreateMark(id)
+      mark.Show()
+      if mark then member.AfterMark(mark) end
+    end
+
+    function Resolve(slot)
+      local view, marker
+      view, marker = ReadView(slot, 47)
+      if not view then return end
+      return view, marker
+    end
+
+    function Invoke(callback, token)
+      local first, second
+      first, second = callback()
+      if not first then return end
+      return token, first, second
+    end
+
+    local function cached(value, tag) return value, tag end
+    function FromUpvalue(value)
+      local object, tag
+      object, tag = cached(value, 43)
+      if not object then return end
+      Record(tag)
+      return object, tag
+    end
+
+    function FromMethod(control)
+      local low, high
+      low, high = control:Bounds(12)
+      if not low then return end
+      return low, high
+    end
+
+    function FromMember(provider)
+      local value
+      value = provider.Read(nil, false)
+      if not value then return end
+      Record(value)
+      return value
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      function Record(value) trace[#trace + 1] = tostring(value) end
+      local mark = {Show = function() Record('show') end}
+      local actor = {
+        GetView = function()
+          Record('view')
+          return {CreateMark = function(id)
+            assert(id == 7)
+            Record('create')
+            return mark
+          end}
+        end,
+        AfterMark = function(created) assert(created == mark) Record('after') end,
+      }
+      function ReadMember(id)
+        Record(id)
+        if id == 7 then return actor end
+        if id == 8 then return {GetView = function() Record('no view') end} end
+      end
+      member, view = 'global member', 'global view'
+      Apply(7)
+      Apply(8)
+      Apply(9)
+      assert(member == 'global member' and view == 'global view')
+      function ReadView(slot, argument)
+        assert(argument == 47)
+        if slot == 1 then return member, nil, 'discarded' end
+      end
+      assert(select('#', Resolve(0)) == 0 and select('#', Resolve(1)) == 2)
+      local resolved, marker = Resolve(1)
+      assert(resolved == member and marker == nil)
+      assert(select('#', Invoke(function() return nil, 4 end, 'token')) == 0)
+      local token, first, second = Invoke(function() return 0, false end, 'token')
+      assert(token == 'token' and first == 0 and second == false)
+      local object, tag = FromUpvalue(actor)
+      assert(object == actor and tag == 43)
+      local control = {}
+      function control:Bounds(n) assert(self == control and n == 12) return 2, 8 end
+      local low, high = FromMethod(control)
+      assert(low == 2 and high == 8)
+      assert(FromMember{Read = function(a, b) assert(a == nil and b == false) return 4 end} == 4)
+      return table.concat(trace, ',')
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_a_comparison_local_below_the_returned_choice() -> Result<()> {
+  let sample = r#"
+    function CanPreview(actor)
+      local preview = GetPreviewSource()
+      return preview == PREVIEW_TYPE.OWNED and actor.complete
+    end
+    function CanKeep(actor)
+      local preview = GetPreviewSource()
+      return preview ~= PREVIEW_TYPE.OWNED or actor.complete
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local reads, source = 0, "peer"
+      PREVIEW_TYPE = {OWNED = "peer"}
+      function GetPreviewSource() return source end
+      local actor = setmetatable({}, {__index = function(_, key)
+        assert(key == 'complete')
+        reads = reads + 1
+        return 'selected'
+      end})
+      assert(CanPreview(actor) == 'selected' and CanKeep(actor) == 'selected')
+      source = 'member'
+      assert(CanPreview(actor) == false and CanKeep(actor) == true)
+      assert(reads == 2)
+      return 'ok'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn returns_a_local_after_concatenation_updates_it() -> Result<()> {
+  let sample = r#"
+    function MakePath(suffix)
+      local path = GetRoot()
+      path = path .. suffix
+      return path
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local root = setmetatable({}, {__concat = function(_, other)
+        calls = calls + 1
+        return "ui/" .. other
+      end})
+      function GetRoot() return root end
+      local path = MakePath("entries")
+      assert(path == "ui/entries" and calls == 1)
+      return path
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_locals_across_stores_and_table_fallbacks() -> Result<()> {
+  let sample = r#"
+    local saved
+    function ApplyEdit(edit)
+      local root = edit:GetRoot()
+      local text = edit:GetText()
+      saved = text
+      Refresh()
+    end
+    function ReadEdit()
+      return saved
+    end
+
+    function ExistingOrEmpty(fetch, key)
+      local row = fetch(key)
+      if not row then row = {} end
+      return row
+    end
+  "#;
+  let exercise = r#"
+    local calls = {}
+    local edit = {}
+    function edit:GetRoot()
+      assert(self == edit)
+      calls[#calls + 1] = "root"
+      return {}
+    end
+    function edit:GetText()
+      assert(self == edit)
+      calls[#calls + 1] = "text"
+      return "updated"
+    end
+    function Refresh()
+      assert(ReadEdit() == "updated")
+      calls[#calls + 1] = "refresh"
+    end
+    ApplyEdit(edit)
+
+    local row = {value = 7}
+    local function fetch(key)
+      calls[#calls + 1] = key
+      if key == "hit" then return row end
+      if key == "off" then return false end
+    end
+    assert(ExistingOrEmpty(fetch, "hit") == row)
+    local empty = ExistingOrEmpty(fetch, "off")
+    local other = ExistingOrEmpty(fetch, "miss")
+    assert(type(empty) == "table" and next(empty) == nil)
+    assert(type(other) == "table" and next(other) == nil and other ~= empty)
+    local trace = table.concat(calls, ",")
+    assert(trace == "root,text,refresh,hit,off,miss")
+    return trace
+  "#;
+  check(sample, exercise, &[":GetRoot()", ":GetText()", "Refresh()"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_return_values_in_their_original_scope() -> Result<()> {
+  let sample = r#"
+    function FindLink(fetch)
+      local row = fetch()
+      if row and row.url then
+        local id = tonumber(row.url)
+        if id and id ~= 0 then
+          return LinkType.Entry, id
+        end
+      end
+      return nil, nil
+    end
+
+    function ReadRow(key)
+      local row
+      row = Finder:Search(key)
+      return row
+    end
+  "#;
+  let exercise = r#"
+    LinkType = {Entry = "entry"}
+    local trace = {}
+    local function makeFetch(value)
+      return function()
+        trace[#trace + 1] = "fetch"
+        return value
+      end
+    end
+    local function empty(...)
+      local kind, id = ...
+      assert(select('#', ...) == 2 and kind == nil and id == nil)
+    end
+    empty(FindLink(makeFetch(nil)))
+    empty(FindLink(makeFetch({url = "0"})))
+    empty(FindLink(makeFetch({url = "bad"})))
+    local kind, id = FindLink(makeFetch({url = "42"}))
+    assert(kind == "entry" and id == 42)
+    Finder = {Search = function(self, key)
+      assert(self == Finder)
+      trace[#trace + 1] = key
+      if key == "hit" then return 0, "extra" end
+      return nil, "extra"
+    end}
+    local hit, extra = ReadRow("hit")
+    assert(hit == 0 and extra == nil)
+    assert(ReadRow("miss") == nil)
+    local events = table.concat(trace, ",")
+    assert(events == "fetch,fetch,fetch,fetch,hit,miss")
+    return events
+  "#;
+  check(sample, exercise, &["return nil, nil", "Finder:Search("])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_nil_locals_below_an_adjacent_field() -> Result<()> {
+  let sample = r#"
+    function ReportCoordinates(point)
+      local view = point.GetView()
+      local effect, reserved = nil
+      local x = point.x
+      local y = point.y
+      local z = point.z
+      if x and y and z then
+        effect = view.MakeEffect(x, y, z)
+      end
+      if effect then
+        ReportEffect(effect)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local view = {MakeEffect = function(x, y, z)
+      trace[#trace + 1] = "effect"
+      return x + y + z
+    end}
+    local point = {GetView = function()
+      trace[#trace + 1] = "view"
+      return view
+    end}
+    local coordinates = {x = 0, y = 3, z = 7}
+    setmetatable(point, {__index = function(_, key)
+      trace[#trace + 1] = key
+      return coordinates[key]
+    end})
+    function ReportEffect(effect) trace[#trace + 1] = effect end
+    ReportCoordinates(point)
+    coordinates.y = nil
+    ReportCoordinates(point)
+    local events = table.concat(trace, ",")
+    assert(events == "view,x,y,z,effect,10,view,x,y,z")
+    return events
+  "#;
+  check(
+    sample,
+    exercise,
+    &[".GetView()", ".MakeEffect(", "ReportEffect("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_branch_assignments_and_their_surrounding_slots() -> Result<()> {
+  let sample = r#"
+    function ReportFee(status)
+      local blocked = status == 1 or status == true
+      if blocked then
+        local fee = Config.Fee
+        Report(fee)
+        Report(fee + 1)
+      end
+    end
+
+    function ReportRoll()
+      local selected = 0
+      local result = Roll()
+      if result > 50 then selected = 1 end
+      Report(selected)
+    end
+
+    function ReportMap(view, count)
+      local restricted = false
+      local map = view.Map
+      if not view.Available or map == 6 then
+        restricted = true
+        count = 1
+      end
+      for index = 1, count do
+        Report(index)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Report(value) trace[#trace + 1] = value end
+    Config = setmetatable({}, {__index = function(_, key)
+      assert(key == "Fee")
+      trace[#trace + 1] = "fee"
+      return 9
+    end})
+    ReportFee(false)
+    ReportFee("1")
+    ReportFee(true)
+    ReportFee(1)
+    local roll = 50
+    function Roll()
+      trace[#trace + 1] = "roll"
+      return roll
+    end
+    ReportRoll()
+    roll = 51
+    ReportRoll()
+    ReportMap({Available = true, Map = 5}, 3)
+    ReportMap({Available = false, Map = 5}, 3)
+    ReportMap({Available = true, Map = 6}, 3)
+    local events = table.concat(trace, ",")
+    assert(events == "fee,9,10,fee,9,10,roll,0,roll,1,1,2,3,1,1")
+    return events
+  "#;
+  check(sample, exercise, &["Report(", "Roll()", "for "])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_guard_result_below_the_next_table_local() -> Result<()> {
+  let sample = r#"
+    function FillRecords(member, entries, result)
+      for _, entry in pairs(entries) do
+        local selected = false
+        local chosen = member.Get(entry.key)
+        if chosen == entry.expected then selected = true end
+        local samples = {}
+        for _, rule in ipairs(entry.rules) do
+          if rule.include then
+            local amount = member.Read(rule.id)
+            table.insert(samples, amount)
+          end
+        end
+        table.insert(result, {selected = selected, values = samples})
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local member = {
+      Get = function(key)
+        trace[#trace + 1] = "get:" .. key
+        return key == "owned" and 7 or 0
+      end,
+      Read = function(id)
+        trace[#trace + 1] = "read:" .. id
+        return id * 3
+      end,
+    }
+    local entries = {
+      {key = "owned", expected = 7, rules = {
+        {include = true, id = 5},
+        setmetatable({include = false}, {__index = function() error("excluded rule read") end}),
+      }},
+      {key = "missing", expected = 7, rules = {}},
+    }
+    local result = {}
+    FillRecords(member, {}, result)
+    assert(#result == 0 and #trace == 0)
+    FillRecords(member, entries, result)
+    assert(result[1].selected and #result[1].values == 1 and result[1].values[1] == 15)
+    assert(result[2].selected == false and #result[2].values == 0)
+    assert(result[1].values ~= result[2].values)
+    local calls = table.concat(trace, ",")
+    assert(calls == "get:owned,read:5,get:missing")
+    return calls
+  "#;
+  check(sample, exercise, &[".Get(", " = {}"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_scalar_local_reassigned_by_a_returned_call() -> Result<()> {
+  let sample = r#"
+    function ReplaceDefault(subject)
+      local value = 1
+      value = Read(subject)
+      return value
+    end
+    function ReplaceFlag(subject)
+      local value = false
+      value = subject:read()
+      return value
+    end
+  "#;
+  let exercise = r##"
+    local subject = {}
+    local trace = {}
+    function Read(value)
+      assert(value == subject)
+      trace[#trace + 1] = "read"
+      return nil, 4
+    end
+    function subject:read()
+      assert(self == subject)
+      trace[#trace + 1] = "method"
+      return false, 8
+    end
+    local function checkResult(expected, ...)
+      assert(select("#", ...) == 1 and (...) == expected)
+    end
+    checkResult(nil, ReplaceDefault(subject))
+    checkResult(false, ReplaceFlag(subject))
+    assert(table.concat(trace, ",") == "read,method")
+    return "single result"
+  "##;
+  check(sample, exercise, &[" = 1", " = false"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_an_unused_scalar_between_calls_to_preserve_their_bases() -> Result<()> {
+  let sample = r#"
+    ReadMarker("first")
+    local unused = 89
+    ReadMarker("second")
+    function MarkerCallback() return 3 end
+  "#;
+  let exercise = r#"
+    assert(table.concat(markers, ",") == "first,second" and MarkerCallback() == 3)
+    return "two markers"
+  "#;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  for optimization in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+    let mut recovered = Vec::new();
+    reconstruct_with_optimization(&original, &mut recovered, optimization)?;
+    let source = String::from_utf8(recovered)?;
+    assert_eq!(
+      source.contains("89"),
+      optimization == OptimizationLevel::Roundtrip
+    );
+    let vm = Lua::new();
+    vm.load("markers = {}; function ReadMarker(value) markers[#markers + 1] = value end")
+      .exec()?;
+    vm.load(&source).exec()?;
+    assert_eq!(vm.load(exercise).eval::<String>()?, "two markers");
+  }
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_entry_parameter_copies_before_direct_constant_stores() -> Result<()> {
+  let sample = r#"
+    function SetRange(option, source, target)
+      local configured = false
+      local unused = target
+      option.radius = 1280
+      return
+    end
+    function SetCost(option, source, target)
+      local unused = target
+      option.cost = 13000
+      return true
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local writes = {}
+      local option = setmetatable({}, {__newindex = function(_, key, value)
+        writes[#writes + 1] = key .. "=" .. value
+      end})
+      local function checkCost(...)
+        assert(select("#", ...) == 1 and (...) == true)
+      end
+      assert(select("#", SetRange(option, nil, {})) == 0)
+      checkCost(SetCost(option, nil, {}))
+      assert(table.concat(writes, ",") == "radius=1280,cost=13000")
+      return "configured"
+    "##,
+    &[".radius = 1280", ".cost = 13000"],
+  )?;
+  check_executable_roundtrip(sample)?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut optimized = Vec::new();
+  reconstruct_with_optimization(&original, &mut optimized, OptimizationLevel::Readable)?;
+  let compiled = Chunk::decode(&lua.load(&optimized).into_function()?.dump(false))?;
+  for callback in compiled.main.children {
+    assert!(callback.code.iter().all(|word| word & 63 != 0));
+  }
+  Ok(())
+}
+
+#[test]
+fn preserves_locals_used_once_in_branch_guards() -> Result<()> {
+  let sample = r#"
+    function Compare(api)
+      local rank = api.rank()
+      if rank == 1 then api.act(1) end
+    end
+    function CompareWithCall(api)
+      local rank = api.rank()
+      if rank == api.limit() then api.act(2) end
+    end
+    function Test(api)
+      local ready = api.ready()
+      if not ready then api.act(3) end
+    end
+    function Inline(api)
+      if not api.ready() then api.act(4) end
+    end
+    function Compound(api)
+      local ready = api.ready()
+      if ready and api.rank() == 1 then api.act(5) end
+    end
+    function ReturnLiteral(api)
+      local ready = api.ready()
+      if ready then return true end
+    end
+    function ReturnField(api, fallback)
+      local rank = api.rank()
+      if rank < 2 then return api.result.value end
+      return fallback
+    end
+    function ReturnExisting(api)
+      if api.ready() then return api end
+    end
+    function ClearGlobal(api)
+      local name = api.name()
+      if name == 'clear' then Selected = nil end
+    end
+    local saved
+    function StoreUpvalue(api)
+      local ready = api.ready()
+      if ready then saved = 4 end
+      return saved
+    end
+    function StoreField(api)
+      local name = api.name()
+      if name == 'clear' then Panel.visible = false end
+    end
+    function StoreInline(api)
+      if api.name() == 'clear' then Panel.selected = true end
+    end
+    function ContinueAfterReturn(api)
+      local ready = api.ready()
+      if not ready then return end
+      api.act(6)
+    end
+    function ContinueAfterInlineReturn(api)
+      if not api.ready() then return end
+      api.act(7)
+    end
+    function CompareBoolean(api, expected)
+      local rank = api.rank()
+      return rank == expected
+    end
+    function CompareInlineBoolean(api, expected)
+      return api.rank() == expected
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local api = {
+        rank = function() trace[#trace+1] = "rank"; return 1 end,
+        limit = function() trace[#trace+1] = "limit"; return 1 end,
+        ready = function() trace[#trace+1] = "ready"; return false end,
+        act = function(i) trace[#trace+1] = i end,
+      }
+      Compare(api)
+      CompareWithCall(api)
+      Test(api)
+      Inline(api)
+      Compound(api)
+      assert(table.concat(trace, ",") == "rank,1,rank,limit,2,ready,3,ready,4,ready")
+      assert(select('#', ReturnLiteral(api)) == 0)
+      assert(select('#', ReturnExisting(api)) == 0)
+      api.ready = function() return true end
+      Compound(api)
+      api.result = {value = "ok"}
+      assert(ReturnLiteral(api) and ReturnExisting(api) == api)
+      assert(ReturnField(api, "unused") == "ok")
+      api.rank = function() return 3 end
+      assert(ReturnField(api, "fallback") == "fallback")
+      Selected, Panel = 11, {visible = true}
+      api.name = function() return 'other' end
+      ClearGlobal(api)
+      StoreField(api)
+      StoreInline(api)
+      assert(Selected == 11 and Panel.visible and not Panel.selected)
+      api.name = function() return 'clear' end
+      ClearGlobal(api)
+      StoreField(api)
+      StoreInline(api)
+      assert(Selected == nil and not Panel.visible and Panel.selected)
+      assert(StoreUpvalue(api) == 4)
+      ContinueAfterReturn(api)
+      ContinueAfterInlineReturn(api)
+      assert(table.concat(trace, ','):sub(-3) == '6,7')
+      api.ready = function() return false end
+      local before = #trace
+      ContinueAfterReturn(api)
+      ContinueAfterInlineReturn(api)
+      assert(#trace == before)
+      assert(CompareBoolean(api, 3) and CompareInlineBoolean(api, 3))
+      assert(not CompareBoolean(api, 2) and not CompareInlineBoolean(api, 2))
+      return table.concat(trace, ",")
+    "#,
+    &[".rank()", ".ready() then", "act(5)"],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (index, (before, after)) in original
+    .main
+    .children
+    .iter()
+    .zip(&compiled.main.children)
+    .enumerate()
+  {
+    assert_eq!(before.signature, after.signature, "prototype {index}");
+    assert_eq!(before.code, after.code, "prototype {index}");
+    assert!(before.constants == after.constants, "prototype {index}");
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_nested_guard_locals_and_inline_tests() -> Result<()> {
+  let sample = r#"
+    function Nested(get)
+      local actor = get()
+      if actor then
+        local view = actor.GetView()
+        if view then actor.Notify(4) end
+      end
+    end
+    function Inline(get)
+      local actor = get()
+      if actor and actor.GetView() then actor.Notify(6) end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, view = {}, nil
+      local actor = {
+        GetView = function() trace[#trace+1] = "view"; return view end,
+        Notify = function(n) trace[#trace+1] = n end,
+      }
+      local function get() return actor end
+      Nested(function() end)
+      Inline(function() end)
+      Nested(get)
+      Inline(get)
+      view = {}
+      Nested(get)
+      Inline(get)
+      assert(table.concat(trace, ',') == 'view,view,view,4,view,6')
+      return 'checked'
+    "#,
+    &["    local view = ", ".GetView() then"],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(
+    original.main.children.len(),
+    compiled.main.children.len(),
+    "{source}"
+  );
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_assignments_to_parameter_slots() -> Result<()> {
+  let sample = r#"
+    function ResetUnused(options)
+      if not options then options = {} end
+    end
+    function ReportCount(count, emit)
+      count = 60
+      emit('count ' .. count)
+    end
+    function Defaults(a, b)
+      a, b = a or 4, b or 7
+      return a, b
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local output
+      ResetUnused(nil)
+      ResetUnused({})
+      ReportCount(3, function(text) output = text end)
+      assert(output == 'count 60')
+      local a, b = Defaults(nil, 2)
+      assert(a == 4 and b == 2)
+      return output
+    "#,
+    &[" or {}", " = 60"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(
+    original.main.children.len(),
+    compiled.main.children.len(),
+    "{source}"
+  );
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn preserves_local_call_arguments_and_parallel_list_values() -> Result<()> {
+  let sample = r#"
+    function OpenDialog(panel, show)
+      local path = "Normal/Example/Action"
+      show(panel.confirm, path)
+    end
+    function RecordValues(entries, out)
+      local id, first, second, third
+      for key, entry in pairs(entries) do
+        id = entry.Id(key)
+        first, second, third = entry.Read(id)
+        out[key] = {first, second, third}
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local panel = setmetatable({}, {__index = function(_, key) trace[#trace+1] = key; return 4 end})
+      OpenDialog(panel, function(n, path) assert(n == 4 and path == 'Normal/Example/Action') end)
+      assert(trace[1] == 'confirm')
+      local out = {}
+      local function entry(offset)
+        return {Id = function(key) return key + offset end, Read = function(id) return id, nil, id + 1 end}
+      end
+      RecordValues({entry(3), entry(5)}, out)
+      assert(out[1][1] == 4 and out[1][2] == nil and out[1][3] == 5)
+      assert(out[2][1] == 7 and out[2][2] == nil and out[2][3] == 8)
+      return 'checked'
+    "#,
+    &[" = \"Normal/Example/Action\"", ".Read("],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(
+    original.main.children.len(),
+    compiled.main.children.len(),
+    "{source}"
+  );
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn preserves_arithmetic_locals_and_inline_operands() -> Result<()> {
+  let sample = r#"
+    function SubtractLocal(read)
+      local count = read()
+      return count - 1
+    end
+    function SubtractInline(read)
+      return read() - 1
+    end
+    function NegateLocal(read)
+      local amount = read()
+      return -amount
+    end
+    function NegateInline(read)
+      return -read()
+    end
+    function LengthLocal(read)
+      local entries = read()
+      return #entries
+    end
+    function LengthInline(read)
+      return #read()
+    end
+    function NotLocal(read)
+      local flag = read()
+      return not flag
+    end
+    function NotInline(read)
+      return not read()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local reads = 0
+      local function read(value)
+        return function() reads = reads + 1; return value end
+      end
+      assert(SubtractLocal(read(8)) == 7 and SubtractInline(read(8)) == 7)
+      assert(NegateLocal(read(6)) == -6 and NegateInline(read(6)) == -6)
+      assert(LengthLocal(read({1, 2})) == 2 and LengthInline(read({1, 2})) == 2)
+      assert(NotLocal(read(nil)) and not NotInline(read(0)))
+      assert(reads == 8)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn scopes_branch_locals_before_unrelated_assignments_to_their_slots() -> Result<()> {
+  let sample = r#"
+    function Place(panel, position)
+      if position then
+        panel:Set(position[1], position[2])
+      else
+        local x, y = Cursor.GetPos()
+        panel:Set(x, y)
+      end
+      local item = panel:Read()
+      local tag = item:Tag()
+      return tag.id
+    end
+
+    function Select(panel, choice)
+      if choice == 1 then
+        local item = panel:Read()
+        panel:Set(item.id, 10)
+      elseif choice == 2 then
+        local item = panel:Read()
+        panel:Set(item.id, 20)
+      end
+      local item = panel:Read()
+      return item.id
+    end
+
+    function ReadShared(panel, choice)
+      local item
+      if choice then
+        item = panel:Read()
+      else
+        return nil
+      end
+      return item.id
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local reads = 0
+      local calls = {}
+      Cursor = {GetPos = function() reads = reads + 1; return 20, 30 end}
+      local panel = {
+        Set = function(_, x, y) calls[#calls+1] = x .. ',' .. y end,
+        Read = function() return {id = 7, Tag = function() return {id = 9} end} end,
+      }
+      assert(Place(panel, {5, 6}) == 9 and reads == 0)
+      assert(Place(panel, nil) == 9 and reads == 1)
+      assert(Select(panel, 1) == 7 and Select(panel, 2) == 7 and Select(panel, 3) == 7)
+      assert(table.concat(calls, ';') == '5,6;20,30;7,10;7,20')
+      assert(ReadShared(panel, true) == 7 and ReadShared(panel, false) == nil)
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn restores_nil_locals_before_the_first_temporary() -> Result<()> {
+  let sample = r#"
+    function ReadSlots(kind)
+      local first, second, third
+      if kind == Mode.First then first = Read("first") end
+      if kind == Mode.Second then second, third = Read("second"), Read("third") end
+      return first, second, third
+    end
+    function ReplacePair(read)
+      local a, b = false, nil
+      local function current() return a, b end
+      a, b = read("left", current), read("right", current)
+      return current
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      Mode = {First = 1, Second = 2}
+      local trace = {}
+      function Read(name)
+        trace[#trace + 1] = name
+        return name == "third" and 0 or false
+      end
+      local a,b,c = ReadSlots(1)
+      assert(a == false and b == nil and c == nil)
+      a,b,c = ReadSlots(2)
+      assert(a == nil and b == false and c == 0)
+      a,b,c = ReadSlots(3)
+      assert(a == nil and b == nil and c == nil)
+      local current = ReplacePair(function(name, get)
+        local left,right = get()
+        assert(left == false and right == nil)
+        trace[#trace + 1] = name
+        return name, 99
+      end)
+      local left,right = current()
+      assert(left == "left" and right == "right")
+      return table.concat(trace, ",")
+    "#,
+    &[r#"Read("second"), Read("third")"#],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let recompiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let (before, after) = (&original.main.children[0], &recompiled.main.children[0]);
+  assert_eq!(before.signature, after.signature);
+  assert_eq!(before.code, after.code);
+  Ok(())
+}
+
+#[test]
+fn localizes_branch_initializers_without_shadowing_shared_slots() -> Result<()> {
+  let sample = r#"
+    function CheckMap()
+      local member = GetActiveMember()
+      if member then
+        local areaId = member.GetAreaId()
+        return HasArea(areaId)
+      end
+    end
+    function ReadAfterBranch(selected)
+      local value
+      if selected then value = MakeValue() end
+      return value
+    end
+    function ReadCaptured(selected, watch)
+      local value
+      watch(function() return value end)
+      if selected then
+        value = MakeValue()
+        return ReadBack()
+      end
+    end
+    function KeepOuterNil(key)
+      local chosen = FindFirst(key)
+      local fallback
+      if not chosen then
+        fallback = FindSecond(key)
+        if not fallback then return end
+        chosen = fallback.GetNext()
+      end
+      return Finish(chosen)
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local current, get
+      function GetActiveMember() return current end
+      function HasArea(areaId) return areaId, "checked" end
+      function MakeValue() return 0 end
+      function ReadBack() return get() end
+      assert(select("#", CheckMap()) == 0)
+      current = { GetAreaId = function() return 42 end }
+      local areaId, result = CheckMap()
+      assert(areaId == 42 and result == "checked")
+      assert(ReadAfterBranch(true) == 0 and ReadAfterBranch(false) == nil)
+      local function watch(fn) get = fn; assert(get() == nil) end
+      assert(ReadCaptured(true, watch) == 0 and get() == 0)
+      assert(select("#", ReadCaptured(false, watch)) == 0 and get() == nil)
+      function FindFirst(key) if key == 1 then return "first" end end
+      function FindSecond(key) if key == 2 then return { GetNext = function() return "second" end } end end
+      function Finish(value) return value end
+      assert(KeepOuterNil(1) == "first" and KeepOuterNil(2) == "second")
+      assert(select("#", KeepOuterNil(3)) == 0)
+      return "checked"
+    "##,
+    &["    local areaId = "],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  for index in [0, 3] {
+    let (before, after) = (
+      &original.main.children[index],
+      &compiled.main.children[index],
+    );
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+    assert!(
+      before.constants == after.constants,
+      "constant order changed"
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn localizes_initializers_after_earlier_branch_statements() -> Result<()> {
+  let sample = r#"
+    function EndSession(member, lookup)
+      if member then
+        member.Stop()
+        member.Clear()
+        local nextMember = lookup()
+        if nextMember then nextMember.Finish() end
+      end
+    end
+    function ReadCount(member)
+      if member.Active() and member.GetEntry() then
+        local entry = member.GetEntry()
+        local count = entry.Count
+        member.Remove()
+      end
+    end
+    function KeepShared(take, lookup, visit)
+      local selected
+      local read = function() return selected end
+      if take then
+        visit(read)
+        selected = lookup()
+        visit(read)
+      end
+      return selected, read
+    end
+    function ReadPanel(event)
+      local message
+      if event == "focus" then
+        OpenPanel()
+      elseif event == "message" then
+        CheckPanel()
+        message = ReadMessage()
+        ShowMessage(message)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function push(x) trace[#trace+1] = x end
+      local member = {
+        Stop = function() push("stop") end,
+        Clear = function() push("clear") end,
+        Active = function() push("active"); return true end,
+        GetEntry = function()
+          push("entry")
+          return setmetatable({}, {__index = function(_, key) push(key); return 12 end})
+        end,
+        Remove = function() push("remove") end,
+      }
+      EndSession(nil, function() error("unexpected lookup") end)
+      EndSession(member, function()
+        push("lookup")
+        return {Finish = function() push("finish") end}
+      end)
+      EndSession(member, function() push("empty") end)
+      ReadCount(member)
+      local visits = 0
+      local selected, read = KeepShared(true, function() return 0 end, function(observe)
+        visits = visits + 1
+        assert(observe() == (visits == 2 and 0 or nil))
+      end)
+      assert(selected == 0 and read() == 0 and visits == 2)
+      function OpenPanel() push("open") end
+      function CheckPanel() push("check") end
+      function ReadMessage() push("message"); return "accepted" end
+      function ShowMessage(message) push(message) end
+      ReadPanel("focus")
+      ReadPanel("message")
+      assert(table.concat(trace, ","):sub(-27) == "open,check,message,accepted")
+      return table.concat(trace, ",")
+    "#,
+    &[".Clear()\n    local ", ".Count"],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  for index in [0, 1, 3] {
+    let (before, after) = (
+      &original.main.children[index],
+      &compiled.main.children[index],
+    );
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+    assert!(
+      before.constants == after.constants,
+      "constant order changed"
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_sibling_branch_locals_in_their_own_scopes() -> Result<()> {
+  let sample = r#"
+    function ShowChoice(frame)
+      local name = frame:GetName()
+      if name == "left" then
+        local item = frame:Lookup("first")
+        item:Show()
+      elseif name == "right" then
+        local item = frame:Lookup("second")
+        item:Show()
+      end
+    end
+    function ReadActors(id, owner, alternate)
+      local actor = GetMember(owner)
+      local first
+      if IsMember(id) then first = GetMember(id) else first = GetPeer(id) end
+      local second
+      if IsMember(alternate) then second = GetMember(alternate) else second = GetPeer(alternate) end
+    end
+    function FindLinkedPeer(member)
+      local marker = member.GetMarker(2)
+      if marker then
+        local link = GetPeer(marker.id)
+        if link and (link.kind == 3 or link.kind == 4) then return link end
+      end
+      return nil
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function log(value) trace[#trace+1] = value end
+      local frame = {
+        GetName = function(self) return self.name end,
+        Lookup = function(_, item) return {Show = function() log(item) end} end,
+      }
+      for _, name in ipairs({"left", "right", "other"}) do
+        frame.name = name
+        ShowChoice(frame)
+      end
+      function IsMember(id) log("is"..id); return id == 1 end
+      function GetMember(id) log("member"..id); return id end
+      function GetPeer(id) log("peer"..id); return id end
+      ReadActors(1, 9, 2)
+      assert(table.concat(trace, ',') == 'first,second,member9,is1,member1,is2,peer2')
+      function GetPeer(id) if id == 2 then return {kind = 4} end end
+      assert(FindLinkedPeer({GetMarker = function() return {id = 2} end}).kind == 4)
+      assert(select('#', FindLinkedPeer({GetMarker = function() return {id = 0} end})) == 1)
+      assert(FindLinkedPeer({GetMarker = function() end}) == nil)
+      return 'checked'
+    "#,
+    &[":Lookup(\"first\")", ":Lookup(\"second\")"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(
+    original.main.children.len(),
+    compiled.main.children.len(),
+    "{source}"
+  );
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn successive_loops_reuse_slots_without_sharing_locals() -> Result<()> {
+  let sample = r#"
+    local first, second
+    function SetSources(a, b)
+      first = a
+      second = b
+    end
+    local maps, names
+    function BuildNumeric()
+      maps = {}
+      for index = 1, MAP_COUNT do
+        local key = first[index]
+        maps[key] = index
+      end
+      names = {}
+      for index = 1, NAME_COUNT do
+        local key = second[index]
+        names[key] = index
+      end
+    end
+    function BuildGeneric()
+      maps = {}
+      for index, item in ipairs(first) do
+        local key = item.key
+        maps[key] = index
+      end
+      names = {}
+      for index, item in ipairs(second) do
+        local key = item.key
+        names[key] = index
+      end
+    end
+    function BuildWhile()
+      maps = {}
+      local index = 1
+      while index <= MAP_COUNT do
+        local key = first[index]
+        maps[key] = index
+        index = index + 1
+      end
+      names = {}
+      index = 1
+      while index <= NAME_COUNT do
+        local key = second[index]
+        names[key] = index
+        index = index + 1
+      end
+    end
+    function BuildRepeat()
+      maps = {}
+      local index = 1
+      repeat
+        local key = first[index]
+        maps[key] = index
+        index = index + 1
+      until index > MAP_COUNT
+      names = {}
+      index = 1
+      repeat
+        local key = second[index]
+        names[key] = index
+        index = index + 1
+      until index > NAME_COUNT
+    end
+    function Lookup(map, name)
+      return maps[map], names[name]
+    end
+    function ReplaceMap(table)
+      maps = table
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local replacement, calls = {}, {}
+      local first = setmetatable({}, {__index = function(_, index)
+        calls[#calls + 1] = "m" .. index
+        if index == 1 then ReplaceMap(replacement) end
+        return "map" .. index
+      end})
+      local second = setmetatable({}, {__index = function(_, index)
+        calls[#calls + 1] = "n" .. index
+        return "name" .. index
+      end})
+      MAP_COUNT, NAME_COUNT = 2, 2
+      SetSources(first, second)
+      BuildNumeric()
+      local map, name = Lookup("map1", "name2")
+      assert(map == 1 and name == 2 and replacement.map1 == 1 and replacement.map2 == 2)
+      BuildWhile()
+      map, name = Lookup("map2", "name1")
+      assert(map == 2 and name == 1)
+      BuildRepeat()
+      map, name = Lookup("map1", "name2")
+      assert(map == 1 and name == 2 and replacement.map2 == 2)
+      assert(table.concat(calls, ",") == "m1,m2,n1,n2,m1,m2,n1,n2,m1,m2,n1,n2")
+      SetSources({{key = "A"}, {key = "B"}}, {{key = "C"}})
+      BuildGeneric()
+      map, name = Lookup("B", "C")
+      assert(map == 2 and name == 1)
+      return table.concat(calls, ",")
+    "#,
+    &[
+      " = 1, MAP_COUNT do",
+      " in ipairs(",
+      " <= NAME_COUNT do",
+      "local key",
+    ],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn repeat_predicate_reads_the_current_iteration_value() -> Result<()> {
+  check(
+    r#"
+      function Collect(fetch, accept)
+        local index, selected = 1, {}
+        repeat
+          local value = fetch(index)
+          if value then
+            local key = index + 10
+            selected[key] = value
+          end
+          index = index + 1
+        until accept(index, value)
+        return selected, index
+      end
+    "#,
+    r#"
+      local arguments = {}
+      local selected, nextIndex = Collect(function(index)
+        if index == 1 then return "first" end
+        if index == 3 then return "stop" end
+      end, function(nextIndex, value)
+        arguments[#arguments + 1] = nextIndex .. "/" .. tostring(value)
+        return value == "stop"
+      end)
+      assert(nextIndex == 4 and selected[11] == "first" and selected[12] == nil and selected[13] == "stop")
+      assert(table.concat(arguments, ",") == "2/first,3/nil,4/stop")
+      return nextIndex
+    "#,
+    &["repeat", "until "],
+  )
+}
+
+#[test]
+fn keeps_later_initializers_inside_their_loop() -> Result<()> {
+  let sample = r#"
+    function CopyLimits(entries, limits, result)
+      for _, entry in pairs(entries) do
+        local kind = entry.kind
+        local info = limits[kind]
+        result[kind] = info.max
+      end
+    end
+    function CountBefore(entries, count, strength)
+      local position = 0
+      for index, entry in pairs(entries) do
+        local entryCount = tonumber(entry.count)
+        local entryStrength = tonumber(entry.strength)
+        if entryCount <= count and entryStrength <= strength then
+          position = index + 1
+        end
+      end
+      return position
+    end
+    function ObserveReads(entries, inspect)
+      local carried = 5
+      local observers = {}
+      for i = 1, #entries do
+        inspect(carried)
+        local value = entries[i]
+        local adjusted = value + carried
+        observers[i] = function() return adjusted end
+        carried = adjusted
+      end
+      return observers, carried
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local result = {}
+      CopyLimits({{kind = 3}, {kind = 4}}, {{}, {}, {max = 80}, {max = 90}}, result)
+      assert(result[3] == 80 and result[4] == 90)
+      local position = CountBefore({{count = '2', strength = '5'}, {count = '3', strength = '8'}}, 3, 6)
+      assert(position == 2 and CountBefore({}, 0, 0) == 0)
+      local inspected = {}
+      local observers, final = ObserveReads({2, 3}, function(n) inspected[#inspected + 1] = n end)
+      assert(observers[1]() == 7 and observers[2]() == 10 and final == 10)
+      assert(table.concat(inspected, ',') == '5,7')
+      return 'checked'
+    "#,
+    &[".kind", ".strength", ".count"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  for index in [0, 1] {
+    let (before, after) = (
+      &original.main.children[index],
+      &compiled.main.children[index],
+    );
+    let source = String::from_utf8_lossy(&recovered);
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn while_setup_initializers_stay_with_their_iteration() -> Result<()> {
+  let sample = r#"
+    function LastSegment(path)
+      local start = 1
+      while true do
+        local found = string.find(path, "/", start)
+        if not found then break end
+        start = found + 1
+      end
+      return string.sub(path, start)
+    end
+    function ReadUntilStop(read)
+      local latest = 0
+      while true do
+        local keepGoing
+        latest, keepGoing = read(latest)
+        if not keepGoing then break end
+      end
+      return latest
+    end
+    function KeepIterations(get, save)
+      while true do
+        local value = get()
+        if not value then break end
+        save(function() return value end)
+      end
+    end
+    function VisitWhile(ready, get, save)
+      while ready() do
+        local item = get()
+        save(item)
+        save(item)
+      end
+    end
+    function VisitItems(window)
+      local item
+      local box = window:Lookup("box")
+      local count = box:GetCount()
+      local index = 0
+      while count > index do
+        item = box:Lookup(index)
+        if item then item:Show() end
+        index = index + 1
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      assert(LastSegment("") == "" and LastSegment("folder/") == "")
+      assert(LastSegment("name") == "name" and LastSegment("dir/path/name") == "name")
+      local reads = {}
+      local last = ReadUntilStop(function(previous)
+        reads[#reads+1] = previous
+        if previous == 0 then return 1, 0 end
+        if previous == 1 then return 2, true end
+        return false, nil
+      end)
+      assert(last == false and table.concat(reads, ",") == "0,1,2")
+      local values = {10, 0, false}
+      local i, saved = 0, {}
+      KeepIterations(function() i = i + 1; return values[i] end,
+        function(capture) saved[#saved+1] = capture end)
+      assert(i == 3 and #saved == 2 and saved[1]() == 10 and saved[2]() == 0)
+      local steps, seen = 0, {}
+      VisitWhile(function() steps = steps + 1; return steps < 3 end,
+        function() return "item" .. steps end, function(item) seen[#seen+1] = item end)
+      assert(steps == 3 and table.concat(seen, ",") == "item1,item1,item2,item2")
+      local shown = {}
+      local box = {
+        GetCount = function() return 3 end,
+        Lookup = function(_, index)
+          if index ~= 1 then return {Show = function() shown[#shown+1] = index end} end
+        end,
+      }
+      VisitItems({Lookup = function(_, key) assert(key == "box"); return box end})
+      assert(table.concat(shown, ",") == "0,2")
+      return "while setup"
+    "#,
+    &["while true do\n    local "],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  for index in [0, 3, 4] {
+    let (before, after) = (
+      &original.main.children[index],
+      &compiled.main.children[index],
+    );
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+    assert!(
+      before.constants == after.constants,
+      "constant order changed"
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_guard_temporaries_local_before_a_later_nil_declaration() -> Result<()> {
+  let sample = r#"
+    function BuildMessages()
+      local messages = {}
+      if HasWarning then
+        local message = MakeWarning()
+        table.insert(messages, message)
+      end
+      if HasActiveView() or HasProjectView() or HasFallbackView() then
+        local view = GetView()
+        local title = GetTitle(view.Map, view.Instance)
+        if title then
+          local message = FormatTitle(title)
+          table.insert(messages, message)
+        end
+      end
+      local result = nil
+      for _, text in ipairs(messages) do
+        if not result then
+          result = ""
+        end
+        result = result .. text
+      end
+      return result
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local visible, title = false, "South"
+      function MakeWarning() return "warning:" end
+      function HasActiveView() return false end
+      function HasProjectView() return visible end
+      function HasFallbackView() assert(not visible); return false end
+      function GetView() assert(visible); return {Map = 541, Instance = 9} end
+      function GetTitle(map, copy) assert(map == 541 and copy == 9); return title end
+      function FormatTitle(name) return "[" .. name .. "]" end
+      assert(BuildMessages() == nil)
+      HasWarning = true
+      assert(BuildMessages() == "warning:")
+      visible = true
+      assert(BuildMessages() == "warning:[South]")
+      HasWarning = false
+      assert(BuildMessages() == "[South]")
+      title = nil
+      assert(BuildMessages() == nil)
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_iterator_captures_lexical_after_a_preceding_branch_closes() -> Result<()> {
+  let sample = r#"
+    function BuildMenu(includeFirst, entries)
+      local menu
+      if includeFirst then
+        local announce = function() Report("first") end
+        local action = function() announce() end
+        menu = {{activate = action}}
+      end
+      for name, value in pairs(entries) do
+        menu = menu or {}
+        table.insert(menu, {activate = function() Report(name, value) end})
+      end
+      return menu
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local collected = {}
+      function Report(key, value)
+        assert(collected[key] == nil)
+        collected[key] = value or true
+      end
+      local menu = BuildMenu(true, {Ari = 10, Bo = 20})
+      assert(#menu == 3)
+      for _, item in ipairs(menu) do item.activate() end
+      assert(collected.first and collected.Ari == 10 and collected.Bo == 20)
+      collected = {}
+      local later = BuildMenu(false, {Bo = 30})
+      assert(#later == 1)
+      later[1].activate()
+      assert(collected.first == nil and collected.Bo == 30)
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn localizes_iteration_initializers_without_moving_live_or_captured_values() -> Result<()> {
+  let sample = include_str!("fixtures/iteration_locals.lua");
+  check(
+    sample,
+    r#"
+      local slots = { [1]=true, [2]=true, [3]=true }
+      local bag = { GetItem=function(key) return key==2 and {ready=false} or nil end }
+      assert(not AllItemsReady(bag, slots))
+      assert(AllItemsReady(bag, {[1]=true,[3]=true}))
+      local total = LastSample(3, function(i) return i~=2 and i or nil end)
+      assert(ReadFirstMatch(3, function(i) return i==2 and i or false end)==2)
+      local callbacks = {}
+      local last = CarryAcrossIterations(3,
+        function(i, prior) return prior+i end,
+        function(fn) callbacks[#callbacks+1]=fn end)
+      assert(total==4 and last==6 and callbacks[1]()==6 and callbacks[3]()==6)
+      local log = {}
+      local function read(i)
+        if i==2 then return false end
+        if i then return i end
+        return 1, 2, nil, 4, "tail"
+      end
+      local a, b, c, d, value = ReadBeforeAndAfter(2, read, function(x, y)
+        assert(x==y)
+        log[#log+1] = x
+      end)
+      assert(a==1 and b==2 and c==nil and d==4 and value=="tail")
+      assert(#log==2 and log[1]==1 and log[2]=="tail")
+      return "ok"
+    "#,
+    &["    local item = ", "    local value"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  // The item belongs after the generic loop's control slots. The other
+  // sample deliberately allocates its temporary before the numeric loop.
+  for i in [0, 3, 4] {
+    let (before, after) = (&original.main.children[i], &compiled.main.children[i]);
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+  }
+  Ok(())
+}
+
+#[test]
+fn discovers_the_names_actually_exported_by_a_package_module() -> Result<()> {
+  let sample = include_str!("fixtures/module_exports.lua");
+  check(
+    sample,
+    r#"
+    assert(PAGE_HOME==1 and PAGE_SETTINGS==9 and rawget(_G,"DISABLED")==false)
+    local index, disabled=OpenPage("SETTINGS")
+    assert(OnlyInCallback==nil and page_options.OnlyInCallback==14 and index==9 and disabled==false)
+    return "ok"
+  "#,
+    &[" in pairs(", "_G["],
+  )?;
+  let compiler = Lua::new();
+  let mut chunk = Chunk::decode(&compiler.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let alternate = Layout {
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    little_endian: !chunk.layout.little_endian,
+    ..chunk.layout
+  };
+  let foreign = Chunk::decode(&chunk.encode(alternate)?)?;
+  let mut source = Vec::new();
+  reconstruct(&foreign, &mut source)?;
+  let recompiled = Chunk::decode(&compiler.load(&source).into_function()?.dump(false))?;
+  for script in [&foreign, &recompiled] {
+    let names = luadec::exports::published_names(&script.main, "page_options");
+    assert_eq!(
+      names.into_iter().collect::<Vec<_>>(),
+      ["DISABLED", "OpenPage", "PAGE", "PAGE_HOME", "PAGE_SETTINGS"]
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn implicit_nil_keeps_arguments_captures_and_multiple_results() -> Result<()> {
+  check(
+    include_str!("fixtures/initial_nil.lua"),
+    r##"
+    StoredGlobal=19
+    assert(SaveArgument(false)==false and SaveArgument(31)==31)
+    assert(select("#",ClearSaved())==2 and ClearSaved()==nil and StoredGlobal==nil)
+    assert(select("#",BranchValue(false))==2 and BranchValue(false)==nil and BranchValue(true)==23)
+    assert(CapturedValue(function(save) save("kept") end)=="kept")
+    local first,n,last=LegacyValue(false,nil)
+    assert(select("#",LegacyValue(false,nil))==3 and first==false and n==2 and last==nil)
+    return "ok"
+  "##,
+    &["StoredGlobal = nil"],
+  )?;
+  Ok(())
+}
+
+#[test]
+fn keeps_entry_slots_for_locals_assigned_after_a_guard() -> Result<()> {
+  let sample = r#"
+    function LinkSource(option, memberId)
+      local marker, source, member
+      if IsMember(memberId) then member = GetMember(memberId) end
+      if not member then return end
+      marker = member.GetMarker(option)
+      if marker then source = marker.owner end
+      Push(source, memberId)
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local calls = {}
+      local function log(value) calls[#calls + 1] = value end
+      local owner = {}
+      function IsMember(id) log("is:" .. id); return id ~= 3 end
+      function GetMember(id)
+        log("get:" .. id)
+        return { GetMarker = function(option)
+          log("marker:" .. option)
+          if id == 1 then return {owner = owner} end
+        end }
+      end
+      function Push(source, id)
+        if id == 1 then assert(source == owner) else assert(source == nil and id == 2) end
+        log("push:" .. id)
+      end
+      for id = 1, 3 do assert(select("#", LinkSource("option", id)) == 0) end
+      local trace = table.concat(calls, ",")
+      assert(trace == "is:1,get:1,marker:option,push:1,is:2,get:2,marker:option,push:2,is:3")
+      return trace
+    "##,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_single_nil_declaration_inside_its_branch() -> Result<()> {
+  let sample = r#"
+    function Resolve(option, level)
+      local mirror = FindMirror(option)
+      if option and mirror and mirror ~= 0 then
+        local found
+        local member = FindMember()
+        if member then found = member.GetLevel(option) end
+        if found and found > 0 then
+          option = mirror
+          level = found
+        end
+      end
+      return option, level
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local calls, answer, member = {}, nil, nil
+      function FindMirror(option)
+        calls[#calls + 1] = "mirror"
+        if option then return 29 end
+      end
+      function FindMember()
+        calls[#calls + 1] = "member"
+        return member
+      end
+      local option, level = Resolve(false, 5)
+      assert(option == false and level == 5)
+      option, level = Resolve(12, 5)
+      assert(option == 12 and level == 5)
+      member = { GetLevel = function(option)
+        assert(option == 12)
+        calls[#calls + 1] = "level"
+        return answer, 99
+      end }
+      option, level = Resolve(12, 5)
+      assert(option == 12 and level == 5)
+      answer = 0
+      option, level = Resolve(12, 5)
+      assert(option == 12 and level == 5)
+      answer = 42
+      option, level = Resolve(12, 5)
+      assert(option == 29 and level == 42)
+      local trace = table.concat(calls, ",")
+      assert(trace == "mirror,mirror,member,mirror,member,level,mirror,member,level,mirror,member,level")
+      return trace
+    "##,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_nil_clear_after_using_the_local_in_a_branch() -> Result<()> {
+  let sample = r#"
+    function HidePopup()
+      local frame = FindPopup()
+      if frame then
+        frame:FadeIn(0)
+        frame:Hide()
+        frame = nil
+        PopupState.fading = false
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls, frame = {}, nil
+      function FindPopup() return frame end
+      PopupState = {fading = true}
+      HidePopup()
+      assert(PopupState.fading and #calls == 0)
+      frame = {
+        FadeIn = function(self, time)
+          assert(self == frame and time == 0)
+          calls[#calls + 1] = "fade"
+        end,
+        Hide = function(self)
+          assert(self == frame)
+          calls[#calls + 1] = "hide"
+        end,
+      }
+      HidePopup()
+      assert(not PopupState.fading and table.concat(calls, ",") == "fade,hide")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_captured_branch_local_before_implicit_return() -> Result<()> {
+  let sample = r#"
+    function Schedule()
+      if Pending() <= 0 then
+        local owner = CurrentFrame
+        FrameCall(function() return owner end)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local pending, callbacks = 1, {}
+      function Pending() return pending end
+      function FrameCall(callback) callbacks[#callbacks + 1] = callback end
+      CurrentFrame = {}
+      Schedule()
+      assert(#callbacks == 0)
+      pending = 0
+      local first = CurrentFrame
+      Schedule()
+      local second = {}
+      CurrentFrame = second
+      Schedule()
+      CurrentFrame = nil
+      assert(#callbacks == 2 and callbacks[1]() == first and callbacks[2]() == second)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_nil_locals_inside_conditional_loops() -> Result<()> {
+  let sample = r#"
+    function Walk(read, show)
+      while true do
+        local entry = read()
+        if not entry then break end
+        local text
+        if entry.visible then text = entry.text end
+        if text then show(text) end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local rows = {{visible = true, text = "first"}, {}, {visible = true, text = "last"}}
+      local index, trace = 0, {}
+      Walk(function()
+        index = index + 1
+        assert(index <= 4)
+        return rows[index]
+      end, function(text) trace[#trace + 1] = text end)
+      assert(index == 4 and table.concat(trace, ",") == "first,last")
+      return table.concat(trace, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)?;
+
+  check(
+    r#"
+      function Collect(read, save, done)
+        repeat
+          local value
+          local row = read()
+          if row then value = row.value end
+          save(function() return value end)
+        until done(value)
+      end
+    "#,
+    r#"
+      local rows = {{value = 5}, {}, {value = false}, {value = "stop"}}
+      local index, callbacks = 0, {}
+      Collect(function()
+        index = index + 1
+        assert(index <= 4)
+        return rows[index]
+      end, function(callback) callbacks[#callbacks + 1] = callback end,
+      function(value) return value == "stop" end)
+      assert(index == 4 and #callbacks == 4)
+      assert(callbacks[1]() == 5 and callbacks[2]() == nil)
+      assert(callbacks[3]() == false and callbacks[4]() == "stop")
+      return "captured"
+    "#,
+    &[],
+  )
+}
+
+#[test]
+fn iterator_names_preserve_scopes_captures_and_result_positions() -> Result<()> {
+  let sample = include_str!("fixtures/iterator_bindings.lua");
+  check(
+    sample,
+    r#"
+    local results = {}
+    Items({14, 19}, function(v) results[#results+1] = v end)
+    assert(table.concat(results, ",") == "14,19")
+    Keys({large=8}, function(k,v) assert(k=="large" and v==8) end)
+    local f = {}
+    Callbacks({{5,6},{7}}, function(cb) f[#f+1]=cb end)
+    for i, expected in ipairs({5,6,7}) do
+      local index, item=f[i]()
+      assert(index == (i==3 and 2 or 1) and item==expected)
+    end
+    Three(function(_, last) if not last then return 9, false, "third" end end,
+      function(v) assert(v=="third"); results[#results+1]=v end)
+    _, item = "global", "another global"
+    Globals({42}, function(cb)
+      local a,b,c=cb()
+      assert(a==_ and b==item and c==42)
+    end)
+    return table.concat(results, ",")
+  "#,
+    &[" in ipairs(", " in pairs("],
+  )?;
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  let mut debug = Vec::new();
+  reconstruct(&chunk, &mut debug)?;
+  assert!(String::from_utf8(debug)?.contains("for position, entry in ipairs("));
+  strip_debug(&mut chunk.main);
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  let source = String::from_utf8(source)?;
+  for expected in [
+    "for _, item in ipairs(",
+    "for key, value in pairs(",
+    "for _, _, ",
+    "for index, item_2 in ipairs(",
+  ] {
+    assert!(source.contains(expected), "missing {expected} in {source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn numeric_literals_preserve_power_precedence_and_signs() -> Result<()> {
+  check(
+    include_str!("fixtures/numeric_literals.lua"),
+    r#"
+      local base, exponent = PowerPair(2)
+      assert(base==4 and exponent==0.125)
+      local t={}; local calls=0
+      setmetatable(t,{__pow=function(a,b)
+        calls=calls+1
+        if a==t then assert(b==-3) else assert(a==-2 and b==t) end
+        return calls
+      end})
+      base,exponent=PowerPair(t)
+      assert(base==1 and exponent==2)
+      local key,list,tiny,last=NegativeFields(2)
+      assert(key==-9 and list==-12 and tiny==1e-8 and last==-9)
+      local a,b,c,d=SignedOperands(2)
+      assert(a==-0.25 and b==0.25 and c==4 and d=="2-2")
+      return tostring(calls)
+    "#,
+    &[
+      "(-2) ^ arg1",
+      "arg1 ^ -3",
+      "[-4]",
+      "1e-8",
+      "arg1 - -2",
+      "arg1 .. -2",
+    ],
+  )
+}
+
+#[test]
+fn floating_point_literals_round_trip_across_exponents_and_layouts() -> Result<()> {
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load("return 1").into_function()?.dump(false))?;
+  let equals = lua
+    .load(
+      r#"
+    local recovered, expected = ...
+    local value = recovered()
+    if expected ~= expected then return value ~= value end
+    return value == expected and (value ~= 0 or 1/value == 1/expected)
+  "#,
+    )
+    .into_function()?;
+  chunk.layout = Layout {
+    int: 2,
+    size_t: 8,
+    instruction: 8,
+    number: 4,
+    integral: false,
+    ..chunk.layout
+  };
+  for (width, fraction_bits, exponents) in [(4, 23, 256), (8, 52, 2048)] {
+    chunk.layout.number = width;
+    let fraction_mask = (1_u64 << fraction_bits) - 1;
+    let infinity = (exponents - 1) << fraction_bits;
+    let mut patterns = vec![0, 1, fraction_mask, infinity - 1, infinity, infinity + 1];
+    for exponent in 0..exponents {
+      let fraction = exponent.wrapping_mul(0x9e3779b97f4a7c15) & fraction_mask;
+      patterns.push((exponent << fraction_bits) | fraction);
+    }
+    for little_endian in [false, true] {
+      chunk.layout.little_endian = little_endian;
+      for &magnitude in &patterns {
+        for sign in [0, 1_u64 << (8 * width - 1)] {
+          let bits = magnitude | sign;
+          let expected = if width == 4 {
+            f64::from(f32::from_bits(bits as u32))
+          } else {
+            f64::from_bits(bits)
+          };
+          chunk.main.constants[0] = Constant::Number(bits);
+          let bytes = chunk.encode(chunk.layout)?;
+          let mut source = Vec::new();
+          reconstruct(&Chunk::decode(&bytes)?, &mut source)?;
+          assert!(
+            equals.call::<_, bool>((lua.load(&source).into_function()?, expected))?,
+            "{width}-byte number {bits:x} in {}",
+            String::from_utf8_lossy(&source)
+          );
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn function_declarations_keep_recursive_bindings_and_table_lookup_order() -> Result<()> {
+  check(
+    include_str!("fixtures/function_declarations.lua"),
+    r#"
+      local trace, installed = {}, {}
+      local callbacks = setmetatable({}, {
+        __newindex=function(_, k, fn) trace[#trace+1]="store."..k; installed[k]=fn end,
+        __index=installed
+      })
+      local api = setmetatable({}, {__index=function(_, k)
+        trace[#trace+1]="get."..k
+        if k == "callbacks" then return callbacks end
+      end})
+      local sum = Install(api, function() trace[#trace+1]="key"; return "chosen" end)
+      assert(table.concat(trace,",")=="get.callbacks,store.total,key")
+      assert(sum(5)==15 and installed.total(8)==36 and api["end"]()==installed.total)
+      assert(select('#', api.chosen(9))==3 and select(3,api.chosen(9))==false)
+      assert(Replace()()()=="second")
+      return table.concat(trace, ",")
+    "#,
+    &["local function ", ".callbacks.total(", "[\"end\"] = "],
+  )
+}
+
+#[test]
+fn list_constructor_does_not_keep_slots_reserved_for_a_later_recursive_local() -> Result<()> {
+  fn assert_instructions_match(before: &Function, after: &Function, source: &str) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert_eq!(before.children.len(), after.children.len(), "{source}");
+    assert!(before.constants == after.constants, "{source}");
+    for (left, right) in before.children.iter().zip(&after.children) {
+      assert_instructions_match(left, right, source);
+    }
+  }
+
+  let sample = r#"
+    local directions = {"north", "south", "east", "west", "inside", "outside"}
+    local state = {}
+    local function choose(n)
+      if n > 2 then return choose(n - 1) end
+      return directions[n], state
+    end
+    Choose = choose
+
+    function CountDown(number)
+      local start = math.ceil(number)
+      local tick = nil
+      tick = function(n)
+        if n > 0 then return tick(n - 1) end
+        return n
+      end
+      return tick, start
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local first, state = Choose(1)
+      local second, same = Choose(4)
+      assert(first == "north" and second == "south" and same == state)
+      local tick, start = CountDown(3.2)
+      assert(tick(3) == 0 and start == 4)
+      return table.concat({first, second}, ",")
+    "#,
+    &["\"north\", \"south\"", "local function "],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert!(!source.contains("__lua_setlist"), "{source}");
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_instructions_match(&original.main, &compiled.main, &source);
+  Ok(())
+}
+
+#[test]
+fn field_function_declarations_keep_captured_receivers_and_shared_handlers() -> Result<()> {
+  check(
+    include_str!("fixtures/field_functions.lua"),
+    r#"
+      local target, stored, trace = {}, {}, {}
+      local original = setmetatable({}, {__newindex=function(self, key, fn)
+        trace[#trace+1] = key
+        stored[key] = fn
+        assert(fn(target) == self)
+      end})
+      InstallBoard(original)
+      assert(table.concat(trace) == "OnScore" and stored.OnReset == nil)
+      assert(target.OnReset() == target)
+      assert(stored.OnScore(original) == target and target.OnReset() == original)
+      local callbacks = {}
+      local registered = InstallAliases(callbacks)
+      assert(registered == callbacks.OnJoin and registered == callbacks.OnLeave)
+      assert(registered() == callbacks)
+      return table.concat(trace)
+    "#,
+    &[".OnScore(", ".OnReset("],
+  )
+}
+
+#[test]
+fn retains_adjacent_scalar_declarations_before_table_locals() -> Result<()> {
+  let sample = r#"
+    module("LayoutWeights", package.seeall)
+    local base = 7000
+    local legacyWindowName = "examples/overview"
+    local legacyProfile = "examples/details"
+    local choices = {COMPACT = 1, EXPANDED = 2}
+    local weights = {[1] = 21, [2] = 37}
+
+    function Choose(name)
+      return choices[name]
+    end
+
+    function Amount(n)
+      return base + weights[n]
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local prize = LayoutWeights
+      assert(prize.Choose("COMPACT") == 1 and prize.Choose("EXPANDED") == 2)
+      assert(prize.Amount(1) == 7021 and prize.Amount(2) == 7037)
+      return tostring(prize.Amount(2))
+    "#,
+    &["examples/overview", "examples/details", "COMPACT = 1"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn reuses_the_local_returned_by_an_earlier_guard() -> Result<()> {
+  let sample = r#"
+    function ReadProfile()
+      local profile = 1
+      local actor = GetActor()
+      if not actor then return profile end
+      profile = actor.profile
+      return profile
+    end
+
+    function ReadDirectly()
+      local profile = 1
+      local actor = GetActor()
+      if not actor then return profile end
+      return actor.profile
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      function GetActor() return nil end
+      assert(ReadProfile() == 1 and ReadDirectly() == 1)
+      function GetActor() return {profile = 7} end
+      assert(ReadProfile() == 7 and ReadDirectly() == 7)
+      return tostring(ReadProfile())
+    "#,
+    &["if not ", ".profile"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_two_field_stores_with_a_direct_final_operand() -> Result<()> {
+  let sample = r#"
+    function Update(first, second)
+      Scores.attack, Scores.defense = first, second
+    end
+
+    function Clear()
+      Scores.attack, Scores.defense = nil, nil
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events, lookup = {}, 0
+      local function record(value) events[#events + 1] = value end
+      setmetatable(_G, {__index = function(_, name)
+        assert(name == "Scores")
+        lookup = lookup + 1
+        local id = lookup
+        record("lookup " .. id)
+        return setmetatable({}, {__newindex = function(_, key, value)
+          record(id .. " " .. key .. "=" .. tostring(value))
+        end})
+      end})
+      Update(21, 43)
+      Clear()
+      setmetatable(_G, nil)
+      local trace = table.concat(events, ",")
+      assert(trace == "lookup 1,lookup 2,2 defense=43,1 attack=21,lookup 3,lookup 4,4 defense=nil,3 attack=nil")
+      return trace
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_parallel_field_stores_without_reordering_writes() -> Result<()> {
+  let sample = r#"
+    local totals = {}
+    function SetTotals(table) totals = table end
+    function Update()
+      totals.bySeason, totals.overall = GetTotals()
+    end
+    function UpdateParameter(destination)
+      destination.bySeason, destination.overall = GetTotals()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events = {}
+      local first = setmetatable({}, {__newindex = function(_, key, value)
+        events[#events + 1] = key .. ":" .. value
+      end})
+      local replacement = {}
+      SetTotals(first)
+      function GetTotals()
+        events[#events + 1] = "call"
+        SetTotals(replacement)
+        return 6, 17
+      end
+      Update()
+      UpdateParameter(first)
+      local trace = table.concat(events, ",")
+      assert(trace == "call,overall:17,bySeason:6,call,overall:17,bySeason:6")
+      assert(next(replacement) == nil)
+      return trace
+    "#,
+    &[".bySeason,", ".overall = GetTotals()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_constant_order_for_a_staged_global_assignment() -> Result<()> {
+  let sample = r#"
+    function SetStaged()
+      local value = Read(PaletteChoice)
+      PaletteResult = value
+    end
+
+    function SetDirect()
+      PaletteResult = Read(PaletteChoice)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      for _, setter in ipairs({SetStaged, SetDirect}) do
+        local events = {}
+        setfenv(setter, setmetatable({}, {
+          __index = function(_, key)
+            events[#events + 1] = key
+            if key == "PaletteChoice" then return 6 end
+            assert(key == "Read")
+            return function(selection)
+              events[#events + 1] = "call"
+              assert(selection == 6)
+              return 17
+            end
+          end,
+          __newindex = function(_, key, value)
+            events[#events + 1] = key .. ":" .. value
+          end,
+        }))
+        setter()
+        assert(table.concat(events, ",") == "Read,PaletteChoice,call,PaletteResult:17")
+      end
+      return "checked"
+    "#,
+    &["PaletteResult = Read(PaletteChoice)"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn late_call_results_can_be_declared_in_the_for_body() -> Result<()> {
+  let sample = r#"
+    function Collect(page)
+      local active = {}
+      for index = 1, ReportCount(page) do
+        local key = ReportKey(1, page)
+        local kind, id, extra1, extra2 = ReportValue(key, index)
+        if kind == OPTION then active[id] = true end
+      end
+      return active
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      OPTION = 1
+      function ReportCount(page) assert(page == 12); return 3 end
+      function ReportKey(prefix, page) return prefix + page end
+      function ReportValue(key, index)
+        return index % 2, key * index, nil, 99
+      end
+      local active = Collect(12)
+      assert(active[13] and not active[26] and active[39])
+      return tostring(active[39])
+    "#,
+    &["for index = 1, ReportCount(", " = ReportValue("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
+  let sample = r#"
+    local last
+    function Choose()
+      local kind, id = Current()
+      if kind == "member" then
+        kind, id = Target()
+      end
+      local active
+      if kind == "unit" then active = id end
+      if active ~= last then
+        last = active
+        Report(active)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local current, target, calls = "unit", "unit", 0
+      local reports = {}
+      function Current() return current, 37 end
+      function Target() calls = calls + 1; return target, 59 end
+      function Report(value) reports[#reports + 1] = tostring(value) end
+      Choose()
+      Choose()
+      assert(calls == 0 and #reports == 1)
+      current = "member"
+      Choose()
+      target = "none"
+      Choose()
+      assert(calls == 2 and table.concat(reports, ",") == "37,59,nil")
+      return table.concat(reports, ",")
+    "#,
+    &[" = Target()", " == \"member\" then"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_parallel_assignments_to_upvalues_and_globals_in_store_order() -> Result<()> {
+  let sample = r#"
+    local cached = 7
+    function Update()
+      cached, Left, Right = Fetch()
+      return cached
+    end
+    function UpdateRepeatedGlobals()
+      Slot, Slot, cached = Fetch()
+      return cached
+    end
+    function UpdateRepeatedUpvalues()
+      cached, cached, Third = Fetch()
+      return cached
+    end
+    function Read()
+      return cached
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events = {}
+      local function bind(callback, first, second, third)
+        setfenv(callback, setmetatable({
+          Fetch = function()
+            events[#events + 1] = "fetch"
+            return first, second, third
+          end,
+        }, {
+          __newindex = function(_, key, value)
+            events[#events + 1] = key .. ":" .. Read() .. ":" .. value
+          end,
+        }))
+      end
+      bind(Update, 41, 44, 43)
+      bind(UpdateRepeatedGlobals, 51, 54, 53)
+      bind(UpdateRepeatedUpvalues, 61, 64, 63)
+      assert(Update() == 41 and Read() == 41)
+      assert(UpdateRepeatedGlobals() == 53 and Read() == 53)
+      assert(UpdateRepeatedUpvalues() == 61 and Read() == 61)
+      local result = table.concat(events, ",")
+      assert(result == "fetch,Right:7:43,Left:7:44,fetch,Slot:53:54,Slot:53:51,fetch,Third:53:63")
+      return result
+    "#,
+    &[", Left, Right = Fetch()", "Slot, Slot, "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn mixed_assignments_read_the_table_before_the_call() -> Result<()> {
+  let sample = r#"
+    local selected = 7
+    function Select()
+      Selection.main, selected, DefaultSelection = Query()
+      return selected
+    end
+    function Read()
+      return selected
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events = {}
+      local first = setmetatable({}, {
+        __newindex = function(table, key, value)
+          assert(key == "main")
+          events[#events + 1] = "field:" .. Read() .. ":" .. value
+          rawset(table, key, value)
+        end,
+      })
+      local replacement = {}
+      local receiver = first
+      setfenv(Select, setmetatable({
+        Query = function()
+          events[#events + 1] = "query"
+          receiver = replacement
+          return 33, 41, 44
+        end,
+      }, {
+        __index = function(_, key)
+          assert(key == "Selection")
+          events[#events + 1] = "lookup:" .. key
+          return receiver
+        end,
+        __newindex = function(_, key, value)
+          assert(key == "DefaultSelection")
+          events[#events + 1] = "default:" .. Read() .. ":" .. value
+        end,
+      }))
+      assert(Select() == 41 and Read() == 41)
+      assert(first.main == 33 and replacement.main == nil)
+      local result = table.concat(events, ",")
+      assert(result == "lookup:Selection,query,default:7:44,field:41:33")
+      return result
+    "#,
+    &["Selection.main, ", ", DefaultSelection = Query()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_multiple_result_initializers_inside_the_while_body() -> Result<()> {
+  let sample = r#"
+    function Collect()
+      local active = {}
+      while Continue() do
+        local key = ReadKey()
+        local kind, id, extra = ReadResult(key)
+        if kind == OPTION then active[id] = true end
+      end
+      return active
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      OPTION = 1
+      function Continue() calls = calls + 1; return calls < 4 end
+      function ReadKey() return calls + 10 end
+      function ReadResult(key) return key % 2, key * 2, 99 end
+      local active = Collect()
+      assert(calls == 4 and active[22] and not active[24] and active[26])
+      return tostring(calls)
+    "#,
+    &["while Continue() do", " = ReadResult("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_while_body_locals_after_the_loop_condition_setup() -> Result<()> {
+  let sample = r#"
+    function Refresh(data)
+      local index = 1
+      while true do
+        local button = Lookup(index)
+        if not button then break end
+        local info = data[index] or {}
+        local label = Find(button, index)
+        local title = info.title or ""
+        Record(label, title)
+        index = index + 1
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local seen, records = 0, {}
+      function Lookup(index)
+        seen = seen + 1
+        if index <= 2 then return {index = index} end
+      end
+      function Find(button, index) assert(button.index == index); return "row" .. index end
+      function Record(label, title) records[#records + 1] = label .. ":" .. title end
+      Refresh({{title = "news"}})
+      assert(seen == 3 and table.concat(records, ",") == "row1:news,row2:")
+      return table.concat(records, ",")
+    "#,
+    &[" = Lookup(", " = Find("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn copied_call_results_keep_their_pre_loop_local_slots() -> Result<()> {
+  let sample = r#"
+    local mapped
+    function Refresh(entries)
+      mapped = {}
+      local current, first, second, third
+      for key, entry in pairs(entries) do
+        current = ReadKey(key)
+        first, second, third = ReadProgress(key, entry, current)
+        mapped[RouteKey(key, entry, current)] = {first, second, third}
+      end
+    end
+    function ReadMapped() return mapped end
+  "#;
+  check(
+    sample,
+    r#"
+      function ReadKey(key) return key * 2 end
+      function ReadProgress(key, entry, current) return entry, current, key end
+      function RouteKey(key, entry, current) return current + entry end
+      Refresh({[5] = 11, [8] = 19})
+      local mapped = ReadMapped()
+      assert(table.concat(mapped[21], ",") == "11,10,5")
+      return table.concat(mapped[35], ",")
+    "#,
+    &[" in pairs(", " = ReadProgress("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn copied_varargs_keep_their_pre_loop_local_slots() -> Result<()> {
+  let sample = r#"
+    function Refresh(values, ...)
+      local mapped = {}
+      local first, second, third
+      for key, entry in pairs(values) do
+        local row = ReadKey(key, entry)
+        first, second, third = ...
+        mapped[row] = {first, second, third}
+      end
+      return mapped
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      function ReadKey(key, entry) return key + entry end
+      local mapped = Refresh({[7] = 2, [3] = 9}, 8, nil, 5)
+      assert(mapped[9][1] == 8 and mapped[9][2] == nil and mapped[9][3] == 5)
+      assert(mapped[12][1] == 8 and mapped[12][2] == nil and mapped[12][3] == 5)
+      return tostring(mapped[12][3])
+    "#,
+    &[" in pairs(", " = ..."],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_scalar_update_below_the_preceding_call_base() -> Result<()> {
+  let sample = r#"
+    function Update(index)
+      local mode = 1
+      local record = Read(index)
+      if record then
+        Rebuild(record)
+        mode = 2
+      end
+      Emit(index)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      function Read(index)
+        trace[#trace + 1] = 'read-' .. index
+        if index == 2 then return 'record' end
+      end
+      function Rebuild(record) trace[#trace + 1] = 'rebuild-' .. record end
+      function Emit(index) trace[#trace + 1] = 'emit-' .. index end
+      Update(1)
+      Update(2)
+      local outcome = table.concat(trace, ',')
+      assert(outcome == 'read-1,emit-1,read-2,rebuild-record,emit-2')
+      return outcome
+    "#,
+    &[" = 2\n"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_local_selected_by_a_returned_logical_expression() -> Result<()> {
+  let sample = r#"
+    function Complete(key)
+      local ready = GetState(key)
+      return ready and true
+    end
+
+    function Select(key)
+      local selected = GetState(key)
+      return selected or Default(key)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local selected = {}
+      function GetState(key)
+        if key == "selected" then return selected, "ignored" end
+        if key == "disabled" then return false end
+      end
+      local calls = 0
+      function Default(key)
+        calls = calls + 1
+        return key, "ignored"
+      end
+      assert(Complete("selected") == true)
+      assert(Complete("disabled") == false)
+      assert(Complete("missing") == nil)
+      assert(Select("selected") == selected and calls == 0)
+      local found, extra = Select("disabled")
+      assert(found == "disabled" and extra == nil and calls == 1)
+      assert(Select("missing") == "missing" and calls == 2)
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_later_nil_declaration_out_of_an_earlier_branch() -> Result<()> {
+  let sample = r#"
+    function Visit(actor, key)
+      if actor then
+        local pos = actor.column
+        Write(pos)
+      end
+      if key then Tick() end
+      local destination
+      if Pick(key) then
+        destination = GetA()
+      else
+        destination = GetB()
+      end
+      if destination then Report(destination) end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = tostring(value) end
+      Write, Report = record, record
+      function Tick() record("tick") end
+      function Pick(key) record(key or "no-key"); return key == "Ari" end
+      function GetA() return 12 end
+      function GetB() return 7 end
+      local actor = setmetatable({}, {__index = function(_, key) record(key); return 3 end})
+      Visit(actor, "Ari")
+      Visit(nil, nil)
+      local result = table.concat(trace, ",")
+      assert(result == "column,3,tick,Ari,12,no-key,7")
+      return result
+    "#,
+    &["then\n    local "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn releases_nested_nil_declarations_before_a_cleanup_branch() -> Result<()> {
+  let sample = r#"
+    function Reuse(active, entry, cleanup)
+      if active then
+        if entry then
+          local unused = entry.kind
+        end
+        local actor, kind
+        if Select() then
+          actor = LoadMember()
+          kind = "member"
+        else
+          actor = LoadAlternate()
+          kind = "alternate"
+        end
+        if actor then Publish(actor, kind) end
+      end
+      if cleanup then
+        local first = Remove(1)
+        if first then Record(first) end
+        local second = Remove(2)
+        if second then Record(second) end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, selectMember = {}, true
+      function Record(value) trace[#trace + 1] = tostring(value) end
+      function Select() return selectMember end
+      function LoadMember() return 'Ari' end
+      function LoadAlternate() return 'Bo' end
+      function Publish(actor, kind) Record(actor .. '-' .. kind) end
+      function Remove(index) Record(index); if index == 2 then return 'removed' end end
+      local entry = setmetatable({}, {__index = function(_, key) Record(key) end})
+      Reuse(false, entry, true)
+      Reuse(true, entry, false)
+      selectMember = false
+      Reuse(true, nil, true)
+      local outcome = table.concat(trace, ',')
+      assert(outcome == '1,2,removed,kind,Ari-member,Bo-alternate,1,2,removed')
+      return outcome
+    "#,
+    &["then\n      local ", "then\n    local "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_short_circuit_nil_operand_inside_its_branch() -> Result<()> {
+  let sample = r#"
+    function Resolve(canRead, key)
+      if canRead then
+        local id = KeyFor(key)
+        local entry = Registry and Registry[id] or nil
+        Consume(entry)
+      else
+        Emit(key)
+      end
+      Record(key)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      function KeyFor(key) trace[#trace + 1] = key; return key * 2 end
+      function Consume(entry) trace[#trace + 1] = tostring(entry) end
+      function Emit(key) trace[#trace + 1] = 'skip-' .. key end
+      function Record(key) trace[#trace + 1] = 'end-' .. key end
+      Resolve(false, 2)
+      Resolve(true, 3)
+      Registry = {[6] = 'value', [8] = false}
+      Resolve(true, 3)
+      Resolve(true, 4)
+      assert(table.concat(trace, ',') == 'skip-2,end-2,3,nil,end-3,3,value,end-3,4,nil,end-4')
+      return table.concat(trace, ',')
+    "#,
+    &["then\n    local ", " or nil"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn reuses_a_parallel_nil_operand_in_the_following_branch() -> Result<()> {
+  let sample = r#"
+    function Update(root, key, choose)
+      local item = root.current
+      local row = root.record
+      if choose then
+        if item then
+          Stop(item)
+        end
+        item, row = nil, root.rows[key]
+      end
+      if not item then
+        local record = {}
+        record.state = row
+        Publish(record)
+      end
+      return item, row
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = tostring(value) end
+      local root = {current = 'active', record = 'previous'}
+      root.rows = setmetatable({}, {__index = function(_, key)
+        record(key)
+        return 'selected'
+      end})
+      function Stop(item) record(item) end
+      function Publish(row) record(row.state) end
+      local item, row = Update(root, 'row', false)
+      assert(item == 'active' and row == 'previous' and #trace == 0)
+      item, row = Update(root, 'row', true)
+      assert(item == nil and row == 'selected')
+      assert(table.concat(trace, ',') == 'active,row,selected')
+      return table.concat(trace, ',')
+    "#,
+    &[" = nil, ", "then\n    local "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn nil_store_temporaries_do_not_hoist_branch_local_initializers() -> Result<()> {
+  let handle = r#"
+    function Handle(actor)
+      local root = actor:GetRoot()
+      if Watch(root:GetName(), actor:GetName()) then
+        local first = First
+        local second = Second
+        current = Format(actor, first, second)
+        Publish(current)
+      end
+      if Forward then Forward() end
+      current = nil
+    end
+    function ReadCurrent() return current end
+  "#;
+  let exercise = r#"
+    local actor = {
+      GetName = function() return "actor" end,
+      GetRoot = function() return {GetName = function() return "root" end} end,
+    }
+    local watch, updates, forwarded = false, 0, 0
+    First, Second = 5, 17
+    function Watch(root, name) assert(root == "root" and name == "actor"); return watch end
+    function Format(owner, first, second) assert(owner == actor); return first .. ":" .. second end
+    function Publish(value)
+      assert(value == "5:17" and ReadCurrent() == value)
+      updates = updates + 1
+    end
+    function Forward() forwarded = forwarded + 1 end
+    Handle(actor)
+    watch = true
+    Handle(actor)
+    assert(ReadCurrent() == nil and updates == 1 and forwarded == 2)
+    return tostring(updates)
+  "#;
+  for declaration in ["", "local current\n"] {
+    let sample = format!("{declaration}{handle}");
+    check(&sample, exercise, &["then\n    local ", " = First"])?;
+    check_executable_roundtrip(&sample)?;
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_a_nil_declaration_inside_the_guard_that_owns_its_slots() -> Result<()> {
+  let sample = r#"
+    function Handle(actor)
+      if not actor then return end
+      if actor.IsReady() then
+        actor.Begin()
+        local item, status
+        local resultValue = actor.GetResultValue()
+        if resultValue then item = resultValue.amount end
+        local step = actor.GetStep()
+        if step then status = step.number end
+        if item then actor.Finish(item, status) end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local started, result = 0, ""
+      Handle(nil)
+      Handle({IsReady = function() return false end})
+      Handle({
+        IsReady = function() return true end,
+        Begin = function() started = started + 1 end,
+        GetResultValue = function() return {amount = 7} end,
+        GetStep = function() return {number = 3} end,
+        Finish = function(item, status) result = item .. ":" .. status end,
+      })
+      assert(started == 1 and result == "7:3")
+      return result
+    "#,
+    &[".IsReady() then", ".Begin()\n    local "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_an_explicit_empty_else_without_adding_one_to_other_branches() -> Result<()> {
+  let sample = r#"
+    function Explicit(actor, matched)
+      if not actor then return end
+      actor.Clear()
+      if matched == true and actor.Check() == 1 then
+      else
+      end
+    end
+
+    function Implicit(actor, matched)
+      if not actor then return end
+      actor.Clear()
+      if matched == true and actor.Check() == 1 then
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      local actor = {
+        Clear = function() calls[#calls + 1] = "clear" end,
+        Check = function() calls[#calls + 1] = "check"; return 1 end,
+      }
+      Explicit(nil, true)
+      Explicit(actor, false)
+      Explicit(actor, true)
+      Implicit(nil, false)
+      Implicit(actor, true)
+      return table.concat(calls, ",")
+    "#,
+    &["else", ".Check()"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), rebuilt.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&rebuilt.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn preserves_call_result_assignments_to_existing_locals() -> Result<()> {
+  let sample = r#"
+    function Follow(flag, selectedId, sourceId)
+      local source = GetObject(sourceId)
+      if not source then return end
+      local selected
+      if flag then selected = GetObject(selectedId) end
+      local target = GetObject(sourceId)
+      return target
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      function GetObject(id)
+        calls[#calls + 1] = id
+        if id ~= "absent" then return id end
+      end
+      assert(select('#', Follow(true, "chosen", "absent")) == 0)
+      assert(Follow(true, "chosen", "source") == "source")
+      assert(Follow(false, "unused", "source") == "source")
+      return table.concat(calls, ",")
+    "#,
+    &[" = GetObject(", "if "],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  let (before, after) = (&original.main.children[0], &rebuilt.main.children[0]);
+  assert_eq!(before.signature, after.signature, "{source}");
+  assert_eq!(before.code, after.code, "{source}");
+  assert!(before.constants == after.constants, "{source}");
+  Ok(())
+}
+
+#[test]
+fn keeps_grouped_nil_locals_and_inlines_nil_guard_arguments() -> Result<()> {
+  let sample = r#"
+    function Apply(id, target)
+      local targetMember = GetMember(target)
+      if not targetMember then return end
+      local source, reserved
+      if IsMember(id) then
+      else
+        source = GetPeer(id)
+      end
+      if not source then return end
+    end
+
+    function Inline(check, action)
+      if check(nil, nil) then action() end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      function GetMember(id)
+        calls[#calls + 1] = id
+        if id ~= "absent" then return id end
+      end
+      function IsMember(id) return id == "member" end
+      function GetPeer(id)
+        calls[#calls + 1] = id
+        return id
+      end
+      Apply("peer", "absent")
+      Apply("member", "target")
+      Apply("peer", "target")
+      Inline(function(...)
+        assert(select('#', ...) == 2 and (...) == nil and select(2, ...) == nil)
+        return true
+      end, function() calls[#calls + 1] = "inline" end)
+      return table.concat(calls, ",")
+    "#,
+    &["(nil, nil)", "local "],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), rebuilt.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&rebuilt.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn preserves_scalar_branch_assignments_and_table_value_expressions() -> Result<()> {
+  let sample = r#"
+    function Wrap(x)
+      if x + 1 > 7 then
+        x = 1
+      else
+        x = x + 1
+      end
+      return x
+    end
+
+    function Shape(flag, input)
+      return flag and {shape = input} or input
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      assert(Wrap(5) == 6 and Wrap(6) == 7 and Wrap(7) == 1)
+      assert(Shape(true, false).shape == false and Shape(false, 7) == 7)
+      return tostring(Wrap(7))
+    "#,
+    &["if ", "else", "and { shape = "],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  let source = String::from_utf8_lossy(&recovered);
+  assert_eq!(original.main.children.len(), rebuilt.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&rebuilt.main.children) {
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert_eq!(before.code, after.code, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_guard_locals_before_explicit_nil_declarations() -> Result<()> {
+  let sample = r#"
+    function Named(id, target)
+      local guard = Lookup(target)
+      if not guard then return end
+      local actor
+      if IsMember(id) then actor = Lookup(id) else actor = LookupPeer(id) end
+      return actor
+    end
+
+    function Inline(id, target)
+      if not Lookup(target) then return end
+      local actor
+      if IsMember(id) then actor = Lookup(id) else actor = LookupPeer(id) end
+      return actor
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events = {}
+      function Lookup(id)
+        events[#events + 1] = id
+        if id ~= "absent" then return id end
+      end
+      function IsMember(id) return id == "member" end
+      function LookupPeer(id) return "peer:" .. id end
+      for _, callback in ipairs({Named, Inline}) do
+        assert(select('#', callback("member", "absent")) == 0)
+        assert(callback("member", "target") == "member")
+        assert(callback("alternate", "target") == "peer:alternate")
+      end
+      return table.concat(events, ",")
+    "#,
+    &["if not Lookup(", " = Lookup("],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), rebuilt.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&rebuilt.main.children) {
+    let source = String::from_utf8_lossy(&recovered);
+    assert_eq!(before.code, after.code, "{source}");
+    assert_eq!(before.signature, after.signature, "{source}");
+    assert!(before.constants == after.constants, "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_explicit_guard_returns_followed_by_boolean_expressions() -> Result<()> {
+  let sample = r#"
+    function Ready(page)
+      local month = GetMonth(page)
+      if not month or month == -1 then return false end
+      return not IsClaimed(month)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local months = {missing = nil, closed = -1, upcoming = 4, claimed = 7}
+      local checked = {}
+      function GetMonth(page) return months[page] end
+      function IsClaimed(month)
+        checked[#checked + 1] = month
+        return month == 7
+      end
+      assert(Ready("missing") == false and Ready("closed") == false and #checked == 0)
+      assert(Ready("upcoming") == true and Ready("claimed") == false)
+      assert(table.concat(checked, ",") == "4,7")
+      return table.concat(checked, ",")
+    "#,
+    &[
+      "or month == -1 then\n    return false",
+      "return not IsClaimed(month)",
+    ],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_local_through_consecutive_bare_return_guards() -> Result<()> {
+  let sample = r#"
+    function Visit(enabled, ready)
+      local room = FindRoom()
+      if not room then return end
+      if not enabled then return end
+      if not ready then return end
+      Touch(ready)
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local calls, current = {}, nil
+      function FindRoom()
+        calls[#calls + 1] = "room"
+        return current, "unused"
+      end
+      function Touch(value) calls[#calls + 1] = value end
+      assert(select("#", Visit(true, "absent")) == 0)
+      current = false
+      assert(select("#", Visit(true, "false")) == 0)
+      current = 0
+      assert(select("#", Visit(false, "disabled")) == 0)
+      assert(select("#", Visit(true, nil)) == 0)
+      assert(select("#", Visit(true, "opened")) == 0)
+      local trace = table.concat(calls, ",")
+      assert(trace == "room,room,room,room,room,opened")
+      return trace
+    "##,
+    &[" = FindRoom()\n  if not "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()> {
+  let sample = include_str!("fixtures/return_guards.lua");
+  check(
+    sample,
+    r#"
+      local trace={}
+      local function log(x) trace[#trace+1]=x end
+      local function get() log("get"); return nil,false,17 end
+      for i=1,5 do
+        local x=({false,0,"",true})[i]
+        local row=setmetatable({}, {__index=function(_,k) log(k); return x end})
+        assert(HasFlag(row)==(not not x) and Default(x, 23)==(x or 23))
+        assert(select('#',First(x,get))==1)
+        if x then assert(First(x,get)==nil and select('#',All(x,get))==3)
+        else assert(First(x,get)==false and All(x,get)==false) end
+        assert(select('#',Maybe(x,nil,false,nil))==(x and 3 or 0))
+        log(tostring(Route(i, log))); log(tostring(Fallback(i,log)))
+      end
+      local meta={__lt=function(a,b) log(a.id..b.id); return "yes" end}
+      local a,b=setmetatable({id="a"},meta),setmetatable({id="b"},meta)
+      assert(NotBefore(a,b)==false and NotBefore(0/0,1)==true)
+      assert(Between(1,2,3)==true and Between(1,0/0,3)==false)
+      assert(Between(a,b,a)==true)
+      local frame = {shown = false, IsVisible = function(self) log("visible"); return self.shown end}
+      assert(FrameVisible(function() log("absent"); return nil end)==false)
+      assert(FrameVisible(function() log("lookup"); return frame end)==false)
+      frame.shown = 0
+      assert(FrameVisible(function() log("lookup"); return frame end)==true)
+      for i=1,5 do
+        local x=({false,0,"",true})[i]
+        local function get() log("get"); return x,17 end
+        local function accept(...) log("accept"); assert(select('#',...)==1 and type((...))=="boolean"); return ... end
+        assert(Guarded(get,accept)==(x and "match" or "miss"))
+        assert(TestEquality(get)==((type(x)=="boolean") and "equal" or "different"))
+        assert(LookupOrCompare({entry=x},3,2)==(not not x))
+      end
+      return table.concat(trace,",")
+    "#,
+    &[
+      ".flag then",
+      "then\n    return false\n  else\n    return true",
+      "if arg1 then\n    return arg1\n  end\n  return arg2",
+      "return arg1 < arg2 and arg2 < arg3",
+      "return not not (arg1.entry or arg2 < arg3)",
+      "if arg1() and arg2(not not arg1()) then",
+    ],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut readable = Vec::new();
+  reconstruct_with_optimization(&original, &mut readable, OptimizationLevel::Readable)?;
+  assert!(String::from_utf8(readable)?.contains("return arg1 or arg2"));
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  for index in [0, original.main.children.len() - 1] {
+    let (before, after) = (
+      &original.main.children[index],
+      &compiled.main.children[index],
+    );
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+  }
+  Ok(())
+}
+
+#[test]
+fn list_constructors_keep_evaluation_order_and_open_results() -> Result<()> {
+  check(
+    r#"
+      function Pair(arg1, arg2) return {arg1, arg2} end
+      function Targets(arg1, arg2) return { arg1, arg2[1].peer, arg2[2].peer } end
+      function Snapshot(value, entries)
+        local function change() value = "new"; return "tail", nil, false end
+        return { value, entries.first, change(), value, change() }
+      end
+    "#,
+    r#"
+      local obj = {}
+      local pair = Pair(false, obj)
+      assert(pair[1] == false and pair[2] == obj)
+      local seen = {}
+      local function row(i) return setmetatable({}, {__index=function(_, key)
+        seen[#seen+1] = i..key
+        return i == 1 and obj or 42
+      end}) end
+      local targets = Targets(false, {row(1), row(2)})
+      assert(targets[1] == false and targets[2] == obj and targets[3] == 42)
+      local values = Snapshot("old", {first=true})
+      assert(values[1]=="old" and values[2] and values[3]=="tail" and values[4]=="new")
+      assert(values[5]=="tail" and values[6]==nil and values[7]==false and values[8]==nil)
+      return table.concat(seen, ",")
+    "#,
+    &["{ arg1, arg2 }", "{ arg1, arg2[1].peer, arg2[2].peer }"],
+  )
+}
+
+#[test]
+fn option_constructors_preserve_callbacks_and_nil_arguments() -> Result<()> {
+  check(
+    include_str!("fixtures/callback_options.lua"),
+    r#"
+      local trace = {}
+      local token = "first"
+      local labels = setmetatable({}, {__index = function(_, k)
+        trace[#trace + 1] = k
+        return k == "token" and token or k
+      end})
+      local actions = BuildActions(labels,
+        function(value, tag) return tag, value end,
+        function(value, tag) return value, tag end)
+      assert(actions.title == "title" and actions[1].text == "yes" and actions[2].text == "no")
+      assert(table.concat(trace, ",") == "title,yes,no")
+      token = "second"
+      local tag, value = actions[1].action(false)
+      assert(tag == "second" and value == false)
+      value, tag = actions[2].action(nil)
+      assert(value == nil and tag == "second")
+      local t = Bind(false, 4, nil, 6)
+      assert(t[1] == false and t[2] == nil and t[3] == nil and t[4] == 4 and t[5] == nil and t[6] == 6)
+      Reset(1, 2, 3, function(b, snapshot)
+        local a, c = snapshot()
+        assert(b == nil and a == nil and c == nil and select('#', snapshot()) == 2)
+        trace[#trace + 1] = "reset"
+      end)
+      return table.concat(trace, ",")
+    "#,
+    &["return {\n    title =", "nil, nil, ... }"],
+  )
+}
+
+#[test]
+fn mixed_record_fields_preserve_staged_values_and_list_flushes() -> Result<()> {
+  let mut sample = String::from(
+    r#"
+      function ResultValues(get)
+        return {
+          {49, 1, max=1, score=get("weekly"), stage=true},
+          {50, false, nil, "boss", score=get("boss"), stage=false}
+        }
+      end
+      function BeforeWrite(box, change)
+        return { box.value, score=change(), box.value }
+      end
+      function WithGaps(box, change, ...)
+        return { nil, nil, box.value, score=change(), box.value, ... }
+      end
+      function Pages(get)
+        return {
+    "#,
+  );
+  for i in 1..50 {
+    sample.push_str(&format!("{i},"));
+  }
+  sample.push_str("first=get(1), 50, second=get(2), nil, 52, third=get(3)} end");
+  check(
+    &sample,
+    r#"
+      local log = {}
+      local function get(k) log[#log+1] = k; return #log, "unused" end
+      local rows = ResultValues(get)
+      assert(rows[1].score == 1 and rows[1][1] == 49 and rows[1][2] == 1 and rows[1].stage)
+      assert(rows[2].score == 2 and rows[2][1] == 50 and rows[2][2] == false)
+      assert(rows[2][3] == nil and rows[2][4] == "boss" and rows[2].stage == false)
+      local box = {value="old"}
+      local mixed = BeforeWrite(box, function() box.value="new"; return false end)
+      assert(mixed[1]=="old" and mixed.score==false and mixed[2]=="new")
+      local gaps = WithGaps(box, function() box.value="last"; return 5 end, nil, false)
+      assert(gaps[1]==nil and gaps[2]==nil and gaps[3]=="new" and gaps[4]=="last")
+      assert(gaps.score==5 and gaps[5]==nil and gaps[6]==false)
+      local page = Pages(get)
+      for i=1,50 do assert(page[i]==i) end
+      assert(page.first==3 and page.second==4 and page.third==5 and page[51]==nil and page[52]==52)
+      return table.concat(log, ",")
+    "#,
+    &[
+      "{ 49, 1, max = 1",
+      "{ 50, false, nil, \"boss\"",
+      ".value, score = ",
+      "return { nil, nil,",
+    ],
+  )
+}
+
+#[test]
+fn staged_list_value_can_remain_live_after_the_flush() -> Result<()> {
+  let lua = Lua::new();
+  let sample = "function Fill(read) local t = {read(), kind=7}; return t end";
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let code = &mut chunk.main.children[0].code;
+  let ret = code
+    .iter_mut()
+    .find(|word| **word == abc(30, 1, 2, 0))
+    .unwrap();
+  *ret = abc(30, 1, 3, 0); // Return the table and its staged element.
+  let exercise = r#"
+    local calls, token = 0, {}
+    local row, element = Fill(function() calls=calls+1;return token end)
+    assert(calls==1 and row[1]==token and element==token)
+    return tostring(row.kind)
+  "#;
+  assert_eq!(run(&chunk.encode(chunk.layout)?, exercise)?, "7");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, "7");
+  Ok(())
+}
+
+#[test]
+fn record_metamethod_can_change_a_staged_list_entry() -> Result<()> {
+  let lua = Lua::new();
+  let sample = "function Fill(t) local x='pending'; local function change() x='changed' end; t.trigger=change; return t end";
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let fill = &mut chunk.main.children[0];
+  fill.code = vec![
+    abc(36, 2, 0, 0), // Capture R1 before loading the pending list entry.
+    abc(0, 0, 1, 0),
+    abc(1, 1, 0, 0),   // R1 = "pending".
+    abc(9, 0, 257, 2), // t.trigger = change.
+    abc(34, 0, 1, 1),
+    abc(30, 0, 2, 0),
+    abc(30, 0, 1, 0),
+  ];
+  let exercise = "return Fill(setmetatable({}, {__newindex=function(_,k,change) assert(k=='trigger'); change() end}))[1]";
+  assert_eq!(run(&chunk.encode(chunk.layout)?, exercise)?, "changed");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, "changed");
+  Ok(())
+}
+
+#[test]
+fn keyed_constructors_preserve_hash_iteration_and_later_writes() -> Result<()> {
+  use std::fmt::Write;
+  let mut sample = String::from("function ResultValues() return {\n");
+  for i in 1..=350 {
+    writeln!(sample, "[{}] = {i},", i * 3)?;
+  }
+  sample.push_str("[false] = 'flag', [-4] = 'negative' } end\n");
+  sample.push_str("function Incremental() local t = {}\n");
+  for i in 1..=25 {
+    writeln!(sample, "t[{}] = {i}", i * 3)?;
+  }
+  sample.push_str("return t end\nfunction Overlap() local t = {'list',");
+  // The rounded hash allocation leaves room for an extra record, but the
+  // following numeric assignment runs after the final partial list flush.
+  for i in 1..=17 {
+    write!(sample, "k{i}={i},")?;
+  }
+  sample.push_str("} t[1]='later' return t end");
+  sample.push_str(r#"
+    function DialogMap(keys, read)
+      return { [keys.yes] = read("first"), [keys.no] = read("second"), [read("key")] = read("third") }
+    end
+  "#);
+  check(
+    &sample,
+    r#"
+      local trace = {}
+      local function visit(t)
+        for k, v in pairs(t) do trace[#trace+1] = tostring(k).."="..tostring(v) end
+      end
+      local t = ResultValues()
+      assert(t[1050]==350 and t[false]=="flag" and t[-4]=="negative")
+      visit(t)
+      visit(Incremental())
+      t = Overlap()
+      assert(t[1]=="later" and t.k17==17)
+      visit(t)
+      local keys = setmetatable({}, {__index=function(_, k)
+        trace[#trace+1] = k
+        return k=="yes" and 0 or 1
+      end})
+      t = DialogMap(keys, function(k) trace[#trace+1]=k; return k=="key" and 0 or k end)
+      assert(t[0]=="third" and t[1]=="second")
+      visit(t)
+      return table.concat(trace, ",")
+    "#,
+    &[
+      "return {\n    [3] = 1,",
+      "[1050] = 350,",
+      "[false] = \"flag\"",
+    ],
+  )
+}
+
+#[test]
+fn large_array_constructors_preserve_native_iteration_across_optimization_windows() -> Result<()> {
+  use std::fmt::Write;
+  let mut sample = String::from("function Records(read) return {\n");
+  for i in 1..=357 {
+    writeln!(
+      sample,
+      "{{id={i}, name='field{i}', count=12, width=0.25, getter=read, update=read, extra='extra{i}'}},"
+    )?;
+  }
+  sample.push_str("} end");
+  let exercise = r#"
+    local sum = 0
+    local function read(n) sum = sum + n end
+    local rows = Records(read)
+    local previous = 0
+    for index, row in pairs(rows) do
+      assert(index == previous + 1 and row.id == index)
+      assert(row.name == "field"..index and row.extra == "extra"..index and row.getter == read)
+      row.update(row.count * row.width)
+      previous = index
+    end
+    assert(previous == 357)
+    return tostring(sum)
+  "#;
+  check(&sample, exercise, &["return {"])?;
+  let lua = Lua::new();
+  let mut source = Vec::new();
+  reconstruct(
+    &Chunk::decode(&lua.load(&sample).into_function()?.dump(false))?,
+    &mut source,
+  )?;
+  assert!(!String::from_utf8(source)?.contains("__lua_setlist"));
+  Ok(())
+}
+
+#[test]
+fn list_write_uses_the_destination_left_by_the_element_call() -> Result<()> {
+  let lua = Lua::new();
+  let sample = "function Fill() local t={}; return function() t={}; return 'written' end end";
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let fill = &mut chunk.main.children[0];
+  fill.signature[3] = 5;
+  fill.code = vec![
+    abc(10, 0, 0, 0), // R0 is the destination.
+    abc(0, 2, 0, 0),  // Keep the original table.
+    abc(36, 1, 0, 0), // The element producer captures R0.
+    abc(0, 0, 0, 0),
+    abc(28, 1, 1, 2), // Replace R0 and leave one result in R1.
+    abc(34, 0, 1, 1),
+    abc(0, 3, 2, 0),
+    abc(0, 4, 0, 0),
+    abc(30, 3, 3, 0),
+    abc(30, 0, 1, 0),
+  ];
+  let exercise = "local old,new=Fill(); assert(old~=new and old[1]==nil); return new[1]";
+  assert_eq!(run(&chunk.encode(chunk.layout)?, exercise)?, "written");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, "written");
+  Ok(())
+}
+
+#[test]
+fn forward_joins_preserve_values_returns_and_each_loop_visit() -> Result<()> {
+  check(
+    include_str!("fixtures/forward_joins.lua"),
+    r#"
+    local trace = {}
+    local function log(v) trace[#trace+1] = tostring(v) end
+    local scores = {nil, false, 0, 100, 101}
+    for _, group in ipairs({0,99}) do
+      for i=1,5 do
+        local reads = 0
+        local entry = setmetatable({}, {__index=function(_,k)
+          log(k)
+          if k=='group' then return group end
+          reads=reads+1
+          return reads==1 and scores[i] or (reads==2 and 103 or scores[i])
+        end})
+        local result = Eligible(entry)
+        local expected = group == 99 and scores[i] and true
+        assert(result == expected)
+        log(result)
+      end
+    end
+    local bindings = {}
+    local frame = {GetBindings=function(self) log('bindings') return bindings end}
+    for i=1,4 do
+      local index = ({nil,false,0,4})[i]
+      Configure(frame,i,"image",index)
+      if index then assert(bindings[i].file=='image' and bindings[i].frame==index)
+      else assert(bindings[i]=='image') end
+      Configure(frame,i,nil,index)
+    end
+    local rows={{level=275},{level=275},{level=8},{level=275}}
+    assert(RemoveLevel(rows,log)==2 and #rows==1 and rows[1].level==8)
+    assert(RemoveLevel({},log)==1)
+    local settings=setmetatable({}, {__index=function(_,k) log(k) return 3 end})
+    for i=-8,9 do assert(Wrap(1,i,settings)==i%3+1) end
+    for _, initial in ipairs({false, true}) do
+      for _, total in ipairs({0, 3}) do
+        local obj={total=total, ready=initial}
+        local function dispatch(src) assert(src==obj); log("dispatch"); src.ready="yes" end
+        local selected=Selected(obj,dispatch)
+        if total==0 then assert(selected==nil) else assert(selected==(initial or "yes")) end
+      end
+    end
+    return table.concat(trace, ",")
+  "#,
+    &[" and ", " or ", ":GetBindings()", "while ", "table.remove("],
+  )
+}
+
+#[test]
+fn forwarded_breaks_preserve_iterator_visits_and_the_shared_continuation() -> Result<()> {
+  check(
+    include_str!("fixtures/loop_exits.lua"),
+    r#"
+    local log = {}
+    local function visit(key) log[#log+1] = tostring(key) end
+    local rows = {{take=true,value=false},{take=false},{take=true}}
+    assert(Pick("keys", rows, visit) == false)
+    assert(Pick("reverse", rows, visit) == nil)
+    rows[1].take, rows[3].take = false, false
+    assert(Pick("keys", rows, visit) == "missing")
+    assert(Pick("reverse", {}, visit) == "missing")
+    assert(Pick("unused", rows, visit) == "missing")
+    local trace = table.concat(log, ",")
+    assert(trace == "1,done,3,done,1,2,3,done,done,0,done", trace)
+    return trace
+    "#,
+    &[" in ipairs(", "for ", "break", "elseif "],
+  )
+}
+
+#[test]
+fn long_event_dispatch_keeps_later_conditions_lazy() -> Result<()> {
+  use std::fmt::Write;
+  let mut program = String::from("function Dispatch(key, match, action)\nlocal result\n");
+  for i in 1..=300 {
+    let keyword = if i == 1 { "if" } else { "elseif" };
+    writeln!(
+      program,
+      "{keyword} match(key, {i}) then result = action({i})"
+    )?;
+  }
+  program.push_str("else result = action(0) end\nreturn result\nend");
+  check(
+    &program,
+    r#"
+    local summary = {}
+    for _, wanted in ipairs({1, 39, 150, 255, 300, 301}) do
+      local visited, called = 0, 0
+      local function match(key, index)
+        visited = visited + 1
+        assert(index == visited)
+        return key == index
+      end
+      local function action(index)
+        called = called + 1
+        assert(index == (wanted > 300 and 0 or wanted))
+        if index == 300 then return nil end
+        return false
+      end
+      local value = Dispatch(wanted, match, action)
+      assert(visited == math.min(wanted, 300) and called == 1)
+      if wanted == 300 then assert(value == nil) else assert(value == false) end
+      summary[#summary+1] = tostring(visited)
+    end
+    return table.concat(summary, ",")
+    "#,
+    &["elseif ", "300)"],
+  )
+}
+
+#[test]
+fn nested_task_guard_keeps_lookup_order_and_wraps_its_alternatives() -> Result<()> {
+  let alternatives = (1..=16)
+    .map(|i| format!("member() and member().task({i})"))
+    .collect::<Vec<_>>()
+    .join(" or ");
+  let sample = format!(
+    "function Open(kind, member) if kind == 'panel' and ({alternatives}) then return 'open' end end"
+  );
+  check(
+    &sample,
+    r#"
+    local result = {}
+    for hit=0,17 do
+      local visits, reads = 0, 0
+      local function member()
+        visits = visits + 1
+        return {task=function(index)
+          reads = reads + 1
+          assert(index == reads)
+          if index == hit then return 0 end
+        end}
+      end
+      assert(Open("other", member) == nil and visits == 0)
+      local open = Open("panel", member)
+      if hit >= 1 and hit <= 16 then assert(open == "open" and reads == hit)
+      else assert(open == nil and reads == 16) end
+      assert(visits == 2 * reads)
+      result[#result+1] = tostring(visits)
+    end
+    return table.concat(result, ",")
+    "#,
+    &["\n          or "],
+  )
+}
+
+#[test]
+fn wide_registers_keep_captures_separate_across_the_128th_slot() -> Result<()> {
+  let params = (1..=126)
+    .map(|i| format!("p{i}"))
+    .collect::<Vec<_>>()
+    .join(",");
+  let sample = format!(
+    r#"
+    function Store({params})
+      local low = p126
+      local read, write
+      do
+        local high = p1
+        read = function() return low, high end
+        write = function(a,b) low, high = a,b end
+      end
+      local later = p2
+      return read, write, function() return later end
+    end
+  "#
+  );
+  check(
+    &sample,
+    r#"
+    local args = {[1]="first",[2]="second",[126]="last"}
+    local read, write, later = Store(unpack(args, 1, 126))
+    local a,b = read()
+    assert(a == "last" and b == "first")
+    write(false, nil)
+    a,b = read()
+    assert(a == false and b == nil and later() == "second")
+    return later()
+  "#,
+    &["function Store(", "function()"],
+  )
+}
+
+#[test]
+fn oversized_return_lists_still_compile_as_source() -> Result<()> {
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load("function many() end").into_function()?.dump(false))?;
+  let f = &mut chunk.main.children[0];
+  strip_debug(f);
+  f.signature[3] = 211;
+  f.code = vec![3 | (209 << 23), 30 | (211 << 23), 30 | (1 << 23)];
+  let exercise = "return tostring(select('#', many()))";
+  let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+  assert_eq!(expected, "210");
+  let mut recovered = Vec::new();
+  reconstruct(&chunk, &mut recovered)?;
+  assert_eq!(run(&recovered, exercise)?, expected);
+  Ok(())
+}
+
+#[test]
+fn a_large_initializer_with_a_branch_round_trips() -> Result<()> {
+  use std::fmt::Write;
+  let mut sample = String::from("Items = {}\n");
+  for i in 1..=4800 {
+    writeln!(sample, "Items[{i}] = {i}")?;
+  }
+  sample.push_str("if Items[4800] == 4800 then Items.ready = true end");
+  let lua = Lua::new();
+  let chunk = Chunk::decode(&lua.load(&sample).into_function()?.dump(false))?;
+  assert!(chunk.main.code.len() > 12000);
+  check(
+    &sample,
+    "assert(Items.ready and #Items==4800); return tostring(Items[3210])",
+    &["Items.ready = true"],
+  )
+}
+
+#[test]
+fn keeps_adjacent_scalar_and_nil_declarations_before_branches() -> Result<()> {
+  let sample = r#"
+    function Read(panel, mode)
+      local token = panel.token
+      local active = 0
+      local deadline
+      if mode == 1 then
+        active = FirstActive(token)
+        deadline = FirstDeadline(token)
+      elseif mode == 2 then
+        active = SecondActive(token)
+        deadline = SecondDeadline(token)
+      elseif mode == 3 then
+        active = ThirdActive(token)
+        deadline = ThirdDeadline(token)
+      else
+        return false, 0
+      end
+      local isActive = active > 0
+      local left = 0
+      if type(deadline) == "number" and deadline >= 0 then
+        left = deadline
+      end
+      return isActive, left, active
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function result(label, value)
+        return function(token)
+          assert(token == 7)
+          trace[#trace+1] = label
+          return value
+        end
+      end
+      FirstActive, FirstDeadline = result("first", 1), result("deadline1", 9)
+      SecondActive, SecondDeadline = result("second", 0), result("deadline2", -1)
+      ThirdActive, ThirdDeadline = result("third", 2), result("deadline3", nil)
+      local panel = {token = 7}
+      local active, left, count = Read(panel, 1)
+      assert(active and left == 9 and count == 1)
+      active, left, count = Read(panel, 2)
+      assert(not active and left == 0 and count == 0)
+      active, left, count = Read(panel, 3)
+      assert(active and left == 0 and count == 2)
+      active, left, count = Read(panel, 4)
+      assert(not active and left == 0 and count == nil)
+      return table.concat(trace, ",")
+    "#,
+    &["elseif "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_nil_before_an_adjacent_scalar_initializer() -> Result<()> {
+  let sample = r#"
+    function Read(useSample)
+      Begin()
+      local spare = nil
+      local estimate = 2
+      if useSample then
+        spare = Sample(estimate)
+      else
+        spare = Default(estimate)
+      end
+      return spare, estimate
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      function Begin() calls[#calls+1] = "begin" end
+      function Sample(estimate)
+        assert(estimate == 2)
+        calls[#calls+1] = "sample"
+        return 4
+      end
+      function Default(estimate)
+        assert(estimate == 2)
+        calls[#calls+1] = "default"
+      end
+      local spare, estimate = Read(true)
+      assert(spare == 4 and estimate == 2)
+      spare, estimate = Read(false)
+      assert(spare == nil and estimate == 2)
+      assert(table.concat(calls, ",") == "begin,sample,begin,default")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_nil_declaration_before_an_effectful_call() -> Result<()> {
+  let sample = r#"
+    function CreatePreview(factory, available)
+      BeginPreview()
+      local preview
+      factory:ShowPreview(available)
+      preview = factory:CreatePreview(available)
+      if not preview then return false end
+      return preview.id
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, factory = {}, {}
+      function BeginPreview() trace[#trace + 1] = "begin" end
+      function factory:ShowPreview(available)
+        assert(self == factory)
+        trace[#trace + 1] = tostring(available)
+      end
+      function factory:CreatePreview(available)
+        assert(self == factory)
+        trace[#trace + 1] = "create"
+        if available then return {id = 17} end
+      end
+      assert(CreatePreview(factory, true) == 17 and CreatePreview(factory, false) == false)
+      local result = table.concat(trace, ",")
+      assert(result == "begin,true,create,begin,false,create")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_nil_declaration_before_iterator_slots() -> Result<()> {
+  let sample = r#"
+    function WalkNumeric(rows, record)
+      Begin()
+      if rows then
+        local selected
+        for index = 1, #rows do
+          selected = Choose(rows[index])
+          if selected then record(selected) end
+        end
+      end
+    end
+    function WalkGeneric(rows, record)
+      Begin()
+      if rows then
+        local selected
+        for _, row in ipairs(rows) do
+          selected = Choose(row)
+          if selected then record(selected) end
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      function Begin() trace[#trace + 1] = "begin" end
+      function Choose(row) if row > 0 then return row end end
+      local function record(row) trace[#trace + 1] = row end
+      WalkNumeric({7, 0, 9}, record)
+      WalkGeneric({0, 11, 0, 13}, record)
+      WalkGeneric({}, record)
+      local result = table.concat(trace, ",")
+      assert(result == "begin,7,9,begin,11,13,begin")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_nil_declaration_before_multiple_call_results() -> Result<()> {
+  let sample = r#"
+    function CreateMarker(source)
+      Begin()
+      local marker
+      local x, y, z = source:Coordinates()
+      marker = Place(x, y, z)
+      return marker, x, y, z
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, source = {}, {}
+      function Begin() trace[#trace + 1] = "begin" end
+      function source:Coordinates()
+        assert(self == source)
+        trace[#trace + 1] = "read"
+        return 8, nil, 4, 25
+      end
+      function Place(x, y, z)
+        assert(x == 8 and y == nil and z == 4)
+        trace[#trace + 1] = "place"
+        return "marker"
+      end
+      local marker, x, y, z = CreateMarker(source)
+      assert(marker == "marker" and x == 8 and y == nil and z == 4)
+      local result = table.concat(trace, ",")
+      assert(result == "begin,read,place")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_nil_declaration_before_a_conditional_call_result() -> Result<()> {
+  let sample = r#"
+    function Visit(id)
+      local member = CurrentMember()
+      if member and id == member.entryId then
+        local view = member.GetView()
+        local frame
+        if Accept(view.areaId) then
+          frame = FindWindow()
+          if not frame then frame = OpenPanelView() end
+          frame:Show()
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, map, opened = {}, 1, nil
+      local frame = {}
+      function frame:Show()
+        assert(self == frame)
+        trace[#trace + 1] = "show"
+      end
+      function CurrentMember()
+        return {entryId = 5, GetView = function() return {areaId = map} end}
+      end
+      function Accept(id) return id == 2 end
+      function FindWindow()
+        trace[#trace + 1] = "find"
+        return opened
+      end
+      function OpenPanelView()
+        trace[#trace + 1] = "open"
+        opened = frame
+        return frame
+      end
+      Visit(6)
+      Visit(5)
+      map = 2
+      Visit(5)
+      Visit(5)
+      local result = table.concat(trace, ",")
+      assert(result == "find,open,show,find,show")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_nil_declaration_below_a_branch_local_call_result() -> Result<()> {
+  let sample = r#"
+    function Visit(request)
+      local allowed = request.canOpen()
+      local reserved
+      if allowed == 1 then
+        local frame = request.open()
+        if not frame then return "missing" end
+        request.track(frame.id)
+        return frame.id
+      end
+      return "denied"
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local request = {
+        canOpen = function() return 1 end,
+        open = function() return {id = 42} end,
+        track = function(id) assert(id == 42); calls = calls + 1 end,
+      }
+      assert(Visit(request) == 42 and calls == 1)
+      request.open = function() return nil end
+      assert(Visit(request) == "missing" and calls == 1)
+      request.canOpen = function() return 0 end
+      request.open = function() error("unexpected open") end
+      assert(Visit(request) == "denied" and calls == 1)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
+  let sample = r#"
+    function Choose(actor)
+      local target = actor.getTarget()
+      local kind
+      if not target then return end
+      if IsMember(target.entryId) then
+        kind = TARGET.MEMBER
+      else
+        kind = TARGET.PEER
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local seen = {}
+      TARGET = setmetatable({}, {__index = function(_, key)
+        seen[#seen + 1] = key
+        return #seen
+      end})
+      function IsMember(id) return id == 2 end
+      Choose({getTarget = function() end})
+      Choose({getTarget = function() return {entryId = 2} end})
+      Choose({getTarget = function() return {entryId = 3} end})
+      local result = table.concat(seen, ",")
+      assert(result == "MEMBER,PEER")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn folds_a_method_receiver_before_scoping_a_captured_entry() -> Result<()> {
+  let sample = r#"
+    function BuildEntry(handle, box, kind, id, name)
+      if kind > 0 and id > 0 then
+        local info = ReadEntryInfo(kind, id)
+        local appended = handle:AppendEntry(box)
+        function appended.Activate()
+          local selected = appended:Lookup(name)
+          if selected then
+            RecordItem(selected.ID)
+          end
+        end
+        local item = appended:Lookup(name)
+        function item.Refresh()
+          PlayAnnouncement(this:GetParent())
+        end
+        UpdateBox(item, nil, kind, id)
+        return appended
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(label, id) trace[#trace + 1] = label .. id end
+      function ReadEntryInfo(kind, id) assert(kind == 17); record("info", id) end
+      function RecordItem(id) record("select", id) end
+      function PlayAnnouncement(appended) record("refresh", appended.ID) end
+      function UpdateBox(item, pad, kind, id)
+        assert(item.ID == id and pad == nil and kind == 17)
+        record("update", id)
+      end
+      local handle = {}
+      function handle:AppendEntry(box)
+        assert(self == handle)
+        local appended = {ID = box.ID}
+        function appended:Lookup(name) assert(name == box.name); return box end
+        function box:GetParent() return appended end
+        record("append", box.ID)
+        return appended
+      end
+      local one = {ID = 1, name = "first"}
+      local two = {ID = 2, name = "second"}
+      assert(BuildEntry(handle, one, 17, 0, one.name) == nil)
+      local a = BuildEntry(handle, one, 17, one.ID, one.name)
+      local b = BuildEntry(handle, two, 17, two.ID, two.name)
+      b.Activate()
+      a.Activate()
+      this = one
+      one.Refresh()
+      assert(table.concat(trace, ",") == "info1,append1,update1,info2,append2,update2,select2,select1,refresh1")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_comparison_local_before_updating_an_older_slot() -> Result<()> {
+  let sample = r#"
+    function Update(member, zone, total)
+      local info = Slot.Fetch(zone)
+      local count = info.Count
+      if count > 0 then
+        total = total + 10
+        member.PublishNotice(ReadLabel(17, 97))
+        HomeAddPersonActive(member, 10)
+      end
+      return total
+    end
+    function UpdateInline(member, zone, total)
+      local info = Slot.Fetch(zone)
+      if info.Count > 0 then
+        total = total + 10
+        member.PublishNotice(ReadLabel(17, 97))
+        HomeAddPersonActive(member, 10)
+      end
+      return total
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, count = {}, 0
+      local function record(value) trace[#trace + 1] = value end
+      Slot = {Fetch = function(zone)
+        assert(zone == "hall")
+        record("fetch")
+        return setmetatable({}, {__index = function(_, key)
+          assert(key == "Count")
+          record("count")
+          return count
+        end})
+      end}
+      local member = {PublishNotice = function(text, extra)
+        assert(text == "activity" and extra == 97)
+        record("notice")
+      end}
+      function ReadLabel(group, id)
+        assert(group == 17 and id == 97)
+        record("editor")
+        return "activity", id
+      end
+      function HomeAddPersonActive(actor, amount)
+        assert(actor == member and amount == 10)
+        record("activity")
+      end
+      assert(Update(member, "hall", 7) == 7 and UpdateInline(member, "hall", 7) == 7)
+      assert(table.concat(trace, ",") == "fetch,count,fetch,count")
+      trace, count = {}, 1
+      assert(Update(member, "hall", 7) == 17 and UpdateInline(member, "hall", 20) == 30)
+      assert(table.concat(trace, ",") == "fetch,count,editor,notice,activity,fetch,count,editor,notice,activity")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn folds_report_lookup_arguments_before_scoping_the_captured_label() -> Result<()> {
+  let sample = r#"
+    function ConfigureReportMenu(state)
+      function ShowReport(notification)
+        local item = state.list[notification.index]
+        if item.kind == "FOLLOW" then
+          local profile = state.ProfileFromDocument(item, notification.sender)
+          local author = Social.DisplayName(profile)
+          PopupMenu({{label = Labels.REPORT, callback = function()
+            ReportMember(author, "")
+          end}})
+          return
+        end
+        PopupMenu({{label = Labels.REPORT_COMMENT, callback = function()
+          ReportComment(state.CommentKey(item))
+        end}})
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local menus, trace = {}, {}
+      Labels = {REPORT = "member", REPORT_COMMENT = "comment"}
+      Social = {DisplayName = function(profile)
+        trace[#trace + 1] = "label"
+        return profile.display
+      end}
+      function PopupMenu(items) menus[#menus + 1] = items[1] end
+      function ReportMember(author, note)
+        assert(note == "")
+        trace[#trace + 1] = author
+      end
+      function ReportComment(key) trace[#trace + 1] = key end
+      local first, second = {kind = "FOLLOW"}, {kind = "COMMENT", key = "Bo's comment"}
+      ConfigureReportMenu({
+        list = {first, second},
+        ProfileFromDocument = function(item, sender)
+          assert(item == first and sender == "Ari")
+          trace[#trace + 1] = "profile"
+          return {display = sender}
+        end,
+        CommentKey = function(item) assert(item == second); return item.key end,
+      })
+      ShowReport({index = 1, sender = "Ari"})
+      ShowReport({index = 2, sender = "Bo"})
+      assert(menus[1].label == "member" and menus[2].label == "comment")
+      menus[2].callback()
+      menus[1].callback()
+      assert(table.concat(trace, ",") == "profile,label,Bo's comment,Ari")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_an_assigned_receiver_for_a_field_written_by_a_later_call() -> Result<()> {
+  let sample = r#"
+    function UpdateMarker(member, id)
+      local marker = member.GetMarker(id)
+      if not marker then
+        member.AddMarker(id)
+        marker = member.GetMarker(id)
+        marker.timestamp = CurrentTime()
+        return
+      end
+      AuditMarker(marker.timestamp)
+    end
+    function UpdateInline(member, id)
+      member.GetMarker(id).timestamp = CurrentTime()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local marker, trace = nil, {}
+      local member = {
+        GetMarker = function(id) assert(id == 17); trace[#trace + 1] = "get"; return marker end,
+        AddMarker = function(id) assert(id == 17); trace[#trace + 1] = "add"; marker = {} end,
+      }
+      function CurrentTime() trace[#trace + 1] = "time"; return 47 end
+      function AuditMarker(value) assert(value == 47); trace[#trace + 1] = "audit" end
+      UpdateMarker(member, 17)
+      UpdateMarker(member, 17)
+      UpdateInline(member, 17)
+      assert(marker.timestamp == 47)
+      assert(table.concat(trace, ",") == "get,add,get,time,get,audit,get,time")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_the_lookup_local_reassigned_in_nested_arms() -> Result<()> {
+  let sample = r#"
+    function EnsureLoaded(host, home)
+      local child = host:Lookup("SidePanel")
+      if not child then
+        if home then
+          local temporary = Desktop.OpenPanelView("Home")
+          child = temporary:Lookup("SidePanel")
+          child:AttachTo(host)
+          Desktop.ClosePanelView("Home")
+        else
+          local temporary = Desktop.OpenPanelView("Talk")
+          child = temporary:Lookup("SidePanel")
+          child:AttachTo(host)
+          Desktop.ClosePanelView("Talk")
+        end
+      end
+      host:Show()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, host = {}, {}
+      function host:Lookup(name) assert(name == "SidePanel"); return self.child end
+      function host:Show() trace[#trace + 1] = "show" end
+      Desktop = {
+        OpenPanelView = function(name)
+          trace[#trace + 1] = "open " .. name
+          return {Lookup = function(_, key)
+            assert(key == "SidePanel")
+            return {AttachTo = function(self, target)
+              assert(target == host)
+              target.child = self
+              trace[#trace + 1] = "attach " .. name
+            end}
+          end}
+        end,
+        ClosePanelView = function(name)
+          assert(host.child)
+          trace[#trace + 1] = "close " .. name
+        end,
+      }
+      EnsureLoaded(host, true)
+      EnsureLoaded(host, false)
+      host.child = nil
+      EnsureLoaded(host, false)
+      assert(table.concat(trace, ",") == "open Home,attach Home,close Home,show,show,open Talk,attach Talk,close Talk,show")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_comparison_result_below_the_disjunction_arm() -> Result<()> {
+  let sample = r#"
+    function SetState(state)
+      function Update(rows, cursor)
+        local merged = state.Merge(rows)
+        if merged < 1 or not cursor then
+          state.cursor = nil
+          state.more = false
+        else
+          state.cursor = cursor
+          state.more = true
+        end
+      end
+      function Inline(rows, cursor)
+        if state.Merge(rows) < 1 or not cursor then
+          state.cursor = nil
+        else
+          state.cursor = cursor
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local fields = {Merge = function(rows)
+        trace[#trace + 1] = "merge"
+        return #rows
+      end}
+      local state = setmetatable({}, {__index = fields, __newindex = function(_, key, value)
+        trace[#trace + 1] = key
+        fields[key] = value
+      end})
+      SetState(state)
+      Update({}, "hidden")
+      assert(fields.cursor == nil and fields.more == false)
+      Update({1}, "next")
+      assert(fields.cursor == "next" and fields.more == true)
+      Update({1})
+      assert(fields.cursor == nil and fields.more == false)
+      Inline({1}, "inline")
+      assert(fields.cursor == "inline")
+      assert(table.concat(trace, ",") == "merge,cursor,more,merge,cursor,more,merge,cursor,more,merge,cursor")
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_guard_call_result_before_a_branch_local() -> Result<()> {
+  let sample = r#"
+    function Paint(window)
+      local name = window:GetName()
+      if name == "Label" then
+        local color = window.color
+        window:SetColor(color[1], color[2], color[3])
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local selected = "Label"
+      local window = {color = {64, 128, 255}}
+      function window:GetName() assert(self == window); return selected end
+      function window:SetColor(r, g, b)
+        assert(self == window and r == 64 and g == 128 and b == 255)
+        calls = calls + 1
+      end
+      Paint(window)
+      selected = "Other"
+      Paint(window)
+      assert(calls == 1)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_returning_guard_result_before_the_next_local() -> Result<()> {
+  let sample = r#"
+    function UpdateLabel(window)
+      local member = GetActiveMember()
+      if not member then return end
+      local label = Text.WAITING
+      window:SetText(label)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local member, calls = nil, 0
+      Text = {WAITING = "Waiting"}
+      function GetActiveMember() return member end
+      local window = {}
+      function window:SetText(text)
+        assert(self == window and text == "Waiting")
+        calls = calls + 1
+      end
+      UpdateLabel(window)
+      member = {}
+      UpdateLabel(window)
+      assert(calls == 1)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_guard_locals_below_prepared_comparisons_and_stores() -> Result<()> {
+  let sample = r#"
+    function Press()
+      local key = MessageKey()
+      local name = KeyName(key)
+      if name == "Close" then
+        if Window.kind == WindowKind.Message then
+          ClosePanelView(WindowKind.Message)
+        end
+        return 1
+      end
+    end
+
+    function ChangeScore(profile)
+      local allowed = profile.GetSelection()
+      if not allowed then return end
+      profile.score = profile.score + 1
+      if profile.GetRank() == 1 then
+        profile.score = profile.score + 3
+      end
+    end
+
+    function SaveScore(profile, names, saved)
+      local allowed = profile.GetSelection()
+      if allowed then
+        saved[names.current] = profile.score + 1
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      local keyName = "Close"
+      function MessageKey() record("key"); return 7 end
+      function KeyName(key) assert(key == 7); record("name"); return keyName end
+      Window = setmetatable({}, {__index = function(_, key) record(key); return 9 end})
+      WindowKind = setmetatable({}, {__index = function(_, key) record(key); return 9 end})
+      function ClosePanelView(kind) assert(kind == 9); record("close") end
+      assert(Press() == 1)
+      keyName = "Other"
+      assert(Press() == nil)
+
+      local function profile(allowed)
+        local fields = {score = 0}
+        function fields.GetSelection() record("selection"); return allowed end
+        function fields.GetRank() record("rank"); return 1 end
+        return setmetatable({}, {
+          __index = function(_, key)
+            if key == "score" then record("read") end
+            return fields[key]
+          end,
+          __newindex = function(_, key, value)
+            record("set " .. value)
+            fields[key] = value
+          end,
+        }), fields
+      end
+      local first, ari = profile("selected")
+      local second, bo = profile(false)
+      local names = setmetatable({}, {__index = function(_, key) record(key); return "Ari" end})
+      local saved = {}
+      ChangeScore(first)
+      ChangeScore(second)
+      SaveScore(first, names, saved)
+      SaveScore(second, names, saved)
+      assert(ari.score == 4 and bo.score == 0 and saved.Ari == 5)
+      local actual = table.concat(trace, ",")
+      assert(actual == "key,name,kind,Message,Message,close,key,name,selection,read,set 1,rank,read,set 4,selection,selection,current,read,selection", actual)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_guard_results_before_parallel_and_conditional_calls() -> Result<()> {
+  let sample = r#"
+    function ChooseLimit(actor)
+      local color = 10
+      local measure = ReadMeasure(actor)
+      if measure >= 90 then color = 30 end
+      local current, maximum = ReadLimits(actor)
+      if current and maximum then
+        Record(actor, color, current / maximum)
+      end
+      return color
+    end
+
+    function ChooseAndReport(actor)
+      local color = 10
+      local measure = ReadMeasure(actor)
+      if measure >= 90 then color = 30 end
+      if CanReport(actor) then Record(actor, color) end
+      Finish(actor)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(entry) trace[#trace + 1] = entry end
+      function ReadMeasure(actor)
+        record(actor .. ':measure')
+        return actor == 'Ari' and 90 or 15
+      end
+      function ReadLimits(actor)
+        record(actor .. ':limits')
+        if actor == 'Ari' then return 5, 100 end
+        return nil, 100
+      end
+      function CanReport(actor)
+        record(actor .. ':report?')
+        return actor == 'Ari'
+      end
+      function Record(actor, color, ratio)
+        assert(color == 30 and (ratio == nil or ratio == 0.05))
+        record(actor .. ':record ' .. color)
+      end
+      function Finish(actor) record(actor .. ':finish') end
+      assert(ChooseLimit('Ari') == 30 and ChooseLimit('Bo') == 10)
+      assert(select('#', ChooseAndReport('Ari')) == 0)
+      assert(select('#', ChooseAndReport('Bo')) == 0)
+      return table.concat(trace, ',')
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_guard_locals_before_later_returns_and_constructor_inputs() -> Result<()> {
+  let sample = r#"
+    function ReadTimedValue(member, data)
+      local limit = 0
+      local total = member.total
+      local days = member.days
+      local cutoff = GetCutoff()
+      local hour = GetHour()
+      if hour < 7 then cutoff = cutoff - 86400 end
+      if total > 0 then data.total = total end
+      if days < cutoff then
+        limit = 1
+      else
+        data.total = cutoff
+      end
+      return limit, cutoff, data
+    end
+
+    function CopyBeforeConstructor(data)
+      local resultValue = data.resultValue
+      local originalValue = resultValue
+      local result = { amounts = {originalValue} }
+      if resultValue > 0 then resultValue = 1 end
+      return resultValue, result
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local hour = 6
+      local trace = {}
+      function GetCutoff()
+        trace[#trace + 1] = 'cutoff'
+        return 200000
+      end
+      function GetHour()
+        trace[#trace + 1] = 'hour'
+        return hour
+      end
+      local a, b = {}, {}
+      local limit, cutoff, result = ReadTimedValue({total=3, days=113601}, a)
+      assert(limit == 0 and cutoff == 113600 and result == a and a.total == cutoff)
+      hour = 13
+      limit, cutoff, result = ReadTimedValue({total=9, days=100}, b)
+      assert(limit == 1 and cutoff == 200000 and result == b and b.total == 9)
+
+      local data = setmetatable({}, {__index = function(_, key)
+        assert(key == 'resultValue')
+        trace[#trace + 1] = 'resultValue'
+        return 12
+      end})
+      local resultValue, copy = CopyBeforeConstructor(data)
+      assert(resultValue == 1 and copy.amounts[1] == 12)
+      local none, empty = CopyBeforeConstructor{resultValue=0}
+      assert(none == 0 and empty.amounts[1] == 0)
+      return table.concat(trace, ',')
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_guard_slot_before_an_effectful_branch_call() -> Result<()> {
+  let sample = r#"
+    local callbacks = {}
+    function callbacks.refresh(window)
+      assert(window.active or window.allowRefresh)
+      window.calls = window.calls + 1
+    end
+    function Hover(window)
+      local name = window:GetName()
+      if name == "ResultValue" then
+        window.active = true
+        callbacks.refresh(window)
+      end
+    end
+    function Inline(window)
+      if window:GetName() == "ResultValue" then
+        window.active = true
+        callbacks.refresh(window)
+      end
+    end
+    function After(window)
+      local name = window:GetName()
+      if not name then return end
+      callbacks.refresh(window)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      for _, check in ipairs({Hover, Inline}) do
+        local window = {calls = 0, name = "Other"}
+        function window:GetName() return self.name end
+        check(window)
+        assert(window.active == nil and window.calls == 0)
+        window.name = "ResultValue"
+        check(window)
+        assert(window.active == true and window.calls == 1)
+      end
+      local window = {calls = 0, allowRefresh = true}
+      function window:GetName() return self.name end
+      After(window)
+      assert(window.calls == 0)
+      window.name = "ResultValue"
+      After(window)
+      assert(window.calls == 1)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_guard_slot_below_loop_control_registers() -> Result<()> {
+  let sample = r#"
+    function Visit(frame, items)
+      local ready = frame:IsReady()
+      if ready then
+        for i, item in ipairs(items) do
+          frame:Track(i, item)
+        end
+      end
+    end
+
+    function After(frame, items)
+      local ready = frame:IsReady()
+      if not ready then return end
+      for index = 1, #items do
+        frame:Track(index, items[index])
+      end
+    end
+
+    local configuration
+    function Configure(value) configuration = value end
+    function PreviewChanged()
+      local actor = GetActiveMember()
+      if not actor then return end
+      if configuration.multiple then
+        for key, value in pairs(configuration.items) do
+          if value == 5 then return key end
+        end
+      else
+        return configuration.single
+      end
+      return false
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      for _, visit in ipairs({Visit, After}) do
+        local events = {}
+        local frame = {ready = false}
+        function frame:IsReady() return self.ready end
+        function frame:Track(index, item)
+          assert(index == #events + 1)
+          events[index] = item
+        end
+        visit(frame, {"one", "two"})
+        assert(#events == 0)
+        frame.ready = true
+        visit(frame, {"one", "two"})
+        assert(table.concat(events, ",") == "one,two")
+      end
+      local calls, active = 0, false
+      function GetActiveMember()
+        calls = calls + 1
+        if active then return {entryId = 51} end
+      end
+      assert(select('#', PreviewChanged()) == 0 and calls == 1)
+      active = true
+      Configure({multiple = true, items = {alpha = 0, bravo = 5}})
+      assert(PreviewChanged() == "bravo" and calls == 2)
+      Configure({multiple = true, items = {alpha = 0, bravo = 2}})
+      assert(PreviewChanged() == false and calls == 3)
+      Configure({multiple = false, single = "ready"})
+      assert(PreviewChanged() == "ready" and calls == 4)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_guard_slot_below_a_table_assigned_to_a_direct_field() -> Result<()> {
+  let sample = r#"
+    function Paint(target, check, flags)
+      local blocked = check()
+      if not blocked and target then
+        target.options = {[flags.wide] = {limit = 2}}
+      end
+      return target
+    end
+
+    function PaintNested(owner, check, key)
+      if check(key) then
+        owner.content[key] = {limit = 2}
+      end
+    end
+  "#;
+  let exercise = r#"
+    local target, flags = {}, {wide = "wide"}
+    assert(Paint(target, function() return true end, flags) == target and target.options == nil)
+    assert(Paint(target, function() return false end, flags).options.wide.limit == 2)
+    local content, trace = {}, {}
+    local owner = setmetatable({}, {__index = function(_, key)
+      assert(key == "content")
+      trace[#trace + 1] = "lookup"
+      return content
+    end})
+    PaintNested(owner, function() return false end, "other")
+    assert(#trace == 0 and content.other == nil)
+    PaintNested(owner, function(key)
+      assert(key == "wide")
+      trace[#trace + 1] = "check"
+      return true
+    end, "wide")
+    assert(content.wide.limit == 2)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_guard_slot_below_return_operands() -> Result<()> {
+  let sample = r#"
+    function Accept(gate, alternate)
+      local found = gate()
+      if found then
+        return alternate
+      else
+        return false
+      end
+      return alternate
+    end
+
+    function Selected(panel, alternate)
+      local ready = panel:IsReady()
+      if ready then return alternate end
+      return "waiting"
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local function gate()
+        calls = calls + 1
+        return calls == 1
+      end
+      assert(Accept(gate, 12) == 12 and Accept(gate, 12) == false and calls == 2)
+      local panel = {}
+      function panel:IsReady() return self.ready end
+      assert(Selected(panel, 25) == "waiting")
+      panel.ready = true
+      assert(Selected(panel, 25) == 25)
+      return "checked"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_declarations_before_adjacent_call_results() -> Result<()> {
+  let sample = r#"
+    function Read(useSample)
+      local result = 0
+      local value = Estimate()
+      if useSample then
+        result = First(value)
+      else
+        result = Default(value)
+      end
+      return result, value
+    end
+    function ReadFrom(source, useSample)
+      local result = false
+      local value = source:Estimate()
+      if useSample then
+        result = First(value)
+      else
+        result = Default(value)
+      end
+      return result, value
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      function Estimate()
+        calls[#calls+1] = "read"
+        return 2
+      end
+      function First(value)
+        assert(value == 2)
+        calls[#calls+1] = "first"
+        return 4
+      end
+      function Default(value)
+        assert(value == 2)
+        calls[#calls+1] = "default"
+      end
+      local source = {}
+      function source:Estimate()
+        assert(self == source)
+        return Estimate()
+      end
+      local function checkBoth(read)
+        local result, value = read(true)
+        assert(result == 4 and value == 2)
+        result, value = read(false)
+        assert(result == nil and value == 2)
+      end
+      checkBoth(Read)
+      checkBoth(function(useSample) return ReadFrom(source, useSample) end)
+      assert(table.concat(calls, ",") == "read,first,read,default,read,first,read,default")
+      return "checked"
+    "#,
+    &[" = Estimate()", ":Estimate()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_declarations_before_adjacent_expression_results() -> Result<()> {
+  for (expression, operation) in [
+    ("input.estimate", "field"),
+    ("-input", "negate"),
+    ("input + 3", "add"),
+  ] {
+    let sample = format!(
+      r#"
+      function Read(input, present)
+        local choice = 0
+        local estimate = {expression}
+        if present then
+          choice = First(estimate)
+        else
+          choice = Default(estimate)
+        end
+        return choice, estimate
+      end
+    "#
+    );
+    let exercise = format!(
+      r#"
+      local calls = {{}}
+      local function read(kind)
+        calls[#calls+1] = kind
+        return 7
+      end
+      local input = {{}}
+      setmetatable(input, {{
+        __index = function(_, key) assert(key == "estimate"); return read("field") end,
+        __unm = function(value) assert(value == input); return read("negate") end,
+        __add = function(left, right) assert(left == input and right == 3); return read("add") end,
+      }})
+      function First(value)
+        assert(value == 7)
+        calls[#calls+1] = "first"
+        return 31
+      end
+      function Default(value)
+        assert(value == 7)
+        calls[#calls+1] = "default"
+      end
+      local choice, estimate = Read(input, true)
+      assert(choice == 31 and estimate == 7)
+      choice, estimate = Read(input, false)
+      assert(choice == nil and estimate == 7)
+      assert(table.concat(calls, ",") == "{operation},first,{operation},default")
+      return "checked"
+    "#
+    );
+    check(&sample, &exercise, &[])?;
+    check_executable_roundtrip(&sample)?;
+  }
+  Ok(())
+}
+
+#[test]
+fn roundtrips_bare_returns_and_fallthrough() -> Result<()> {
+  let sample = r#"
+    function Explicit()
+      Touch("explicit")
+      return
+    end
+    function Implicit()
+      Touch("implicit")
+    end
+    function Exhaustive(first)
+      if first then
+        Touch("first")
+        return
+      else
+        Touch("second")
+        return
+      end
+    end
+    function Guarded(active)
+      if active then
+        Touch("early")
+        return
+      end
+      Touch("fallthrough")
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local calls = {}
+      function Touch(label) calls[#calls+1] = label end
+      assert(select("#", Explicit()) == 0)
+      assert(select("#", Implicit()) == 0)
+      assert(select("#", Exhaustive(true)) == 0)
+      assert(select("#", Exhaustive(false)) == 0)
+      assert(select("#", Guarded(true)) == 0)
+      assert(select("#", Guarded(false)) == 0)
+      local trace = table.concat(calls, ",")
+      assert(trace == "explicit,implicit,first,second,early,fallthrough")
+      return trace
+    "##,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_explicit_short_circuit_return_branches_by_default() -> Result<()> {
+  let sample = r#"
+    function Choose(read, fallback)
+      local value = read()
+      if value then return value end
+      return (fallback())
+    end
+    function LiteralPair()
+      do return false, "live" end
+      return true, "unreachable"
+    end
+  "#;
+  check(
+    sample,
+    r##"
+      local calls = {}
+      local function produce(label, value)
+        return function()
+          calls[#calls + 1] = label
+          return value, "extra"
+        end
+      end
+      local value = {}
+      assert(Choose(produce("table", value), produce("unused", 0)) == value)
+      assert(Choose(produce("zero", 0), produce("unused", 0)) == 0)
+      assert(Choose(produce("nil", nil), produce("false fallback", false)) == false)
+      assert(select("#", Choose(produce("false", false), produce("nil fallback", nil))) == 1)
+      local flag, text = LiteralPair()
+      assert(flag == false and text == "live")
+      local trace = table.concat(calls, ",")
+      assert(trace == "table,zero,nil,false fallback,false,nil fallback")
+      return trace
+    "##,
+    &["if ", "unreachable"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_empty_table_declarations_before_reassignment() -> Result<()> {
+  let sample = r#"
+    function Read(present)
+      Begin()
+      local report = {}
+      if present then
+        report = First()
+      else
+        report = Default()
+      end
+      return report
+    end
+    function Refresh()
+      Begin()
+      local report = {}
+      report = First()
+      return report
+    end
+    function ReadMode(input, present)
+      Begin()
+      local report = {}
+      local mode = input.mode
+      if present then
+        report = First()
+      else
+        report = Default()
+      end
+      return report, mode
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls, expected = {}, {score = 12}
+      function Begin() calls[#calls+1] = "begin" end
+      function First() calls[#calls+1] = "first"; return expected end
+      function Default() calls[#calls+1] = "default" end
+      assert(Read(true) == expected and Read(false) == nil and Refresh() == expected)
+      local input = setmetatable({}, {__index = function(_, key)
+        assert(key == "mode")
+        calls[#calls+1] = "mode"
+        return false
+      end})
+      local report, mode = ReadMode(input, true)
+      assert(report == expected and mode == false)
+      report, mode = ReadMode(input, false)
+      assert(report == nil and mode == false)
+      assert(table.concat(calls, ",") == "begin,first,begin,default,begin,first,begin,mode,first,begin,mode,default")
+      return "checked"
+    "#,
+    &[" = {}"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_initialized_slots_before_call_reassignment() -> Result<()> {
+  let sample = r#"
+    function Estimate(input)
+      if input then
+        local scale = 1
+        scale = cofactor(input)
+        local limit = modifier()
+        return (input + limit) * scale
+      else
+        return 0
+      end
+    end
+    function Refresh(input)
+      Begin(input)
+      local previous = nil
+      previous = Prepare(input)
+      return Display(previous, input)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      function cofactor(input)
+        assert(input == 20)
+        calls[#calls+1] = "cofactor"
+        return 3
+      end
+      function modifier()
+        calls[#calls+1] = "modifier"
+        return 2
+      end
+      assert(Estimate(nil) == 0 and #calls == 0)
+      assert(Estimate(20) == 66 and table.concat(calls, ",") == "cofactor,modifier")
+
+      function Begin(input)
+        calls[#calls+1] = "begin"
+      end
+      function Prepare(input)
+        calls[#calls+1] = "prepare"
+        return input.result
+      end
+      function Display(value, input)
+        calls[#calls+1] = "display"
+        assert(value == input.result)
+        return value, "shown"
+      end
+      local missing, first = Refresh({})
+      local inactive, second = Refresh({result = false})
+      assert(missing == nil and inactive == false and first == "shown" and second == "shown")
+      assert(table.concat(calls, ",") == "cofactor,modifier,begin,prepare,display,begin,prepare,display")
+      return table.concat(calls, ",")
+    "#,
+    &[" = 1", " = cofactor(", " = nil", " = Prepare("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_conditional_copies_from_a_separate_register() -> Result<()> {
+  let sample = r#"
+    function Select(current, fetch)
+      local replacement = fetch(current)
+      if replacement then
+        current = replacement
+      end
+      return current, replacement
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local function verify(result, wanted)
+        local selected, copied = Select("old", function(old)
+          assert(old == "old")
+          calls = calls + 1
+          return result
+        end)
+        assert(selected == wanted and copied == result)
+      end
+      verify(nil, "old")
+      verify(false, "old")
+      verify(0, 0)
+      verify("new", "new")
+      assert(calls == 4)
+      return calls
+    "#,
+    &["if "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn short_circuit_updates_keep_the_old_value_on_the_rejected_edge() -> Result<()> {
+  let sample = r#"
+    function Select(current, available, fetch)
+      if available then
+        current = fetch(current) or current
+      end
+      return current
+    end
+    function Keep(current, fetch)
+      current = fetch(current) and current
+      return current
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local function fetch(result)
+        return function(old)
+          assert(old == "old")
+          calls = calls + 1
+          return result, "discarded"
+        end
+      end
+      assert(Select("old", false, fetch("new")) == "old" and calls == 0)
+      assert(Select("old", true, fetch(false)) == "old" and calls == 1)
+      assert(Select("old", true, fetch(nil)) == "old" and calls == 2)
+      assert(Select("old", true, fetch(0)) == 0 and calls == 3)
+      assert(Keep("old", fetch(false)) == false and calls == 4)
+      assert(Keep("old", fetch(nil)) == nil and calls == 5)
+      assert(Keep("old", fetch(0)) == "old" and calls == 6)
+      return calls
+    "#,
+    &[" or ", " and "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn forward_edges_copy_testset_only_on_the_taken_path() -> Result<()> {
+  // The package compiler forwards jumps through both arms of TESTSET.
+  // Generate overlapping branch tails that the bundled compiler would
+  // otherwise rearrange when compiling an equivalent Lua expression.
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(
+    &lua
+      .load("function route(probe, seed) return seed end")
+      .into_function()?
+      .dump(false),
+  )?;
+  strip_debug(&mut chunk.main);
+  chunk.main.children[0].signature[3] = 4;
+  chunk.main.children[0].constants = (b'a'..=b'd')
+    .map(|key| Constant::String(vec![key, 0]))
+    .collect();
+  let exercise = r#"
+    local trace = {}
+    for mask = 0, 15 do
+      local visited = {}
+      local function probe(key)
+        visited[#visited+1] = key
+        local index = string.byte(key) - string.byte("a") + 1
+        if math.floor(mask / 2^(index-1)) % 2 == 1 then return index end
+        if index%2 == 0 then return false end
+      end
+      local selected = route(probe, "seed")
+      trace[#trace+1] = table.concat(visited) .. "/" .. tostring(selected)
+    end
+    return table.concat(trace, ",")
+  "#;
+  let jump = |pc: u32, dest: u32| 22 | ((131071 + dest - pc - 1) << 14);
+  for first in 1..=4 {
+    for second in 2..=4 {
+      for third in 3..=4 {
+        for senses in [0u32, 5, 10, 15] {
+          let code = &mut chunk.main.children[0].code;
+          code.clear();
+          for (i, dest) in [first, second, third, 4].into_iter().enumerate() {
+            let i = i as u32;
+            code.extend([
+              abc(0, 2, 0, 0),                  // MOVE R2, probe
+              1 | (3 << 6) | (i << 14),         // LOADK R3, node name
+              abc(28, 2, 2, 2),                 // CALL R2 with one result
+              abc(27, 1, 2, (senses >> i) & 1), // TESTSET seed, R2
+              jump(i * 6 + 4, dest * 6),
+              jump(i * 6 + 5, (i + 1) * 6),
+            ]);
+          }
+          code.extend([abc(30, 1, 2, 0), abc(30, 0, 1, 0)]);
+          let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+          let mut source = Vec::new();
+          reconstruct(&chunk, &mut source)?;
+          let source = String::from_utf8(source)?;
+          assert_eq!(
+            run(source.as_bytes(), exercise)?,
+            expected,
+            "targets {first}/{second}/{third}, senses {senses}: {source}"
+          );
+          assert!(!source.contains("local code ="), "{source}");
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn preserves_table_receiver_locals_and_temporary_lookups() -> Result<()> {
+  let sample = r#"
+    function ReadLocal(load, index)
+      local items = load()
+      return items[index]
+    end
+    function ReadInline(load, index)
+      return load()[index]
+    end
+    function ReadNamed(load)
+      local items = load()
+      return items.bonus
+    end
+    function CallField(load)
+      local items = load()
+      return items.Current(items)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local object = setmetatable({}, {__index = function(self, key)
+        trace[#trace+1] = tostring(key)
+        if key == "Current" then return function(items) assert(items == self); return 27, 0 end end
+        if key == 1 then return false end
+        if key == "bonus" then return 42 end
+      end})
+      local function load() trace[#trace+1] = "load"; return object end
+      assert(ReadLocal(load, 1) == false and ReadInline(load, 1) == false)
+      assert(ReadLocal(load, 2) == nil and ReadInline(load, 2) == nil)
+      assert(ReadNamed(load) == 42)
+      local score, second = CallField(load)
+      assert(score == 27 and second == 0)
+      return table.concat(trace, ",")
+    "#,
+    &["()[", ".bonus", ".Current("],
+  )?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+    assert!(
+      before.constants == after.constants,
+      "constant order changed"
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn preserves_lexical_table_indexes_and_inlines_temporary_indexes() -> Result<()> {
+  let sample = r#"
+    function LastLocal(load)
+      local values, extra = load()
+      local index = #values
+      return values[index]
+    end
+    function LastInline(load)
+      local values, extra = load()
+      return values[#values]
+    end
+    function ReadLocalIndex(load, getIndex)
+      local values = load()
+      local index = getIndex()
+      return values[index]
+    end
+    function ReadInlineIndex(load, getIndex)
+      local values = load()
+      return values[getIndex()]
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local values = setmetatable({0, false}, {__index = function(_, key)
+        trace[#trace+1] = "lookup" .. key
+        if key == 3 then return 42 end
+      end})
+      local function load() trace[#trace+1] = "table"; return values, 27 end
+      local function getIndex() trace[#trace+1] = "index"; return 3, false end
+      assert(LastLocal(load) == false and LastInline(load) == false)
+      assert(ReadLocalIndex(load, getIndex) == 42 and ReadInlineIndex(load, getIndex) == 42)
+      return table.concat(trace, ",")
+    "#,
+    &[" = #", "[#", "()]"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+  }
+  Ok(())
+}
+
+#[test]
+fn preserves_method_receiver_locals_and_inlines_temporary_receivers() -> Result<()> {
+  let sample = r#"
+    function LocalReceiver(panel, argument)
+      local detail = panel.detailsWindow
+      return detail:Echo(argument())
+    end
+    function InlineReceiver(panel, argument)
+      return panel.detailsWindow:Echo(argument())
+    end
+    function LocalFactoryReceiver(get, ...)
+      local detail = get()
+      return detail:Echo(...)
+    end
+    function InlineFactoryReceiver(get, ...)
+      return get():Echo(...)
+    end
+    function PassReceiver(panel)
+      local detail = panel.detailsWindow
+      return detail:Echo(detail)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function push(value) trace[#trace+1] = value end
+      local detail = setmetatable({}, {
+        __index = function(self, method)
+          assert(method == "Echo")
+          push("lookup")
+          return function(receiver, ...)
+            assert(receiver == self)
+            push("call")
+            return ...
+          end
+        end
+      })
+      local panel = setmetatable({}, {
+        __index = function(_, field)
+          assert(field == "detailsWindow")
+          push("detail")
+          return detail
+        end
+      })
+      local function argument() push("argument"); return 1, nil, 3 end
+      local function factory() push("factory"); return detail end
+      for _, fn in ipairs({LocalReceiver, InlineReceiver, LocalFactoryReceiver, InlineFactoryReceiver}) do
+        local first, hole, last
+        if fn == LocalReceiver or fn == InlineReceiver then
+          first, hole, last = fn(panel, argument)
+        else
+          first, hole, last = fn(factory, 1, nil, 3)
+        end
+        assert(first == 1 and hole == nil and last == 3)
+      end
+      assert(PassReceiver(panel) == detail)
+      return table.concat(trace, ",")
+    "#,
+    &["local ", ".detailsWindow:Echo(", "():Echo(...)"],
+  )?;
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct(&original, &mut recovered)?;
+  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
+  assert_eq!(original.main.children.len(), compiled.main.children.len());
+  for (before, after) in original.main.children.iter().zip(&compiled.main.children) {
+    assert_eq!(before.signature, after.signature);
+    assert_eq!(before.code, after.code);
+  }
+  Ok(())
+}
+
+#[test]
+fn boolean_arms_method_receivers_and_legacy_varargs() -> Result<()> {
+  check(
+    include_str!("fixtures/boolean_branches.lua"),
+    r#"
+    local trace = {}
+    local function record(value) trace[#trace+1] = tostring(value) end
+    for _, gate in ipairs({false, 0, true, "yes"}) do
+      for _, answer in ipairs({false, 0, "nil", "text"}) do
+        local function get()
+          record("get")
+          if answer ~= "nil" then return answer end
+        end
+        local a, b, c, d = Choose(gate, get)
+        record(a) record(b) record(c) record(d)
+      end
+    end
+    for _, collected in ipairs({false, 0, true}) do
+      local entry = setmetatable({collected=collected}, {__index=function(_, key)
+        record(key)
+        return nil
+      end})
+      record(Uncollected(entry))
+    end
+    local visits, receivers = 0, 0
+    local function object()
+      receivers = receivers + 1
+      local obj = {}
+      return setmetatable(obj, {__index=function(_, name)
+        record(name)
+        return function(self, ...)
+          assert(self == obj and select('#', ...) == 3)
+          local first, hole, last = ...
+          assert(first == 3 and hole == nil and last == 5)
+          return visits < 2
+        end
+      end})
+    end
+    for _, enabled in ipairs({false, true}) do
+      local checks = 0
+      Visit(function() checks = checks + 1 return enabled end, object,
+        function() record("args") return 3, nil, 5 end,
+        function() visits = visits + 1 record(visits) end)
+      assert(checks == 1)
+    end
+    assert(receivers == 3 and visits == 2)
+    local label, args, update = LegacyArgs("a", nil, 2, nil)
+    assert(label == "a" and args.n == 3 and args[1] == nil and args[2] == 2)
+    assert(update(false) == args and args[2] == false)
+    local _, empty = LegacyArgs("b")
+    assert(empty.n == 0 and empty ~= args)
+    return table.concat(trace, ",")
+  "#,
+    &[" and ", " or ", ":ready(", "while ", "function LegacyArgs("],
+  )
+}
+
+#[test]
+fn boolean_literals_reached_through_jumps_return_a_strict_boolean() -> Result<()> {
+  let lua = Lua::new();
+  let original = lua
+    .load("function coerce(value) return not not value end")
+    .into_function()?
+    .dump(false);
+  let mut chunk = Chunk::decode(&original)?;
+  let f = &mut chunk.main.children[0];
+  strip_debug(f);
+  // Match the branch layout in the package's SetSkipSaveTip. One edge
+  // forwards to the true literal. The other jumps past it after loading false.
+  let jump = |delta: u32| 22 | ((131071 + delta) << 14);
+  let load = |value, skip| 2 | (1u32 << 6) | (value << 23) | (skip << 14);
+  f.code = vec![
+    26,
+    jump(1),
+    jump(3),
+    load(0u32, 0u32),
+    jump(2),
+    load(0, 1),
+    load(1, 0),
+    30 | (1 << 6) | (2 << 23), // RETURN R1, one value
+    30 | (1 << 23),
+  ];
+  let exercise = "local t = {}; local v = {nil, false, 0, '', true}; for i=1,5 do t[i]=tostring(coerce(v[i])) end; return table.concat(t, ',')";
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  let source = String::from_utf8(source)?;
+  assert!(source.contains("return not not "), "{source}");
+  let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+  assert_eq!(expected, "false,false,true,true,true");
+  assert_eq!(run(source.as_bytes(), exercise)?, expected);
+  Ok(())
+}
+
+#[test]
+fn loadbool_skips_an_observable_instruction() -> Result<()> {
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(
+    &lua
+      .load("function checkSkip() local result = false; marker = result; return result end")
+      .into_function()?
+      .dump(false),
+  )?;
+  let code = &mut chunk.main.children[0].code;
+  let pc = code
+    .windows(2)
+    .position(|w| w[0] & 63 == 2 && w[1] & 63 == 7)
+    .unwrap();
+  code[pc] |= 1 << 14; // LOADBOOL C=1 skips the following SETGLOBAL.
+  let exercise = "marker = 'untouched'; assert(checkSkip() == false); return marker";
+  assert_eq!(run(&chunk.encode(chunk.layout)?, exercise)?, "untouched");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert!(!String::from_utf8_lossy(&source).contains("local code ="));
+  assert_eq!(run(&source, exercise)?, "untouched");
+  Ok(())
+}
+
+#[test]
+fn closed_locals_keep_sibling_writes_and_separate_loop_iterations() -> Result<()> {
+  let fixture = include_str!("fixtures/captured_locals.lua");
+  check(
+    fixture,
+    r#"
+    local out = {}
+    local function check(get, put, last)
+      table.insert(out, tostring(get()))
+      put(false)
+      assert(get() == false)
+      put(nil)
+      assert(get() == nil)
+      table.insert(out, tostring(last()))
+    end
+    check(Straight(10))
+    check(Branch(true, 20))
+    check(Branch(false, 30))
+    local n, g, c = Numeric(), Generic({"a", "b", "c"}), Counters()
+    c[2][1](7)
+    c[1][1](-1)
+    for i = 1, 3 do
+      local value, index = c[i][2]()
+      table.insert(out, n[i]() .. g[i]() .. ":" .. value .. ":" .. index)
+    end
+    return table.concat(out, ",")
+  "#,
+    &[
+      "function Straight(",
+      "function Branch(",
+      " in ",
+      "return function(",
+    ],
+  )?;
+  let lua = Lua::new();
+  let chunk = Chunk::decode(&lua.load(fixture).into_function()?.dump(false))?;
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  let source = String::from_utf8(source)?;
+  let loops = source
+    .split_once("function Numeric(")
+    .unwrap()
+    .1
+    .split_once("function Counters(")
+    .unwrap()
+    .0;
+  assert!(!loops.contains("Cell"), "{loops}");
+  Ok(())
+}
+
+#[test]
+fn keeps_menu_callbacks_bound_to_their_iterator_values() -> Result<()> {
+  let sample = r#"
+    function BuildMenu(control, mapRows)
+      local name = control:GetName()
+      if control.kindFlag then
+        Select(control)
+      elseif name == "Map" then
+        local root = control:GetRoot()
+        local menu = {options = {}}
+        for _, row in ipairs(mapRows) do
+          local option = {
+            label = row.name,
+            choose = function()
+              root.map = row.id
+              return row.name
+            end,
+          }
+          table.insert(menu.options, option)
+        end
+        Popup(menu)
+      else
+        Fallback(control)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local panel, menu = {}, nil
+    function Popup(value) menu = value end
+    local control = {
+      GetName = function() return "Map" end,
+      GetRoot = function() return panel end,
+    }
+    BuildMenu(control, {{id = 5, name = "West"}, {id = 7, name = "East"}})
+    assert(menu.options[1].label == "West" and menu.options[2].label == "East")
+    assert(menu.options[2].choose() == "East" and panel.map == 7)
+    assert(menu.options[1].choose() == "West" and panel.map == 5)
+    return menu.options[1].label
+  "#;
+  check(sample, exercise, &[" in ipairs(", "table.insert("])?;
+  check_executable_roundtrip(sample)?;
+
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  for optimization in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+    let mut source = Vec::new();
+    reconstruct_with_optimization(&chunk, &mut source, optimization)?;
+    let source = String::from_utf8(source)?;
+    assert!(!source.contains("Cell"), "{source}");
+  }
+  Ok(())
+}
+
+#[test]
+fn captured_siblings_keep_their_search_locals_in_each_branch() -> Result<()> {
+  let sample = r#"
+    function Changed(control)
+      local name = control:GetName()
+      if name == "search" then
+        if control:GetText() == "" then
+          local parent = control:GetParent()
+          parent:ShowPlaceholder()
+          parent:HideClearButton()
+        end
+      elseif name == "near" then
+        local source = control
+        Schedule(function()
+          return source:GetName()
+        end)
+      elseif name == "far" then
+        local source = control
+        Schedule(function()
+          return source:GetName()
+        end)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local tasks, events = {}, {}
+      function Schedule(callback) tasks[#tasks + 1] = callback end
+      local owner = {
+        ShowPlaceholder = function() events[#events + 1] = "show" end,
+        HideClearButton = function() events[#events + 1] = "hide" end,
+      }
+      local function input(name, text)
+        return {
+          GetName = function() return name end,
+          GetText = function() return text end,
+          GetParent = function() return owner end,
+        }
+      end
+      Changed(input("near"))
+      Changed(input("search", ""))
+      Changed(input("far"))
+      Changed(input("search", "populated"))
+      assert(#tasks == 2 and table.concat(events, ",") == "show,hide")
+      assert(tasks[2]() == "far" and tasks[1]() == "near")
+      return table.concat(events, ",")
+    "#,
+    &[":GetParent()", ":HideClearButton()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn block_and_lexical_closures_can_write_the_same_closed_local() -> Result<()> {
+  let lua = Lua::new();
+  let original = lua
+    .load(
+      r#"
+    function shared()
+      local read, write
+      for i = 1, 1 do
+        local number = i + 6
+        read = function() return number end
+        write = function(x) number = x end
+      end
+      local nextNumber = 23
+      return read, write, function() return nextNumber end
+    end
+  "#,
+    )
+    .into_function()?
+    .dump(false);
+  let exercise = r#"
+    local read, write, last = shared()
+    assert(read() == 7)
+    write(false)
+    assert(read() == false)
+    write(31)
+    return tostring(read()) .. "/" .. tostring(last())
+  "#;
+  for child in 0..2 {
+    let mut chunk = Chunk::decode(&original)?;
+    // The VM accepts more fixed parameters than the source parser can
+    // declare. Unused trailing parameters select the block backend for
+    // this child while preserving its instructions and captures.
+    chunk.main.children[0].children[child].signature[1] = 201;
+    chunk.main.children[0].children[child].signature[3] = 202;
+    let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+    let mut bytes = Vec::new();
+    reconstruct(&chunk, &mut bytes)?;
+    let text = String::from_utf8(bytes)?;
+    assert!(
+      text.contains("function shared(") && text.contains("local code ="),
+      "{text}"
+    );
+    assert_eq!(run(text.as_bytes(), exercise)?, expected);
+  }
+  Ok(())
+}
+
+#[test]
+fn a_conditional_close_can_detach_a_captured_parameter() -> Result<()> {
+  let lua = Lua::new();
+  let original = lua
+    .load(
+      r#"
+    function example(p, close)
+      local old = function(x) if x then p = x end return p end
+      local token
+      if close then
+        local n = 3
+        token = function() return n end
+      end
+      p = p + 2
+      local now = function(x) if x then p = x end return p end
+      return old, now, token
+    end
+  "#,
+    )
+    .into_function()?
+    .dump(false);
+  let mut chunk = Chunk::decode(&original)?;
+  // Widen the compiler's CLOSE to include p on just the taken edge.
+  let close = chunk.main.children[0]
+    .code
+    .iter_mut()
+    .find(|w| **w & 63 == 35)
+    .unwrap();
+  *close = 35;
+  let raw = chunk.encode(chunk.layout)?;
+  let exercise = r#"
+    local function probe(flag)
+      local old, now, token = example(10, flag)
+      local a, b = old(), now()
+      old(30)
+      return table.concat({a, b, now(), token and token() or 0}, ',')
+    end
+    return probe(true) .. '/' .. probe(false)
+  "#;
+  let expected = run(&raw, exercise)?;
+  assert_eq!(expected, "10,12,12,3/12,12,30,0");
+  for strip in [false, true] {
+    if strip {
+      strip_debug(&mut chunk.main);
+    }
+    let mut source = Vec::new();
+    reconstruct(&chunk, &mut source)?;
+    assert!(String::from_utf8_lossy(&source).contains("function example("));
+    assert_eq!(run(&source, exercise)?, expected);
+  }
+  Ok(())
+}
+
+#[test]
+fn grouped_guards_keep_short_circuit_calls_in_bytecode_order() -> Result<()> {
+  check(
+    include_str!("fixtures/grouped_guards.lua"),
+    r#"
+      local records = {}
+      on_remove(nil)
+      for first=1,3 do
+        for second=1,3 do
+          for levels=0,3 do
+            local calls, n = {}, 0
+            on_remove({
+              GetMode=function()
+                n=n+1; calls[#calls+1]="attachment"; return n==1 and first or second
+              end,
+              GetOptionLevel=function(id)
+                calls[#calls+1]=id; return math.floor(levels / (id==10 and 1 or 2)) % 2
+              end,
+              activate=function() calls[#calls+1]="activated" end,
+            })
+            records[#records+1] = table.concat(calls, ",")
+          end
+        end
+      end
+      for mask=0,255 do
+        local calls = {}
+        local result = select_group(function(i)
+          calls[#calls+1]=i
+          if math.floor(mask/2^(i-1))%2==1 then return 0 end
+        end)
+        records[#records+1] = result..table.concat(calls)
+      end
+      for _, active in ipairs({true, false}) do
+        for _, used in ipairs({0, 4, 5, 6, 0/0}) do
+          local calls = {}
+          local fields = {
+            active=active, used=used, capacity=10, hasFlag=function() return false end,
+            add=function() calls[#calls+1]="added" end, remove=function() calls[#calls+1]="removed" end
+          }
+          eligible(setmetatable({}, {__index=function(_,k) calls[#calls+1]=k return fields[k] end}))
+          records[#records+1] = table.concat(calls, ",")
+        end
+      end
+      return table.concat(records, "/")
+    "#,
+    &[
+      ".GetMode() == 1 and ",
+      "\n      or ",
+      "elseif ",
+      ".used >= 0.5 * ",
+    ],
+  )
+}
+
+#[test]
+fn reversed_comparisons_preserve_lookup_and_metamethod_order() -> Result<()> {
+  check(
+    "function compare(t) return t.left > t.right, t.left >= t.right, not (t.left < t.right) end",
+    r#"
+      local logs = {}
+      for _, useLE in ipairs({false, true}) do
+        local meta = {__lt=function(a,b) logs[#logs+1]=a.name.."<"..b.name return true end}
+        if useLE then meta.__le=function(a,b) logs[#logs+1]=a.name.."<="..b.name return false end end
+        local t=setmetatable({}, {__index=function(_, name)
+          logs[#logs+1]=name; return setmetatable({name=name},meta)
+        end})
+        local a,b,c=compare(t)
+        logs[#logs+1]=tostring(a)..tostring(b)..tostring(c)
+      end
+      return table.concat(logs, ",")
+    "#,
+    &[".left > ", ".left >= "],
+  )
+}
+
+#[test]
+fn nested_branches_share_a_join_and_skip_dead_code() -> Result<()> {
+  check(
+    include_str!("fixtures/shared_join.lua"),
+    r#"
+      local log = {}
+      local function record(event) log[#log + 1] = event end
+      apply(nil, record)
+      for _, active in ipairs({false, true}) do
+        for _, present in ipairs({false, true}) do
+          apply({active=active, has_effect=function() record("test") return present end}, record)
+        end
+      end
+      local used, handled = on_use(record)
+      for _, restricted in ipairs({false, true}) do
+        for id = 1, 3 do
+          local option = setmetatable({}, {__index=function() record("lookup") return id end})
+          assert(rule(option, restricted, record))
+        end
+      end
+      return table.concat(log, ",") .. "/" .. tostring(used) .. "/" .. tostring(handled)
+    "#,
+    &[
+      ".active then",
+      ".has_effect()",
+      " or ",
+      "return false, true",
+    ],
+  )
+}
+
+#[test]
+fn short_circuit_guards_keep_each_call_lazy() -> Result<()> {
+  check(
+    include_str!("fixtures/guards.lua"),
+    r#"
+    local results = {}
+    for _, a in ipairs({false, true, "skip"}) do
+      for _, b in ipairs({false, 0}) do
+        for _, c in ipairs({false, ""}) do
+          local trace = {}
+          local function probe(name, value)
+            trace[#trace + 1] = name
+            if name == "again" then return a end
+            return value
+          end
+          results[#results + 1] = classify(a,b,c,probe) .. "/" .. table.concat(trace,",")
+        end
+      end
+    end
+    return table.concat(results,";")
+  "#,
+    &[" or ", " and ", "elseif "],
+  )
+}
+
+#[test]
+fn reconstructs_a_short_circuit_break_in_iterator_loops() -> Result<()> {
+  let sample = r#"
+    function CountNumbered(records, limit)
+      local sum = 0
+      for index = 1, limit do
+        if not (records[index] and records[index].enabled and records[index].value) then
+          break
+        end
+        sum = sum + records[index].value
+      end
+      return sum
+    end
+
+    function CountEntries(records)
+      local sum = 0
+      for _, entry in ipairs(records) do
+        if not (entry and entry.enabled and entry.value) then
+          break
+        end
+        sum = sum + entry.value
+      end
+      return sum
+    end
+  "#;
+  let exercise = r#"
+    local reads = {}
+    local function entry(name, enabled, value)
+      return setmetatable({}, {__index = function(_, field)
+        reads[#reads + 1] = name .. "." .. field
+        if field == "enabled" then return enabled end
+        assert(enabled and field == "value")
+        return value
+      end})
+    end
+    local good = entry("ready", true, 9)
+    local disabled = entry("disabled", false)
+    local noValue = entry("empty", true)
+    local unread = setmetatable({}, {__index = function() error("iteration continued after break") end})
+    assert(CountNumbered({}, 2) == 0 and #reads == 0)
+    assert(CountNumbered({good, disabled, unread}, 3) == 9)
+    assert(CountEntries({good, noValue, unread}) == 9)
+    local trace = table.concat(reads, ",")
+    assert(trace == "ready.enabled,ready.value,ready.value,disabled.enabled,ready.enabled,ready.value,ready.value,empty.enabled,empty.value")
+    return trace
+  "#;
+  check(sample, exercise, &["break"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_an_else_break_after_the_last_guard_in_a_for_loop() -> Result<()> {
+  let sample = r#"
+    function CountRecent(records, now, age)
+      local total = 0
+      for index = #records, 1, -1 do
+        if not (records[index] and records[index].kind and records[index].time) then
+          break
+        end
+        if now - records[index].time < age then
+          if records[index].kind == "queued" then total = total + 1 end
+        else
+          break
+        end
+      end
+      return total
+    end
+
+    function CountRecentEntries(records, now, age)
+      local total = 0
+      for _, record in ipairs(records) do
+        if not (record and record.kind and record.time) then
+          break
+        end
+        if now - record.time < age then
+          if record.kind == "queued" then total = total + 1 end
+        else
+          break
+        end
+      end
+      return total
+    end
+  "#;
+  let exercise = r#"
+    local reads = {}
+    local function record(kind, time)
+      local values = {kind = kind, time = time}
+      return setmetatable({}, {__index = function(_, field)
+        reads[#reads + 1] = kind .. "." .. field
+        return values[field]
+      end})
+    end
+    local queued = record("queued", 99)
+    local ignored = record("ignored", 90)
+    local stale = record("stale", 50)
+    local unread = setmetatable({}, {__index = function() error("read after loop exit") end})
+    assert(CountRecent({unread, stale, queued, ignored}, 100, 35) == 1)
+    assert(CountRecentEntries({ignored, queued, stale, unread}, 100, 35) == 1)
+    assert(CountRecentEntries({record("missing"), unread}, 100, 35) == 0)
+    local trace = table.concat(reads, ",")
+    local oneLoop = "ignored.kind,ignored.time,ignored.time,ignored.kind,queued.kind,queued.time,queued.time,queued.kind,stale.kind,stale.time,stale.time"
+    assert(trace == oneLoop .. "," .. oneLoop .. ",missing.kind,missing.time")
+    return trace
+  "#;
+  check(sample, exercise, &["break"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_a_shared_break_after_a_conditional_loop_body() -> Result<()> {
+  let sample = r#"
+    function SendEvent(source, wanted)
+      local entries = source.GetEntries()
+      if not entries then return end
+      local row = nil
+      for _, entry in pairs(entries) do
+        if entry.id == wanted then
+          row = GetRow(entry.key)
+          if row then row.Fire(2001, 0, 4) end
+          break
+        end
+      end
+    end
+
+    function SendWithEarlyBreak(source, wanted)
+      local entries = source.GetEntries()
+      if not entries then return end
+      local row = nil
+      for _, entry in pairs(entries) do
+        if entry.id == wanted then
+          row = GetRow(entry.key)
+          if not row then break end
+          row.Fire(2001, 0, 4)
+          break
+        end
+      end
+    end
+
+    function SendNumbered(entries, wanted)
+      local row = nil
+      for index = 1, #entries do
+        local entry = entries[index]
+        if entry.id == wanted then
+          row = GetRow(entry.key)
+          if row then row.Fire(2001, 0, 4) end
+          break
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local function run(callback, found)
+        local trace = {}
+        function GetRow(key)
+          assert(key == "match", "iteration continued after the first match")
+          trace[#trace + 1] = key
+          if found then
+            return {Fire = function(event, first, second)
+              assert(event == 2001 and first == 0 and second == 4)
+              trace[#trace + 1] = "fire"
+            end}
+          end
+        end
+        callback({{id = 1}, {id = 2, key = "match"}, {id = 2, key = "unread"}}, 2)
+        return table.concat(trace, ",")
+      end
+      pairs = ipairs
+      SendEvent({GetEntries = function() end}, 2)
+      for _, send in ipairs({SendEvent, SendWithEarlyBreak}) do
+        local function wrapped(entries, wanted)
+          send({GetEntries = function() return entries end}, wanted)
+        end
+        assert(run(wrapped, true) == "match,fire" and run(wrapped, false) == "match")
+      end
+      assert(run(SendNumbered, true) == "match,fire" and run(SendNumbered, false) == "match")
+      return "checked"
+    "#,
+    &["break"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn breaks_exit_their_own_loops_with_live_values() -> Result<()> {
+  check(
+    include_str!("fixtures/break.lua"),
+    r#"
+    local results = {}
+    for stop=0,6 do
+      local total, i = scan({{1,2,3},{3,4},{2,5},{}}, stop)
+      results[#results+1] = total .. "/" .. i
+    end
+    return table.concat(results,";")
+  "#,
+    &["break", " in ipairs(", "while "],
+  )
+}
+
+#[test]
+fn mixed_guards_preserve_truthiness_and_side_effect_order() -> Result<()> {
+  let exercise = r#"
+    local output = {}
+    for mask=0,15 do
+      local trace = {}
+      local function probe(index)
+        trace[#trace + 1] = index
+        if math.floor(mask / 2^(index-1)) % 2 == 1 then return 0 end
+        return nil
+      end
+      local value = choose(probe)
+      output[#output + 1] = tostring(value) .. '/' .. table.concat(trace)
+    end
+    return table.concat(output, ',')
+  "#;
+  // The leaves are calls, so eager evaluation or evaluating a leaf twice
+  // remains observable even when the branch result happens to be correct.
+  for left in ["and", "or"] {
+    for mid in ["and", "or"] {
+      for right in ["and", "or"] {
+        let tests = [
+          format!("p(1) {left} (p(2) {mid} (p(3) {right} p(4)))"),
+          format!("(p(1) {left} p(2)) {mid} (p(3) {right} p(4))"),
+          format!("not (p(1) {left} (p(2) {mid} p(3))) {right} not p(4)"),
+        ];
+        for cond in tests {
+          for body in [
+            format!("if {cond} then return 7 else return 3 end"),
+            format!("return {cond}"),
+            format!("return not ({cond})"),
+          ] {
+            let sample = format!("function choose(p) {body} end");
+            let original = Lua::new().load(&sample).into_function()?.dump(false);
+            let mut bytes = Vec::new();
+            reconstruct(&Chunk::decode(&original)?, &mut bytes)?;
+            assert_eq!(
+              run(&bytes, exercise)?,
+              run(&original, exercise)?,
+              "{sample}\n{}",
+              String::from_utf8_lossy(&bytes)
+            );
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn all_five_operand_shapes_preserve_branches_values_and_call_order() -> Result<()> {
+  fn expressions(start: u8, end: u8) -> Vec<String> {
+    if end == start {
+      return vec![format!("p({start})")];
+    }
+    let mut shapes = Vec::new();
+    for split in start..end {
+      let right = expressions(split + 1, end);
+      for left in expressions(start, split) {
+        for right in &right {
+          for op in ["and", "or"] {
+            shapes.push(format!("({left} {op} {right})"));
+          }
+        }
+      }
+    }
+    shapes
+  }
+  let branch_exercise = r#"
+    local result = {}
+    for mask=0,31 do
+      local calls = {}
+      local branch = choose(function(i)
+        calls[#calls+1]=i
+        if math.floor(mask / 2^(i-1)) % 2 == 1 then return "" end
+      end)
+      result[#result+1] = branch .. table.concat(calls)
+    end
+    return table.concat(result,"/")
+  "#;
+  let value_exercise = r#"
+    local result = {}
+    local choices = {0, "", {}, 4, "last"}
+    for mask = 0, 31 do
+      for offset = 0, 1 do
+        local calls = {}
+        local function operand(i)
+          calls[#calls + 1] = i
+          if math.floor(mask / 2^(i-1)) % 2 == 1 then return choices[i], 99 end
+          if (i + offset) % 2 == 0 then return false, 99 end
+          return nil, 99
+        end
+        local function record(...)
+          assert(select('#', ...) == 1)
+          local value = ...
+          local label = tostring(value)
+          for i = 1, 5 do if rawequal(value, choices[i]) then label = "operand" .. i end end
+          result[#result + 1] = label .. "/" .. table.concat(calls)
+        end
+        record(choose(operand))
+      end
+    end
+    return table.concat(result, ",")
+  "#;
+  let compiler = Lua::new();
+  for expr in expressions(1, 5) {
+    for (body, exercise) in [
+      (
+        format!("if {expr} then return 'T' else return 'F' end"),
+        branch_exercise,
+      ),
+      (format!("return {expr}"), value_exercise),
+    ] {
+      let sample = format!("function choose(p) {body} end");
+      let original = compiler.load(&sample).into_function()?.dump(false);
+      let mut source = Vec::new();
+      reconstruct(&Chunk::decode(&original)?, &mut source)?;
+      let text = std::str::from_utf8(&source)?;
+      assert!(!text.contains("local code ="), "{sample}\n{text}");
+      assert_eq!(
+        run(&source, exercise)?,
+        run(&original, exercise)?,
+        "{sample}\n{text}"
+      );
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_short_circuit_operands_in_separate_local_slots() -> Result<()> {
+  let sample = r#"
+    function Decoration(pin, owner)
+      local special = IsSpecial(pin)
+      local index = special and Icons.special or Icons.normal
+      Mark(owner, pin, index)
+    end
+
+    function FromField(panel)
+      local enabled = panel.enabled
+      local style = enabled and panel.special or panel.regular
+      return style
+    end
+
+    function CompareProfile(panel)
+      local hasProfile = panel.profile ~= nil
+      local tag = hasProfile and panel.label or panel.default
+      return tag
+    end
+
+    function FromGlobal(panel)
+      local enabled = StyleAvailable
+      local value = enabled and panel.special or panel.regular
+      return value
+    end
+
+    function MarkEligibility(creditCount)
+      local level = GetActiveMember() and GetActiveMember().currentLevel or 0
+      local show = level >= OpenLevel and creditCount >= 6000 and not IsOpen()
+      SetVisible(show)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      local special = 456
+      function IsSpecial(pin)
+        record('test:' .. pin)
+        return pin ~= 2
+      end
+      Icons = setmetatable({}, {__index = function(_, key)
+        record('icon:' .. key)
+        if key == 'special' then return special end
+        assert(key == 'normal')
+        return 453
+      end})
+      function Mark(owner, pin, icon)
+        assert(owner == 'Ari')
+        record('mark:' .. pin .. ':' .. icon)
+      end
+      Decoration(1, 'Ari')
+      Decoration(2, 'Ari')
+      special = false
+      Decoration(3, 'Ari')
+      assert(table.concat(trace, ',') ==
+        'test:1,icon:special,mark:1:456,test:2,icon:normal,mark:2:453,test:3,icon:special,icon:normal,mark:3:453')
+
+      local fields = {enabled = 0, special = 'featured', regular = 'normal', label = 'profile', default = 'empty'}
+      local panel = setmetatable({}, {__index = function(_, key)
+        record('field:' .. key)
+        return fields[key]
+      end})
+      assert(FromField(panel) == 'featured')
+      fields.special = nil
+      assert(FromField(panel) == 'normal')
+      assert(CompareProfile(panel) == 'empty')
+      fields.profile = 2
+      assert(CompareProfile(panel) == 'profile')
+      StyleAvailable = false
+      assert(FromGlobal(panel) == 'normal')
+      StyleAvailable, fields.special = true, 'special'
+      assert(FromGlobal(panel) == 'special')
+
+      trace = {}
+      local member, open
+      OpenLevel = 80
+      function GetActiveMember()
+        record('member')
+        return member
+      end
+      function IsOpen()
+        record('open')
+        return open
+      end
+      function SetVisible(show) record('visible:' .. tostring(show)) end
+      MarkEligibility(6000)
+      member = {currentLevel = 90}
+      MarkEligibility(5999)
+      MarkEligibility(6000)
+      open = true
+      MarkEligibility(6000)
+      assert(table.concat(trace, ',') ==
+        'member,visible:false,member,member,visible:false,member,member,open,visible:true,member,member,open,visible:false')
+      return table.concat(trace, ',')
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<()> {
+  let sample = r#"
+    function InstallRates(factors)
+      function ApplyRate(key, amount)
+        local allowed = HasRate(key)
+        if allowed and factors[key] then
+          amount = amount * factors[key]
+        end
+        return amount
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      function HasRate(key)
+        record('check:' .. key)
+        if key == 'skip' then return false end
+        return 0
+      end
+      InstallRates(setmetatable({}, {__index = function(_, key)
+        record('lookup:' .. key)
+        if key == 'rate' then return 3 end
+      end}))
+      assert(ApplyRate('skip', 8) == 8)
+      assert(ApplyRate('missing', 8) == 8)
+      assert(ApplyRate('rate', 8) == 24)
+      local actual = table.concat(trace, ',')
+      assert(actual == 'check:skip,check:missing,lookup:missing,check:rate,lookup:rate,lookup:rate')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_guard_locals_before_call_argument_defaults() -> Result<()> {
+  let sample = r#"
+    function Send(item, preset)
+      local rule = preset.rule or 0
+      if rule == item.requiredRule then
+        Publish(item.slot, preset.left or 0, preset.right or 0, 0)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(entry) trace[#trace + 1] = entry end
+      local function observe(label, fields)
+        return setmetatable({}, {__index = function(_, key)
+          record(label .. ':' .. key)
+          return fields[key]
+        end})
+      end
+      function Publish(...)
+        assert(select('#', ...) == 4)
+        record(table.concat({...}, '/'))
+      end
+
+      Send(observe('item', {requiredRule = 0, slot = 7}),
+           observe('preset', {rule = false, left = 0, right = 3}))
+      Send(observe('item', {requiredRule = 0, slot = 8}),
+           observe('preset', {rule = 0, left = false}))
+      Send(observe('item', {requiredRule = 1, slot = 9}),
+           observe('preset', {rule = nil}))
+      local actual = table.concat(trace, ',')
+      assert(actual == 'preset:rule,item:requiredRule,item:slot,preset:left,preset:right,7/0/3/0,'
+                     .. 'preset:rule,item:requiredRule,item:slot,preset:left,preset:right,8/0/0/0,'
+                     .. 'preset:rule,item:requiredRule')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_guard_locals_below_the_next_call() -> Result<()> {
+  let sample = r#"
+    function Check(view)
+      local name = view:GetName()
+      if name == "" then end
+      Preview.Refresh()
+    end
+
+    function CheckInline(view)
+      if view:GetName() == "" then end
+      Preview.Refresh()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local view = {name = ""}
+      function view:GetName()
+        assert(self == view)
+        trace[#trace + 1] = "name:" .. self.name
+        return self.name
+      end
+      Preview = {Refresh = function()
+        trace[#trace + 1] = "refresh"
+      end}
+
+      Check(view)
+      CheckInline(view)
+      view.name = "next"
+      Check(view)
+      CheckInline(view)
+      local actual = table.concat(trace, ",")
+      assert(actual == "name:,refresh,name:,refresh,name:next,refresh,name:next,refresh")
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_call_result_locals_before_direct_comparison_guards() -> Result<()> {
+  let sample = r#"
+    function Check(member, id)
+      local info
+      local allowed = member.IsAvailable(id)
+      if allowed and id ~= 0 then
+        info = member.GetInfo(id)
+      end
+      return info
+    end
+
+    function CheckInline(member, id)
+      local info
+      if member.IsAvailable(id) and id ~= 0 then
+        info = member.GetInfo(id)
+      end
+      return info
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local member = {
+        IsAvailable = function(id)
+          trace[#trace + 1] = "available:" .. id
+          if id == 2 then return false end
+          return 0
+        end,
+        GetInfo = function(id)
+          trace[#trace + 1] = "info:" .. id
+          return id + 10
+        end,
+      }
+      for _, check in ipairs({Check, CheckInline}) do
+        assert(check(member, 0) == nil)
+        assert(check(member, 1) == 11)
+        assert(check(member, 2) == nil)
+      end
+      local actual = table.concat(trace, ",")
+      local once = "available:0,available:1,info:1,available:2"
+      assert(actual == once .. "," .. once)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_stored_values_below_following_method_results() -> Result<()> {
+  let sample = r#"
+    function Draw(panel, info)
+      local id = info.id
+      panel.id = id
+      local image = panel:Lookup("Image")
+      local label = panel:Lookup("Text")
+      image:Show()
+      label:SetText(info.title)
+    end
+
+    function DrawInline(panel, info)
+      panel.id = info.id
+      local image = panel:Lookup("Image")
+      local label = panel:Lookup("Text")
+      image:Show()
+      label:SetText(info.title)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(event) trace[#trace + 1] = event end
+      local widgets = {
+        Image = {Show = function() record("show") end},
+        Text = {SetText = function(_, title) record("title:" .. title) end},
+      }
+      for _, draw in ipairs({Draw, DrawInline}) do
+        local info = setmetatable({}, {__index = function(_, key)
+          record("read:" .. key)
+          if key == "id" then return 17 end
+          return "effect"
+        end})
+        local panel = setmetatable({}, {__newindex = function(_, key, value)
+          assert(key == "id" and value == 17)
+          record("store:" .. key)
+        end})
+        rawset(panel, "Lookup", function(self, name)
+          assert(self == panel)
+          record("lookup:" .. name)
+          return widgets[name]
+        end)
+        draw(panel, info)
+      end
+      local actual = table.concat(trace, ",")
+      local once = "read:id,store:id,lookup:Image,lookup:Text,show,read:title,title:effect"
+      assert(actual == once .. "," .. once)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_empty_table_writes_before_loop_reassignment() -> Result<()> {
+  let sample = r#"
+    function TryGroup(counts)
+      local working = {}
+      working = CopyCounts(counts)
+      for key, count in pairs(counts) do
+        if count > 1 then
+          working[key] = working[key] - 2
+          if AcceptGroup(working, key) then
+            return true
+          else
+            working = {}
+            working = CopyCounts(counts)
+          end
+        end
+      end
+      return false
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local input = {4}
+      local previous
+      local trace = {}
+      function CopyCounts(counts)
+        assert(counts == input and counts[1] == 4)
+        local copy = {counts[1]}
+        assert(copy ~= previous)
+        previous = copy
+        trace[#trace + 1] = "copy"
+        return copy
+      end
+      local accept = false
+      function AcceptGroup(counts, key)
+        assert(counts == previous and counts[key] == 2)
+        trace[#trace + 1] = "test"
+        return accept
+      end
+      assert(TryGroup(input) == false)
+      accept = true
+      assert(TryGroup(input) == true)
+      local actual = table.concat(trace, ",")
+      assert(actual == "copy,test,copy,copy,test")
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_callback_receivers_below_the_next_lookup() -> Result<()> {
+  let sample = r#"
+    function Attach(panel)
+      local button = panel:Lookup("button")
+      button.OnClick = function() Dispatch("done") end
+      local list = panel:Lookup("list")
+      list.OnSelect = function() Dispatch("list") end
+      list:Show()
+    end
+
+    function AttachInline(panel)
+      panel:Lookup("button").OnClick = function() Dispatch("done") end
+      local list = panel:Lookup("list")
+      list.OnSelect = function() Dispatch("list") end
+      list:Show()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      function Dispatch(action) record(action) end
+
+      for _, attach in ipairs({Attach, AttachInline}) do
+        local panel = {}
+        local function control()
+          return setmetatable({}, {__newindex = function(widget, name, callback)
+            record(name)
+            rawset(widget, name, callback)
+          end})
+        end
+        local widgets = {button = control(), list = control()}
+        rawset(widgets.list, 'Show', function(self)
+          assert(self == widgets.list)
+          record('show')
+        end)
+        function panel:Lookup(name)
+          assert(self == panel)
+          record('lookup:' .. name)
+          return widgets[name]
+        end
+        attach(panel)
+        widgets.button.OnClick()
+        widgets.list.OnSelect()
+      end
+      local actual = table.concat(trace, ',')
+      local one = 'lookup:button,OnClick,lookup:list,OnSelect,show,done,list'
+      assert(actual == one .. ',' .. one)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_initialized_locals_when_assigning_call_choices() -> Result<()> {
+  let sample = r#"
+    function Refresh(item)
+      local state = 0
+      state = tonumber(Read(item)) or 0
+      Clear(item)
+      Save(state)
+    end
+
+    function Offer(item)
+      if HasCard(item) then
+        Notify(item)
+        return
+      end
+      local state = 0
+      state = tonumber(Read(item)) or 0
+      Clear(item)
+      if not Add(item) then return end
+      Save(state)
+    end
+
+    function RefreshLive(item)
+      local state = 17
+      state = tonumber(Read(item)) or state
+      Clear(item)
+      Save(state)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      function Read(item) record('read:' .. item); return ({ari = '0', bo = '9'})[item] end
+      function HasCard(item) record('card:' .. item); return item == 'ari' end
+      function Notify(item) record('notify:' .. item) end
+      function Clear(item) record('clear:' .. item) end
+      function Add(item) record('add:' .. item); return item == 'bo' end
+      function Save(state) record('save:' .. state) end
+
+      Refresh('ari')
+      RefreshLive('missing')
+      RefreshLive('ari')
+      Offer('ari')
+      Offer('bo')
+      Offer('missing')
+      local actual = table.concat(trace, ',')
+      assert(actual == 'read:ari,clear:ari,save:0,read:missing,clear:missing,save:17,'
+                     .. 'read:ari,clear:ari,save:0,card:ari,notify:ari,'
+                     .. 'card:bo,read:bo,clear:bo,add:bo,save:9,'
+                     .. 'card:missing,read:missing,clear:missing,add:missing')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_an_initialized_key_across_concatenating_branches() -> Result<()> {
+  let sample = r#"
+    function Execute(map, key, pressed)
+      local name = ""
+      if pressed and IsDouble() then
+        name = key .. ";2"
+        if map[name] then
+          Emit(map[name], true)
+          return
+        end
+      end
+      if pressed then
+        name = key .. ";0"
+      else
+        name = key .. ";1"
+      end
+      if map[name] then Emit(map[name], false) end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, double = {}, true
+      local function record(value) trace[#trace + 1] = value end
+      local bindings = {['W;2'] = 'dash', ['W;0'] = 'run', ['W;1'] = 'stop', ['S;0'] = 'step'}
+      local map = setmetatable({}, {__index = function(_, key)
+        record('lookup:' .. key)
+        return bindings[key]
+      end})
+      function IsDouble() record('double'); return double end
+      function Emit(action, alternate) record(action .. ':' .. tostring(alternate)) end
+
+      Execute(map, 'W', true)
+      Execute(map, 'W', false)
+      Execute(map, 'S', true)
+      double = false
+      Execute(map, 'W', true)
+      local actual = table.concat(trace, ',')
+      assert(actual == 'double,lookup:W;2,lookup:W;2,dash:true,lookup:W;1,lookup:W;1,stop:false,'
+                     .. 'double,lookup:S;2,lookup:S;0,lookup:S;0,step:false,'
+                     .. 'double,lookup:W;0,lookup:W;0,run:false')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn branch_locals_can_reuse_nil_slots_before_a_boolean_argument() -> Result<()> {
+  let sample = r#"
+    function Confirm(view, click)
+      if click == "close" then
+        Close(view)
+      elseif click == "save" then
+        local price = Quote(nil, nil, true)
+        if price > 0 then
+          local source, scope = Context()
+          Book(source, scope, price)
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local price, trace = 125, {}
+      function Quote(...)
+        local first, second, enabled = ...
+        assert(select('#', ...) == 3 and first == nil and second == nil and enabled == true)
+        trace[#trace + 1] = 'quote'
+        return price
+      end
+      function Context() return 'market', 17 end
+      function Book(source, scope, cost)
+        trace[#trace + 1] = table.concat({source, scope, cost}, '/')
+      end
+      function Close(view) trace[#trace + 1] = view end
+      Confirm('panel', 'save')
+      price = 0
+      Confirm('panel', 'save')
+      Confirm('panel', 'close')
+      local actual = table.concat(trace, ',')
+      assert(actual == 'quote,market/17/125,quote,panel')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn branch_locals_can_reuse_nil_argument_slots() -> Result<()> {
+  let sample = r#"
+    function Refresh(model)
+      local id, position = next(model.objects)
+      local selection = model.GetSelection()
+      if id and selection and selection.single and selection[1] == id then
+        local modelId = model.GetModelId(id)
+        local info = model.DescribeObject(id)
+        Update(info, position, modelId, id)
+      else
+        Update(nil, nil, nil, nil)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local selection
+      local model = {objects = {[41] = 'position'}}
+      function model.GetSelection() return selection end
+      function model.GetModelId(id)
+        assert(id == 41)
+        trace[#trace + 1] = 'model'
+        return 27
+      end
+      function model.DescribeObject(id)
+        assert(id == 41)
+        trace[#trace + 1] = 'info'
+        return 'sample'
+      end
+      function Update(...)
+        assert(select('#', ...) == 4)
+        local info, position, kind, id = ...
+        if info == nil then
+          assert(position == nil and kind == nil and id == nil)
+          trace[#trace + 1] = 'clear'
+        else
+          assert(info == 'sample' and position == 'position' and kind == 27 and id == 41)
+          trace[#trace + 1] = 'update'
+        end
+      end
+      Refresh(model)
+      selection = {single = true, 41}
+      Refresh(model)
+      selection[1] = 49
+      Refresh(model)
+      local actual = table.concat(trace, ',')
+      assert(actual == 'clear,model,info,update,clear')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn sibling_arms_reuse_slots_after_local_copies() -> Result<()> {
+  let sample = r#"
+    function ShowDetails(mode, view)
+      if mode == 'icon' then
+        local x, y = view:GetAbsolutePosition()
+        local width, height = view:GetSize()
+        Show(x, y, width, height)
+      elseif mode == 'description' then
+        local x, y = view:GetAbsolutePosition()
+        local label
+        if view.short then
+          label = Format(view.short)
+        else
+          label = view.long
+        end
+        local skin = {image = view.image}
+        Show(x, y, label, skin)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local view = {short = 'Title', long = 'Full description', image = 'paper'}
+      function view:GetAbsolutePosition() return 9, 21, -1 end
+      function view:GetSize() return 36, 48 end
+      function Format(text)
+        trace[#trace + 1] = 'format:' .. text
+        return '[' .. text .. ']'
+      end
+      function Show(x, y, content, detail)
+        if type(detail) == 'table' then detail = detail.image end
+        trace[#trace + 1] = table.concat({x, y, content, detail}, '/')
+      end
+      ShowDetails('icon', view)
+      ShowDetails('description', view)
+      view.short = false
+      ShowDetails('description', view)
+      ShowDetails('collapsed', view)
+      local actual = table.concat(trace, ',')
+      assert(actual == '9/21/36/48,format:Title,9/21/[Title]/paper,9/21/Full description/paper')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_branch_local_nil_slots_before_register_copies() -> Result<()> {
+  let sample = r#"
+    function SetOffset(id)
+      local panel = Panel(id)
+      if panel then
+        local adjustment = panel.offset
+        local x, y
+        local dx = adjustment
+        local dy = adjustment
+        if adjustment > 64 and adjustment < 128 then
+          dx = 128 - adjustment
+          dy = adjustment
+        end
+        x = ProjectX(dx) + adjustment
+        y = ProjectY(dy) + adjustment
+        MovePanel(panel, x, y)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      function Panel(id)
+        record('panel:' .. id)
+        if id == 1 then return {offset = 45} end
+        if id == 2 then return {offset = 96} end
+      end
+      function ProjectX(x) record('x:' .. x); return x * 2 end
+      function ProjectY(y) record('y:' .. y); return y * 3 end
+      function MovePanel(_, x, y) record('move:' .. x .. '/' .. y) end
+      SetOffset(0)
+      SetOffset(1)
+      SetOffset(2)
+      local actual = table.concat(trace, ',')
+      assert(actual == 'panel:0,panel:1,x:45,y:45,move:135/180,panel:2,x:32,y:96,move:160/384')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_branch_guard_when_a_call_updates_an_outer_local() -> Result<()> {
+  let sample = r#"
+    function DisplayPrice(picker, info, free)
+      local price = info.price
+      local eligible = picker:IsDiscounted(info)
+      if eligible and not free then
+        price = math.floor(price * info.discount / 100)
+        local from, to = picker:GetDiscountDates(info)
+        ShowDiscount(price, from, to)
+      end
+      return price
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, picker = {}, {}
+      function picker:IsDiscounted(info)
+        trace[#trace + 1] = 'eligible'
+        return info.eligible
+      end
+      function picker:GetDiscountDates(info)
+        assert(info.discount == 80)
+        trace[#trace + 1] = 'dates'
+        return 'start', 'end', 'extra'
+      end
+      function ShowDiscount(price, from, to)
+        trace[#trace + 1] = table.concat({price, from, to}, '/')
+      end
+      local info = {price = 179, discount = 80}
+      assert(DisplayPrice(picker, info, false) == 179)
+      info.eligible = true
+      assert(DisplayPrice(picker, info, true) == 179)
+      assert(DisplayPrice(picker, info, false) == 143)
+      local actual = table.concat(trace, ',')
+      assert(actual == 'eligible,eligible,eligible,dates,143/start/end')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn value_choices_keep_lazy_lookups_and_return_one_value() -> Result<()> {
+  check(
+    include_str!("fixtures/value_choices.lua"),
+    r#"
+    local log = {}
+    local function get(name, value)
+      return function() log[#log + 1] = name; return value, "extra" end
+    end
+    for i = 1, 4 do
+      local value = ({false, 0, ""})[i]
+      local function send(a, b)
+        log[#log + 1] = type(a)..tostring(a)..type(b)..tostring(b)
+        return a, nil, b
+      end
+      assert(select('#', SendDefaults(send, value, value)) == 3)
+      local read = get("fallback", value)
+      assert(select('#', PickOptional(value, read)) == 1)
+      log[#log + 1] = tostring(PickOptional(value, read))
+      local reads = 0
+      local row = setmetatable({}, {__index=function()
+        reads = reads + 1
+        if reads == 1 then return value end
+        return 27
+      end})
+      log[#log + 1] = tostring(ReadAgain(row)).."/"..reads
+      local task = setmetatable({}, {__index = function(_, key)
+        log[#log + 1] = key
+        if key == "startTime" then return value end
+        return 42
+      end})
+      for _, flag in ipairs({true, false}) do
+        log[#log + 1] = tostring(PickTask(flag, task))
+        local chosen = PickOption(get("primary", flag), get("enabled", i%2==0),
+          get("candidate", value), get("backup", 42))
+        log[#log + 1] = tostring(chosen)
+        local result = PickFallback(flag, value, get("factory", 42))
+        log[#log + 1] = tostring(type(result) == "table" and result.entry or result)
+        local out = {}
+        StoreValue(out, flag, value, 42)
+        log[#log + 1] = tostring(out.selected)
+        assert(select('#', PickVararg(flag, value, 99, nil)) == 1)
+        log[#log + 1] = tostring(PickVararg(flag, value, 99, nil))
+      end
+    end
+    return table.concat(log, "/")
+  "#,
+    &[
+      "function PickTask(",
+      ".startTime or ",
+      " or { entry = ",
+      " and ... or 17",
+      "arg2 or 0, arg3 or \"label\"",
+    ],
+  )
+}
+
+#[test]
+fn a_default_can_read_the_previous_candidate_register() -> Result<()> {
+  let vm = Lua::new();
+  let bytes = vm
+    .load("function pick(g, obj, alt) return g and obj.x or alt end")
+    .into_function()?
+    .dump(false);
+  let mut chunk = Chunk::decode(&bytes)?;
+  let code = &mut chunk.main.children[0].code;
+  let load = code.iter_mut().find(|w| **w & 63 == 0).unwrap();
+  let dst = (*load >> 6) & 255;
+  // The default now keeps the register's existing value. Skipping
+  // the candidate leaves nil there, even when the guard itself is false.
+  *load = (*load & !(511 << 23)) | (dst << 23);
+  let exercise = "return tostring(pick(false,{},9))..'/'..tostring(pick(true,{x=false},9))..'/'..pick(true,{x=0},9)";
+  let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+  assert_eq!(expected, "nil/false/0");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, expected);
+  Ok(())
+}
+
+#[test]
+fn later_loop_captures_can_observe_operand_preparation() -> Result<()> {
+  let vm = Lua::new();
+  let bytes = vm
+    .load(
+      r#"
+    function probe(g)
+      local out = {}
+      for i = 1, 2 do
+        local x = g and candidate(i) or default(i)
+        out[i] = x
+        remember(function() return g end)
+      end
+      return table.concat(out, ',')
+    end
+  "#,
+    )
+    .into_function()?
+    .dump(false);
+  let mut chunk = Chunk::decode(&bytes)?;
+  let code = &mut chunk.main.children[0].code;
+  let dst = (code
+    .iter()
+    .find(|w| **w & 63 == 26 && (**w >> 14) & 511 == 1)
+    .unwrap()
+    >> 6)
+    & 255;
+  let binding = code.iter().position(|w| w & 63 == 36).unwrap() + 1;
+  assert_eq!(code[binding] & 63, 0);
+  // Capture the choice's temporary without a CLOSE at the loop latch.
+  code[binding] = (code[binding] & !(511 << 23)) | (dst << 23);
+  let exercise = r#"
+    local get
+    function remember(f) get = f end
+    function candidate(i) if i == 1 then return "first" end end
+    function default() return get() == default and "open" or "lost" end
+    return probe(true)
+  "#;
+  let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+  assert_eq!(expected, "first,open");
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&source, exercise)?, expected);
+  Ok(())
+}
+
+#[test]
+fn a_condition_can_write_a_register_used_after_the_join() -> Result<()> {
+  let vm = Lua::new();
+  let original = vm
+    .load("function choose(a,b) if a or b() then mark() end return b end")
+    .into_function()?
+    .dump(false);
+  let mut chunk = Chunk::decode(&original)?;
+  let code = &mut chunk.main.children[0].code;
+  // Reuse parameter b for the call result. The short-circuit edge returns
+  // the original function, while the other edge returns the new b.
+  for (pc, opcode) in [(2, 0), (3, 28), (4, 26)] {
+    assert_eq!(code[pc] & 63, opcode);
+    assert_eq!((code[pc] >> 6) & 255, 2);
+    code[pc] = (code[pc] & !(255 << 6)) | (1 << 6);
+  }
+  let exercise = r#"
+    local calls = 0
+    function mark() calls = calls+1 end
+    local function yes() return 7 end
+    local function no() return false end
+    return type(choose(true,yes)) .. '/' .. choose(false,yes) .. '/' .. tostring(choose(false,no)) .. '/' .. calls
+  "#;
+  let binary = chunk.encode(chunk.layout)?;
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert_eq!(run(&binary, exercise)?, "function/7/false/2");
+  assert_eq!(run(&source, exercise)?, run(&binary, exercise)?);
+  Ok(())
+}
+
+#[test]
+fn localized_labels_keep_their_bytes_and_use_chunk_wide_encoding_hints() -> Result<()> {
+  check(
+    include_str!("fixtures/labels.lua"),
+    r#"
+      local bytes = {}
+      for _, label in ipairs({labels()}) do
+        for i=1,#label do bytes[#bytes+1] = label:byte(i) end
+      end
+      return table.concat(bytes,",")
+    "#,
+    &["一", "十", "中文"],
+  )?;
+  let sample = r#"function labels() return 'һ', 'UTF-8 中文 "quotes" \\ path' end"#;
+  check(
+    sample,
+    "return table.concat({labels()},'|')",
+    &["һ", r#"UTF-8 中文 \"quotes\" \\ path"#],
+  )?;
+  Ok(())
+}
+
+#[test]
+fn string_literals_preserve_whitespace_binary_data_and_comment_delimiters() -> Result<()> {
+  let exercise = r#"
+    local values = {labels()}
+    for i, text in ipairs(values) do
+      values[i] = text:gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    end
+    return table.concat(values, "|")
+  "#;
+  check(
+    include_str!("fixtures/string_literals.lua"),
+    exercise,
+    &[
+      r"中文\t一\r\n十",
+      "中文]=",
+      "中文]=] and ]==] and ]===",
+      r#"\a\b\t\n\v\f\r\0009\\\""#,
+      r"\255\000\n7\000",
+    ],
+  )?;
+  check(
+    r#"function labels() return "页", "UTF-8\t中文\n\"字\"\\路径\r\n" end"#,
+    exercise,
+    &[r#"UTF-8\t中文\n\"字\"\\路径\r\n"#],
+  )
+}
+
+#[test]
+fn local_names_follow_getters_and_lexically_visible_globals() -> Result<()> {
+  check(
+    include_str!("fixtures/local_names.lua"),
+    r#"
+      arg1, rowCount, zoom = "event", 19, 99
+      Panel = { GetZoom = function() return 2 end }
+      function GetID() return 7 end
+      local object = { count = 13, GetRowCount = function(self) return self.count end,
+                       GetCapacity = function() return 81 end }
+      assert(InspectPanel(object) == 22)
+      local listen = ListenForItem(object)
+      object.count, rowCount = 1, 23
+      assert(ChangingSlot(object, false) == 1 and ChangingSlot(object, true) == 81)
+      local captured, current, event = listen()
+      assert(captured == 13 and current == 23 and event == "event")
+      function IsServiceReady() return 1 end
+      function UI_IsDrawerOpen() return false end
+      function object:HasFocus() return self.count end
+      function Panel.CanOpen() return nil end
+      local a,b,c,d,e,f,g,h = ReadActivity(object)
+      assert(a==1 and b==false and c==1 and d==nil and a==e and b==f and c==g and d==h)
+      object.count = 0
+      assert(ChangeActivity(object, false)==1 and ChangeActivity(object, true)==0)
+      return table.concat({EventArguments()}, "/")
+    "#,
+    &[
+      "function InspectPanel(arg1)",
+      "local rowCount = arg1:GetRowCount()",
+      "local zoom = Panel.GetZoom()",
+      "local id = GetID()",
+      "function ListenForItem(arg1_2)",
+      "local isServiceReady = IsServiceReady()",
+      "local uiIsDrawerOpen = UI_IsDrawerOpen()",
+      "local hasFocus = ",
+      "local canOpen = Panel.CanOpen()",
+    ],
+  )
+}
+
+#[test]
+fn stripped_parameter_names_follow_consistent_field_stores() -> Result<()> {
+  let sample = include_str!("fixtures/parameter_names.lua");
+  check(
+    sample,
+    r#"
+      function Submit(request, header)
+        assert(request.header.areaId == header.areaId)
+        return request.header.areaId, request.rowIndex, request.enabledFlag
+      end
+      local map, slot, enabled = SubmitSelection(23, nil, false)
+      assert(map == 23 and slot == nil and enabled == false)
+      assert(Ambiguous(3, true).width == 3 and Ambiguous(4, false).height == 4)
+      assert(Replace(7, function() return false end).before == false)
+      local row, change = Capture(11)
+      assert(change(6) == 6 and row.current == 11)
+      local t = Unnamed(false, "key")
+      assert(t[1] == false and t.key == false and t["end"] == false)
+      width = 31
+      local first, second, read = ConflictingBindings(5, 13)
+      return table.concat({first.width, second.width, read()}, "/")
+    "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  assert!(String::from_utf8(source)?.contains("function SubmitSelection(map, slot, enabled)"));
+  strip_debug(&mut chunk.main);
+  let mut source = Vec::new();
+  reconstruct(&chunk, &mut source)?;
+  let source = String::from_utf8(source)?;
+  for signature in [
+    "SubmitSelection(areaId, rowIndex, enabledFlag)",
+    "Ambiguous(arg1, arg2)",
+    "Replace(arg1, arg2)",
+    "Capture(arg1)",
+    "Unnamed(arg1, arg2)",
+    "ConflictingBindings(width_2, width_3)",
+  ] {
+    assert!(
+      source.contains(signature),
+      "missing {signature} in {source}"
+    );
+  }
+  Ok(())
+}

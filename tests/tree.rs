@@ -1,0 +1,413 @@
+use anyhow::Result;
+use mlua::Lua;
+use luadec::func::{Chunk, Layout};
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn recover(input: &Path, output: &Path) -> Result<Output> {
+  Ok(
+    Command::new(env!("CARGO_BIN_EXE_luadec"))
+      .arg("--source")
+      .arg(input)
+      .arg("--output-dir")
+      .arg(output)
+      .output()?,
+  )
+}
+
+#[test]
+fn readability_optimization_removes_dead_initializers_and_preserves_bindings() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let input = dir.path().join("input");
+  let path = input.join("script.luac");
+  fs::create_dir(&input)?;
+  let lua = Lua::new();
+  let function = lua
+    .load(
+      r#"
+    function Read(flag, load)
+      local result = 23917
+      if flag then result = load("first") else result = load("second") end
+      return result
+    end
+    function Watch(load)
+      local value = load("outer")
+      local readOuter = function() return value end
+      local writeInner
+      do
+        local value = load("inner")
+        writeInner = function(replacement)
+          local previous = value
+          value = replacement
+          return previous
+        end
+      end
+      return readOuter, writeInner
+    end
+  "#,
+    )
+    .into_function()?;
+  let exercise = r#"
+    local calls = {}
+    local function load(key)
+      calls[#calls + 1] = key
+      return ({ first = 0, outer = 7, inner = false })[key]
+    end
+    assert(Read(true, load) == 0 and Read(false, load) == nil)
+    local readOuter, writeInner = Watch(load)
+    assert(readOuter() == 7 and writeInner(0) == false)
+    assert(writeInner(nil) == 0 and writeInner(99) == nil and readOuter() == 7)
+    return table.concat(calls, ",")
+  "#;
+  let run = |bytes: &[u8]| -> Result<String> {
+    let vm = Lua::new();
+    vm.load(bytes).exec()?;
+    Ok(vm.load(exercise).eval()?)
+  };
+  let binary = env!("CARGO_BIN_EXE_luadec");
+  for strip in [false, true] {
+    let bytes = function.dump(strip);
+    let original = Chunk::decode(&bytes)?;
+    let layout = Layout {
+      little_endian: !original.layout.little_endian,
+      int: 2,
+      size_t: 4,
+      instruction: 8,
+      ..original.layout
+    };
+    fs::write(&path, original.encode(layout)?)?;
+    let exact = Command::new(binary).arg("--source").arg(&path).output()?;
+    let readable = Command::new(binary)
+      .args(["--source", "-O3"])
+      .arg(&path)
+      .output()?;
+    assert!(exact.status.success(), "{:?}", exact.stderr);
+    assert!(readable.status.success(), "{:?}", readable.stderr);
+    assert!(String::from_utf8_lossy(&exact.stdout).contains("23917"));
+    assert!(!String::from_utf8_lossy(&readable.stdout).contains("23917"));
+    let expected = run(&bytes)?;
+    assert_eq!(expected, "first,second,outer,inner");
+    assert_eq!(run(&exact.stdout)?, expected);
+    assert_eq!(run(&readable.stdout)?, expected);
+
+    let tree = dir.path().join(format!("readable-{strip}"));
+    let export = Command::new(binary)
+      .args(["--source", "--opt-level", "3", "--output-dir"])
+      .arg(&tree)
+      .arg(&input)
+      .output()?;
+    assert!(export.status.success(), "{:?}", export.stderr);
+    assert_eq!(fs::read(tree.join("script.luac"))?, readable.stdout);
+
+    let output = Command::new(binary)
+      .args(["--roundtrip", "-O3"])
+      .arg(&path)
+      .output()?;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let row: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(row["binary_identical"], true);
+    assert_eq!(row["status"], "different");
+  }
+  assert!(!Command::new(binary)
+    .arg("-O3")
+    .arg(&path)
+    .output()?
+    .status
+    .success());
+  Ok(())
+}
+
+#[test]
+fn local_tree_discovers_chunks_by_signature_and_preserves_assets() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let input = dir.path().join("scripts");
+  let output = dir.path().join("recovered");
+  fs::create_dir_all(input.join("nested/empty"))?;
+  let lua = Lua::new();
+  let chunk = Chunk::decode(&lua.load("return 'local', 17").into_function()?.dump(false))?;
+  let bytes = chunk.encode(Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 2,
+    size_t: 8,
+    ..chunk.layout
+  })?;
+  fs::write(input.join("nested/compiled.dat"), &bytes)?;
+  fs::write(input.join("labels.lua"), b"return '\xd2\xbb'\r\n")?;
+  fs::write(input.join("short"), [0xff, 0])?;
+  let result = recover(&input, &output)?;
+  assert!(
+    result.status.success(),
+    "{}",
+    String::from_utf8_lossy(&result.stderr)
+  );
+  let source = fs::read(output.join("nested/compiled.dat"))?;
+  assert_eq!(
+    lua.load(&source).eval::<(String, u32)>()?,
+    ("local".into(), 17)
+  );
+  assert_eq!(fs::read(input.join("nested/compiled.dat"))?, bytes);
+  for name in ["labels.lua", "short"] {
+    assert_eq!(fs::read(output.join(name))?, fs::read(input.join(name))?);
+  }
+  assert!(output.join("nested/empty").is_dir());
+  assert!(!recover(&input, &output)?.status.success());
+  assert_eq!(fs::read(output.join("nested/compiled.dat"))?, source);
+  let inside = input.join("recovered");
+  assert!(!recover(&input, &inside)?.status.success());
+  assert!(!inside.exists());
+  Ok(())
+}
+
+#[test]
+fn malformed_chunk_identifies_input_and_allows_a_clean_retry() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let input = dir.path().join("input");
+  let output = dir.path().join("output");
+  fs::create_dir(&input)?;
+  let bad = input.join("broken.lh");
+  fs::write(&bad, b"\x1bLua")?;
+  let result = recover(&input, &output)?;
+  assert!(!result.status.success());
+  assert!(String::from_utf8_lossy(&result.stderr).contains("broken.lh"));
+  assert!(!output.exists());
+  fs::write(bad, "return 4")?;
+  assert!(recover(&input, &output)?.status.success());
+  Ok(())
+}
+
+#[test]
+fn roundtrip_distinguishes_identical_code_from_unreachable_code() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let lua = Lua::new();
+  let plain = lua.load("return 17").into_function()?.dump(false);
+  let chunk = Chunk::decode(&plain)?;
+  fs::write(
+    dir.path().join("identical.dat"),
+    chunk.encode(Layout {
+      little_endian: !chunk.layout.little_endian,
+      int: 2,
+      size_t: 4,
+      instruction: 8,
+      ..chunk.layout
+    })?,
+  )?;
+  let unreachable = lua
+    .load("do return false, true end; return false, false")
+    .into_function()?
+    .dump(false);
+  let original = Chunk::decode(&unreachable)?;
+  let mut reachable = Chunk::decode(&lua.load("return false, true").into_function()?.dump(false))?;
+  assert!(original
+    .main
+    .differs_only_after_last_reachable_instruction(&reachable.main));
+  reachable.main.code[0] ^= 1 << 23; // Flip the first returned boolean.
+  assert!(!original
+    .main
+    .differs_only_after_last_reachable_instruction(&reachable.main));
+  let recovered = recover_source(&original)?;
+  let expected = lua.load(&unreachable).eval::<(bool, bool)>()?;
+  assert_eq!(lua.load(&recovered).eval::<(bool, bool)>()?, expected);
+  fs::write(dir.path().join("unreachable.luac"), unreachable)?;
+  fs::write(dir.path().join("plain.lua"), "return 1")?;
+  let default = Command::new(env!("CARGO_BIN_EXE_luadec"))
+    .args(["--roundtrip", "--require-identical"])
+    .arg(dir.path())
+    .output()?;
+  assert!(default.status.success(), "{:?}", default.stderr);
+  let result = Command::new(env!("CARGO_BIN_EXE_luadec"))
+    .args([
+      "--roundtrip",
+      "--require-identical",
+      "--roundtrip-details",
+      "-O3",
+    ])
+    .arg(dir.path())
+    .output()?;
+  assert!(!result.status.success());
+  let rows: Vec<serde_json::Value> = String::from_utf8(result.stdout)?
+    .lines()
+    .map(serde_json::from_str)
+    .collect::<Result<_, _>>()?;
+  assert_eq!(rows.len(), 2);
+  assert_eq!(rows[0]["path"], "identical.dat");
+  assert_eq!(rows[0]["status"], "identical");
+  assert_eq!(rows[0]["prototype_differences"], serde_json::json!([]));
+  assert_eq!(rows[1]["path"], "unreachable.luac");
+  assert_eq!(rows[1]["status"], "different");
+  assert_eq!(rows[1]["unreachable_suffix_only"], true);
+  let mismatch = &rows[1]["prototype_differences"][0];
+  assert_eq!(mismatch["prototype"], "main");
+  assert_eq!(mismatch["instruction"]["pc"], 3);
+  assert_ne!(
+    mismatch["instruction"]["original_word"],
+    mismatch["instruction"]["recompiled_word"]
+  );
+  assert!(rows.iter().all(|row| row["binary_identical"] == true));
+  Ok(())
+}
+
+#[test]
+fn roundtrip_explains_boolean_conversion_bytecode() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let lua = Lua::new();
+  let bytes = lua
+    .load("return function(flag) return not not flag end")
+    .into_function()?
+    .dump(true);
+  let plain = Chunk::decode(&bytes)?;
+  let mut branched = Chunk::decode(&bytes)?;
+  let child = &mut branched.main.children[0];
+  let start = child
+    .code
+    .windows(2)
+    .position(|w| w.iter().all(|word| word & 63 == 19))
+    .unwrap();
+  let result = (child.code[start] >> 6) & 255;
+  let input = child.code[start] >> 23;
+  let abc = |op: u32, a: u32, b: u32, c: u32| op | (a << 6) | (b << 23) | (c << 14);
+  let jump = |offset: u32| 22 | ((131_071 + offset) << 14);
+  child.code.splice(
+    start..start + 2,
+    [
+      abc(26, input, 0, 0),
+      jump(1),
+      jump(3),
+      abc(2, result, 0, 0),
+      jump(2),
+      abc(2, result, 0, 1),
+      abc(2, result, 1, 0),
+    ],
+  );
+  child.lines.clear();
+  child.locals.clear();
+  assert!(child.instructions_differ_only_in_boolean_coercion(&plain.main.children[0]));
+  let executable = branched.encode(branched.layout)?;
+  let coerces: mlua::Function = lua.load(&executable).eval()?;
+  for (value, expected) in [
+    (mlua::Value::Nil, false),
+    (mlua::Value::Boolean(false), false),
+    (mlua::Value::Integer(0), true),
+    (mlua::Value::String(lua.create_string("")?), true),
+  ] {
+    assert_eq!(coerces.call::<_, bool>(value)?, expected);
+  }
+
+  let foreign = Layout {
+    little_endian: !branched.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..branched.layout
+  };
+  let path = dir.path().join("coercion.luac");
+  for layout in [branched.layout, foreign] {
+    fs::write(&path, branched.encode(layout)?)?;
+    for mode in ["-O0", "-O3"] {
+      let output = Command::new(env!("CARGO_BIN_EXE_luadec"))
+        .args([
+          "--roundtrip",
+          "--roundtrip-details",
+          "--require-identical",
+          mode,
+        ])
+        .arg(&path)
+        .output()?;
+      assert!(!output.status.success());
+      let row: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+      assert_eq!(row["status"], "different");
+      assert_eq!(row["boolean_coercion_only"], true);
+      assert_eq!(
+        row["prototype_differences"][0]["boolean_coercion_only"],
+        true
+      );
+      assert_eq!(row["prototype_differences"][0]["prototype"], "main.0");
+    }
+  }
+
+  let mut with_entry = Chunk::decode(&executable)?;
+  let mut with_jump = Chunk::decode(&bytes)?;
+  let left = &mut with_entry.main.children[0];
+  let right = &mut with_jump.main.children[0];
+  left.code.insert(start, jump(0));
+  right.code.insert(start, jump(0));
+  assert!(left.instructions_differ_only_in_boolean_coercion(right));
+  left.code[start] = jump(1);
+  assert!(!left.instructions_differ_only_in_boolean_coercion(right));
+  left.code[start] = jump(0);
+  left.code[start + 1 + 3] = abc(2, result, 1, 0);
+  assert!(!left.instructions_differ_only_in_boolean_coercion(right));
+  Ok(())
+}
+
+#[test]
+fn roundtrip_exports_in_the_original_layout_and_preserves_the_tree() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let input = dir.path().join("original");
+  let output = dir.path().join("recompiled");
+  fs::create_dir_all(input.join("nested/empty"))?;
+  let lua = Lua::new();
+  let sample = lua
+    .load("return false, 'value', 17")
+    .into_function()?
+    .dump(false);
+  let chunk = Chunk::decode(&sample)?;
+  let layout = Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..chunk.layout
+  };
+  let package_bytes = chunk.encode(layout)?;
+  fs::write(input.join("nested/entry.dat"), &package_bytes)?;
+  fs::write(input.join("nested/labels.lua"), b"return '\xd2\xbb'\r\n")?;
+  fs::write(input.join("resource.dat"), [0xff, 0, 1, 2, 3, 4, 5])?;
+  let run = |dest: &Path| {
+    Command::new(env!("CARGO_BIN_EXE_luadec"))
+      .args(["--roundtrip", "--require-identical", "--recompiled-dir"])
+      .arg(dest)
+      .arg(&input)
+      .output()
+  };
+  let result = run(&output)?;
+  assert!(
+    result.status.success(),
+    "{}",
+    String::from_utf8_lossy(&result.stderr)
+  );
+  let bytes = fs::read(output.join("nested/entry.dat"))?;
+  let recompiled = Chunk::decode(&bytes)?;
+  assert_eq!(recompiled.layout, layout);
+  assert_eq!(fs::read(input.join("nested/entry.dat"))?, package_bytes);
+  assert_ne!(bytes, package_bytes);
+  let native = recompiled.encode(chunk.layout)?;
+  assert_eq!(
+    lua.load(&native).eval::<(bool, String, u32)>()?,
+    (false, "value".into(), 17)
+  );
+  for path in ["nested/labels.lua", "resource.dat"] {
+    assert_eq!(fs::read(input.join(path))?, fs::read(output.join(path))?);
+  }
+  assert!(output.join("nested/empty").is_dir());
+  assert!(!run(&input.join("inside"))?.status.success());
+  assert!(!run(&output)?.status.success());
+  assert_eq!(fs::read(output.join("nested/entry.dat"))?, bytes);
+
+  let broken = dir.path().join("partial");
+  let unreachable = lua
+    .load("do return 17 end; return 11, 12")
+    .into_function()?
+    .dump(false);
+  fs::write(input.join("z-unreachable.luac"), unreachable)?;
+  let result = run(&broken)?;
+  assert!(!result.status.success());
+  assert!(!broken.exists());
+  Ok(())
+}
+
+fn recover_source(chunk: &Chunk) -> Result<Vec<u8>> {
+  let mut bytes = Vec::new();
+  luadec::source::reconstruct(chunk, &mut bytes)?;
+  Ok(bytes)
+}

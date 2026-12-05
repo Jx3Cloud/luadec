@@ -1,0 +1,2938 @@
+//! Backwards register liveness and local expression propagation. An effectful
+//! expression can move into its immediate consumer only in VM evaluation order.
+use crate::func::Constant;
+use crate::ir::{binary, boolean, invert_guard, negate, Capture, Expr, Stmt};
+use crate::registers::{range, slot as bit, Registers as Live};
+use crate::source::OptimizationLevel;
+use Expr::*;
+impl Expr {
+  fn can_invert_without_not(&self) -> bool {
+    match self {
+      Unary("not", _) | Binary("==" | "~=", _, _) => true,
+      Binary("and" | "or", a, b) => a.can_invert_without_not() && b.can_invert_without_not(),
+      _ => false,
+    }
+  }
+  pub fn reads(&self) -> Live {
+    match self {
+      Reg(r) | RetainedLocal(r) => bit(*r),
+      Field(a, b) | Binary(_, a, b) => a.reads() | b.reads(),
+      Call(f, args) | Method(f, _, args) => f.reads() | reads(args),
+      Unary(_, a) | Spread(a) => a.reads(),
+      Table { fields, .. } => fields.iter().fold(Live::EMPTY, |m, (k, v)| {
+        m | k.as_ref().map_or(Live::EMPTY, Expr::reads) | v.reads()
+      }),
+      Closure { captures, .. } => captures.iter().fold(Live::EMPTY, |m, c| {
+        if let Capture::Local(r) = c {
+          m | bit(*r)
+        } else {
+          m
+        }
+      }),
+      _ => Live::EMPTY,
+    }
+  }
+  fn inert(&self) -> bool {
+    matches!(
+      self,
+      Reg(_) | RetainedLocal(_) | K(_) | Bool(_) | Nil | Up(_) | LegacyArgs
+    )
+  }
+  fn truth(&self, constants: &[Constant]) -> Option<bool> {
+    match self {
+      Table { .. } | Closure { .. } | LegacyArgs => Some(true),
+      Nil => Some(false),
+      Bool(b) => Some(*b),
+      K(i) => Some(!matches!(
+        constants.get(*i)?,
+        Constant::Nil | Constant::Bool(false)
+      )),
+      _ => None,
+    }
+  }
+}
+fn reads(values: &[Expr]) -> Live {
+  values.iter().fold(Live::EMPTY, |m, x| m | x.reads())
+}
+
+/// A leading SETUPVAL or RETURN can read a fresh slot without any preceding
+/// LOADNIL. Propagate its initial value until a statement could change it.
+pub(super) fn initial_nil(body: &mut [Stmt], mut fresh: Live) {
+  for stmt in body {
+    if fresh == Live::EMPTY {
+      break;
+    }
+    if let Stmt::Set(_, values) | Stmt::Return { values, .. } = stmt {
+      for v in values {
+        if matches!(v, Reg(r) if fresh.contains(*r)) {
+          *v = Nil;
+        }
+      }
+    }
+    match stmt {
+      Stmt::Set(to, _) => {
+        for dst in to {
+          if let Reg(r) = dst {
+            fresh &= !bit(*r);
+          }
+        }
+      }
+      // At a branch or loop, either path might have assigned the slot.
+      _ => fresh &= !stmt.free_registers(),
+    }
+  }
+}
+fn before(body: &[Stmt], after: Live, on_break: Live) -> Live {
+  body
+    .iter()
+    .rev()
+    .fold(after, |live, s| live_in(s, live, on_break))
+}
+fn loop_live(body: &[Stmt], exit: Live, defs: Live) -> Live {
+  let mut live = exit;
+  loop {
+    let next = live | (before(body, live, exit) & !defs);
+    if next == live {
+      return live;
+    }
+    live = next;
+  }
+}
+// Values that must still exist after evaluating a statement's operands.
+fn through(stmt: &Stmt, after: Live, on_break: Live) -> Live {
+  match stmt {
+    Stmt::Set(lhs, _) => lhs
+      .iter()
+      .fold(after, |m, v| if let Reg(r) = v { m & !bit(*r) } else { m }),
+    Stmt::Return { .. } => Live::EMPTY,
+    Stmt::Break => on_break,
+    Stmt::If(_, yes, no) => before(yes, after, on_break) | before(no, after, on_break),
+    Stmt::ElseIf(arms, tail) => {
+      let mut live = before(tail, after, on_break);
+      for (i, (test, body)) in arms.iter().enumerate() {
+        live |= before(body, after, on_break);
+        if i != 0 {
+          live |= test.reads();
+        }
+      }
+      live
+    }
+    Stmt::Locals(slots, b) => (after & *slots) | (before(b, after & !*slots, on_break) & !*slots),
+    Stmt::For(r, _, body, _) => loop_live(body, after, bit(*r)),
+    Stmt::Each(r, n, _, body, _) => loop_live(
+      body,
+      after,
+      (*r..r + n).fold(Live::EMPTY, |m, i| m | bit(i)),
+    ),
+    Stmt::Repeat(body, cond) => {
+      let mut head = Live::EMPTY;
+      loop {
+        let next = head | before(body, cond.reads() | after | head, after);
+        if next == head {
+          return head;
+        }
+        head = next;
+      }
+    }
+    Stmt::While(setup, cond, body) => {
+      let mut head = after;
+      loop {
+        let next = head
+          | before(
+            setup,
+            cond.reads() | after | before(body, head, after),
+            after,
+          );
+        if head == next {
+          return head;
+        }
+        head = next;
+      }
+    }
+    _ => after,
+  }
+}
+fn closure_destination(lhs: &[Expr], rhs: &[Expr]) -> Live {
+  match (lhs, rhs) {
+    ([Reg(r)], [Closure { .. }]) => bit(*r),
+    _ => Live::EMPTY,
+  }
+}
+
+fn live_in(stmt: &Stmt, after: Live, on_break: Live) -> Live {
+  through(stmt, after, on_break)
+    | match stmt {
+      Stmt::Set(lhs, v) => {
+        // CLOSURE replaces its destination before binding a recursive upvalue.
+        (reads(v) & !closure_destination(lhs, v))
+          | lhs
+            .iter()
+            .filter(|v| matches!(v, Field(..)))
+            .fold(Live::EMPTY, |m, x| m | x.reads())
+      }
+      Stmt::Return { values: v, .. } | Stmt::Each(_, _, v, ..) | Stmt::For(_, v, ..) => reads(v),
+      Stmt::If(c, _, _) | Stmt::Call { expression: c, .. } => c.reads(),
+      Stmt::ElseIf(arms, _) => arms[0].0.reads(),
+      Stmt::List(r, _, v) => bit(*r) | reads(v),
+      Stmt::Close(slots) => *slots,
+      Stmt::Break | Stmt::Empty | Stmt::Locals(..) | Stmt::While(..) | Stmt::Repeat(..) => {
+        Live::EMPTY
+      }
+    }
+}
+fn operands(s: &mut Stmt, mut visit: impl FnMut(&mut Expr)) {
+  match s {
+    Stmt::Set(lhs, rhs) => {
+      for dst in lhs {
+        if let Field(t, k) = dst {
+          visit(t);
+          visit(k)
+        }
+      }
+      for e in rhs {
+        visit(e)
+      }
+    }
+    Stmt::Call { expression: e, .. } | Stmt::If(e, _, _) => visit(e),
+    // Only the first test runs on every entry into the ladder.
+    Stmt::ElseIf(arms, _) => visit(&mut arms[0].0),
+    Stmt::Return { values: v, .. }
+    | Stmt::List(_, _, v)
+    | Stmt::For(_, v, ..)
+    | Stmt::Each(_, _, v, ..) => {
+      for e in v {
+        visit(e)
+      }
+    }
+    // Moving a definition into a repeated condition changes its frequency.
+    Stmt::Break
+    | Stmt::Empty
+    | Stmt::Close(_)
+    | Stmt::Locals(..)
+    | Stmt::While(..)
+    | Stmt::Repeat(..) => {}
+  }
+}
+// Count reads in evaluation order. Stop inlining across earlier calls, global
+// reads or table access, all of which can run Lua through a metamethod.
+struct UseSite {
+  reg: usize,
+  captured: Live,
+  count: usize,
+  earlier_effect: bool,
+  ordered: bool,
+  replacement: Option<Expr>,
+}
+impl UseSite {
+  fn visit(&mut self, e: &mut Expr, level: usize) {
+    if level > 55 {
+      self.count = 2;
+      return;
+    }
+    if matches!(e, RetainedLocal(r) if *r == self.reg) {
+      // Replacing this read would free a slot that the original compiler
+      // kept reserved. Keep the producer as its own assignment.
+      self.count += 2;
+      return;
+    }
+    if matches!(e,Reg(r) if *r==self.reg) {
+      self.count += 1;
+      self.ordered &= !self.earlier_effect;
+      if let Some(value) = self.replacement.take() {
+        *e = value
+      }
+      return;
+    }
+    match e {
+      Binary("and" | "or", a, b) => {
+        self.visit(a, level + 1);
+        self.earlier_effect = true; // the right operand can be skipped
+        self.visit(b, level + 1);
+      }
+      Field(a, b) | Binary(_, a, b) => {
+        self.visit(a, level + 1);
+        self.visit(b, level + 1)
+      }
+      Unary(_, a) | Spread(a) => self.visit(a, level + 1),
+      Method(f, _, args) => {
+        self.visit(f, level + 1);
+        self.earlier_effect = true; // method lookup precedes argument evaluation
+        for v in args {
+          self.visit(v, level + 1)
+        }
+      }
+      Call(f, args) => {
+        self.visit(f, level + 1);
+        for v in args {
+          self.visit(v, level + 1)
+        }
+      }
+      Table { fields, .. } => {
+        for (k, v) in fields {
+          if let Some(k) = k {
+            self.visit(k, level + 1)
+          }
+          self.visit(v, level + 1)
+        }
+      }
+      _ => {}
+    }
+    if matches!(e, Up(_))
+      || matches!(e, Reg(r) | RetainedLocal(r) if self.captured.contains(*r))
+      || (!e.inert() && !matches!(e, Spread(_) | Table { .. } | Closure { .. } | Varargs))
+    {
+      self.earlier_effect = true
+    }
+  }
+}
+pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live) -> bool {
+  if let Stmt::List(table, ..) = s {
+    // SETLIST reads the destination after the VM has evaluated its elements.
+    // The Lua helper takes the table as its first argument. Keep that order
+    // observable when an element could replace a captured destination.
+    if *table == reg || (captured & bit(*table) != Live::EMPTY && !value.inert()) {
+      return false;
+    }
+  }
+  let mut site = UseSite {
+    reg,
+    captured,
+    count: 0,
+    earlier_effect: false,
+    ordered: true,
+    replacement: None,
+  };
+  operands(s, |e| site.visit(e, 0));
+  let stable = value.inert() && value.reads() & captured == Live::EMPTY && !matches!(value, Up(_));
+  if site.count != 1 || (!site.ordered && !stable) {
+    return false;
+  }
+  // Keep compound expressions shallow enough for Lua 5.1's parser.
+  fn depth(e: &Expr) -> usize {
+    match e {
+      Field(a, b) | Binary(_, a, b) => 1 + depth(a).max(depth(b)),
+      Unary(_, x) | Spread(x) => 1 + depth(x),
+      Call(f, v) | Method(f, _, v) => 1 + depth(f).max(v.iter().map(depth).max().unwrap_or(0)),
+      Table { fields, .. } => {
+        1 + fields
+          .iter()
+          .map(|(k, v)| k.as_ref().map_or(0, depth).max(depth(v)))
+          .max()
+          .unwrap_or(0)
+      }
+      _ => 1,
+    }
+  }
+  if depth(value) > 32 {
+    return false;
+  }
+  site.replacement = Some(value.clone());
+  operands(s, |e| site.visit(e, 0));
+  true
+}
+pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) -> bool {
+  let mut changed = false;
+  match e {
+    Field(a, b) | Binary(_, a, b) => {
+      changed |= simplify_expr(a, pins, constants);
+      changed |= simplify_expr(b, pins, constants)
+    }
+    Unary(_, a) | Spread(a) => changed |= simplify_expr(a, pins, constants),
+    Call(f, args) | Method(f, _, args) => {
+      changed |= simplify_expr(f, pins, constants);
+      for v in args.iter_mut() {
+        changed |= simplify_expr(v, pins, constants)
+      }
+    }
+    Table {
+      fields: entries, ..
+    } => {
+      for (k, v) in entries {
+        if let Some(k) = k {
+          changed |= simplify_expr(k, pins, constants)
+        }
+        changed |= simplify_expr(v, pins, constants)
+      }
+    }
+    _ => {}
+  }
+  if let Binary(op @ ("and" | "or"), left, _) = e {
+    // The left operand still executes, including effects in table fields.
+    if left.truth(constants) == Some(*op == "or") {
+      *e = std::mem::replace(&mut **left, Nil);
+      return true;
+    }
+  }
+  if let Unary("not", inner) = e {
+    if matches!(**inner, Binary("and" | "or", _, _)) && inner.can_invert_without_not() {
+      *e = boolean(invert_guard(std::mem::replace(&mut **inner, Nil)));
+      return true;
+    }
+    if let Unary("not", value) = &mut **inner {
+      if value.is_boolean() {
+        *e = std::mem::replace(&mut **value, Nil);
+        return true;
+      }
+    }
+  }
+  // SELF caches the receiver before lookup. Colon syntax preserves that
+  // evaluation order for an uncaptured local.
+  if let Call(f, args) = e {
+    if let Field(base, k) = &**f {
+      if let (Reg(r), K(i), Some(Reg(arg))) = (&**base, &**k, args.first()) {
+        if r == arg && pins & bit(*r) == Live::EMPTY {
+          if let Some(Constant::String(bytes)) = constants.get(*i) {
+            if let Some(name) = crate::source::identifier(bytes) {
+              *e = Method(base.clone(), name.into(), args.drain(1..).collect());
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  changed
+}
+// Lua stages list entries in registers while it writes named fields of the
+// same table. SETLIST flushes the entries together. Recover literal operands
+// across those writes and let liveness remove only the unused register loads.
+fn list_literals(body: &mut [Stmt], captured: Live) -> bool {
+  let mut changed = false;
+  for i in 0..body.len() {
+    let (setup, tail) = body.split_at_mut(i);
+    let Stmt::List(owner, _, values) = &mut tail[0] else {
+      continue;
+    };
+    let writes = setup
+      .iter()
+      .rev()
+      .take_while(|stmt| {
+        let Stmt::Set(to, _) = stmt else { return false };
+        matches!(to.as_slice(), [Field(base, _)] if matches!(**base, Reg(r) if r == *owner))
+      })
+      .count();
+    if writes == 0 {
+      continue;
+    }
+    for stmt in setup[..setup.len() - writes].iter().rev() {
+      let Stmt::Set(to, from) = stmt else { break };
+      let ([Reg(r)], [literal @ (K(_) | Nil | Bool(_))]) = (to.as_slice(), from.as_slice()) else {
+        break;
+      };
+      if !captured.contains(*r) {
+        for value in values.iter_mut() {
+          if matches!(value, Reg(slot) if slot == r) {
+            *value = literal.clone();
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  changed
+}
+
+fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) -> bool {
+  let mut merged = Vec::with_capacity(body.len());
+  let mut list_length = None;
+  let mut changed = false;
+  for mut stmt in body.drain(..) {
+    if let Some(Stmt::Set(lhs, values)) = merged.last_mut() {
+      if let (
+        [Reg(r)],
+        [Table {
+          fields,
+          remaining_records,
+          ..
+        }],
+      ) = (&lhs[..], &mut values[..])
+      {
+        if captured & bit(*r) == Live::EMPTY && !matches!(fields.last(), Some((None, Spread(_)))) {
+          match &mut stmt {
+            Stmt::Set(to, values) => {
+              if let ([Field(table, key)], [value]) = (&to[..], &mut values[..]) {
+                let same_table = matches!(**table, Reg(slot) if slot==*r);
+                // A record after a partial list flush would be written before
+                // those list entries by Lua's constructor. An overlapping
+                // key (including a computed one) must keep its write order.
+                let non_numeric = matches!(**key, Bool(_))
+                  || matches!(**key, K(i)
+                  if matches!(constants.get(i), Some(Constant::String(_) | Constant::Bool(_))));
+                if same_table
+                  && *remaining_records > 0
+                  && (key.reads() | value.reads()) & bit(*r) == Live::EMPTY
+                  && (non_numeric
+                    || *list_length
+                      .get_or_insert_with(|| fields.iter().filter(|(k, _)| k.is_none()).count())
+                      % 50
+                      == 0)
+                {
+                  *remaining_records -= 1;
+                  fields.push((Some(*key.clone()), std::mem::replace(value, Nil)));
+                  changed = true;
+                  continue;
+                }
+              }
+            }
+            Stmt::List(i, offset, v)
+              if *i == *r
+                && *offset
+                  == *list_length
+                    .get_or_insert_with(|| fields.iter().filter(|(k, _)| k.is_none()).count())
+                && reads(v) & bit(*r) == Live::EMPTY =>
+            {
+              list_length = Some(*offset + v.len());
+              fields.extend(v.drain(..).map(|x| (None, x)));
+              changed = true;
+              continue;
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+    list_length = None;
+    merged.push(stmt);
+  }
+  *body = merged;
+  changed
+}
+
+// Within a constructor, Lua evaluates each positional expression into the
+// next register, but delays the writes until SETLIST. Record writes happen
+// immediately. Put both kinds of field back in their evaluation order.
+fn staged_constructor(stmt: &mut Stmt, tail: &mut Vec<(Stmt, Live)>, pins: Live) -> Option<Live> {
+  let Stmt::Set(to, from) = stmt else {
+    return None;
+  };
+  let (
+    [Reg(owner)],
+    [Table {
+      fields,
+      remaining_records,
+      ..
+    }],
+  ) = (to.as_slice(), from.as_mut_slice())
+  else {
+    return None;
+  };
+  if pins.contains(*owner) || matches!(fields.last(), Some((None, Spread(_)))) {
+    return None;
+  }
+  let mut staged = Live::EMPTY;
+  let mut used = Live::EMPTY;
+  let mut entries = 0;
+  let mut records = 0;
+  let mut scan = tail.iter().rev();
+  let after = loop {
+    let (next, after) = scan.next()?;
+    match next {
+      Stmt::Set(to, from) => match (to.as_slice(), from.as_slice()) {
+        (slots, [value])
+          if !slots.is_empty()
+            && (slots.len() == 1 || matches!(value, Nil))
+            && entries + slots.len() <= 50
+            && slots
+              .iter()
+              .enumerate()
+              .all(|(i, slot)| matches!(slot, Reg(r) if *r == *owner + 1 + entries + i)) =>
+        {
+          let first = *owner + 1 + entries;
+          staged |= crate::registers::range(first, first + slots.len());
+          entries += slots.len();
+          used |= value.reads();
+        }
+        ([Field(base, key)], [value])
+          if matches!(**base, Reg(r) if r == *owner)
+            && entries < 50
+            && records < *remaining_records =>
+        {
+          records += 1;
+          used |= key.reads() | value.reads();
+        }
+        _ => return None,
+      },
+      Stmt::List(r, offset, values)
+        if r == owner
+          && entries > 0
+          && values.len() <= 50
+          && values.len() >= entries
+          && values[..entries]
+            .iter()
+            .enumerate()
+            .all(|(i, v)| matches!(v, Reg(r) if *r == *owner + 1 + i))
+          && *offset == fields.iter().filter(|(k, _)| k.is_none()).count()
+          && offset % 50 == 0 =>
+      {
+        used |= reads(&values[entries..]);
+        if used.contains(*owner) || (used | *after | pins) & staged != Live::EMPTY {
+          return None;
+        }
+        break *after;
+      }
+      _ => return None,
+    }
+  };
+  *remaining_records -= records;
+  while let Some((next, _)) = tail.pop() {
+    match next {
+      Stmt::Set(mut to, mut from) => {
+        let key = match to.pop().unwrap() {
+          Reg(_) => None,
+          Field(_, key) => Some(*key),
+          _ => unreachable!(),
+        };
+        fields.push((key, from.pop().unwrap()));
+        fields.extend(to.into_iter().map(|_| (None, Nil)));
+      }
+      Stmt::List(_, _, values) => {
+        fields.extend(values.into_iter().skip(entries).map(|v| (None, v)));
+        break;
+      }
+      _ => unreachable!(),
+    }
+  }
+  Some(after)
+}
+
+// Before propagation the only expression that captures slots is the RHS of
+// CLOSURE. A slot used as a temporary before its first capture is still free
+// to inline. Within a conditional or loop, conservatively pin it on entry.
+fn new_captures(stmt: &Stmt) -> Live {
+  match stmt {
+    Stmt::Set(_, rhs) => rhs
+      .iter()
+      .filter(|x| matches!(x, Closure { .. }))
+      .fold(Live::EMPTY, |m, x| m | x.reads()),
+    Stmt::If(_, a, b) | Stmt::While(a, _, b) => captures(a) | captures(b),
+    Stmt::ElseIf(arms, tail) => arms
+      .iter()
+      .fold(captures(tail), |m, (_, b)| m | captures(b)),
+    Stmt::Locals(slots, b) => captures(b) & !*slots,
+    Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Repeat(b, _) => captures(b),
+    _ => Live::EMPTY,
+  }
+}
+pub(super) fn captures(body: &[Stmt]) -> Live {
+  body.iter().fold(Live::EMPTY, |m, s| m | new_captures(s))
+}
+
+fn method_result_slots(setup: &[Stmt]) -> Option<Live> {
+  let [Stmt::Set(receiver, object), Stmt::Set(saved, value), Stmt::Set(callee, lookup), Stmt::Set(results, call)] =
+    setup
+  else {
+    return None;
+  };
+  let ([Reg(base)], [Global(_)], [Reg(saved)], [Reg(source)], [Reg(callee)]) = (
+    receiver.as_slice(),
+    object.as_slice(),
+    saved.as_slice(),
+    value.as_slice(),
+    callee.as_slice(),
+  ) else {
+    return None;
+  };
+  let ([Field(receiver, key)], [Call(target, args)]) = (lookup.as_slice(), call.as_slice()) else {
+    return None;
+  };
+  if *saved != *base + 1
+    || source != base
+    || callee != base
+    || !matches!(**receiver, Reg(reg) if reg == *saved)
+    || !matches!(**key, K(_))
+    || !matches!(**target, Reg(reg) if reg == *base)
+    || !matches!(args.as_slice(), [Reg(reg)] if reg == saved)
+    || results.len() < 2
+    || !results
+      .iter()
+      .enumerate()
+      .all(|(index, value)| matches!(value, Reg(reg) if *reg == *base + index))
+  {
+    return None;
+  }
+  Some(crate::registers::range(*base, *base + results.len()))
+}
+
+fn fixed_call_setup(body: &[Stmt], base: usize) -> Option<(usize, Live)> {
+  for (index, statement) in body.iter().take(8).enumerate() {
+    let (dst, callee, args) = match statement {
+      Stmt::Call {
+        base: dst,
+        expression: Call(callee, args),
+      } => (dst, callee, args),
+      Stmt::Set(dst, source) => match (dst.as_slice(), source.as_slice()) {
+        ([Reg(dst)], [Call(callee, args)]) => (dst, callee, args),
+        ([Reg(dst)], [value])
+          if *dst >= base && !matches!(value, Method(..) | Closure { .. } | Spread(_)) =>
+        {
+          continue;
+        }
+        _ => return None,
+      },
+      _ => return None,
+    };
+    if *dst != base || !matches!(callee.as_ref(), Reg(slot) if *slot == base) {
+      return None;
+    }
+    if !args
+      .iter()
+      .enumerate()
+      .all(|(i, arg)| matches!(arg, Reg(r) if *r == base + i + 1))
+    {
+      return None;
+    }
+    let arguments = crate::registers::range(base + 1, base + args.len() + 1);
+    return Some((index + 1, arguments));
+  }
+  None
+}
+
+fn call_argument_setup(body: &[Stmt], captured: Live, used: Live) -> Option<usize> {
+  let [Stmt::Set(dst, source), tail @ ..] = body else {
+    return None;
+  };
+  let ([Reg(base)], [Up(_) | Global(_)]) = (dst.as_slice(), source.as_slice()) else {
+    return None;
+  };
+  let (length, arguments) = fixed_call_setup(tail, *base)?;
+  (arguments & captured & !used != Live::EMPTY).then_some(length + 1)
+}
+
+fn captured_method_setup(body: &[Stmt], captured: Live, used: Live) -> Option<usize> {
+  let [Stmt::Set(saved, object), Stmt::Set(callee, lookup), tail @ ..] = body else {
+    return None;
+  };
+  let ([Reg(saved)], [Reg(receiver) | RetainedLocal(receiver)], [Reg(base)], [Field(table, key)]) = (
+    saved.as_slice(),
+    object.as_slice(),
+    callee.as_slice(),
+    lookup.as_slice(),
+  ) else {
+    return None;
+  };
+  let method_slots = bit(*base) | bit(*saved);
+  if *saved != *base + 1
+    || receiver >= base
+    || !matches!(table.as_ref(), Reg(slot) if slot == saved)
+    || !matches!(key.as_ref(), K(_))
+    || captured & method_slots == Live::EMPTY
+    || used & method_slots != Live::EMPTY
+  {
+    return None;
+  }
+  let (length, arguments) = fixed_call_setup(tail, *base)?;
+  arguments.contains(*saved).then_some(length + 2)
+}
+
+// A private local captured by an arm at function exit cannot remain open in a sibling.
+pub(super) fn scope_terminal_captures(
+  body: &mut [Stmt],
+  mut used: Live,
+  constants: &[Constant],
+  optimization: OptimizationLevel,
+) -> Live {
+  fn scope(
+    arm: &mut Vec<Stmt>,
+    incoming: Live,
+    constants: &[Constant],
+    optimization: OptimizationLevel,
+    ends_function: bool,
+  ) -> Live {
+    if !ends_function && !matches!(arm.last(), Some(Stmt::Return { .. })) {
+      return Live::EMPTY;
+    }
+    let captured = captures(arm);
+    if captured == Live::EMPTY {
+      return Live::EMPTY;
+    }
+    let mut used = incoming | before(arm, Live::EMPTY, Live::ALL);
+    let mut index = 0;
+    while index < arm.len() {
+      let method = arm
+        .get(index..index + 4)
+        .and_then(method_result_slots)
+        .filter(|&slots| slots & used == Live::EMPTY && slots & captured != Live::EMPTY)
+        .map(|_| 4);
+      let length = method
+        .or_else(|| call_argument_setup(&arm[index..], captured, used))
+        .or_else(|| captured_method_setup(&arm[index..], captured, used));
+      if let Some(length) = length {
+        // Fold the call before scoping locals that reuse its receiver or
+        // argument slots. Those temporaries precede the captured bindings.
+        let mut setup = arm.drain(index..index + length).collect();
+        block(&mut setup, constants, Live::EMPTY, used, optimization);
+        arm.splice(index..index, setup);
+      }
+      used |= arm[index].free_registers();
+      index += 1;
+    }
+    let mut seen = incoming | before(arm, Live::EMPTY, Live::ALL);
+    let initializers: Vec<_> = arm
+      .iter()
+      .enumerate()
+      .filter_map(|(index, stmt)| {
+        let fresh = stmt
+          .local_initializer()
+          .filter(|slots| *slots & seen == Live::EMPTY && *slots & captured != Live::EMPTY);
+        seen |= stmt.free_registers();
+        fresh.map(|slots| (index, slots))
+      })
+      .collect();
+    let mut scoped = Live::EMPTY;
+    if ends_function {
+      // The inferred nested blocks close these bindings at the end of the arm.
+      let inferred = initializers
+        .iter()
+        .fold(Live::EMPTY, |slots, (_, more)| slots | *more);
+      if matches!(arm.last(), Some(Stmt::Close(closes)) if *closes & !inferred == Live::EMPTY) {
+        arm.pop();
+      }
+    }
+    // Keep the whole initializer together, including any uncaptured results.
+    for (index, slots) in initializers.into_iter().rev() {
+      let suffix = arm.split_off(index);
+      arm.push(Stmt::Locals(slots, suffix));
+      scoped |= slots;
+    }
+    scoped
+  }
+
+  let mut scoped = Live::EMPTY;
+  let last_guard = if matches!(body.last(), Some(Stmt::Return { values, .. }) if values.is_empty())
+  {
+    body.len().checked_sub(2)
+  } else {
+    None
+  };
+  for (index, stmt) in body.iter_mut().enumerate() {
+    let ends_function = Some(index) == last_guard;
+    match stmt {
+      Stmt::If(test, yes, no) => {
+        let incoming = used | test.reads();
+        scoped |= scope(yes, incoming, constants, optimization, ends_function)
+          | scope(no, incoming, constants, optimization, ends_function);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        let incoming = arms
+          .iter()
+          .fold(used, |live, (test, _)| live | test.reads());
+        for (_, arm) in arms {
+          scoped |= scope(arm, incoming, constants, optimization, ends_function);
+        }
+        scoped |= scope(tail, incoming, constants, optimization, ends_function);
+      }
+      _ => {}
+    }
+    used |= stmt.free_registers();
+  }
+  scoped & !captures(body)
+}
+
+// A physical register can be reused many times. Only close bindings that
+// might already be open on this path. Loop exits include early breaks.
+pub fn trim_closes(body: &mut Vec<Stmt>, mut open: Live, exit: Live) -> Live {
+  let mut live = exit;
+  let mut exits = Vec::with_capacity(body.len());
+  for stmt in body.iter().rev() {
+    exits.push(live);
+    live = live_in(stmt, live, Live::ALL);
+  }
+  for (stmt, after) in body.iter_mut().zip(exits.into_iter().rev()) {
+    match stmt {
+      Stmt::Close(slots) => {
+        *slots &= open;
+        open &= !*slots;
+      }
+      Stmt::If(_, yes, no) => {
+        let from_yes = trim_closes(yes, open, after);
+        let from_no = trim_closes(no, open, after);
+        scope_branch(yes, open, after);
+        scope_branch(no, open, after);
+        open = from_yes | from_no;
+      }
+      Stmt::ElseIf(arms, tail) => {
+        let mut joined = Live::EMPTY;
+        for b in arms.iter_mut().map(|(_, b)| b).chain(std::iter::once(tail)) {
+          joined |= trim_closes(b, open, after);
+          scope_branch(b, open, after);
+        }
+        open = joined;
+      }
+      Stmt::While(setup, _, b) => {
+        open |= captures(setup) | captures(b);
+        trim_closes(setup, open, Live::ALL);
+        trim_closes(b, open, Live::ALL);
+      }
+      Stmt::For(first, _, b, _) => {
+        open |= scope_iteration(b, open, after, *first, 1);
+      }
+      Stmt::Each(first, count, _, b, _) => {
+        open |= scope_iteration(b, open, after, *first, *count);
+      }
+      Stmt::Repeat(b, _) => {
+        open |= captures(b);
+        trim_closes(b, open, Live::ALL);
+      }
+      _ => open |= new_captures(stmt),
+    }
+  }
+  body.retain(|s| !matches!(s, Stmt::Close(Live::EMPTY)));
+  open
+}
+
+fn scope_iteration(
+  body: &mut Vec<Stmt>,
+  open: Live,
+  after: Live,
+  first: usize,
+  count: usize,
+) -> Live {
+  // Lua closes the visible iterator variables separately from the locals in
+  // the body. A binding closed on another path still needs that transition.
+  let mut scoped = Live::EMPTY;
+  if let Some((Stmt::Close(closes), prefix)) = body.split_last_mut() {
+    let earlier_closes = prefix
+      .iter()
+      .fold(open, |slots, stmt| slots | crate::ir::closed_slots(stmt));
+    scoped = *closes & range(first, first + count) & !earlier_closes;
+    *closes &= !scoped;
+  }
+  let inside = captures(body);
+  trim_closes(body, open | inside, Live::ALL);
+  // Slots below the ended iterator scope still belong to enclosing code.
+  scoped |= scope_closes(body, open | Live::below(first + count), after, true);
+  inside & !scoped
+}
+
+// Explicit closes can belong to a local block whose enclosing arm or loop
+// continues. Only recover a block when its initializer and uses are private.
+fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, terminal_only: bool) -> Live {
+  let mut scoped = Live::EMPTY;
+  let mut next = if terminal_only {
+    body.len().saturating_sub(1)
+  } else {
+    0
+  };
+  while let Some(offset) = body[next..]
+    .iter()
+    .position(|stmt| matches!(stmt, Stmt::Close(_)))
+  {
+    let close = next + offset;
+    next = close + 1;
+    if next == body.len() && !terminal_only {
+      break;
+    }
+    let (prefix, rest) = body.split_at(close);
+    let [Stmt::Close(slots), tail @ ..] = rest else {
+      unreachable!()
+    };
+    let slots = *slots;
+    let nested = prefix.iter().fold(open, |registers, stmt| {
+      registers | crate::ir::closed_slots(stmt)
+    });
+    let outside = nested | before(prefix, Live::EMPTY, Live::ALL) | before(tail, after, Live::ALL);
+    if slots == Live::EMPTY || slots & outside != Live::EMPTY {
+      continue;
+    }
+    let Some(capture) = prefix
+      .iter()
+      .position(|stmt| new_captures(stmt) & slots != Live::EMPTY)
+    else {
+      continue;
+    };
+    // Earlier operands can reuse the same register before the binding starts.
+    let Some(start) = prefix[..capture]
+      .iter()
+      .rposition(|stmt| stmt.local_initializer() == Some(slots))
+    else {
+      continue;
+    };
+    if captures(&prefix[capture..]) & slots != slots || crate::ir::has_free_break(&prefix[start..])
+    {
+      continue;
+    }
+    let local = body.drain(start..close).collect();
+    body[start] = Stmt::Locals(slots, local);
+    scoped |= slots;
+    next = start + 1;
+  }
+  scoped & !captures(body)
+}
+
+fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
+  scope_closes(body, open, after, false);
+  let Some((Stmt::Close(slots), prefix)) = body.split_last() else {
+    return;
+  };
+  // A branch-local binding starts unobserved, is assigned before use,
+  // and has no outgoing register value at the join.
+  let nested = prefix
+    .iter()
+    .fold(Live::EMPTY, |m, s| m | crate::ir::closed_slots(s));
+  let private = *slots & !(open | after | nested | before(body, Live::EMPTY, Live::ALL));
+  if private == Live::EMPTY || crate::ir::has_free_break(prefix) {
+    return;
+  }
+  let Some(Stmt::Close(slots)) = body.last_mut() else {
+    unreachable!()
+  };
+  *slots &= !private;
+  if *slots == Live::EMPTY {
+    body.pop();
+  }
+  let scoped = std::mem::take(body);
+  body.push(Stmt::Locals(private, scoped));
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ScopeReservations {
+  pub nil: Live,
+  pub copied_results: Live,
+  pub captured: Live,
+  pub keep_nil_declarations: bool,
+}
+
+// A for loop's three hidden controls start above its enclosing locals.
+// A later loop with a lower base can reuse a suffix of those local slots.
+fn scope_reused_loop_slots(body: &mut Vec<Stmt>, occupied: Live) {
+  let loops: Vec<_> = body
+    .iter()
+    .enumerate()
+    .filter_map(|(index, stmt)| match stmt {
+      Stmt::For(first, ..) | Stmt::Each(first, ..) => Some((index, first.checked_sub(3)?)),
+      _ => None,
+    })
+    .collect();
+  if !loops.windows(2).any(|pair| pair[0].1 > pair[1].1) {
+    return;
+  }
+  let mut live = Live::EMPTY;
+  let mut live_at = vec![Live::EMPTY; body.len()];
+  for (stmt, entry) in body.iter().zip(&mut live_at).rev() {
+    live = live_in(stmt, live, Live::ALL);
+    *entry = live;
+  }
+  let mut scopes = Vec::new();
+  let mut last_end = 0;
+  for pair in loops.windows(2) {
+    let (previous, old_base) = pair[0];
+    let (mut end, base) = pair[1];
+    if base >= old_base {
+      continue;
+    }
+    // A scalar write to an outer local does not need the reclaimed slots.
+    while end > previous + 1
+      && matches!(&body[end - 1], Stmt::Set(to, from)
+        if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [Bool(_) | Nil | K(_)]) if *dst < base))
+    {
+      end -= 1;
+    }
+    if (occupied | live_at[end]) & range(base, old_base) != Live::EMPTY {
+      continue;
+    }
+    // Each reclaimed slot must first be used by its own initializer, in
+    // register order. Keep any intervening effects in their original order.
+    let mut next = base;
+    let mut declarations = Vec::new();
+    for (index, stmt) in body[..previous].iter().enumerate() {
+      let used = stmt.free_registers() & range(next, old_base);
+      if used == Live::EMPTY {
+        continue;
+      }
+      let Stmt::Set(targets, _) = stmt else { break };
+      let limit = next + targets.len();
+      let locals = range(next, limit);
+      if index < last_end
+        || limit > old_base
+        || used != locals
+        || stmt.local_initializer() != Some(locals)
+        || !targets
+          .iter()
+          .zip(next..limit)
+          .all(|(target, register)| matches!(target, Reg(slot) if *slot == register))
+      {
+        break;
+      }
+      declarations.push((index, locals));
+      next = limit;
+      if next == old_base {
+        scopes.push((end, declarations));
+        last_end = end;
+        break;
+      }
+    }
+  }
+  for (end, declarations) in scopes.into_iter().rev() {
+    let start = declarations[0].0;
+    let mut span: Vec<_> = body.drain(start..end).collect();
+    for (index, slots) in declarations.into_iter().rev() {
+      let scope = span.split_off(index - start);
+      span.push(Stmt::Locals(slots, scope));
+    }
+    body.splice(start..start, span);
+  }
+}
+
+// An initializer can introduce a lexical local inside a branch or an
+// iteration when it writes before any use and the slot is private to the body.
+// Keep captured slots and values used outside that body in their scope.
+pub(super) fn scope_initializers(
+  body: &mut Vec<Stmt>,
+  mut earlier: Live,
+  reservations: ScopeReservations,
+) {
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  enum Block {
+    Arm,
+    For,
+    ConditionalLoop,
+  }
+
+  let occupied = earlier | reservations.captured;
+  let mut later = Live::EMPTY;
+  let mut later_values = Live::EMPTY;
+  let mut live_after = Live::EMPTY;
+  let mut next_nil_group = Live::EMPTY;
+  let mut later_nil = Live::EMPTY;
+  let suffix: Vec<_> = body
+    .iter()
+    .rev()
+    .map(|stmt| {
+      let after = (later, later_values, live_after, next_nil_group, later_nil);
+      let nil_slots = match stmt {
+        Stmt::Set(_, values) if matches!(values.as_slice(), [Nil]) => {
+          stmt.local_initializer().unwrap_or(Live::EMPTY)
+        }
+        _ => Live::EMPTY,
+      };
+      next_nil_group = if nil_slots.count() > 1 {
+        nil_slots
+      } else {
+        Live::EMPTY
+      };
+      let uses = stmt.free_registers();
+      later |= uses;
+      // An intervening branch or loop can reuse a slot for its own locals.
+      // Keep the later nil initializer available if the block never reads
+      // the incoming value of that slot.
+      let prior_reads = match stmt {
+        Stmt::If(..) | Stmt::ElseIf(..) | Stmt::For(..) | Stmt::Each(..) => {
+          live_in(stmt, Live::EMPTY, Live::EMPTY)
+        }
+        _ => uses,
+      };
+      later_nil = (later_nil & !prior_reads) | nil_slots;
+      // The old value cannot escape through a later assignment that
+      // unconditionally overwrites the register before reading it.
+      later_values = (later_values | uses) & !stmt.local_initializer().unwrap_or(Live::EMPTY);
+      // The caller already reserves registers used outside this block.
+      live_after = live_in(stmt, live_after, Live::EMPTY);
+      after
+    })
+    .collect();
+
+  fn scope_suffix(
+    body: &mut Vec<Stmt>,
+    outside: Live,
+    kind: Block,
+    reservations: ScopeReservations,
+  ) {
+    scope_initializers(body, outside, reservations);
+    let reserved = if kind == Block::For {
+      Live::EMPTY
+    } else {
+      reservations.nil
+    };
+    let mut seen = outside;
+    let locals: Vec<_> = body
+      .iter()
+      .enumerate()
+      .filter_map(|(index, stmt)| {
+        // A nil write can declare a local inside an arm or loop. The
+        // caller's live and earlier slots still protect outer locals.
+        let nil_declaration = (kind == Block::Arm
+          || (kind == Block::ConditionalLoop && reservations.keep_nil_declarations))
+          && matches!(stmt, Stmt::Set(targets, values)
+          if (targets.len() > 1 || reservations.keep_nil_declarations)
+            && matches!(values.as_slice(), [Nil]));
+        let local = stmt.local_initializer().filter(|slots| {
+          *slots & seen == Live::EMPTY
+            && (nil_declaration || *slots & reserved == Live::EMPTY)
+            && (index == 0
+              || slots.count() == 1
+              || kind == Block::Arm
+              || *slots & reservations.copied_results == Live::EMPTY)
+        });
+        seen |= stmt.free_registers();
+        local.map(|slots| (index, slots))
+      })
+      .collect();
+    for (index, slots) in locals.into_iter().rev() {
+      let suffix = body.split_off(index);
+      body.push(Stmt::Locals(slots, suffix));
+    }
+  }
+
+  fn nil_initializers(body: &[Stmt]) -> Live {
+    // Before elseif folding, the else arm of a conditional can hold
+    // the rest of the chain as a single nested If.
+    if let [Stmt::If(_, yes, no)] = body {
+      return nil_initializers(yes) | nil_initializers(no);
+    }
+    body
+      .iter()
+      .filter_map(|stmt| match stmt {
+        Stmt::Set(_, values) if matches!(values.as_slice(), [Nil]) => stmt.local_initializer(),
+        _ => None,
+      })
+      .fold(Live::EMPTY, |slots, initialized| slots | initialized)
+  }
+
+  let scope_arm = |body: &mut Vec<Stmt>, outside, sibling_nil: Live, reusable: Live| {
+    // An exclusive sibling can reuse a slot for its own nil initializer.
+    // The outside registers still protect live and captured outer locals.
+    let sibling_only = sibling_nil & !nil_initializers(body);
+    let reservations = ScopeReservations {
+      nil: reservations.nil & !(sibling_only | reusable),
+      ..reservations
+    };
+    scope_suffix(body, outside, Block::Arm, reservations);
+  };
+
+  fn registers(body: &[Stmt]) -> Live {
+    body
+      .iter()
+      .fold(Live::EMPTY, |regs, stmt| regs | stmt.free_registers())
+  }
+  // An arm shares the values it reads on entry. Registers it writes first
+  // can hold private locals or temporaries independently of its siblings.
+  let sibling_inputs = |body: &[Stmt]| before(body, Live::EMPTY, Live::EMPTY);
+
+  for (stmt, (later, later_values, live_after, next_nil_group, later_nil)) in
+    body.iter_mut().zip(suffix.into_iter().rev())
+  {
+    let outside = earlier | later;
+    match stmt {
+      // Lua allocates iteration locals above the loop variables. A later
+      // loop can reuse their slots without reading the values left here.
+      Stmt::For(r, bounds, body, _) => scope_suffix(
+        body,
+        earlier | live_after | reads(bounds) | Live::below(*r + 1),
+        Block::For,
+        reservations,
+      ),
+      Stmt::Each(r, count, iter, body, _) => scope_suffix(
+        body,
+        earlier | live_after | reads(iter) | Live::below(*r + *count),
+        Block::For,
+        reservations,
+      ),
+      Stmt::Locals(slots, body) => scope_suffix(body, outside | *slots, Block::Arm, reservations),
+      Stmt::If(test, yes, no) => {
+        let outside = earlier | live_after | test.reads();
+        // Sibling arms can reuse the same local slot after their own writes.
+        let yes_inputs = sibling_inputs(yes);
+        let yes_nil = nil_initializers(yes);
+        // An unused field read can produce a branch-local value in a
+        // slot that the following declaration initializes again.
+        let reusable = |arm: &[Stmt], other: &[Stmt]| match arm {
+          [stmt @ Stmt::Set(_, values)]
+            if other.is_empty() && matches!(values.as_slice(), [Field(..)]) =>
+          {
+            stmt.local_initializer().unwrap_or(Live::EMPTY) & next_nil_group
+          }
+          _ => Live::EMPTY,
+        };
+        let yes_reusable = reusable(yes, no) | later_nil;
+        let no_reusable = reusable(no, yes) | later_nil;
+        scope_arm(
+          yes,
+          outside | sibling_inputs(no),
+          nil_initializers(no),
+          yes_reusable,
+        );
+        scope_arm(no, outside | yes_inputs, yes_nil, no_reusable);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        let mut later = sibling_inputs(tail);
+        let mut earlier = earlier | live_after;
+        let mut siblings = Vec::with_capacity(arms.len());
+        let mut sibling_nil = nil_initializers(tail);
+        for (test, arm) in arms.iter().rev() {
+          siblings.push(later);
+          sibling_nil |= nil_initializers(arm);
+          later |= sibling_inputs(arm);
+          earlier |= test.reads();
+        }
+        for ((_, arm), later) in arms.iter_mut().zip(siblings.into_iter().rev()) {
+          let used = sibling_inputs(arm);
+          scope_arm(arm, earlier | later, sibling_nil, Live::EMPTY);
+          earlier |= used;
+        }
+        scope_arm(tail, earlier, sibling_nil, Live::EMPTY);
+      }
+      Stmt::While(setup, test, body) => {
+        scope_suffix(
+          body,
+          earlier | live_after | registers(setup) | test.reads(),
+          Block::ConditionalLoop,
+          reservations,
+        );
+        if let Some(slots) = setup.first().and_then(Stmt::local_initializer) {
+          if slots & (earlier | later_values | reservations.nil) == Live::EMPTY {
+            // Lua's loop block must cover the initializer, the break
+            // condition and the rest of the iteration.
+            let mut iteration = std::mem::take(setup);
+            let stop = negate(std::mem::replace(test, Bool(true)));
+            iteration.push(Stmt::If(stop, vec![Stmt::Break], vec![]));
+            iteration.append(body);
+            body.push(Stmt::Locals(slots, iteration));
+          }
+        }
+      }
+      Stmt::Repeat(body, test) => scope_suffix(
+        body,
+        earlier | live_after | test.reads(),
+        Block::ConditionalLoop,
+        reservations,
+      ),
+      _ => {}
+    }
+    // Recovered block locals no longer reserve slots in later statements.
+    earlier |= stmt.free_registers();
+  }
+  scope_reused_loop_slots(body, occupied);
+}
+
+pub(super) fn count_scoped_nil(body: &[Stmt], counts: &mut [usize; 256]) {
+  for stmt in body {
+    match stmt {
+      Stmt::Locals(slots, scope) => {
+        if let Some(init @ Stmt::Set(targets, values)) = scope.first() {
+          if matches!(values.as_slice(), [Nil]) && init.local_initializer() == Some(*slots) {
+            for target in targets {
+              if let Reg(reg) = target {
+                counts[*reg] += 1;
+              }
+            }
+          }
+        }
+        count_scoped_nil(scope, counts);
+      }
+      Stmt::If(_, yes, no) | Stmt::While(yes, _, no) => {
+        count_scoped_nil(yes, counts);
+        count_scoped_nil(no, counts);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (_, arm) in arms {
+          count_scoped_nil(arm, counts);
+        }
+        count_scoped_nil(tail, counts);
+      }
+      Stmt::For(_, _, block, _) | Stmt::Each(_, _, _, block, _) | Stmt::Repeat(block, _) => {
+        count_scoped_nil(block, counts);
+      }
+      _ => {}
+    }
+  }
+}
+
+struct Simplification<'a> {
+  constants: &'a [Constant],
+  cells: Live,
+  parameters: Live,
+  loop_outer_slots: Live,
+  optimization: OptimizationLevel,
+}
+
+const OPTIMIZATION_WINDOW: usize = 2048;
+
+fn window_boundaries(body: &[Stmt]) -> Vec<usize> {
+  let count = body.len().saturating_sub(1) / OPTIMIZATION_WINDOW;
+  if count == 0 {
+    return Vec::new();
+  }
+  let mut boundaries = vec![(usize::MAX, usize::MAX, 0); count];
+  let mut live = Live::EMPTY;
+  for (index, stmt) in body.iter().enumerate().rev() {
+    live = live_in(stmt, live, Live::EMPTY);
+    let window = (index + OPTIMIZATION_WINDOW / 2) / OPTIMIZATION_WINDOW;
+    if (1..=count).contains(&window) {
+      let distance = index.abs_diff(window * OPTIMIZATION_WINDOW);
+      if distance <= OPTIMIZATION_WINDOW / 16 {
+        // Fewer live temporaries favor a cut between completed expressions.
+        // Prefer the original boundary when it has the same liveness.
+        let candidate = (live.count(), distance, index);
+        boundaries[window - 1] = boundaries[window - 1].min(candidate);
+      }
+    }
+  }
+  boundaries.into_iter().map(|(_, _, index)| index).collect()
+}
+
+fn attach_exported_table(body: &mut Vec<Stmt>) {
+  // Rejoin a large literal with its global assignment when the constant
+  // order places the target before the first constructor key.
+  if let [Stmt::Set(destination, constructor), Stmt::Set(target, value), Stmt::Return { values, .. }] =
+    body.as_mut_slice()
+  {
+    if let ([Reg(destination)], [table @ Table { fields, .. }], [Global(0)], [Reg(source)]) = (
+      destination.as_slice(),
+      constructor.as_slice(),
+      target.as_slice(),
+      value.as_slice(),
+    ) {
+      if destination == source
+        && values.is_empty()
+        && matches!(fields.first(), Some((Some(K(1)), _)))
+        && table.reads() == Live::EMPTY
+      {
+        value[0] = std::mem::replace(&mut constructor[0], Nil);
+        body.remove(0);
+        return;
+      }
+    }
+  }
+  let [Stmt::Set(receiver, input), Stmt::Set(destination, constructor), Stmt::Set(target, value), Stmt::Return { values, .. }] =
+    body.as_mut_slice()
+  else {
+    return;
+  };
+  let (
+    [Reg(receiver)],
+    [Global(0)],
+    [Reg(destination)],
+    [Table { fields, .. }],
+    [Field(base, key)],
+    [Reg(value_slot)],
+  ) = (
+    receiver.as_slice(),
+    input.as_slice(),
+    destination.as_slice(),
+    constructor.as_slice(),
+    target.as_slice(),
+    value.as_slice(),
+  )
+  else {
+    return;
+  };
+  // The compiler interns the target field before parsing its constructor.
+  // The three successive constants identify the original inline assignment.
+  if values.is_empty()
+    && destination == value_slot
+    && destination > receiver
+    && matches!(**base, Reg(r) | RetainedLocal(r) if r == *receiver)
+    && matches!(**key, K(1))
+    && matches!(fields.first(), Some((Some(K(2)), _)))
+  {
+    value[0] = std::mem::replace(&mut constructor[0], Nil);
+    body.remove(1);
+  }
+}
+
+fn final_closure_argument_start(body: &[Stmt], capture: usize, pins: Live) -> Option<usize> {
+  let [Stmt::Set(result, value), Stmt::Call {
+    base,
+    expression: Call(callee, args),
+  }] = body.get(capture..capture + 2)?
+  else {
+    return None;
+  };
+  let ([Reg(slot)], [closure @ Closure { .. }], Reg(callable)) =
+    (result.as_slice(), value.as_slice(), callee.as_ref())
+  else {
+    return None;
+  };
+  if base != callable
+    || *slot != base + args.len()
+    || !args
+      .iter()
+      .enumerate()
+      .all(|(i, arg)| matches!(arg, Reg(r) if *r == base + i + 1))
+    || (pins | closure.reads()) & range(*base, *slot + 1) != Live::EMPTY
+  {
+    return None;
+  }
+  // Keep the callable and argument setup with the final closure. The
+  // ordinary substitution checks still control evaluation order.
+  let start = capture.checked_sub(args.len())?;
+  body[start..capture]
+    .iter()
+    .enumerate()
+    .all(|(i, stmt)| {
+      new_captures(stmt) == Live::EMPTY
+        && matches!(stmt, Stmt::Set(to, from)
+      if matches!((to.as_slice(), from.as_slice()), ([Reg(r)], [_]) if *r == base + i))
+    })
+    .then_some(start)
+}
+
+fn capture_setup_start(
+  body: &[Stmt],
+  capture: usize,
+  pins: Live,
+  optimization: OptimizationLevel,
+) -> usize {
+  if let Some(start) = final_closure_argument_start(body, capture, pins) {
+    return start;
+  }
+  let Some(start) = capture.checked_sub(1) else {
+    return capture;
+  };
+  let Some([Stmt::Set(target, input), Stmt::Set(result, value), Stmt::Set(field, source)]) =
+    body.get(start..capture + 2)
+  else {
+    return capture;
+  };
+  if let (
+    [Reg(local)],
+    [K(_) | Bool(_) | Nil],
+    [Reg(closure)],
+    [Closure { base, .. }],
+    [Global(_) | Up(_)],
+    [Reg(stored)],
+  ) = (
+    target.as_slice(),
+    input.as_slice(),
+    result.as_slice(),
+    value.as_slice(),
+    field.as_slice(),
+    source.as_slice(),
+  ) {
+    if optimization == OptimizationLevel::Roundtrip
+      && !pins.contains(*local)
+      && *base == *local + 1
+      && closure == base
+      && closure == stored
+    {
+      // Adjacent scalar declarations reserve the slots below the allocation.
+      // Keep the entire consecutive group with the closure store.
+      let adjacent = body[..start].iter().rev().zip((0..*local).rev())
+        .take_while(|(stmt, slot)| !pins.contains(*slot) && matches!(stmt, Stmt::Set(to, from)
+          if matches!((to.as_slice(), from.as_slice()), ([Reg(r)], [K(_) | Bool(_) | Nil]) if r == slot)))
+        .count();
+      return start - adjacent;
+    }
+  }
+  if matches!(
+    (target.as_slice(), input.as_slice(), result.as_slice(), value.as_slice(), field.as_slice(), source.as_slice()),
+    ([Reg(receiver)], [Global(_)], [Reg(closure)], [Closure { .. }], [Field(base, key)], [Reg(stored)])
+      if !pins.contains(*receiver)
+        && matches!(**base, Reg(slot) if slot == *receiver)
+        && matches!(**key, K(_))
+        && closure == stored
+  ) {
+    // Keep the global lookup with its closure store before a later capture
+    // can pin the same physical register for an unrelated local.
+    start
+  } else {
+    capture
+  }
+}
+
+pub fn block(
+  body: &mut Vec<Stmt>,
+  constants: &[Constant],
+  cells: Live,
+  parameters: Live,
+  optimization: OptimizationLevel,
+) {
+  let settings = Simplification {
+    constants,
+    cells,
+    parameters,
+    loop_outer_slots: Live::EMPTY,
+    optimization,
+  };
+  let mut segments: Vec<(usize, Live, Live)> = Vec::new();
+  let boundaries = window_boundaries(body);
+  let split_long_block = !boundaries.is_empty();
+  let mut boundaries = boundaries.into_iter().peekable();
+  let mut pins = Live::EMPTY;
+  let mut previous = None;
+  for (i, stmt) in body.iter().enumerate() {
+    let prior_pins = pins;
+    let local_captures = match stmt {
+      Stmt::For(_, _, _, local) | Stmt::Each(_, _, _, _, local)
+        if optimization == OptimizationLevel::Roundtrip =>
+      {
+        *local
+      }
+      _ => Live::EMPTY,
+    };
+    pins |= new_captures(stmt) & !local_captures;
+    // Split long table initializers into bounded optimization windows.
+    let periodic = boundaries.next_if_eq(&i).is_some();
+    let captures_changed = previous != Some(pins);
+    if captures_changed || periodic {
+      let start = if captures_changed {
+        let setup = capture_setup_start(body, i, pins, optimization);
+        if segments
+          .last()
+          .is_some_and(|(previous, ..)| setup < *previous)
+        {
+          i
+        } else {
+          setup
+        }
+      } else {
+        i
+      };
+      let mut starts_binding = Live::EMPTY;
+      if let Stmt::Set(lhs, rhs) = stmt {
+        starts_binding = closure_destination(lhs, rhs) & !prior_pins;
+      }
+      if let Some(Stmt::Set(lhs, rhs)) = i.checked_sub(1).and_then(|prior| body.get(prior)) {
+        // An explicit nil initialization is still part of the original
+        // local declaration when it immediately precedes the closure.
+        if matches!(rhs.as_slice(), [Nil]) {
+          starts_binding &= !lhs.iter().fold(Live::EMPTY, |initialized, to| match to {
+            Reg(r) => initialized | bit(*r),
+            _ => initialized,
+          });
+        }
+      }
+      if segments.last().is_some_and(|(index, ..)| *index == start) {
+        segments.pop();
+      }
+      segments.push((start, pins, pins & !starts_binding));
+      previous = Some(pins);
+    }
+    // Subsequent writes to this register can no longer affect the closure.
+    if let Stmt::Close(slots) = stmt {
+      pins &= !*slots;
+    }
+  }
+  let mut exit = pins;
+  let mut optimized: Vec<(Live, Live, Vec<Stmt>)> = Vec::new();
+  for (start, pins, entry_pins) in segments.into_iter().rev() {
+    let mut part = body.split_off(start);
+    simplify(&mut part, exit, Live::EMPTY, pins, &settings);
+    // A window can end halfway through a list element. Rejoin neighboring
+    // windows once they are small enough to recover a single Lua constructor.
+    if let Some((right_pins, right_exit, right)) = optimized.last_mut() {
+      if pins == *right_pins && part.len() + right.len() <= OPTIMIZATION_WINDOW {
+        part.append(right);
+        simplify(&mut part, *right_exit, Live::EMPTY, pins, &settings);
+        exit = before(&part, *right_exit, Live::EMPTY) | entry_pins;
+        *right = part;
+        continue;
+      }
+    }
+    let after = exit;
+    exit = before(&part, exit, Live::EMPTY) | entry_pins;
+    optimized.push((pins, after, part));
+  }
+  // A callback's first capture can split a table constructor or an argument
+  // list. Finish simplifying each lifetime separately before joining them,
+  // then protect all the captured slots while folding across the boundary.
+  let mut windows = optimized.into_iter().rev().peekable();
+  while let Some((initial_pins, mut exit, mut part)) = windows.next() {
+    let mut pins = initial_pins;
+    while let Some((more_pins, after, mut tail)) = windows.next_if(|(next, _, tail)| {
+      *next != pins
+        && pins & !*next == Live::EMPTY
+        && part.len() + tail.len() <= OPTIMIZATION_WINDOW
+    }) {
+      // Finish earlier record stores before treating their destination as
+      // captured. Liveness still includes the later closure's read of it.
+      let fresh = more_pins & !pins;
+      if optimization == OptimizationLevel::Roundtrip
+        && pins != initial_pins
+        && part.iter().any(|stmt| {
+          matches!(stmt, Stmt::Set(to, values)
+          if matches!((to.as_slice(), values.as_slice()),
+            ([Reg(owner)], [Table {remaining_records, ..}])
+              if fresh.contains(*owner) && *remaining_records > 0))
+        })
+      {
+        simplify(&mut part, exit, Live::EMPTY, pins, &settings);
+      }
+      part.append(&mut tail);
+      pins = more_pins;
+      exit = after;
+    }
+    if pins != initial_pins {
+      simplify(&mut part, exit, Live::EMPTY, pins, &settings);
+    }
+    body.append(&mut part);
+  }
+  if split_long_block {
+    // Once the nested values have been simplified, adjacent writes can
+    // finish the outer constructor across the original window boundaries.
+    let captured = captures(body) | cells;
+    constructors(body, captured, constants);
+    if captured == Live::EMPTY {
+      attach_exported_table(body);
+    }
+  }
+  if body.iter().any(|s| matches!(s, Stmt::Close(_))) {
+    let mut later = cells;
+    for stmt in body.iter_mut().rev() {
+      if let Stmt::Close(slots) = stmt {
+        *slots &= later;
+      } else {
+        later |= stmt.free_registers();
+      }
+    }
+    body.retain(|s| !matches!(s, Stmt::Close(Live::EMPTY)));
+  }
+  fold_returns(body, optimization == OptimizationLevel::Readable);
+}
+// Recover lazy value expressions while retaining explicit scalar assignments.
+fn value_choice(
+  test: &Expr,
+  yes: &[Stmt],
+  no: &[Stmt],
+  pins: Live,
+  parameters: Live,
+  optimization: OptimizationLevel,
+) -> Option<Stmt> {
+  fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
+    let [Stmt::Set(to, values)] = arm else {
+      return None;
+    };
+    let ([Reg(dst)], [value]) = (&to[..], &values[..]) else {
+      return None;
+    };
+    Some((*dst, value))
+  }
+  let (dst, yes) = assignment(yes)?;
+  let unchanged = Reg(dst);
+  let keeps_dst = no.is_empty();
+  let no = match assignment(no) {
+    Some((other, value)) if other == dst => value,
+    // A test of a different register followed by a copy is an explicit
+    // branch. Folding it would introduce a TESTSET for the destination.
+    None if keeps_dst && test.reads().contains(dst) && pins & bit(dst) == Live::EMPTY => &unchanged,
+    _ => return None,
+  };
+  // A fallback built above the destination was assigned to an existing local.
+  if optimization == OptimizationLevel::Roundtrip
+    && keeps_dst
+    && !parameters.contains(dst)
+    && matches!(yes, Table { base, .. } if *base > dst)
+  {
+    return None;
+  }
+  let value = if let Some(value) = retained_value(test, yes, no) {
+    value
+  } else if keeps_dst
+    || optimization == OptimizationLevel::Roundtrip && matches!((yes, no), (Bool(_), Bool(_)))
+  {
+    return None;
+  } else if let Some(value) = boolean_choice(test, yes, no) {
+    value
+  } else if matches!(yes, Table { .. } | Closure { .. }) {
+    if optimization == OptimizationLevel::Roundtrip
+      && matches!((yes, no), (Table { base: left, .. }, Table { base: right, .. })
+        if *left > dst && *right > dst)
+    {
+      // Folding the two assignments inserts a truth test for the first
+      // constructor and compiles it into the destination instead of a temporary.
+      return None;
+    }
+    // Constructors can reach this pass before they form a single operand.
+    binary("or", binary("and", test.clone(), yes.clone()), no.clone())
+  } else {
+    return None;
+  };
+  Some(Stmt::Set(vec![Reg(dst)], vec![value]))
+}
+
+fn retained_value(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
+  // TESTSET can copy the tested register into the result on one edge.
+  // A Lua short-circuit expression returns that exact value on the same edge.
+  let (tested, truthy, falsy) = match test {
+    Unary("not", e) => (&**e, no, yes),
+    _ => (test, yes, no),
+  };
+  let is_tested = |value: &Expr| match (value, tested) {
+    (Reg(value), Reg(tested)) | (RetainedLocal(value), RetainedLocal(tested)) => value == tested,
+    _ => false,
+  };
+  if is_tested(truthy) {
+    Some(binary("or", tested.clone(), falsy.clone()))
+  } else if is_tested(falsy) {
+    Some(binary("and", tested.clone(), truthy.clone()))
+  } else {
+    None
+  }
+}
+
+fn boolean_choice(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
+  let condition = |positive| {
+    boolean(if positive {
+      test.clone()
+    } else {
+      negate(test.clone())
+    })
+  };
+  let choose = |op, positive, value: &Expr| binary(op, condition(positive), value.clone());
+  Some(match (yes, no) {
+    (Bool(a), Bool(b)) if a != b => condition(*a),
+    (Bool(_), Bool(_)) => return None,
+    (Bool(true), rhs) => choose("or", true, rhs),
+    (Bool(false), rhs) => choose("and", false, rhs),
+    (rhs, Bool(true)) => choose("or", false, rhs),
+    (rhs, Bool(false)) => choose("and", true, rhs),
+    _ => return None,
+  })
+}
+
+// Returning a call or varargs can expose zero, one, or many values. A Lua
+// logical operator always returns one. Only fold arms with fixed arity.
+fn returned_value(arm: &[Stmt]) -> Option<&Expr> {
+  let [Stmt::Return { values, .. }] = arm else {
+    return None;
+  };
+  let [value] = &values[..] else { return None };
+  (!matches!(value, Spread(_))).then_some(value)
+}
+
+// In a branch only truthiness is observed. This also holds for both sides
+// of a logical operator in that branch, but a comparison or call can observe
+// the operand's actual type, so stop there.
+fn simplify_test(test: &mut Expr) {
+  match test {
+    Unary("not", inner) => {
+      if let Unary("not", value) = &mut **inner {
+        *test = std::mem::replace(&mut **value, Nil);
+        simplify_test(test);
+      } else {
+        simplify_test(inner);
+      }
+    }
+    Binary("and" | "or", left, right) => {
+      simplify_test(left);
+      simplify_test(right);
+    }
+    _ => {}
+  }
+}
+
+fn fold_returns(body: &mut Vec<Stmt>, fold_values: bool) {
+  for stmt in body.iter_mut() {
+    match stmt {
+      Stmt::If(test, yes, no) => {
+        simplify_test(test);
+        fold_returns(yes, fold_values);
+        fold_returns(no, fold_values);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (test, arm) in arms {
+          simplify_test(test);
+          fold_returns(arm, fold_values);
+        }
+        fold_returns(tail, fold_values);
+      }
+      Stmt::While(_, test, b) | Stmt::Repeat(b, test) => {
+        simplify_test(test);
+        fold_returns(b, fold_values);
+      }
+      Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Locals(_, b) => {
+        fold_returns(b, fold_values)
+      }
+      _ => {}
+    }
+  }
+  // Combining explicit returns may replace a TEST and branch with TESTSET.
+  if !fold_values {
+    return;
+  }
+  // Only a terminal branch can become a return statement in Lua source.
+  // Keep a long dispatcher as separate arms so the expression stays readable.
+  let mut following = body.pop_if(|s| matches!(s, Stmt::Return { .. }));
+  for _ in 0..2 {
+    let Some(stmt) = body.last_mut() else { break };
+    let (test, yes, no) = match stmt {
+      Stmt::If(test, yes, no) => (&*test, &*yes, &*no),
+      Stmt::ElseIf(arms, no) => {
+        let (test, yes) = arms.last().unwrap();
+        (test, yes, &*no)
+      }
+      _ => break,
+    };
+    let no = if no.is_empty() {
+      following.as_slice()
+    } else {
+      no
+    };
+    let (Some(yes), Some(no)) = (returned_value(yes), returned_value(no)) else {
+      break;
+    };
+    // Separate Boolean returns encode control flow. Only combine the
+    // arms when short-circuiting preserves the tested value itself.
+    let Some(value) = retained_value(test, yes, no) else {
+      break;
+    };
+    let result = Stmt::Return {
+      base: None,
+      values: vec![value],
+    };
+    if let Stmt::ElseIf(arms, tail) = stmt {
+      if arms.len() > 1 {
+        arms.pop();
+        *tail = vec![result];
+        // Earlier arms can still fall through to the following statement.
+        continue;
+      }
+    }
+    body.pop();
+    following = Some(result);
+  }
+  body.extend(following);
+}
+// A literal field of a lexical table is a SETTABLE on the table register
+// itself. Lua creates the closure before reading that register, even when
+// another closure captures the table. A cell or computed receiver needs a
+// separate lookup and cannot use this ordering guarantee.
+fn store_field_function(stmt: &mut Stmt, temp: usize, value: &Expr, cells: Live) -> bool {
+  let Stmt::Set(dst, src) = stmt else {
+    return false;
+  };
+  let ([Field(table, key)], [Reg(r)]) = (dst.as_slice(), src.as_slice()) else {
+    return false;
+  };
+  if *r != temp
+    || !matches!(value, Closure { .. })
+    || !matches!(key.as_ref(), K(_))
+    || !matches!(table.as_ref(), Reg(owner) if *owner != temp && !cells.contains(*owner))
+  {
+    return false;
+  }
+  src[0] = value.clone();
+  true
+}
+
+fn copied_results(stmt: &Stmt, base: usize, count: usize) -> Option<&[Expr]> {
+  let Stmt::Set(results, values) = stmt else {
+    return None;
+  };
+  (results.len() == count
+    && results
+      .iter()
+      .enumerate()
+      .all(|(i, result)| matches!(result, Reg(slot) if *slot == base + i))
+    && matches!(values.as_slice(), [Call(..) | Method(..) | Varargs]))
+  .then_some(values)
+}
+
+fn is_staged_result(body: &[Stmt], result: usize, roundtrip: bool) -> bool {
+  // Lua copies the highest result first. The producer of an unread lower
+  // result can sit before several other copies from the same assignment.
+  let producer = body.iter().rev().enumerate().find(|(offset, stmt)| {
+    !roundtrip
+      || !matches!(stmt, Stmt::Set(to, from) if matches!((to.as_slice(), from.as_slice()),
+        ([Reg(dst)], [Reg(src)]) if *dst < result && *src == result + offset + 1))
+  });
+  matches!(producer, Some((_, Stmt::Set(to, from)))
+    if (to.len() == 1 || roundtrip)
+      && (matches!(from.as_slice(), [Call(..) | Method(..)])
+        || roundtrip && matches!(from.as_slice(), [Varargs]))
+      && to.iter().any(|target| matches!(target, Reg(slot) if *slot == result)))
+}
+
+// Lua evaluates parallel assignment values from left to right and copies
+// them to their destinations from right to left. Recover that assignment
+// once each temporary is independent of the other values and dead afterward.
+fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
+  fn assignment(stmt: &Stmt) -> Option<(usize, &Expr)> {
+    let Stmt::Set(to, from) = stmt else {
+      return None;
+    };
+    let ([Reg(dst)], [value]) = (to.as_slice(), from.as_slice()) else {
+      return None;
+    };
+    Some((*dst, value))
+  }
+  let (first_dst, Reg(base)) = assignment(body.last()?)? else {
+    return None;
+  };
+  if first_dst >= *base || live.contains(*base) {
+    return None;
+  }
+  let mut targets = Vec::new();
+  let mut assigned = Live::EMPTY;
+  for stmt in body.iter().rev() {
+    let Some((dst, Reg(src))) = assignment(stmt) else {
+      break;
+    };
+    if dst >= *base || assigned.contains(dst) || *src != *base + targets.len() {
+      break;
+    }
+    assigned |= bit(dst);
+    targets.push(Reg(dst));
+  }
+  let copied = targets.len();
+  let temps = crate::registers::range(*base, *base + copied);
+  if live & temps != Live::EMPTY {
+    return None;
+  }
+  let before_copies = &body[..body.len() - copied];
+  if copied > 1 {
+    if let Some(values) = before_copies
+      .last()
+      .and_then(|stmt| copied_results(stmt, *base, copied))
+      .filter(|values| reads(values) & temps == Live::EMPTY)
+    {
+      return Some((before_copies.len() - 1, Stmt::Set(targets, values.to_vec())));
+    }
+  }
+  let staged_values = |statements: &[Stmt]| {
+    statements
+      .iter()
+      .enumerate()
+      .map(|(i, stmt)| {
+        let (dst, value) = assignment(stmt)?;
+        (dst == *base + i && value.reads() & temps == Live::EMPTY).then(|| value.clone())
+      })
+      .collect::<Option<Vec<Expr>>>()
+  };
+  let start = before_copies.len().checked_sub(copied)?;
+  if copied > 1 {
+    if let Some(values) = staged_values(&before_copies[start..]) {
+      return Some((start, Stmt::Set(targets, values)));
+    }
+  }
+  // The preceding pass may already have inlined the last value into its
+  // destination, leaving only the copies of the earlier staged results.
+  let (last, earlier) = before_copies.split_last()?;
+  let (dst, value) = assignment(last)?;
+  if dst >= *base || assigned.contains(dst) || value.reads() & temps != Live::EMPTY {
+    return None;
+  }
+  let start = start.checked_sub(1)?;
+  let mut values = staged_values(&earlier[start..])?;
+  targets.push(Reg(dst));
+  values.push(value.clone());
+  Some((start, Stmt::Set(targets, values)))
+}
+
+// These statements can use Lua's existing registers and RK operands.
+// A cell access or an expression that needs a temporary ends the scan.
+fn uses_only_lower_registers(stmt: &Stmt, limit: usize, cells: Live) -> bool {
+  let local = |register| register < limit && !cells.contains(register);
+  let rk = |operand: &Expr| match operand {
+    Reg(r) | RetainedLocal(r) => local(*r),
+    K(index) => *index < 256,
+    _ => false,
+  };
+  let binary_rk = |expr: &Expr, operators: &[&str]| matches!(expr, Binary(op, a, b) if operators.contains(op) && rk(a) && rk(b));
+  match stmt {
+    Stmt::Set(targets, values) => match (targets.as_slice(), values.as_slice()) {
+      ([Reg(r)], [value]) if local(*r) => {
+        rk(value)
+          || matches!(value, Bool(_) | Nil)
+          || binary_rk(value, &["+", "-", "*", "/", "%", "^"])
+      }
+      ([Field(table, key)], [value]) => {
+        matches!(table.as_ref(), Reg(r) | RetainedLocal(r) if local(*r)) && rk(key) && rk(value)
+      }
+      _ => false,
+    },
+    Stmt::If(condition, yes, no) => {
+      (rk(condition) || binary_rk(condition, &["==", "~=", "<", "<=", ">", ">="]))
+        && yes
+          .iter()
+          .chain(no)
+          .all(|stmt| uses_only_lower_registers(stmt, limit, cells))
+    }
+    Stmt::Empty => true,
+    _ => false,
+  }
+}
+
+// SETUPVAL and SETGLOBAL also store staged results from right to left.
+// Keep every store, including repeated writes that can invoke a global
+// setter and observe the state of the other destinations.
+fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
+  let mut base = None;
+  let mut targets = Vec::new();
+  let mut has_nonlocal = false;
+  for stmt in body.iter().rev() {
+    let Stmt::Set(to, from) = stmt else { break };
+    let ([target], [Reg(value)]) = (to.as_slice(), from.as_slice()) else {
+      break;
+    };
+    let first = *base.get_or_insert(*value);
+    if *value != first + targets.len() {
+      break;
+    }
+    match target {
+      Up(_) | Global(_) => has_nonlocal = true,
+      Reg(slot) if *slot < first => {}
+      _ => break,
+    }
+    targets.push(target.clone());
+  }
+  let base = base?;
+  let count = targets.len();
+  if !has_nonlocal || count < 2 {
+    return None;
+  }
+  let producer = body.len().checked_sub(count + 1)?;
+  let values = copied_results(&body[producer], base, count)?;
+  let temps = crate::registers::range(base, base + count);
+  if (live | reads(values)) & temps != Live::EMPTY {
+    return None;
+  }
+  Some((producer, Stmt::Set(targets, values.to_vec())))
+}
+
+// In a two-field assignment Lua can store the last scalar directly and then
+// copy the first staged result. The receivers were both resolved before
+// either store, so a pair of sequential source assignments would differ.
+fn staged_field_pair(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
+  fn target<'a>(store: &'a Stmt, receiver: &Stmt) -> Option<(usize, usize, Expr, &'a Expr)> {
+    let (Stmt::Set(to, from), Stmt::Set(slots, inputs)) = (store, receiver) else {
+      return None;
+    };
+    let ([Field(table, key)], [value], [Reg(slot)], [base @ (Global(_) | Up(_))]) = (
+      to.as_slice(),
+      from.as_slice(),
+      slots.as_slice(),
+      inputs.as_slice(),
+    ) else {
+      return None;
+    };
+    let (Reg(table), K(index)) = (table.as_ref(), key.as_ref()) else {
+      return None;
+    };
+    (*table == *slot).then(|| {
+      (
+        *slot,
+        *index,
+        Field(Box::new(base.clone()), key.clone()),
+        value,
+      )
+    })
+  }
+  let [.., left_table, right_table, Stmt::Set(scratch, staged), right_store, left_store] = body
+  else {
+    return None;
+  };
+  let (left, left_key, left_target, Reg(first_result)) = target(left_store, left_table)? else {
+    return None;
+  };
+  let (right, right_key, right_target, last) = target(right_store, right_table)?;
+  let ([Reg(result)], [first]) = (scratch.as_slice(), staged.as_slice()) else {
+    return None;
+  };
+  if right != left + 1
+    || *first_result != right + 1
+    || result != first_result
+    || left_key >= right_key
+    || !matches!(last, K(_) | Bool(_) | Nil)
+      && !matches!(last, Reg(r) | RetainedLocal(r) if *r < left)
+    || (live | first.reads()) & crate::registers::range(left, right + 2) != Live::EMPTY
+  {
+    return None;
+  }
+  Some((
+    body.len() - 5,
+    Stmt::Set(
+      vec![left_target, right_target],
+      vec![first.clone(), last.clone()],
+    ),
+  ))
+}
+
+// A multiple-result call can follow table operands already evaluated for
+// the left-hand side. Recover the assignment without moving any table read
+// past the call or changing the right-to-left order of the stores.
+fn staged_field_assignment(body: &[Stmt], live: Live, parameters: Live) -> Option<(usize, Stmt)> {
+  let mut base = None;
+  let mut targets = Vec::new();
+  let mut fields = 0;
+  for stmt in body.iter().rev() {
+    let Stmt::Set(to, from) = stmt else { break };
+    let ([target], [Reg(value)]) = (to.as_slice(), from.as_slice()) else {
+      break;
+    };
+    let first = *base.get_or_insert(*value);
+    if *value != first + targets.len() {
+      break;
+    }
+    match target {
+      Field(table, key)
+        if matches!(table.as_ref(), Reg(slot) if *slot < first) && matches!(key.as_ref(), K(_)) =>
+      {
+        fields += 1;
+      }
+      Reg(slot) if *slot < first => {}
+      Up(_) | Global(_) => {}
+      _ => break,
+    }
+    targets.push(target);
+  }
+  let base = base?;
+  let count = targets.len();
+  if fields == 0 || count < 2 {
+    return None;
+  }
+  let producer = body.len().checked_sub(count + 1)?;
+  let values = copied_results(&body[producer], base, count)?;
+  let occupied = live | reads(values);
+  // Literal keys on ordinary parameter slots need no receiver temporaries.
+  // The parallel assignment keeps Lua's right-to-left stores and restores
+  // the order in which the compiler sees the field names.
+  if fields == count
+    && targets.iter().all(|target| {
+      matches!(target, Field(table, _) if matches!(table.as_ref(), Reg(r) if parameters.contains(*r)))
+    })
+    && occupied & crate::registers::range(base, base + count) == Live::EMPTY
+  {
+    return Some((producer, Stmt::Set(targets.into_iter().cloned().collect(), values.to_vec())));
+  }
+  let first_table = base.checked_sub(fields)?;
+  let start = producer.checked_sub(fields)?;
+  let temporaries = crate::registers::range(first_table, base + count);
+  if occupied & temporaries != Live::EMPTY {
+    return None;
+  }
+
+  // Lua evaluates the indexed targets from left to right before the call,
+  // even when only some destinations are fields.
+  let mut staged = (first_table..base).zip(&body[start..producer]);
+  let targets = targets
+    .into_iter()
+    .map(|target| match target {
+      Field(table, key) => {
+        let (slot, Stmt::Set(to, from)) = staged.next()? else {
+          return None;
+        };
+        match (to.as_slice(), from.as_slice()) {
+          ([Reg(dst)], [receiver @ (Up(_) | Global(_))])
+            if *dst == slot && matches!(table.as_ref(), Reg(table) if *table == slot) =>
+          {
+            Some(Field(Box::new(receiver.clone()), key.clone()))
+          }
+          _ => None,
+        }
+      }
+      Reg(slot) if *slot >= first_table => None,
+      _ => Some(target.clone()),
+    })
+    .collect::<Option<Vec<_>>>()?;
+  Some((start, Stmt::Set(targets, values.to_vec())))
+}
+
+// Look for the register in the first test of the choice. A register used
+// inside an operand's computation does not get its own slot for the test.
+fn choice_tests_register(mut expression: &Expr, register: usize) -> bool {
+  loop {
+    match expression {
+      Binary("and" | "or", first, _) | Unary("not", first) => expression = first,
+      Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right) => {
+        return [left.as_ref(), right.as_ref()]
+          .into_iter()
+          .any(|operand| matches!(operand, Reg(r) | RetainedLocal(r) if *r == register));
+      }
+      Reg(r) | RetainedLocal(r) => return *r == register,
+      _ => return false,
+    }
+  }
+}
+
+fn branch_updates_outer_local_before_call_results(arm: &[Stmt], guard: usize) -> bool {
+  let [update @ Stmt::Set(target, value), Stmt::Set(results, call), ..] = arm else {
+    return false;
+  };
+  matches!((target.as_slice(), value.as_slice()), ([Reg(outer)], [Call(..) | Method(..)])
+    if *outer < guard)
+    && !update.free_registers().contains(guard)
+    && matches!(call.as_slice(), [Call(..) | Method(..)])
+    && results.len() > 1
+    && results
+      .iter()
+      .enumerate()
+      .all(|(offset, target)| matches!(target, Reg(result) if *result == guard + 1 + offset))
+}
+
+// Method preparation can still contain the receiver copy before SELF is folded.
+fn following_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
+  match following {
+    [.., (Stmt::Set(to, from), _), (Stmt::Set(copy, _), _)]
+      if matches!((to.as_slice(), from.as_slice(), copy.as_slice()),
+        ([Reg(base)], [Call(callee, args)], [Reg(receiver)])
+          if *base == slot && *receiver == slot + 1
+            && matches!(&**callee, Field(table, _) if matches!(&**table, Reg(saved) if saved == receiver))
+            && matches!(args.first(), Some(Reg(saved)) if saved == receiver)) =>
+    {
+      true
+    }
+    [.., (Stmt::Set(to, from), _)] => matches!((to.as_slice(), from.as_slice()),
+      ([Reg(base)], [Call(..) | Method(..)]) if *base == slot),
+    [.., (Stmt::Call { base, .. }, _)] => *base == slot,
+    _ => false,
+  }
+}
+
+fn simplify(
+  body: &mut Vec<Stmt>,
+  exit: Live,
+  on_break: Live,
+  pins: Live,
+  settings: &Simplification<'_>,
+) {
+  let Simplification {
+    cells,
+    constants,
+    parameters,
+    loop_outer_slots,
+    optimization,
+  } = *settings;
+  let keep_unused_initializers = optimization == OptimizationLevel::Roundtrip;
+  let mut live = exit;
+  for s in body.iter_mut().rev() {
+    let across = through(s, live, on_break);
+    let simplify_arm = |arm: &mut Vec<Stmt>| {
+      // Keep an unused scalar write on a simple branch. A flag update
+      // can share the arm with a write to a live outer local.
+      if keep_unused_initializers {
+        let needed = live | pins | parameters;
+        match arm.as_slice() {
+          [Stmt::Set(to, from)]
+            if matches!((to.as_slice(), from.as_slice()), ([Reg(slot)], [K(_) | Bool(_)])
+              if !needed.contains(*slot)) =>
+          {
+            return;
+          }
+          [Stmt::Set(flag, state), Stmt::Set(to, from)]
+            if matches!((flag.as_slice(), state.as_slice(), to.as_slice(), from.as_slice()),
+              ([Reg(slot)], [Bool(_)], [Reg(outer)], [K(_) | Bool(_) | Nil])
+              if *outer < *slot && needed.contains(*outer) && !needed.contains(*slot)) =>
+          {
+            return;
+          }
+          _ => {}
+        }
+      }
+      simplify(arm, live, on_break, pins, settings);
+    };
+    match s {
+      Stmt::If(_, a, b) => {
+        simplify_arm(a);
+        simplify_arm(b);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (test, b) in arms {
+          simplify_expr(test, pins, constants);
+          simplify_arm(b);
+        }
+        simplify_arm(tail);
+      }
+      Stmt::Locals(slots, b) => {
+        let captured = captures(b);
+        let scoped_pins = pins | captured;
+        let local_captures = captured & *slots & !pins;
+        let exit = live & !*slots;
+        let first_capture = (local_captures != Live::EMPTY)
+          .then(|| {
+            b.iter()
+              .position(|stmt| new_captures(stmt) & local_captures != Live::EMPTY)
+          })
+          .flatten();
+        if let Some(first) = first_capture.filter(|&index| index > 0) {
+          // Finish initializers before the bindings are captured, then fold
+          // the callable and its arguments together with the captures protected.
+          let mut tail = b.split_off(first);
+          simplify(&mut tail, exit, on_break, scoped_pins, settings);
+          let required = before(&tail, exit, on_break);
+          simplify(
+            b,
+            required,
+            on_break,
+            scoped_pins & !local_captures,
+            settings,
+          );
+          b.append(&mut tail);
+        }
+        simplify(b, exit, on_break, scoped_pins, settings);
+      }
+      Stmt::For(index, _, b, local) | Stmt::Each(index, _, _, b, local) => {
+        let pins = if keep_unused_initializers {
+          pins | *local
+        } else {
+          pins
+        };
+        // The three loop controls sit above the enclosing locals and
+        // immediately below the first visible loop variable.
+        let inner = Simplification {
+          loop_outer_slots: loop_outer_slots | Live::below(index.saturating_sub(3)),
+          ..*settings
+        };
+        simplify(b, across, live, pins, &inner);
+      }
+      Stmt::Repeat(b, c) => {
+        b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
+        simplify(b, across | live, live, pins, settings);
+        let Some(Stmt::If(value, _, _)) = b.pop() else {
+          unreachable!()
+        };
+        *c = value;
+      }
+      Stmt::While(setup, c, b) => {
+        simplify(b, across, live, pins, settings);
+        // Optimize the operand and its setup together. The temporary return
+        // represents one condition evaluation each time around the loop.
+        let tail = before(b, across, live) | live;
+        setup.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
+        simplify(setup, tail, live, pins, settings);
+        if let Some(Stmt::If(value, _, _)) = setup.pop() {
+          *c = value
+        } else {
+          unreachable!()
+        }
+      }
+      _ => {}
+    }
+    if let Stmt::If(test, yes, no) = s {
+      if let Some(choice) = value_choice(test, yes, no, pins, parameters, optimization) {
+        *s = choice;
+      }
+    }
+    live = live_in(s, live, on_break) | pins;
+  }
+  for _ in 0..12 {
+    let mut changed = list_literals(body, pins);
+    changed |= constructors(body, pins, constants);
+    let mut rev: Vec<(Stmt, Live)> = Vec::with_capacity(body.len());
+    let mut live = exit;
+    let mut remaining = std::mem::take(body);
+    while !remaining.is_empty() {
+      let assignment = staged_assignment(&remaining, live | pins)
+        .or_else(|| staged_nonlocal_assignment(&remaining, live | pins))
+        .or_else(|| staged_field_assignment(&remaining, live | pins, parameters & !cells))
+        .or_else(|| staged_field_pair(&remaining, live | pins));
+      let mut s = if let Some((start, assignment)) = assignment {
+        remaining.truncate(start);
+        changed = true;
+        assignment
+      } else {
+        remaining.pop().unwrap()
+      };
+      operands(&mut s, |e| changed |= simplify_expr(e, pins, constants));
+      if let Some(after) = staged_constructor(&mut s, &mut rev, pins) {
+        live = after;
+        changed = true;
+      }
+      if let (Stmt::Set(to, from), Some((Stmt::Each(i, _, iter, b, _), after))) =
+        (&s, rev.last_mut())
+      {
+        let base = *i - 3;
+        let hidden = bit(base) | bit(base + 1) | bit(base + 2);
+        if matches!(&to[..],[Reg(a),Reg(b),Reg(c)] if *a==base && *b==base+1 && *c==base+2)
+          && matches!(&iter[..],[Reg(a),Reg(b),Reg(c)] if *a==base && *b==base+1 && *c==base+2)
+          && matches!(&from[..], [Call(..) | Method(..) | Varargs])
+          && (before(b, *after, *after) | pins) & hidden == Live::EMPTY
+        {
+          *iter = vec![Spread(Box::new(from[0].clone()))];
+          let (next, after) = rev.last().unwrap();
+          live = live_in(next, *after, on_break) | pins;
+          changed = true;
+          continue;
+        }
+      }
+      // LOADNIL can fill several arguments or list fields in one instruction.
+      // Keep any slots that are captured or still needed after this consumer.
+      if let (Stmt::Set(slots, values), Some((next, after))) = (&mut s, rev.last_mut()) {
+        let nil_group = slots.len() > 1 && matches!(values.as_slice(), [Nil]);
+        // A following branch or adjacent initializer can mark the nil group
+        // as a local declaration whose slots affect later register allocation.
+        let declared_locals = keep_unused_initializers
+          && nil_group
+          && match &*next {
+            Stmt::If(test, ..) => {
+              let inputs = test.reads();
+              slots
+                .iter()
+                .all(|slot| matches!(slot, Reg(r) if !inputs.contains(*r)))
+            }
+            Stmt::Set(to, from) => {
+              let used = next.free_registers();
+              let reserves_next_slot = matches!((slots.last(), to.as_slice(), from.as_slice()),
+                (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1);
+              // Copies directly above the nil group can mark where the
+              // branch allocated locals that receive their values later.
+              let before_copies = matches!(slots.last(), Some(Reg(last)) if
+                to.iter().enumerate().all(|(offset, target)| matches!(target, Reg(dst) if *dst == *last + 1 + offset)))
+                && !to.is_empty()
+                && to.len() == from.len()
+                && from
+                  .iter()
+                  .all(|value| matches!(value, Reg(_) | RetainedLocal(_)))
+                && slots
+                  .iter()
+                  .all(|slot| matches!(slot, Reg(r) if !live.contains(*r)));
+              (reserves_next_slot || before_copies)
+                && slots
+                  .iter()
+                  .all(|slot| matches!(slot, Reg(r) if !used.contains(*r)))
+            }
+            _ => false,
+          };
+        if nil_group && !declared_locals {
+          let across = through(next, *after, on_break) | pins | parameters;
+          let count = slots.len();
+          slots.retain(|slot| match slot {
+            Reg(r) => {
+              across.contains(*r) || (live.contains(*r) && !substitute(next, *r, &Nil, pins))
+            }
+            _ => true,
+          });
+          if slots.len() != count {
+            changed = true;
+            live = live_in(next, *after, on_break) | pins;
+            if slots.is_empty() {
+              continue;
+            }
+          }
+        }
+      }
+      if let Stmt::Set(lhs, rhs) = &s {
+        if let ([Reg(r)], [value]) = (&lhs[..], &rhs[..]) {
+          // Parameter slots remain lexical locals for the function's lifetime.
+          if (pins | parameters) & bit(*r) == Live::EMPTY {
+            if live & bit(*r) == Live::EMPTY {
+              // The readability mode can discard a dead scalar even when
+              // its declaration would keep the original register allocation.
+              if !keep_unused_initializers && matches!(value, K(_) | Bool(_) | Nil) {
+                changed = true;
+                continue;
+              }
+              let empty_table = matches!(value, Table { fields, .. } if fields.is_empty());
+              // A constructor built in a higher slot and then moved was an
+              // assignment to an existing local. Keep the write before and
+              // after folding the constructor into the assignment.
+              let reassigns_empty_table = keep_unused_initializers
+                && match value {
+                  Table { base, .. } => empty_table && *base > *r,
+                  Reg(source) if source > r => matches!(remaining.last(), Some(Stmt::Set(to, from))
+                    if matches!((to.as_slice(), from.as_slice()),
+                      ([Reg(dst)], [Table { base, fields, .. }])
+                        if dst == source && base == source && fields.is_empty())),
+                  _ => false,
+                };
+              let preserve_slot =
+                matches!(value, K(_) | Bool(_) | Nil) || (keep_unused_initializers && empty_table);
+              // A call assignment requests a result even when the local is
+              // unread. Keep it distinct from a zero-result call statement.
+              // Keep the declaration when the branches overwrite its value
+              // and the code after them still uses the slot.
+              let overwritten_in_branches = preserve_slot
+                && matches!(rev.last(), Some((Stmt::If(..) | Stmt::ElseIf(..), after)) if after.contains(*r));
+              // Preserve staged copies until the parallel assignment can be
+              // recovered, even when a destination has no later read.
+              let assigned_result = matches!(value, Reg(src) if *src > *r
+                && is_staged_result(&remaining, *src, keep_unused_initializers));
+              // A copy from a known local can reserve a register even
+              // when its destination is never read.
+              let preserve_local_copy =
+                keep_unused_initializers && matches!(value, RetainedLocal(_));
+              // The receiver copy from SELF remains until the method call is folded.
+              let following_assignment = match rev.as_slice() {
+                [.., (call @ Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]
+                  if matches!((to.as_slice(), from.as_slice(), receiver.as_slice()),
+                    ([Reg(next)], [Call(callee, args)], [Reg(saved)])
+                      if (*next == *r || *next == *r + 1) && *saved == *r + 2
+                        && matches!(&**callee, Field(base, _) if matches!(&**base, Reg(reg) if reg == saved))
+                        && matches!(args.first(), Some(Reg(reg)) if reg == saved)) =>
+                {
+                  Some(call)
+                }
+                [.., (stmt, _)] => Some(stmt),
+                _ => None,
+              };
+              // Preserve the local when the next initializer or call starts
+              // in the slot immediately above it.
+              let adjacent_local = preserve_slot
+                && match following_assignment {
+                  Some(Stmt::Set(to, from)) => match (to.as_slice(), from.as_slice()) {
+                    (
+                      [Reg(next)],
+                      [K(_)
+                      | Bool(_)
+                      | Nil
+                      | Table { .. }
+                      | Call(..)
+                      | Method(..)
+                      | Field(..)
+                      | Unary(..)
+                      | Binary(..)],
+                    ) => *next == *r + 1,
+                    // A folded assignment still records where its value was allocated.
+                    ([Global(_) | Up(_)], [Table { base, .. } | Closure { base, .. }]) => {
+                      *base == *r + 1
+                    }
+                    _ => false,
+                  },
+                  Some(Stmt::Call { base, .. }) => {
+                    keep_unused_initializers && !empty_table && *base == *r + 1
+                  }
+                  _ => false,
+                };
+              // Calls and choices based on call results assign back from a
+              // temporary. Scalar expressions can assign directly after a nil declaration.
+              let initialized_before_assignment = preserve_slot
+                && matches!(following_assignment, Some(Stmt::Set(to, from))
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(next)], [source]) if next == r
+                      && (matches!(source, Call(..) | Method(..))
+                        || keep_unused_initializers && matches!(source,
+                          Binary("or" | "and", left, _) if matches!(&**left, Call(..) | Method(..)))
+                        || keep_unused_initializers && matches!(value, Nil)
+                          && matches!(source, Field(..) | Global(_) | Up(_) | Binary(..) | Unary(..) | K(_) | Bool(_)))));
+              // A nil write can clear a local already used by this block.
+              // A preceding write alone can instead be a reused temporary.
+              let clears_local = keep_unused_initializers
+                && matches!(value, Nil)
+                && remaining
+                  .iter()
+                  .rev()
+                  .find(|stmt| stmt.free_registers().contains(*r))
+                  .is_some_and(|stmt| live_in(stmt, Live::EMPTY, Live::EMPTY).contains(*r));
+              // Keep the declaration across the intervening call so both
+              // calls use the original temporary range above the local.
+              let initialized_before_effect = keep_unused_initializers
+                && matches!(value, Nil)
+                && matches!(rev.as_slice(), [.., (Stmt::Set(to, from), _), (Stmt::Call { .. }, _)]
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(dst)], [Call(..) | Method(..)]) if dst == r));
+              // After a call frees its base, a declaration can reserve that
+              // slot and make the next call use the higher base.
+              let between_calls = keep_unused_initializers
+                && matches!(value, K(_) | Bool(_))
+                && matches!(remaining.last(), Some(Stmt::Call { base, .. }) if base == r)
+                && matches!(rev.last(), Some((Stmt::Call { base, .. }, _)) if *base == *r + 1);
+              // A scalar write below the preceding call's base updates a
+              // slot that was already allocated when the call ran.
+              let updates_local_after_call = keep_unused_initializers
+                && matches!(value, K(_) | Bool(_))
+                && matches!(remaining.last(), Some(Stmt::Call { base, .. }) if *base > *r);
+              // A declaration can reserve the slot below the hidden loop
+              // controls or below a call's multiple results.
+              let before_iterator_or_results = keep_unused_initializers
+                && match rev.last() {
+                  Some((Stmt::For(index, ..) | Stmt::Each(index, ..), _)) => {
+                    (matches!(value, Nil) || empty_table) && index.checked_sub(3) == Some(*r + 1)
+                  }
+                  Some((Stmt::Set(to, from), _)) if to.len() > 1 => {
+                    matches!(value, Nil)
+                      && matches!(to.first(), Some(Reg(next)) if *next == *r + 1)
+                      && matches!(from.as_slice(), [Call(..) | Method(..)])
+                  }
+                  _ => false,
+                };
+              // Keep a nil local that reserves the destination for a
+              // conditional call or the slot below a branch-local result.
+              let before_guard_results = keep_unused_initializers
+                && matches!(value, Nil)
+                && match rev.last() {
+                  Some((Stmt::If(test, yes, no), _)) if !test.reads().contains(*r) => {
+                    [yes, no].iter().any(|arm| {
+                      let first = arm.iter().find(|stmt| stmt.free_registers().contains(*r));
+                      matches!(first, Some(Stmt::Set(to, from))
+                        if matches!((to.as_slice(), from.as_slice()),
+                          ([Reg(dst)], [Call(..) | Method(..)]) if dst == r))
+                        || {
+                          let next = *r + 1;
+                          let first = arm.iter().find(|stmt| {
+                            let registers = stmt.free_registers();
+                            registers.contains(*r) || registers.contains(next)
+                          });
+                          matches!(first, Some(Stmt::Set(to, from))
+                            if matches!((to.as_slice(), from.as_slice()),
+                              ([Reg(dst)], [Call(..) | Method(..)]) if *dst == next))
+                        }
+                    })
+                  }
+                  _ => false,
+                };
+              // A branch can overwrite an outer local with a concatenation
+              // built in the free slots above it.
+              let before_guard_concat = keep_unused_initializers
+                && matches!(value, K(_))
+                && matches!(rev.last(), Some((Stmt::If(test, yes, no), _)) if !test.reads().contains(*r)
+                  && [yes, no].iter().any(|arm| matches!(arm.first(), Some(Stmt::Set(to, from))
+                    if matches!((to.as_slice(), from.as_slice()),
+                      ([Reg(dst)], [Binary("..", _, _)]) if dst == r))));
+              // A returning guard can leave a slot unread until both
+              // branches of the next test assign a field into it.
+              let before_returning_guard = keep_unused_initializers
+                && matches!(value, Nil)
+                && matches!(rev.as_slice(),
+                  [.., (Stmt::If(_, left, right), _), (Stmt::If(test, yes, no), _)]
+                    if !test.reads().contains(*r)
+                      && ((yes.is_empty() && matches!(no.as_slice(), [Stmt::Return { .. }]))
+                        || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return { .. }])))
+                      && [left, right].into_iter().all(|arm| matches!(arm.as_slice(),
+                        [Stmt::Set(to, from)] if matches!((to.as_slice(), from.as_slice()),
+                          ([Reg(dst)], [Field(..)]) if dst == r))));
+              if !overwritten_in_branches
+                && !reassigns_empty_table
+                && !initialized_before_assignment
+                && !assigned_result
+                && !preserve_local_copy
+                && !adjacent_local
+                && !clears_local
+                && !initialized_before_effect
+                && !between_calls
+                && !updates_local_after_call
+                && !before_iterator_or_results
+                && !before_guard_results
+                && !before_guard_concat
+                && !before_returning_guard
+                && (value.inert() || empty_table)
+              {
+                changed = true;
+                continue;
+              }
+            } else if let Some(((next, after), following)) = rev.split_last_mut() {
+              // Reuse a local already returned by the preceding guard.
+              let returns_slot = |stmt: &Stmt| matches!(stmt, Stmt::Return { values: v, .. } if matches!(v.as_slice(), [Reg(dst)] if dst == r));
+              let returned_early = returns_slot(next)
+                && matches!(remaining.last(), Some(Stmt::If(_, yes, no))
+                  if [yes, no].into_iter().any(|arm| matches!(arm.as_slice(), [stmt] if returns_slot(stmt))));
+              // A call can overwrite a local just before returning it.
+              // Keep that assignment so the compiler reserves the original slot.
+              let outer_slot = loop_outer_slots.contains(*r);
+              let returns_reassigned_local = keep_unused_initializers
+                && returns_slot(next)
+                && (matches!(value, Call(..) | Method(..))
+                  || matches!((value, remaining.last()), (Reg(src), Some(Stmt::Set(to, from)))
+                    if (*src == *r + 1 || outer_slot && *src > *r)
+                      && matches!((to.as_slice(), from.as_slice()),
+                        ([Reg(dst)], [Call(..) | Method(..)]) if dst == src)))
+                && (outer_slot
+                  || matches!(remaining.iter().rfind(|stmt| stmt.free_registers().contains(*r)),
+                    Some(Stmt::Set(to, from)) if matches!((to.as_slice(), from.as_slice()),
+                      ([Reg(dst)], [initial]) if dst == r && (matches!(initial, K(_) | Bool(_))
+                        || matches!(initial, Table { fields, .. } if fields.is_empty())))));
+              let uses_next_slot = |stmt: &Stmt| match stmt {
+                Stmt::For(index, ..) | Stmt::Each(index, ..) => {
+                  index.checked_sub(3) == Some(*r + 1)
+                }
+                Stmt::Return {
+                  base: Some(base),
+                  values,
+                } => *base == *r + 1 && !values.is_empty(),
+                // A computed assignment target can use the guard's slot as
+                // its own temporary before the constructor allocates a slot.
+                Stmt::Set(to, values) => matches!((to.as_slice(), values.as_slice()),
+                  ([Field(receiver, key)], [Table {base, ..}]) if *base == *r + 1
+                    && matches!(receiver.as_ref(), Reg(_) | RetainedLocal(_))
+                    && matches!(key.as_ref(), K(_) | Reg(_) | RetainedLocal(_))),
+                _ => false,
+              };
+              // A branch can reuse a temporary above the guard's local
+              // after writing a call result back into an outer local.
+              let guard_local = matches!(value, Call(..) | Method(..)) || value.is_boolean();
+              let before_branch_slot = keep_unused_initializers
+                && guard_local
+                && matches!(&*next, Stmt::If(test, yes, no) if test.reads().contains(*r)
+                && [yes, no].into_iter().any(|arm| arm.first().is_some_and(|stmt| {
+                  matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
+                    || uses_next_slot(stmt)
+                    || (matches!(value, Call(..) | Method(..))
+                      && choice_tests_register(test, *r)
+                      && branch_updates_outer_local_before_call_results(arm, *r))
+                })));
+              // The following statement can still use a slot above the
+              // guard's local, including after an arm updates an outer local.
+              let before_following_slot = keep_unused_initializers
+                && match (&*next, following.last()) {
+                  (Stmt::If(test, yes, no), Some((stmt, _))) if test.reads().contains(*r) => {
+                    let adjacent_call = matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1);
+                    let adjacent_results = matches!(value, Call(..) | Method(..))
+                      && matches!(stmt, Stmt::Set(to, from)
+                        if matches!(from.as_slice(), [Call(..) | Method(..)])
+                          && to.len() > 1 && to.iter().enumerate().all(|(offset, target)|
+                            matches!(target, Reg(dst) if *dst == *r + 1 + offset)));
+                    let updates_outer_local = (adjacent_call || adjacent_results)
+                      && [yes, no].into_iter().any(|arm| {
+                        matches!(arm.as_slice(), [Stmt::Set(to, from)]
+                        if matches!((to.as_slice(), from.as_slice()),
+                          ([Reg(dst)], [K(_) | Bool(_) | Nil]) if *dst < *r))
+                      });
+                    let adjacent_table = matches!(stmt, Stmt::Set(to, from)
+                      if matches!((to.as_slice(), from.as_slice()),
+                        ([Reg(dst)], [Table { fields, .. }]) if *dst == *r + 1 && fields.is_empty()));
+                    let returning_guard = (yes.is_empty()
+                      && matches!(no.as_slice(), [Stmt::Return { .. }]))
+                      || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return { .. }]));
+                    // The later condition or its first call can read the
+                    // value assigned by this guard. The call base shows
+                    // that the guard's result slot is still reserved.
+                    let before_flag_guard = if let Stmt::If(later, left, right) = stmt {
+                      let adjacent_call = [left, right].iter().any(|arm| {
+                        matches!(arm.first(), Some(Stmt::Call { base, .. }) if *base == *r + 1)
+                      });
+                      adjacent_call
+                        && [yes, no].iter().any(|arm| {
+                          let [Stmt::Set(to, from)] = arm.as_slice() else {
+                            return false;
+                          };
+                          match (to.as_slice(), from.as_slice()) {
+                            ([Reg(flag)], [Bool(_)])
+                              if *flag < *r && later.reads().contains(*flag) =>
+                            {
+                              true
+                            }
+                            ([Reg(flag)], [K(_) | Bool(_)])
+                              if *flag < *r && !later.reads().contains(*r) =>
+                            {
+                              [left, right].iter().any(|arm| {
+                                matches!(arm.first(),
+                                Some(Stmt::Call { base, expression })
+                                  if *base == *r + 1 && expression.reads().contains(*flag))
+                              })
+                            }
+                            _ => false,
+                          }
+                        })
+                    } else {
+                      false
+                    };
+                    // A later branch can reserve its temporaries above the
+                    // result of the call checked by the returning guard.
+                    let before_following_branch = matches!(stmt, Stmt::If(later, left, right)
+                    if !later.reads().contains(*r) && [left, right].into_iter().any(|arm| {
+                      arm.first().is_some_and(|entry| uses_next_slot(entry)
+                        || matches!(entry, Stmt::Call { base, .. } if *base == *r + 1)
+                        || matches!(entry, Stmt::Set(to, from) if matches!((to.as_slice(), from.as_slice()),
+                          ([Reg(dst)], [Call(..) | Method(..)]) if *dst == *r + 1)))
+                    }));
+                    // A return can still start above the guard result after
+                    // statements that did not allocate over it.
+                    let before_later_return = matches!(value, Call(..) | Method(..))
+                      && yes
+                        .iter()
+                        .chain(no)
+                        .all(|stmt| uses_only_lower_registers(stmt, *r, cells))
+                      && following
+                        .iter()
+                        .rev()
+                        .find(|(stmt, _)| !uses_only_lower_registers(stmt, *r, cells))
+                        .is_some_and(|(stmt, _)| {
+                          matches!(stmt,
+                          Stmt::Return { base: Some(base), values }
+                            if *base == *r + 1 && values.len() > 1)
+                        });
+                    updates_outer_local
+                      || before_later_return
+                      || matches!(value, Call(..) | Method(..))
+                        && (adjacent_table
+                          || before_flag_guard
+                          || returning_guard
+                            && (matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(dst)] if *dst == *r + 1))
+                              || adjacent_call
+                              || uses_next_slot(stmt)
+                              || before_following_branch))
+                  }
+                  // A value read by the store can still reserve a local below
+                  // the next call, even though the store is its last use.
+                  (Stmt::Set(to, from), _) => {
+                    following_call_at(following, *r + 1)
+                      && matches!(value, Call(..) | Method(..) | Field(..))
+                      && (matches!((to.as_slice(), from.as_slice()),
+                        ([Up(_) | Global(_) | Field(..)], [Reg(src)]) if src == r)
+                        || matches!(to.as_slice(), [Field(receiver, _)]
+                          if matches!(receiver.as_ref(), Reg(src) if src == r)))
+                  }
+                  _ => false,
+                };
+              // Field stores can precede a call without declaring a local.
+              // Use the original call base to keep the guard's slot reserved.
+              let before_branch_call = keep_unused_initializers
+                && guard_local
+                && matches!(&*next, Stmt::If(test, yes, no) if test.reads().contains(*r)
+                && [yes, no].into_iter().any(|arm| {
+                  let first = arm.iter().find(|stmt| !matches!(stmt, Stmt::Set(to, _)
+                    if to.iter().all(|target| matches!(target, Field(..)))
+                      && !stmt.free_registers().contains(*r)));
+                  matches!(first, Some(Stmt::Call { base, .. }) if *base == *r + 1)
+                }));
+              // A callback receiver can still reserve a local below the
+              // next call, even when the callback store is its last use.
+              let before_callback_setup = keep_unused_initializers
+                && matches!(value, Call(..) | Method(..))
+                && matches!(&*next, Stmt::Set(to, from)
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Field(receiver, key)], [Closure { base, .. }])
+                      if matches!(&**receiver, Reg(dst) if dst == r)
+                        && matches!(&**key, K(_)) && *base == *r + 1))
+                && following_call_at(following, *r + 1);
+              // A table allocated one slot above this copy can read a
+              // separate local that records the original value.
+              let before_constructor = keep_unused_initializers
+                && matches!(value, RetainedLocal(source) if *source < *r)
+                && matches!(&*next, Stmt::Set(_, values)
+                  if matches!(values.as_slice(), [table @ Table { base, .. }]
+                    if *base == *r + 1 && table.reads().contains(*r)));
+              // The choice is written one slot above its controlling operand.
+              // Keep that operand reserved while the choice is evaluated.
+              let before_choice = keep_unused_initializers
+                && (matches!(
+                  value,
+                  Call(..)
+                    | Method(..)
+                    | Field(..)
+                    | Global(_)
+                    | Up(_)
+                    | Reg(_)
+                    | RetainedLocal(_)
+                    | Binary("and" | "or", ..)
+                ) || value.is_boolean())
+                && matches!(&*next, Stmt::Set(to, from)
+                  if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [choice @ Binary("and" | "or", ..)])
+                    if *dst == *r + 1 && choice_tests_register(choice, *r)));
+              // The fallback can read the previous value of the destination.
+              let before_call_choice_reassignment = keep_unused_initializers
+                && matches!(value, K(_) | Bool(_) | Nil)
+                && matches!(&*next, Stmt::Set(to, from)
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(dst)], [Binary("or" | "and", left, right)])
+                      if dst == r && matches!(&**left, Call(..) | Method(..))
+                        && matches!(&**right, Reg(fallback) if fallback == r)));
+              // Keep a separate result slot when the return reads a choice
+              // that was compiled above its prepared operand.
+              let before_choice_return = keep_unused_initializers
+                && matches!(value, Binary("and" | "or", ..))
+                && matches!(&*next, Stmt::Return { base: Some(base), values }
+                  if *base == *r && matches!(values.as_slice(), [Reg(dst)] if dst == r))
+                && matches!(remaining.last(), Some(Stmt::Set(to, _))
+                  if matches!(to.as_slice(), [Reg(prior)] if *prior + 1 == *r && value.reads().contains(*prior)));
+              if !returned_early
+                && !returns_reassigned_local
+                && !before_choice
+                && !before_call_choice_reassignment
+                && !before_choice_return
+                && !before_constructor
+                && !before_branch_slot
+                && !before_following_slot
+                && !before_branch_call
+                && !before_callback_setup
+                && through(next, *after, on_break) & bit(*r) == Live::EMPTY
+                && (store_field_function(next, *r, value, cells)
+                  || substitute(next, *r, value, pins))
+              {
+                live = live_in(next, *after, on_break) | pins;
+                changed = true;
+                continue;
+              }
+            }
+          }
+        }
+      }
+      let after = live;
+      live = live_in(&s, after, on_break) | pins;
+      rev.push((s, after));
+    }
+    body.extend(rev.into_iter().rev().map(|(s, _)| s));
+    if !changed {
+      break;
+    }
+  }
+}

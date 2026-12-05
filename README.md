@@ -1,0 +1,78 @@
+# Lua 5.1 decompiler
+
+To read one local compiled script, run the decompiler from the repository root.
+
+```sh
+cargo run -p luadec -- --source script.luac > recovered.lua
+```
+
+Omit `--source` for the instruction listing. The reader takes endianness, integer widths, instruction width and number format from each chunk header. The decompiler lifts functions into an intermediate representation, follows register uses and renders structured Lua. A function with unrecognized control flow uses explicit basic blocks. Its neighbors can still use ordinary Lua syntax.
+
+The default, `-O0`, favors bytecode roundtrips. It preserves explicit return branches and some unused initial values whose declarations affect Lua 5.1 register allocation. Add `-O3` to fold equivalent return branches and remove dead scalar initializers for readability. The cleanup checks liveness and captures before removing an assignment. Both levels apply to single files, directory reconstruction and `--roundtrip`.
+
+Printable UTF-8 appears directly in string literals. For GB18030, the renderer keeps the original byte escapes and adds a readable comment. When a byte sequence is valid in both encodings, the renderer uses the other strings in the chunk as evidence.
+
+To reconstruct an already extracted directory, run the same tool on the local files.
+
+```sh
+cargo run --release -p luadec -- --source extracted/scripts --output-dir recovered
+```
+
+The command identifies compiled chunks by their Lua signature, including chunks with unusual extensions. It preserves relative paths and copies text scripts and supporting assets byte for byte. Choose a new output directory outside the input tree, with an existing parent. An unreadable chunk or a symbolic link inside the tree reports the input path and discards the partial output.
+
+## Round-trip samples
+
+```sh
+cargo run --release -p luadec -- --roundtrip extracted/scripts > roundtrip.jsonl
+```
+
+The command reconstructs and recompiles each local Lua 5.1 chunk. Each report row records whether decoding and re-encoding reproduced the input bytes and whether the recompiled executable structure matches. The source comparison uses the layouts declared by the two chunks, ignores debug metadata, and compares function signatures, instructions, constants, and child prototypes. `unreachable_suffix_only` identifies differences confined to code that control flow cannot reach. Add `--require-identical` to make any executable difference fail the command. A chunk using a different Lua number model receives its own status.
+
+The `boolean_coercion_only` field identifies chunks whose differing instructions normalize to the same boolean conversion and matching branch destinations. This comparison covers the two encodings that use either a truthiness test with boolean loads or two `NOT` instructions. With `--roundtrip-details`, the same field identifies individual prototypes. These results still have status `different` and fail `--require-identical`.
+
+Use `--roundtrip-details` to locate differences by prototype path. Paths such as `main.0.2` use zero-based child indices, as in the disassembly. Each entry gives the first differing instruction word or constant index, both sizes, and both signatures in the order upvalues, parameters, vararg flags, and stack slots. A change in the number of child functions appears on their parent.
+
+To run the bytecode produced from the recovered source, write it to a new tree.
+
+```sh
+cargo run --release -p luadec -- --roundtrip --roundtrip-details \
+  --recompiled-dir lua-output/recompiled lua-output/scripts > roundtrip.jsonl
+```
+
+The export preserves each original chunk's serialized layout and copies accompanying files byte for byte. If the compiler uses a different Lua number model or a chunk cannot fit its original layout, the export reports the error and removes the partial tree.
+
+The iteration-local sample checks that a temporary introduced inside a loop stays in the loop even when a later assignment reuses its register. It compares the original register assignments and verifies that callbacks retain the shared value of a local captured across iterations. [Sample source](tests/fixtures/iteration_locals.lua)
+
+```sh
+cargo test -p luadec
+```
+
+The tests compile small Lua programs with the bundled Lua 5.1 compiler and execute the original bytecode and recovered source in separate VMs. The [sample programs](tests/fixtures) cover short-circuit guards, branches that share an exit, unreachable statements and exits from nested loops. The [test harness](tests/roundtrip.rs) checks call order, return values and the expected source constructs. It also reconstructs each sample with debug names stripped and with an alternate serialized layout.
+
+The grouped guard sample uses callbacks that read the same state more than once. Its tests vary the values returned by successive getter calls. The harness also compares the call trace for every way to group five predicates with `and` and `or`, and checks the operand order seen by Lua comparison metamethods. [Sample source](tests/fixtures/grouped_guards.lua)
+
+When a stripped local holds a predicate result, the renderer can name it from the call. For example, `IsServiceReady()` yields `isServiceReady` and `UI_IsDrawerOpen()` yields `uiIsDrawerOpen`. The original value and its Lua type are preserved. A register reused for different predicates keeps a neutral name. [Local name sample](tests/fixtures/local_names.lua)
+
+The return guard sample distinguishes truth tests from expressions whose callers observe the result type. For example, `a < b and b < c` already returns a boolean. A field lookup can return a string or nil, so a function returning its truth value can still need `not not row.flag`. [Sample source](tests/fixtures/return_guards.lua)
+
+The numeric sample checks signed constants in table keys, loops and powers, including the different results of `(-x) ^ -2` and `-x ^ -2`. The harness also reconstructs four-byte and eight-byte floating-point constants in both byte orders and checks their values in Lua. [Sample source](tests/fixtures/numeric_literals.lua)
+
+The closure sample exercises callbacks after their creating function or loop has finished. It checks that sibling callbacks see each other's writes, including `false` and `nil`, and that separate iterations retain independent values. The decompiler uses lexical locals for proven branch and loop lifetimes. Where a close can change the binding on just one control-flow path, a one-element Lua table tracks the shared value. [Sample source](tests/fixtures/captured_locals.lua)
+
+The value-choice sample covers expressions such as `enabled and task.startTime or task.endTime`. The tests check which fields and functions Lua evaluates, which operand it returns, and how many values reach the caller. They also exercise all 224 ways to group five operands with `and` and `or` in both branch and return expressions. [Sample source](tests/fixtures/value_choices.lua)
+
+The boolean branch sample checks which paths return a strict boolean and which preserve a selected value, including nil. A guarded loop checks method lookup order, how often the receiver is evaluated, and how many arguments reach the method. The vararg case captures the Lua 5.1 implicit argument table and checks its identity, length and nil entries. [Sample source](tests/fixtures/boolean_branches.lua)
+
+To cover another reconstruction pattern, add a Lua sample, exercise both sides of its branches, and assert the source construct a reader should see.
+
+The forward-join sample follows guards whose paths return different Lua values, build a table, or return early. Its loops remove adjacent rows and wrap indices across multiple iterations. The harness checks which field reads and callbacks occur on each path. [Sample source](tests/fixtures/forward_joins.lua)
+
+The harness also generates functions that capture locals on both sides of register 128 and a table initializer with over 12,000 instructions. These exercise the register tracking and branch analysis on the same alternate serialized layouts as the smaller samples.
+
+The callback options sample creates two entries with callbacks and passes positional arguments that include nil. The table tests also compare Lua 5.1 iteration order for keyed records and check when a positional value is read relative to a later named field. [Callback options sample](tests/fixtures/callback_options.lua)
+
+The loop-exit sample checks which rows an iterator visits before a forwarded `break` and which code runs after the loop. A generated 300-event dispatcher checks the first, middle, last and unmatched cases, including callbacks that return `nil` or `false`. [Loop-exit sample](tests/fixtures/loop_exits.lua)
+
+For stripped generic loops, the renderer uses `index, item` for `ipairs` and `key, value` for `pairs` when those names are available. An unused result can appear as `_` in its original position. The iterator sample covers nested callbacks, a three-result custom iterator, globals named `_` and `item`, and the names recorded in a chunk with debug information. [Iterator sample](tests/fixtures/iterator_bindings.lua)
+
+Lua 5.1 can clear an upvalue by copying a fresh stack slot into it. The decompiler renders that assignment as `saved = nil`. The sample also checks conditional writes, captured locals, the implicit vararg table and trailing nil return values. [Initial nil sample](tests/fixtures/initial_nil.lua)
