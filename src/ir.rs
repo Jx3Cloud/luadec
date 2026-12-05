@@ -333,16 +333,6 @@ impl<'a> Node<'a> {
           }
         });
       let reserved_nil = explicit_nil | implicit_nil;
-      // A move into a nil-initialized local can be removed if no code reads
-      // the assignment. The adjacent producer still used the higher slot.
-      let reserved_moves = f.code.iter().fold(Registers::EMPTY, |slots, word| {
-        let (op, dst, src, ..) = fields(*word);
-        if op == 0 && src == dst + 1 && reserved_nil.contains(dst) {
-          slots | slot(src)
-        } else {
-          slots
-        }
-      });
       // Parallel writes to outer locals take multiple results from a
       // higher temporary range. Keep that range distinguishable from
       // a declaration, even after simplification propagates the moves.
@@ -375,7 +365,6 @@ impl<'a> Node<'a> {
       let outer = Registers::below(incoming) | (unscoped_captures & !branch_captures) | cells;
       let reservations = crate::simplify::ScopeReservations {
         nil: reserved_nil,
-        moves: reserved_moves,
         copied_results,
         captured: lift.all_captures,
         keep_nil_declarations: optimization == OptimizationLevel::Roundtrip,

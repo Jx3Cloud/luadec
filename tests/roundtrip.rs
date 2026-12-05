@@ -9013,6 +9013,56 @@ fn keeps_short_circuit_operands_in_separate_local_slots() -> Result<()> {
 }
 
 #[test]
+fn sibling_arms_reuse_slots_after_local_copies() -> Result<()> {
+  let sample = r#"
+    function ShowDetails(mode, view)
+      if mode == 'icon' then
+        local x, y = view:GetAbsolutePosition()
+        local width, height = view:GetSize()
+        Show(x, y, width, height)
+      elseif mode == 'description' then
+        local x, y = view:GetAbsolutePosition()
+        local label
+        if view.short then
+          label = Format(view.short)
+        else
+          label = view.long
+        end
+        local skin = {image = view.image}
+        Show(x, y, label, skin)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local view = {short = 'Title', long = 'Full description', image = 'paper'}
+      function view:GetAbsolutePosition() return 9, 21, -1 end
+      function view:GetSize() return 36, 48 end
+      function Format(text)
+        trace[#trace + 1] = 'format:' .. text
+        return '[' .. text .. ']'
+      end
+      function Show(x, y, content, detail)
+        if type(detail) == 'table' then detail = detail.image end
+        trace[#trace + 1] = table.concat({x, y, content, detail}, '/')
+      end
+      ShowDetails('icon', view)
+      ShowDetails('description', view)
+      view.short = false
+      ShowDetails('description', view)
+      ShowDetails('collapsed', view)
+      local actual = table.concat(trace, ',')
+      assert(actual == '9/21/36/48,format:Title,9/21/[Title]/paper,9/21/Full description/paper')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_branch_local_nil_slots_before_register_copies() -> Result<()> {
   let sample = r#"
     function SetOffset(id)

@@ -987,7 +987,6 @@ fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
 #[derive(Clone, Copy)]
 pub(super) struct ScopeReservations {
   pub nil: Live,
-  pub moves: Live,
   pub copied_results: Live,
   pub captured: Live,
   pub keep_nil_declarations: bool,
@@ -1205,8 +1204,9 @@ pub(super) fn scope_initializers(
       .iter()
       .fold(Live::EMPTY, |regs, stmt| regs | stmt.free_registers())
   }
-  let sibling_inputs =
-    |body: &[Stmt]| before(body, Live::EMPTY, Live::EMPTY) | (registers(body) & reservations.moves);
+  // An arm shares the values it reads on entry. Registers it writes first
+  // can hold private locals or temporaries independently of its siblings.
+  let sibling_inputs = |body: &[Stmt]| before(body, Live::EMPTY, Live::EMPTY);
 
   for (stmt, (later, later_values, live_after, next_nil_group, later_nil)) in
     body.iter_mut().zip(suffix.into_iter().rev())
@@ -1230,8 +1230,7 @@ pub(super) fn scope_initializers(
       Stmt::Locals(slots, body) => scope_suffix(body, outside | *slots, Block::Arm, reservations),
       Stmt::If(test, yes, no) => {
         let outside = earlier | live_after | test.reads();
-        // Sibling arms can reuse the same local slot. Protect incoming
-        // reads and temporary slots reserved by the original allocation.
+        // Sibling arms can reuse the same local slot after their own writes.
         let yes_inputs = sibling_inputs(yes);
         let yes_nil = nil_initializers(yes);
         // An unused field read can produce a branch-local value in a
