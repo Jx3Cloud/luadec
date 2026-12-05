@@ -453,7 +453,14 @@ impl<'a> Node<'a> {
     returned_local: Registers,
     optimization: OptimizationLevel,
   ) -> Registers {
-    let Some(end) = self.f.initial_write_base(0) else {
+    let entry = self.f.initial_write_base(0).or_else(|| {
+      if optimization == OptimizationLevel::Roundtrip {
+        guarded_entry_write_base(self.f, body)
+      } else {
+        None
+      }
+    });
+    let Some(end) = entry else {
       return Registers::EMPTY;
     };
     let parameters = self.f.signature[1] as usize;
@@ -494,6 +501,40 @@ impl<'a> Node<'a> {
       Registers::EMPTY
     }
   }
+}
+
+// A first guard can compare parameters before either arm writes an existing
+// local. The two arms' first temporaries show how many slots were reserved.
+fn guarded_entry_write_base(f: &Function, body: &[Stmt]) -> Option<usize> {
+  let [Stmt::If(_, yes, no), ..] = body else {
+    return None;
+  };
+  let ([Stmt::Set(yes, _)], [Stmt::Set(no, _)]) = (yes.as_slice(), no.as_slice()) else {
+    return None;
+  };
+  let ([Reg(dest)], [Reg(other)]) = (yes.as_slice(), no.as_slice()) else {
+    return None;
+  };
+  let parameters = f.signature[1] as usize;
+  if f.signature[2] != 0 || dest != other || *dest < parameters {
+    return None;
+  }
+  let [test, jump, ..] = f.code.as_slice() else {
+    return None;
+  };
+  let parameter_or_constant = |operand| operand < parameters || operand >= 256;
+  match fields(*test) {
+    (23..=25, _, left, right, _) if parameter_or_constant(left) && parameter_or_constant(right) => {
+    }
+    (26, input, ..) if input < parameters => {}
+    _ => return None,
+  }
+  let (22, _, _, _, offset) = fields(*jump) else {
+    return None;
+  };
+  let target = 2usize.checked_add_signed(offset as isize - 131071)?;
+  let first = f.initial_write_base(2)?;
+  (target > 2 && *dest < first && f.initial_write_base(target) == Some(first)).then_some(first)
 }
 
 // A call that prepares its operands above entry locals and copies the results

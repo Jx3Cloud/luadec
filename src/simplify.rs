@@ -1362,6 +1362,7 @@ struct Simplification<'a> {
   cells: Live,
   parameters: Live,
   loop_outer_slots: Live,
+  iterator_values: Live,
   optimization: OptimizationLevel,
 }
 
@@ -1562,6 +1563,7 @@ pub fn block(
     cells,
     parameters,
     loop_outer_slots: Live::EMPTY,
+    iterator_values: Live::EMPTY,
     optimization,
   };
   let mut segments: Vec<(usize, Live, Live)> = Vec::new();
@@ -2330,12 +2332,18 @@ fn simplify(
     constants,
     parameters,
     loop_outer_slots,
+    iterator_values,
     optimization,
   } = *settings;
   let keep_unused_initializers = optimization == OptimizationLevel::Roundtrip;
   let mut live = exit;
   for s in body.iter_mut().rev() {
     let across = through(s, live, on_break);
+    let visible_iterators = match s {
+      Stmt::For(index, ..) => bit(*index),
+      Stmt::Each(index, count, ..) => range(*index, *index + *count),
+      _ => Live::EMPTY,
+    };
     let simplify_arm = |arm: &mut Vec<Stmt>| {
       // Keep an unused scalar write on a simple branch. A flag update
       // can share the arm with a write to a live outer local.
@@ -2410,6 +2418,7 @@ fn simplify(
         // immediately below the first visible loop variable.
         let inner = Simplification {
           loop_outer_slots: loop_outer_slots | Live::below(index.saturating_sub(3)),
+          iterator_values: iterator_values | visible_iterators,
           ..*settings
         };
         simplify(b, across, live, pins, &inner);
@@ -2580,8 +2589,10 @@ fn simplify(
                 && is_staged_result(&remaining, *src, keep_unused_initializers));
               // A copy from a known local can reserve a register even
               // when its destination is never read.
-              let preserve_local_copy =
-                keep_unused_initializers && matches!(value, RetainedLocal(_));
+              let preserve_local_copy = keep_unused_initializers
+                && (matches!(value, RetainedLocal(_))
+                  || loop_outer_slots.contains(*r)
+                    && matches!(value, Reg(source) if iterator_values.contains(*source)));
               // The receiver copy from SELF remains until the method call is folded.
               let following_assignment = match rev.as_slice() {
                 [.., (call @ Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]
@@ -2676,7 +2687,7 @@ fn simplify(
               let before_iterator_or_results = keep_unused_initializers
                 && match rev.last() {
                   Some((Stmt::For(index, ..) | Stmt::Each(index, ..), _)) => {
-                    (matches!(value, Nil) || empty_table) && index.checked_sub(3) == Some(*r + 1)
+                    preserve_slot && index.checked_sub(3) == Some(*r + 1)
                   }
                   Some((Stmt::Set(to, from), _)) if to.len() > 1 => {
                     matches!(value, Nil)

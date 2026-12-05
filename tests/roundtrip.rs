@@ -1088,6 +1088,59 @@ fn retains_an_unused_table_before_an_iterator() -> Result<()> {
 }
 
 #[test]
+fn retains_an_unused_scalar_before_an_iterator() -> Result<()> {
+  let sample = r#"
+    function FindFirst(rows)
+      OnScan()
+      local unused = 0
+      for _, row in ipairs(rows) do
+        if row.active then return row end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local scans = 0
+      function OnScan() scans = scans + 1 end
+      local ari, bo = {name = "Ari", active = true}, {name = "Bo", active = false}
+      assert(FindFirst({bo, ari}) == ari)
+      assert(FindFirst({bo}) == nil)
+      assert(FindFirst({}) == nil and scans == 3)
+      return ari.name
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_copy_from_a_visible_iterator_to_an_outer_local() -> Result<()> {
+  let sample = r#"
+    function FindRecord(rows)
+      local last
+      for _, row in ipairs(rows) do
+        last = row
+        if row.active then return row end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local ari, bo = {name = "Ari", active = true}, {name = "Bo", active = true}
+      assert(FindRecord({ari, bo}) == ari)
+      ari.active = false
+      assert(FindRecord({ari, bo}) == bo)
+      assert(FindRecord({ari}) == nil)
+      return bo.name
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_locals_used_as_table_assignment_operands() -> Result<()> {
   let sample = r#"
     function SetCached(readKey, readValue)
@@ -9514,6 +9567,42 @@ fn keeps_stored_values_below_following_method_results() -> Result<()> {
       local actual = table.concat(trace, ",")
       local once = "read:id,store:id,lookup:Image,lookup:Text,show,read:title,title:effect"
       assert(actual == once .. "," .. once)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_reserved_locals_across_an_entry_guard() -> Result<()> {
+  let sample = r#"
+    function PickTexture(frame, mode)
+      local reserved, texture
+      if mode == 1 then
+        texture = frame.public.texture
+      else
+        texture = frame.private.texture
+      end
+      return Consume(texture)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local reads = {}
+      local frame = setmetatable({}, {__index = function(_, key)
+        reads[#reads + 1] = key
+        return {texture = key .. ".tex"}
+      end})
+      function Consume(texture)
+        reads[#reads + 1] = texture
+        return texture
+      end
+      assert(PickTexture(frame, 1) == "public.tex")
+      assert(PickTexture(frame, 2) == "private.tex")
+      local actual = table.concat(reads, ",")
+      assert(actual == "public,public.tex,private,private.tex")
       return actual
     "#,
     &[],
