@@ -6161,6 +6161,58 @@ fn recovers_terminal_field_assignments_from_a_method_on_the_same_receiver() -> R
 }
 
 #[test]
+fn preserves_result_slots_across_consecutive_parallel_field_assignments() -> Result<()> {
+  let sample = r#"
+    function Snapshot(find, notify)
+      local control = find()
+      control.width, control.height = control:GetSize()
+      control.left, control.top = control:GetRelativePosition()
+      notify(control)
+    end
+
+    function Explicit(find, notify)
+      local control = find()
+      local width, height = control:GetSize()
+      control.height = height
+      control.width = width
+      control.left, control.top = control:GetRelativePosition()
+      notify(control)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      for _, snapshot in ipairs({Snapshot, Explicit}) do
+        local trace, control = {}, {}
+        local function record(value) trace[#trace + 1] = value end
+        function control:GetSize()
+          assert(self == control)
+          record('size')
+          return 72, 49, 'unused'
+        end
+        function control:GetRelativePosition()
+          assert(self == control and self.width == 72 and self.height == 49)
+          record('position')
+          return 11, 17, 'unused'
+        end
+        setmetatable(control, {__newindex = function(self, key, value)
+          record(key .. '=' .. value)
+          rawset(self, key, value)
+        end})
+        snapshot(function() record('find'); return control end, function(value)
+          assert(value == control and value.left == 11 and value.top == 17)
+          record('notify')
+        end)
+        assert(table.concat(trace, ',') == 'find,size,height=49,width=72,position,top=17,left=11,notify')
+      end
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
   let sample = r#"
     local last

@@ -2289,10 +2289,10 @@ fn staged_field_assignment(
   body: &[Stmt],
   following: &[(Stmt, Live)],
   live: Live,
-  parameters: Live,
-  cells: Live,
-  terminal_constants: Option<&[Constant]>,
-) -> Option<(usize, Stmt)> {
+  settings: &Simplification<'_>,
+  following_call_base: Option<usize>,
+  terminal: bool,
+) -> Option<(usize, Stmt, usize)> {
   let mut base = None;
   let mut targets = Vec::new();
   let mut fields = 0;
@@ -2330,13 +2330,13 @@ fn staged_field_assignment(
     [.., (Stmt::For(index, ..) | Stmt::Each(index, ..), _), (next, _)]
       if next.table_destination() == Some(base) && index.checked_sub(3) == Some(base + 1));
   let receivers = if reused_for_loop
+    || following_call_base == Some(base)
     || following_call_at(following, base)
-    || terminal_constants
-      .is_some_and(|constants| ordered_method_fields(&targets, &values, constants))
+    || terminal && ordered_method_fields(&targets, &values, settings.constants)
   {
-    !cells
+    !settings.cells
   } else {
-    parameters & !cells
+    settings.parameters & !settings.cells
   };
   // Literal keys on these local receivers need no receiver temporaries.
   if fields == count
@@ -2345,7 +2345,7 @@ fn staged_field_assignment(
     })
     && occupied & crate::registers::range(base, base + count) == Live::EMPTY
   {
-    return Some((producer, Stmt::Set(targets.into_iter().cloned().collect(), values)));
+    return Some((producer, Stmt::Set(targets.into_iter().cloned().collect(), values), base));
   }
   let first_table = base.checked_sub(fields)?;
   let start = producer.checked_sub(fields)?;
@@ -2383,7 +2383,7 @@ fn staged_field_assignment(
       _ => Some(target.clone()),
     })
     .collect::<Option<Vec<_>>>()?;
-  Some((start, Stmt::Set(targets, values)))
+  Some((start, Stmt::Set(targets, values), base))
 }
 
 // Look for the register in the first test of the choice. A register used
@@ -2655,10 +2655,28 @@ fn simplify(
     let mut rev: Vec<(Stmt, Live)> = Vec::with_capacity(body.len());
     let mut live = exit;
     let mut remaining = std::mem::take(body);
+    let mut recovered_call_base = None;
     while !remaining.is_empty() {
+      // Once a field assignment is recovered, its destinations are fields
+      // and no longer expose the call's original result registers.
+      let following_call_base = recovered_call_base.take();
+      let mut call_base = None;
       let assignment = staged_assignment(&remaining, live | pins)
         .or_else(|| staged_nonlocal_assignment(&remaining, live | pins))
-        .or_else(|| staged_field_assignment(&remaining, &rev, live | pins, parameters, cells, None))
+        .or_else(|| {
+          staged_field_assignment(
+            &remaining,
+            &rev,
+            live | pins,
+            settings,
+            following_call_base,
+            false,
+          )
+          .map(|(start, assignment, base)| {
+            call_base = Some(base);
+            (start, assignment)
+          })
+        })
         .or_else(|| staged_field_pair(&remaining, live | pins))
         .or_else(|| staged_local_field_pair(&remaining, &rev, live | pins, cells));
       let mut s = if let Some((start, assignment)) = assignment {
@@ -3252,6 +3270,7 @@ fn simplify(
       let after = live;
       live = live_in(&s, after, on_break) | pins;
       rev.push((s, after));
+      recovered_call_base = call_base;
     }
     body.extend(rev.into_iter().rev().map(|(s, _)| s));
     if !changed {
@@ -3264,14 +3283,9 @@ fn simplify(
         }
         _ => (body.len(), exit),
       };
-      if let Some((start, assignment)) = staged_field_assignment(
-        &body[..end],
-        &[],
-        live | pins,
-        parameters,
-        cells,
-        Some(constants),
-      ) {
+      if let Some((start, assignment, _)) =
+        staged_field_assignment(&body[..end], &[], live | pins, settings, None, true)
+      {
         body.splice(start..end, [assignment]);
       }
       break;
