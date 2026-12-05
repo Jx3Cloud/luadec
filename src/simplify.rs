@@ -2311,8 +2311,8 @@ fn staged_field_pair(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
 }
 
 // With local receivers, Lua can stage the first value and write the second
-// directly. The next call must reuse the staging slot to establish that it
-// was not reserved for a local declaration.
+// directly. A following call or iterator must reuse the staging slot to
+// establish where the temporary ends.
 fn staged_local_field_pair(
   body: &[Stmt],
   following: &[(Stmt, Live)],
@@ -2324,9 +2324,7 @@ fn staged_local_field_pair(
   else {
     return None;
   };
-  let ([Reg(slot)], [first @ (Reg(source) | RetainedLocal(source))]) =
-    (temporary.as_slice(), staged.as_slice())
-  else {
+  let ([Reg(slot)], [first]) = (temporary.as_slice(), staged.as_slice()) else {
     return None;
   };
   let ([Reg(result)], [last]) = (left_value.as_slice(), right_value.as_slice()) else {
@@ -2345,15 +2343,25 @@ fn staged_local_field_pair(
   ) else {
     return None;
   };
+  let reuses_slot = match (first, following.last()) {
+    (Nil, Some((Stmt::Each(index, ..), _))) => index.checked_sub(3) == Some(*slot),
+    // A call returning into this slot declares a new local here. A call
+    // with no result leaves the lifetime of a later write ambiguous.
+    (Nil, Some((Stmt::Set(_, from), _))) => {
+      matches!(from.as_slice(), [Call(_, _, base) | Method(_, _, _, base)] if base == slot)
+        && following_call_at(following, *slot)
+    }
+    (Reg(r) | RetainedLocal(r), _) if r < slot => following_call_at(following, *slot),
+    _ => false,
+  };
   if result != slot
-    || source >= slot
     || left_slot >= slot
     || right_slot >= slot
     || left_index >= right_index
     || cells.contains(*left_slot)
     || cells.contains(*right_slot)
     || live.contains(*slot)
-    || !following_call_at(following, *slot)
+    || !reuses_slot
     || !matches!(last, K(_)) && !matches!(last, Reg(r) | RetainedLocal(r) if r < slot)
   {
     return None;

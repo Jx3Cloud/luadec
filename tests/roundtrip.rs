@@ -187,6 +187,52 @@ fn retains_unused_capture_before_field_store_and_guarded_call() -> Result<()> {
 }
 
 #[test]
+fn recovers_parallel_nil_field_assignments_before_slot_reuse() -> Result<()> {
+  let sample = r#"
+    function Clear(state)
+      if not state.timerId or not state.timerFrame then return end
+      state.timerId, state.timerFrame = nil, nil
+      for key in pairs(state.watchedEntries) do
+        state.watchedEntries[key] = nil
+      end
+    end
+  "#;
+  let exercise = r#"
+    function ClearEntries(targets)
+      for key in pairs(targets) do targets[key] = nil end
+      return true
+    end
+    local entries = { timerId = 7, timerFrame = 41, watchedEntries = { sampleKey = true } }
+    local writes = {}
+    local state = setmetatable({}, {
+      __index = entries,
+      __newindex = function(_, name, value)
+        writes[#writes + 1] = name
+        entries[name] = value
+      end,
+    })
+    Clear(state)
+    assert(entries.timerFrame == nil and entries.timerId == nil)
+    assert(next(entries.watchedEntries) == nil)
+    return table.concat(writes, ",")
+  "#;
+  let with_local = sample.replace(
+    "state.timerId, state.timerFrame = nil, nil",
+    "local prior = nil\n      state.timerFrame = nil\n      state.timerId = prior",
+  );
+  let before_call = sample.replace(
+    "for key in pairs(state.watchedEntries) do\n        state.watchedEntries[key] = nil\n      end",
+    "local cleared = ClearEntries(state.watchedEntries)\n      if cleared then return cleared end",
+  );
+  check_executable_roundtrip(sample)?;
+  check_executable_roundtrip(&with_local)?;
+  check_executable_roundtrip(&before_call)?;
+  check(sample, exercise, &[".timerFrame = nil, nil"])?;
+  check(&before_call, exercise, &[".timerFrame = nil, nil"])?;
+  check(&with_local, exercise, &["local "])
+}
+
+#[test]
 fn recovers_the_else_join_after_a_return_in_a_loop() -> Result<()> {
   let sample = r#"
     function ChooseUnit(bytes)
