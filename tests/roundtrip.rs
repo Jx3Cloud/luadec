@@ -9363,6 +9363,67 @@ fn keeps_guard_locals_before_later_returns_and_constructor_inputs() -> Result<()
 }
 
 #[test]
+fn keeps_a_call_result_reserved_until_the_allocation_after_a_guard() -> Result<()> {
+  let sample = r#"
+    function ReviveDeadline(member, control)
+      local protected = member.protected
+      do
+        local rank = Rank(member)
+        if rank >= 3 then
+          if protected then
+            control.byMember = true
+            control.altar = true
+          else
+            control.byMember = false
+            control.altar = false
+          end
+        else
+          control.byMember = true
+          control.altar = true
+        end
+        if control.frames <= 0 then
+          control.deadline = 0
+        else
+          control.deadline = Now() + control.frames
+        end
+      end
+      return control
+    end
+
+    function DirectDeadline(member, control)
+      if Rank(member) >= 3 then control.altar = false else control.altar = true end
+      if control.frames <= 0 then control.deadline = 0 else control.deadline = Now() + control.frames end
+      return control
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function note(event) trace[#trace + 1] = event end
+      function Rank(member) note('rank'); return member.rank end
+      function Now() note('now'); return 100 end
+      local function control(frames)
+        return setmetatable({}, {__index = function(_, name)
+          assert(name == 'frames'); note('frames'); return frames
+        end})
+      end
+      local ari = ReviveDeadline({rank = 3, protected = true}, control(0))
+      assert(ari.byMember and ari.altar and ari.deadline == 0)
+      local bo = ReviveDeadline({rank = 3, protected = false}, control(32))
+      assert(not bo.byMember and not bo.altar and bo.deadline == 132)
+      local other = DirectDeadline({rank = 2}, control(12))
+      assert(other.altar and other.deadline == 112)
+      local result = table.concat(trace, ',')
+      assert(result == 'rank,frames,rank,frames,now,frames,rank,frames,now,frames')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_unused_scalars_that_reserve_slots_across_guards() -> Result<()> {
   let sample = r#"
     function Choose(preferred, alternate, result)

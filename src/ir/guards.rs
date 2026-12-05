@@ -124,6 +124,7 @@ impl Lift<'_> {
           .or_else(|| self.branch_base_after_writes(test, start, jump))
           .or_else(|| self.branch_base_after_nested_tests(test, start, jump))
           .or_else(|| self.branch_base_before_field_local(start, jump))
+          .or_else(|| self.branch_base_at_join(test, start, jump))
           .or_else(|| self.boolean_choice_base(test, start, jump));
       }
 
@@ -444,6 +445,45 @@ impl Lift<'_> {
     self
       .prepared_value_base(next, end)
       .filter(|&base| base == tested + 1)
+  }
+
+  fn branch_base_at_join(&self, test: usize, fall: usize, jump: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip || fall >= jump {
+      return None;
+    }
+    let (28, result, _, 2, _) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    let ready = |operand| operand < result || operand >= 256;
+    let tests_result = match self.ins(test)? {
+      (26, input, ..) => input == result,
+      (23..=25, _, left, right, _) => {
+        (left == result && ready(right)) || (right == result && ready(left))
+      }
+      _ => false,
+    };
+    if !tests_result {
+      return None;
+    }
+
+    // Follow the arms through direct stores and nested guards that need no
+    // temporaries. The first allocation at their join shows the call result
+    // still occupied its slot after the test.
+    let end = self.f.code.len();
+    let join = self.forward_join(fall, jump, end.min(fall + 64), None, |target| target)?;
+    if !(fall..join).all(|pc| match self.ins(pc) {
+      Some((7 | 8, value, ..)) => value < result,
+      Some((9, table, key, value, _)) => table < result && ready(key) && ready(value),
+      Some((22, ..)) => self.target(pc).is_some_and(|to| pc < to && to <= join),
+      Some((23..=25, _, left, right, _)) => ready(left) && ready(right),
+      Some((26, slot, ..)) => slot < result,
+      _ => false,
+    }) {
+      return None;
+    }
+    self
+      .prepared_value_base(join, end)
+      .filter(|&base| base == result + 1)
   }
 
   fn comparison_base_after_reset(&self, test: usize, start: usize, join: usize) -> Option<usize> {
