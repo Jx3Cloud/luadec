@@ -116,6 +116,7 @@ impl Lift<'_> {
           .or_else(|| self.reassigned_guard_base(test, start, jump))
           .or_else(|| self.disjunction_value_base(test, start, jump))
           .or_else(|| self.comparison_base_after_update(test, start, jump))
+          .or_else(|| self.comparison_base_after_reset(test, start, jump))
           .or_else(|| self.branch_base_after_writes(test, start, jump))
           .or_else(|| self.branch_base_after_nested_tests(test, start, jump))
           .or_else(|| self.boolean_choice_base(test, start, jump));
@@ -134,6 +135,7 @@ impl Lift<'_> {
         _ => {
           return self
             .prepared_value_base(jump, self.f.code.len())
+            .or_else(|| self.continuing_base_after_stores(test, jump))
             .or_else(|| self.field_local_before_call(jump));
         }
       }
@@ -302,6 +304,55 @@ impl Lift<'_> {
     self
       .prepared_value_base(next, end)
       .filter(|&base| base > tested)
+  }
+
+  fn continuing_base_after_stores(&self, test: usize, start: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (26, tested, ..) = self.ins(test)? else {
+      return None;
+    };
+    if !matches!(self.ins(test.checked_sub(1)?), Some((28, result, _, 2, _)) if tested == result) {
+      return None;
+    }
+
+    // These writes use existing values. The first new allocation can show
+    // that the successful guard keeps its result in a local.
+    let ready = |operand| operand < tested || operand >= 256;
+    let end = self.f.code.len();
+    let next = (start..end.min(start + 8)).find(|&pc| match self.ins(pc) {
+      Some((7 | 8, source, ..)) => source >= tested,
+      Some((9, table, key, value, _)) => table >= tested || !ready(key) || !ready(value),
+      _ => true,
+    })?;
+    if next == start {
+      return None;
+    }
+    self
+      .prepared_value_base(next, end)
+      .filter(|&base| base == tested + 1)
+  }
+
+  fn comparison_base_after_reset(&self, test: usize, start: usize, join: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip || join != start + 1 {
+      return None;
+    }
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let (op, tested, _, skip, _) = self.ins(start)?;
+    if !(op == 1 || op == 2 && skip == 0)
+      || !((left == tested && right >= 256) || (right == tested && left >= 256))
+      || !matches!(self.ins(test.checked_sub(1)?), Some((6, slot, ..) | (28, slot, _, 2, _)) if slot == tested)
+    {
+      return None;
+    }
+    // A clamp can overwrite the tested local. The first statement after
+    // the join still allocates its operands above that local.
+    self
+      .prepared_value_base(join, self.f.code.len())
+      .filter(|&base| base == tested + 1)
   }
 
   fn branch_base_after_nested_tests(

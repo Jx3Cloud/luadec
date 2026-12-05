@@ -9925,6 +9925,136 @@ fn preserves_entry_initializers_and_reassigned_results() -> Result<()> {
 }
 
 #[test]
+fn preserves_slots_around_guarded_assignments() -> Result<()> {
+  let sample = r#"
+    function Open(id)
+      local info = Find(id)
+      if not info then return end
+      if not IsActive() then Windows.OpenPanelView('Collection') end
+      local member = GetActiveMember()
+      if not member then return end
+      SetID = id
+      UpdateView(id)
+    end
+
+    function ClampCall(actor)
+      local score = actor.GetScore(11)
+      if score <= 0 then score = 5 end
+      actor.Notice(actor.id)
+    end
+
+    function ClampField(actor)
+      local score = actor.score
+      if score <= 0 then score = 5 end
+      actor.Notice(actor.id)
+      return true
+    end
+
+    function InlineCall(actor)
+      if actor.GetScore(11) <= 0 then return end
+      SetID = actor.id
+      actor.Notice(actor.id)
+    end
+
+    local policy = {}
+    function SetBoth(value) policy.both = value end
+    function Operate(frame, request)
+      local content = frame:Lookup('Wnd_Content', '')
+      local item = content:Lookup('Primary')
+      local first, second
+      first = item.id
+      if policy.both then
+        second = content:Lookup('Secondary').id
+      end
+      Send(first, second, request)
+    end
+
+    function ScopedChoice()
+      Begin()
+      do
+        local ignored = IsActive() or Windows.OpenPanelView('Effects')
+      end
+      Complete()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, opened, member = {}, false, nil
+      local function record(event) trace[#trace + 1] = event end
+      local function expect(events)
+        assert(table.concat(trace, ',') == events)
+        trace = {}
+      end
+      function Find(id) record('find/' .. id); return id == 7 end
+      function IsActive() record('opened'); return opened end
+      function GetActiveMember() record('member'); return member end
+      function UpdateView(id) assert(SetID == id); record('view/' .. id) end
+      Windows = {OpenPanelView = function(name) opened = true; record('open/' .. name); return {} end}
+      Open(9)
+      Open(7)
+      assert(SetID == nil)
+      member = {}
+      Open(7)
+      expect('find/9,find/7,opened,open/Collection,member,find/7,opened,member,view/7')
+
+      local score = -3
+      local actor = setmetatable({GetScore = function(which)
+        assert(which == 11)
+        record('score')
+        return score
+      end, Notice = function(id) assert(id == 44); record('notice') end}, {
+        __index = function(_, key)
+          record(key)
+          if key == 'id' then return 44 end
+          assert(key == 'score')
+          return score
+        end,
+      })
+      ClampCall(actor)
+      assert(ClampField(actor))
+      InlineCall(actor)
+      score = 4
+      InlineCall(actor)
+      assert(SetID == 44)
+      expect('score,id,notice,score,id,notice,score,score,id,id,notice')
+
+      local content = {Lookup = function(_, name)
+        record(name)
+        return {id = name == 'Primary' and 3 or 8}
+      end}
+      local frame = {Lookup = function(_, name, handle)
+        assert(name == 'Wnd_Content' and handle == '')
+        return content
+      end}
+      function Send(...)
+        local first, second, request = ...
+        assert(select('#', ...) == 3 and first == 3 and request == 7)
+        record('send/' .. tostring(second))
+      end
+      SetBoth(false)
+      Operate(frame, 7)
+      SetBoth(true)
+      Operate(frame, 7)
+      expect('Primary,send/nil,Primary,Secondary,send/8')
+
+      function Begin() record('begin') end
+      function Complete() record('complete') end
+      opened = false
+      ScopedChoice()
+      ScopedChoice()
+      expect('begin,opened,open/Effects,complete,begin,opened,complete')
+      return 'checked'
+    "#,
+    &[
+      " = GetActiveMember()",
+      "Windows.OpenPanelView(\"Collection\")",
+    ],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_entry_slots_across_writes_and_early_returns() -> Result<()> {
   let sample = r#"
     function FirstAbsent(max)

@@ -1086,6 +1086,31 @@ pub(super) struct ScopeReservations {
   pub keep_nil_declarations: bool,
 }
 
+fn scope_discarded_choices(body: &mut [Stmt], occupied: Live) {
+  let mut live = Live::EMPTY;
+  let mut following_call = None;
+  for stmt in body.iter_mut().rev() {
+    if let (Stmt::Set(to, from), Some(next_base)) = (&*stmt, following_call) {
+      let call_at = |value: &Expr, slot| matches!(value, Call(_, _, base) | Method(_, _, _, base) if *base == slot);
+      if matches!((to.as_slice(), from.as_slice()),
+        ([Reg(result)], [choice @ Binary("and" | "or", left, right, _)])
+          if *result == next_base && !(occupied | live).contains(*result)
+            && !choice.reads().contains(*result) && call_at(left, *result) && call_at(right, *result))
+      {
+        // A following call can only reuse this base if the choice's
+        // unused result is already out of scope.
+        let choice = std::mem::replace(stmt, Stmt::Empty);
+        *stmt = Stmt::Locals(bit(next_base), vec![choice]);
+      }
+    }
+    live = live_in(stmt, live, Live::ALL);
+    following_call = match stmt {
+      Stmt::Call { base, .. } => Some(*base),
+      _ => None,
+    };
+  }
+}
+
 // A for loop's three hidden controls start above its enclosing locals.
 // A later loop with a lower base can reuse a suffix of those local slots.
 fn scope_reused_loop_slots(body: &mut Vec<Stmt>, occupied: Live) {
@@ -1399,6 +1424,9 @@ pub(super) fn scope_initializers(
     }
     // Recovered block locals no longer reserve slots in later statements.
     earlier |= stmt.free_registers();
+  }
+  if reservations.keep_nil_declarations {
+    scope_discarded_choices(body, occupied);
   }
   scope_reused_loop_slots(body, occupied);
 }
@@ -2828,6 +2856,12 @@ fn simplify(
             }
             Stmt::Set(to, from) => {
               let used = next.free_registers();
+              // A field can fill the first declared slot while another
+              // member of the same group still carries its initial nil.
+              let fills_first = matches!((slots.first(), slots.last(), to.as_slice(), from.as_slice()),
+                (Some(Reg(first)), Some(Reg(last)), [Reg(dst)], [Field(receiver, _)])
+                  if dst == first && live.contains(*last)
+                    && matches!(receiver.as_ref(), Reg(table) | RetainedLocal(table) if table < first));
               let reserves_next_slot = matches!((slots.last(), to.as_slice(), from.as_slice()),
                 (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1);
               let before_table = matches!((slots.last(), to.as_slice(), from.as_slice()),
@@ -2844,10 +2878,11 @@ fn simplify(
                 && slots
                   .iter()
                   .all(|slot| matches!(slot, Reg(r) if !live.contains(*r)));
-              (reserves_next_slot || before_table || before_copies)
-                && slots
-                  .iter()
-                  .all(|slot| matches!(slot, Reg(r) if !used.contains(*r)))
+              fills_first
+                || (reserves_next_slot || before_table || before_copies)
+                  && slots
+                    .iter()
+                    .all(|slot| matches!(slot, Reg(r) if !used.contains(*r)))
             }
             _ => false,
           };
