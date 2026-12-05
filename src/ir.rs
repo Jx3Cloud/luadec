@@ -1247,7 +1247,14 @@ impl<'a> Lift<'a> {
     };
     let slots = range(first, last + 1);
     if slots & self.captured_at(pc) == Registers::EMPTY
-      && consumer.is_some_and(|end| self.dead_from(vec![(end + 1, slots)]))
+      && consumer.is_some_and(|end| {
+        // Fixed call results overwrite argument slots in their range.
+        let overwritten = match self.ins(end) {
+          Some((28, base, _, count, _)) if count > 1 => range(base, base + count - 1),
+          _ => Registers::EMPTY,
+        };
+        self.dead_from(vec![(end + 1, slots & !overwritten)])
+      })
     {
       return true;
     }

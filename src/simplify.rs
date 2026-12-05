@@ -1183,9 +1183,14 @@ pub(super) fn scope_initializers(
           && matches!(stmt, Stmt::Set(targets, values)
           if (targets.len() > 1 || reservations.keep_nil_declarations)
             && matches!(values.as_slice(), [Nil]));
+        // Direct call results occupy the call's original temporary slots.
+        // Assignments to existing locals copy from those slots instead.
+        let direct_call = matches!(stmt, Stmt::Set(to, from)
+          if matches!(from.as_slice(), [Call(_, _, base) | Method(_, _, _, base)]
+            if to.iter().enumerate().all(|(i, to)| matches!(to, Reg(r) if *r == *base + i))));
         let local = stmt.local_initializer().filter(|slots| {
           *slots & seen == Live::EMPTY
-            && (nil_declaration || *slots & reserved == Live::EMPTY)
+            && (nil_declaration || *slots & reserved == Live::EMPTY || direct_call)
             && (index == 0
               || slots.count() == 1
               || kind == Block::Arm

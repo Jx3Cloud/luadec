@@ -6287,6 +6287,65 @@ fn recovers_parallel_field_results_before_an_assigned_call_reuses_the_slots() ->
 }
 
 #[test]
+fn scopes_direct_call_results_after_a_nil_argument() -> Result<()> {
+  let sample = r#"
+    function OnHover()
+      local name = this:GetName()
+      if name == 'tile' then
+        this.hover = true
+        local x, y = this:GetPosition()
+        local w, h = this:GetSize()
+        local dims = {x, y, w, h}
+        local name, text, xml, title, shift = Tips.Get(this.id, nil)
+        Draw(text, {p = dims, name = name, xml = xml, title = title, shift = shift})
+        return true
+      end
+    end
+
+    function ReadSaved(get)
+      local name, text
+      if this.active then
+        name, text = get(this.id, nil)
+      end
+      return name, text
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      this = {id = 71, name = 'other'}
+      function this:GetName() return self.name end
+      function this:GetPosition() return 12, 43 end
+      function this:GetSize() return 80, 68 end
+      local calls, displayed = 0, 0
+      local function read(id, ...)
+        assert(id == 71 and select('#', ...) == 1 and ... == nil)
+        calls = calls + 1
+        return 'preset', 'note', nil, 'source', false, 'discarded'
+      end
+      Tips = {Get = read}
+      function Draw(text, tip)
+        assert(text == 'note' and tip.name == 'preset' and tip.xml == nil)
+        assert(tip.title == 'source' and tip.shift == false)
+        assert(table.concat(tip.p, '/') == '12/43/80/68')
+        displayed = displayed + 1
+      end
+      assert(OnHover() == nil and this.hover == nil)
+      local name, text = ReadSaved(read)
+      assert(name == nil and text == nil and calls == 0)
+      this.name = 'tile'
+      this.active = true
+      assert(OnHover() and this.hover and displayed == 1)
+      name, text = ReadSaved(read)
+      assert(name == 'preset' and text == 'note' and calls == 2)
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_call_result_assignments_before_arithmetic() -> Result<()> {
   let sample = r#"
     function AfterAssignment(t, update)
