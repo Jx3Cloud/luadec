@@ -1413,7 +1413,7 @@ impl<'a> Lift<'a> {
           let compound = if op == 27 {
             None
           } else {
-            self.compound_guard(pc, end, depth, local_target)
+            self.compound_guard(pc, end, depth, local_target, loop_exit)
           };
           let single_test = compound.is_none();
           let mut cond = if let Some((last, cond)) = compound {
