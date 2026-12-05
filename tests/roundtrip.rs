@@ -3527,6 +3527,99 @@ fn retains_call_results_when_argument_constants_precede_the_store_key() -> Resul
 }
 
 #[test]
+fn retains_a_guard_local_before_parallel_field_assignments() -> Result<()> {
+  let sample = r#"
+    function Press(button)
+      local name = button:GetName()
+      if name == 'Dismiss' then
+        current.x, current.y = current:GetPosition()
+        current.pressed = true
+      end
+    end
+
+    function PressInline(button)
+      if button:GetName() == 'Dismiss' then
+        current.x, current.y = current:GetPosition()
+        current.pressed = true
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      current = setmetatable({GetPosition = function(self)
+        assert(self == current)
+        record('position')
+        return 41, 72, 'ignored'
+      end}, {__newindex = function(_, key, value)
+        record(key .. '=' .. tostring(value))
+      end})
+      local button = {GetName = function(self)
+        record('name')
+        return self.name
+      end}
+      for _, press in ipairs({Press, PressInline}) do
+        trace, button.name = {}, 'Other'
+        press(button)
+        assert(table.concat(trace, ',') == 'name')
+        trace, button.name = {}, 'Dismiss'
+        press(button)
+        assert(table.concat(trace, ',') == 'name,position,y=72,x=41,pressed=true')
+      end
+      return 'ok'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_a_callback_stored_under_a_captured_local_key() -> Result<()> {
+  let sample = r#"
+    local callbacks, observers = {}, {}
+    function Register(key)
+      if callbacks[key] then return end
+      callbacks[key] = function()
+        if observers[key] then observers[key](key) end
+      end
+      Bind(key, callbacks[key])
+    end
+    function SetObserver(key, callback)
+      observers[key] = callback
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, bound = {}, {}
+      local function report(value) trace[#trace + 1] = value end
+      function Bind(key, callback)
+        assert(bound[key] == nil)
+        bound[key] = callback
+        report('bind:' .. key)
+      end
+      Register('first')
+      Register('first')
+      Register('second')
+      bound.first()
+      SetObserver('second', function(key) report('old:' .. key) end)
+      bound.second()
+      SetObserver('first', report)
+      SetObserver('second', report)
+      bound.first()
+      bound.second()
+      local result = table.concat(trace, ',')
+      assert(result == 'bind:first,bind:second,old:second,first,second')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_guard_local_below_continuing_field_and_call_locals() -> Result<()> {
   let sample = r#"
     function Handle()

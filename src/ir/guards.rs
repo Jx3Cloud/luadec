@@ -311,6 +311,9 @@ impl Lift<'_> {
       if tested || indexed_store || dest == base && (call || computed_return || store) {
         return Some(base);
       }
+      if roundtrip && op == 28 && self.parallel_field_stores_use_base(pc, end, base, prepared) {
+        return Some(base);
+      }
       // Stores into fresh table arguments are still part of the setup.
       if constructor_slots.contains(dest) && (op == 9 || op == 34 && count != 0 && other != 0) {
         continue;
@@ -344,6 +347,29 @@ impl Lift<'_> {
       }
     }
     None
+  }
+
+  fn parallel_field_stores_use_base(
+    &self,
+    call: usize,
+    end: usize,
+    base: usize,
+    prepared: Registers,
+  ) -> bool {
+    let Some((28, result, _, count @ 3.., _)) = self.ins(call) else {
+      return false;
+    };
+    let last_store = call + count - 1;
+    // Lua assigns expanded call results from right to left. The last
+    // store uses the receiver prepared in the first available slot.
+    result > base
+      && last_store < end
+      && matches!(self.ins(last_store), Some((9, dst, _, _, _)) if dst == base)
+      && (call + 1..=last_store).all(|pc| {
+        matches!(self.ins(pc), Some((9, dst, key, value, _))
+          if dst < result && (dst == base || prepared.contains(dst))
+            && key >= 256 && value == result + last_store - pc)
+      })
   }
 
   pub(super) fn predicate_with_base(&self, pc: usize, branch_base: usize) -> Option<Expr> {

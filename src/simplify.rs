@@ -1912,10 +1912,9 @@ fn fold_returns(body: &mut Vec<Stmt>, fold_values: bool) {
   }
   body.extend(following);
 }
-// A literal field of a lexical table is a SETTABLE on the table register
-// itself. Lua creates the closure before reading that register, even when
-// another closure captures the table. A cell or computed receiver needs a
-// separate lookup and cannot use this ordering guarantee.
+// Lua creates the closure before SETTABLE reads the receiver and key.
+// A literal key or a local key below the closure's result can still use
+// that ordering. An explicit cell or computed operand needs its own read.
 fn store_field_function(stmt: &mut Stmt, temp: usize, value: &Expr, cells: Live) -> bool {
   let Stmt::Set(dst, src) = stmt else {
     return false;
@@ -1923,9 +1922,14 @@ fn store_field_function(stmt: &mut Stmt, temp: usize, value: &Expr, cells: Live)
   let ([Field(table, key)], [Reg(r)]) = (dst.as_slice(), src.as_slice()) else {
     return false;
   };
+  let direct_key = match key.as_ref() {
+    K(_) => true,
+    Reg(slot) | RetainedLocal(slot) => *slot < temp && !cells.contains(*slot),
+    _ => false,
+  };
   if *r != temp
     || !matches!(value, Closure { .. })
-    || !matches!(key.as_ref(), K(_))
+    || !direct_key
     || !matches!(table.as_ref(), Reg(owner) if *owner != temp && !cells.contains(*owner))
   {
     return false;
