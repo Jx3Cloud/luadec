@@ -2822,6 +2822,29 @@ fn simplify(
                       && !stmt.free_registers().contains(*r)));
                   matches!(first, Some(Stmt::Call { base, .. }) if *base == *r + 1)
                 }));
+              // A callback receiver can still reserve a local below the
+              // next call, even when the callback store is its last use.
+              let before_callback_setup = keep_unused_initializers
+                && matches!(value, Call(..) | Method(..))
+                && matches!(&*next, Stmt::Set(to, from)
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Field(receiver, key)], [Closure { base, .. }])
+                      if matches!(&**receiver, Reg(dst) if dst == r)
+                        && matches!(&**key, K(_)) && *base == *r + 1))
+                && match following {
+                  [.., (Stmt::Set(to, from), _), (Stmt::Set(copy, _), _)]
+                    if matches!((to.as_slice(), from.as_slice(), copy.as_slice()),
+                      ([Reg(base)], [Call(callee, args)], [Reg(receiver)])
+                        if *base == *r + 1 && *receiver == *base + 1
+                          && matches!(&**callee, Field(table, _) if matches!(&**table, Reg(saved) if saved == receiver))
+                          && matches!(args.first(), Some(Reg(saved)) if saved == receiver)) =>
+                  {
+                    true
+                  }
+                  [.., (Stmt::Set(to, from), _)] => matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(base)], [Call(..) | Method(..)]) if *base == *r + 1),
+                  _ => false,
+                };
               // A table allocated one slot above this copy can read a
               // separate local that records the original value.
               let before_constructor = keep_unused_initializers
@@ -2871,6 +2894,7 @@ fn simplify(
                 && !before_branch_slot
                 && !before_following_slot
                 && !before_branch_call
+                && !before_callback_setup
                 && through(next, *after, on_break) & bit(*r) == Live::EMPTY
                 && (store_field_function(next, *r, value, cells)
                   || substitute(next, *r, value, pins))

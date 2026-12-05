@@ -9095,6 +9095,63 @@ fn keeps_guard_locals_before_call_argument_defaults() -> Result<()> {
 }
 
 #[test]
+fn keeps_callback_receivers_below_the_next_lookup() -> Result<()> {
+  let sample = r#"
+    function Attach(panel)
+      local button = panel:Lookup("button")
+      button.OnClick = function() Dispatch("done") end
+      local list = panel:Lookup("list")
+      list.OnSelect = function() Dispatch("list") end
+      list:Show()
+    end
+
+    function AttachInline(panel)
+      panel:Lookup("button").OnClick = function() Dispatch("done") end
+      local list = panel:Lookup("list")
+      list.OnSelect = function() Dispatch("list") end
+      list:Show()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      function Dispatch(action) record(action) end
+
+      for _, attach in ipairs({Attach, AttachInline}) do
+        local panel = {}
+        local function control()
+          return setmetatable({}, {__newindex = function(widget, name, callback)
+            record(name)
+            rawset(widget, name, callback)
+          end})
+        end
+        local widgets = {button = control(), list = control()}
+        rawset(widgets.list, 'Show', function(self)
+          assert(self == widgets.list)
+          record('show')
+        end)
+        function panel:Lookup(name)
+          assert(self == panel)
+          record('lookup:' .. name)
+          return widgets[name]
+        end
+        attach(panel)
+        widgets.button.OnClick()
+        widgets.list.OnSelect()
+      end
+      local actual = table.concat(trace, ',')
+      local one = 'lookup:button,OnClick,lookup:list,OnSelect,show,done,list'
+      assert(actual == one .. ',' .. one)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_initialized_locals_when_assigning_call_choices() -> Result<()> {
   let sample = r#"
     function Refresh(item)
