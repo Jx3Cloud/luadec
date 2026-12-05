@@ -3229,6 +3229,64 @@ fn retains_a_loop_comparison_local_below_a_nested_call() -> Result<()> {
 }
 
 #[test]
+fn scopes_arm_locals_independently_of_mixed_literal_returns() -> Result<()> {
+  let sample = r#"
+    local kinds = {PATTERN = 1, LAYOUT = 2}
+    function CanHide(goods)
+      local detail = goods.detail
+      if goods.kind == kinds.PATTERN then
+        local member = FindMember()
+        if not member then return end
+        local profile = FindProfile(member)
+        local picker = GetPatternPicker()
+        local count = picker.Count(profile, detail)
+        if count > 0 then return true end
+      elseif goods.kind == kinds.LAYOUT then
+        local member = FindMember()
+        if not member then return end
+        local picker = GetLayoutPicker()
+        local count = picker.Count(detail)
+        if count > 0 then return nil, true end
+      end
+      return false, false
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local actor, trace = nil, {}
+      function FindMember() return actor end
+      function FindProfile(member) return member.profile end
+      function GetPatternPicker()
+        return {Count = function(profile, detail)
+          assert(profile == "Ari")
+          trace[#trace + 1] = "pattern:" .. detail
+          return detail == 18 and 1 or 0
+        end}
+      end
+      function GetLayoutPicker()
+        return {Count = function(detail)
+          trace[#trace + 1] = "layout:" .. detail
+          return detail == 27 and 1 or 0
+        end}
+      end
+      assert(select('#', CanHide({kind = 1, detail = 18})) == 0)
+      actor = {profile = "Ari"}
+      assert(CanHide({kind = 1, detail = 18}) == true)
+      local first, second = CanHide({kind = 2, detail = 27})
+      assert(first == nil and second == true)
+      first, second = CanHide({kind = 2, detail = 99})
+      assert(first == false and second == false)
+      local result = table.concat(trace, ",")
+      assert(result == "pattern:18,layout:27,layout:99")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_scalar_initializer_before_a_copy_into_the_same_local() -> Result<()> {
   let sample = r#"
     function Choose(panel, input)

@@ -1111,6 +1111,18 @@ impl<'a> Lift<'a> {
     }) {
       call += 1;
     }
+    // A leading nil can share the return range with literals above it.
+    if last >= first
+      && call > pc + 1
+      && matches!(self.ins(call), Some((30, base, count, ..))
+        if base == first && count == last - first + call - pc + 1)
+      && (pc + 1..call).enumerate().all(|(offset, pc)| {
+        matches!(self.ins(pc), Some((1, dst, ..) | (2, dst, 0..=1, 0, _))
+          if dst == last + 1 + offset)
+      })
+    {
+      return true;
+    }
     let consumer = match self.ins(call) {
       Some((28 | 29, base, b, _, _)) if base < first && last < base + b => Some(call),
       Some((28, base, b, 0, _))
