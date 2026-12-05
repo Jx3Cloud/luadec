@@ -1751,6 +1751,64 @@ fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)
   Some((producer, Stmt::Set(targets, values.to_vec())))
 }
 
+// In a two-field assignment Lua can store the last scalar directly and then
+// copy the first staged result. The receivers were both resolved before
+// either store, so a pair of sequential source assignments would differ.
+fn staged_field_pair(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
+  fn target<'a>(store: &'a Stmt, receiver: &Stmt) -> Option<(usize, usize, Expr, &'a Expr)> {
+    let (Stmt::Set(to, from), Stmt::Set(slots, inputs)) = (store, receiver) else {
+      return None;
+    };
+    let ([Field(table, key)], [value], [Reg(slot)], [base @ (Global(_) | Up(_))]) = (
+      to.as_slice(),
+      from.as_slice(),
+      slots.as_slice(),
+      inputs.as_slice(),
+    ) else {
+      return None;
+    };
+    let (Reg(table), K(index)) = (table.as_ref(), key.as_ref()) else {
+      return None;
+    };
+    (*table == *slot).then(|| {
+      (
+        *slot,
+        *index,
+        Field(Box::new(base.clone()), key.clone()),
+        value,
+      )
+    })
+  }
+  let [.., left_table, right_table, Stmt::Set(scratch, staged), right_store, left_store] = body
+  else {
+    return None;
+  };
+  let (left, left_key, left_target, Reg(first_result)) = target(left_store, left_table)? else {
+    return None;
+  };
+  let (right, right_key, right_target, last) = target(right_store, right_table)?;
+  let ([Reg(result)], [first]) = (scratch.as_slice(), staged.as_slice()) else {
+    return None;
+  };
+  if right != left + 1
+    || *first_result != right + 1
+    || result != first_result
+    || left_key >= right_key
+    || !matches!(last, K(_) | Bool(_) | Nil)
+      && !matches!(last, Reg(r) | RetainedLocal(r) if *r < left)
+    || (live | first.reads()) & crate::registers::range(left, right + 2) != Live::EMPTY
+  {
+    return None;
+  }
+  Some((
+    body.len() - 5,
+    Stmt::Set(
+      vec![left_target, right_target],
+      vec![first.clone(), last.clone()],
+    ),
+  ))
+}
+
 // A multiple-result call can follow table operands already evaluated for
 // the left-hand side. Recover the assignment without moving any table read
 // past the call or changing the right-to-left order of the stores.
@@ -1966,7 +2024,8 @@ fn simplify(
     while !remaining.is_empty() {
       let assignment = staged_assignment(&remaining, live | pins)
         .or_else(|| staged_nonlocal_assignment(&remaining, live | pins))
-        .or_else(|| staged_field_assignment(&remaining, live | pins, parameters & !cells));
+        .or_else(|| staged_field_assignment(&remaining, live | pins, parameters & !cells))
+        .or_else(|| staged_field_pair(&remaining, live | pins));
       let mut s = if let Some((start, assignment)) = assignment {
         remaining.truncate(start);
         changed = true;
@@ -2293,12 +2352,15 @@ fn simplify(
                               || uses_next_slot(stmt)
                               || before_following_branch))
                   }
-                  // The copied value still occupies a local below the next call.
+                  // A value read by the store can still reserve a local below
+                  // the next call, even though the store is its last use.
                   (Stmt::Set(to, from), Some((Stmt::Call { base, .. }, _))) => {
                     *base == *r + 1
                       && matches!(value, Call(..) | Method(..) | Field(..))
-                      && matches!((to.as_slice(), from.as_slice()),
+                      && (matches!((to.as_slice(), from.as_slice()),
                         ([Up(_) | Global(_) | Field(..)], [Reg(src)]) if src == r)
+                        || matches!(to.as_slice(), [Field(receiver, _)]
+                          if matches!(receiver.as_ref(), Reg(src) if src == r)))
                   }
                   _ => false,
                 };

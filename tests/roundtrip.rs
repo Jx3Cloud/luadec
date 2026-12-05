@@ -1389,6 +1389,79 @@ fn keeps_a_call_result_when_a_later_guard_uses_its_flag() -> Result<()> {
 }
 
 #[test]
+fn retains_a_field_receiver_below_the_next_call() -> Result<()> {
+  let sample = r#"
+    function Update(actor, score)
+      local profile = actor.profile
+      profile.score = score
+      Publish(actor)
+    end
+
+    function Apply(score)
+      local profile = Fetch()
+      profile.score = score
+      Publish()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local log, observed = {}, nil
+      local function record(value) log[#log + 1] = tostring(value) end
+      local profile = setmetatable({}, {__newindex = function(_, key, value)
+        assert(key == "score")
+        observed = value
+        record(value)
+      end})
+      local actor = setmetatable({}, {__index = function(_, key)
+        assert(key == "profile")
+        record("lookup")
+        return profile
+      end})
+      function Fetch() record("fetch"); return profile end
+      function Publish(current)
+        assert(current == actor or current == nil)
+        record("published " .. observed)
+      end
+      Update(actor, 33)
+      Apply(57)
+      local trace = table.concat(log, ",")
+      assert(trace == "lookup,33,published 33,fetch,57,published 57")
+      return trace
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn returns_a_local_after_concatenation_updates_it() -> Result<()> {
+  let sample = r#"
+    function MakePath(suffix)
+      local path = GetRoot()
+      path = path .. suffix
+      return path
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = 0
+      local root = setmetatable({}, {__concat = function(_, other)
+        calls = calls + 1
+        return "ui/" .. other
+      end})
+      function GetRoot() return root end
+      local path = MakePath("entries")
+      assert(path == "ui/entries" and calls == 1)
+      return path
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_locals_across_stores_and_table_fallbacks() -> Result<()> {
   let sample = r#"
     local saved
@@ -3481,6 +3554,43 @@ fn reuses_the_local_returned_by_an_earlier_guard() -> Result<()> {
       return tostring(ReadProfile())
     "#,
     &["if not ", ".profile"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_two_field_stores_with_a_direct_final_operand() -> Result<()> {
+  let sample = r#"
+    function Update(first, second)
+      Scores.attack, Scores.defense = first, second
+    end
+
+    function Clear()
+      Scores.attack, Scores.defense = nil, nil
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events, lookup = {}, 0
+      local function record(value) events[#events + 1] = value end
+      setmetatable(_G, {__index = function(_, name)
+        assert(name == "Scores")
+        lookup = lookup + 1
+        local id = lookup
+        record("lookup " .. id)
+        return setmetatable({}, {__newindex = function(_, key, value)
+          record(id .. " " .. key .. "=" .. tostring(value))
+        end})
+      end})
+      Update(21, 43)
+      Clear()
+      setmetatable(_G, nil)
+      local trace = table.concat(events, ",")
+      assert(trace == "lookup 1,lookup 2,2 defense=43,1 attack=21,lookup 3,lookup 4,4 defense=nil,3 attack=nil")
+      return trace
+    "#,
+    &[],
   )?;
   check_executable_roundtrip(sample)
 }

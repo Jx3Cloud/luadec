@@ -1437,10 +1437,25 @@ impl<'a> Lift<'a> {
             Stmt::Set(regs(a, c - 1), vec![call])
           }
         }
-        30 => Stmt::Return {
-          base: Some(a),
-          values: values(a, b)?,
-        },
+        30 => {
+          // Concatenating into a slot below its operands can update an
+          // existing local. Returning the expression inline would instead
+          // put the result in the slot used by the first operand.
+          let updated_local = self.optimization == OptimizationLevel::Roundtrip
+            && b == 2
+            && pc
+              .checked_sub(1)
+              .and_then(|prev| self.ins(prev))
+              .is_some_and(|(op, dest, first, _, _)| op == 21 && dest == a && first > a);
+          Stmt::Return {
+            base: Some(a),
+            values: if updated_local {
+              vec![Expr::RetainedLocal(a)]
+            } else {
+              values(a, b)?
+            },
+          }
+        }
         32 => {
           let latch = self.target(pc)?;
           let (op, reg, _, _, _) = self.ins(latch)?;
