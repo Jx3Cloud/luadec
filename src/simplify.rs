@@ -2633,9 +2633,15 @@ fn simplify(
                   Some((Stmt::If(test, yes, no), _)) if !test.reads().contains(*r) => {
                     [yes, no].iter().any(|arm| {
                       let first = arm.iter().find(|stmt| stmt.free_registers().contains(*r));
-                      matches!(first, Some(Stmt::Set(to, from))
+                      let assigns_call_result = |stmt: &Stmt| matches!(stmt, Stmt::Set(to, from)
                         if matches!((to.as_slice(), from.as_slice()),
-                          ([Reg(dst)], [Call(..) | Method(..)]) if dst == r))
+                          ([Reg(dst)], [Call(..) | Method(..)]) if dst == r));
+                      // Both arms can overwrite the same reserved local
+                      // before any statement reads its initial value.
+                      first.is_some_and(assigns_call_result)
+                        || matches!(first, Some(Stmt::If(nested_test, left, right))
+                          if !nested_test.reads().contains(*r)
+                            && [left, right].iter().all(|arm| arm.first().is_some_and(assigns_call_result)))
                         || {
                           let next = *r + 1;
                           let first = arm.iter().find(|stmt| {

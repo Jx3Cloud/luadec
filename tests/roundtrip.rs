@@ -4231,6 +4231,67 @@ fn keeps_a_single_nil_declaration_inside_its_branch() -> Result<()> {
 }
 
 #[test]
+fn keeps_guarded_nil_local_across_nested_call_assignments() -> Result<()> {
+  let sample = r#"
+    function Dispatch(context)
+      if context.ReadStatus() then
+        local status = context.ReadStatus()
+        local id = status.id
+        local target
+        if id ~= 0 then
+          if context.IsMember(id) then
+            target = context.FindMember(id)
+            if target then context.Deliver("member", target.id) end
+          else
+            target = context.FindPeer(id)
+            if target then context.Deliver("peer", target.id) end
+          end
+          if not target then context.Deliver("missing") end
+        else
+          context.Deliver("fallback")
+        end
+        context.Clear()
+      else
+        context.Deliver("fallback")
+      end
+      context.Finish()
+    end
+  "#;
+  let exercise = r#"
+    local trace, status = {}, nil
+    local function record(event) trace[#trace + 1] = event end
+    local context = {
+      ReadStatus = function() record("status"); return status end,
+      IsMember = function(id) record("type:" .. id); return id ~= 2 end,
+      FindMember = function(id)
+        record("member:" .. id)
+        if id == 1 then return {id = id + 10} end
+      end,
+      FindPeer = function(id) record("peer:" .. id); return {id = id + 20} end,
+      Deliver = function(kind, id)
+        record(kind .. (id and "=" .. id or ""))
+      end,
+      Clear = function() record("clear") end,
+      Finish = function() record("finish") end,
+    }
+
+    Dispatch(context)
+    for id = 0, 3 do
+      status = {id = id}
+      Dispatch(context)
+    end
+    local actual = table.concat(trace, ",")
+    assert(actual == "status,fallback,finish,status,status,fallback,clear,finish,"
+      .. "status,status,type:1,member:1,member=11,clear,finish,"
+      .. "status,status,type:2,peer:2,peer=22,clear,finish,"
+      .. "status,status,type:3,member:3,missing,clear,finish")
+    return actual
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_nil_clear_after_using_the_local_in_a_branch() -> Result<()> {
   let sample = r#"
     function HidePopup()
