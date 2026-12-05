@@ -2628,7 +2628,12 @@ fn simplify(
                 && match (&*next, following.last()) {
                   (Stmt::If(test, yes, no), Some((stmt, _))) if test.reads().contains(*r) => {
                     let adjacent_call = matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1);
-                    let updates_outer_local = adjacent_call
+                    let adjacent_results = matches!(value, Call(..) | Method(..))
+                      && matches!(stmt, Stmt::Set(to, from)
+                        if matches!(from.as_slice(), [Call(..) | Method(..)])
+                          && to.len() > 1 && to.iter().enumerate().all(|(offset, target)|
+                            matches!(target, Reg(dst) if *dst == *r + 1 + offset)));
+                    let updates_outer_local = (adjacent_call || adjacent_results)
                       && [yes, no].into_iter().any(|arm| {
                         matches!(arm.as_slice(), [Stmt::Set(to, from)]
                         if matches!((to.as_slice(), from.as_slice()),
@@ -2640,8 +2645,9 @@ fn simplify(
                     let returning_guard = (yes.is_empty()
                       && matches!(no.as_slice(), [Stmt::Return { .. }]))
                       || (no.is_empty() && matches!(yes.as_slice(), [Stmt::Return { .. }]));
-                    // A guard that writes a flag can keep the result slot
-                    // reserved for the later branch that reads the flag.
+                    // The later condition or its first call can read the
+                    // value assigned by this guard. The call base shows
+                    // that the guard's result slot is still reserved.
                     let before_flag_guard = if let Stmt::If(later, left, right) = stmt {
                       let adjacent_call = [left, right].iter().any(|arm| {
                         matches!(arm.first(), Some(Stmt::Call { base, .. }) if *base == *r + 1)
@@ -2651,8 +2657,23 @@ fn simplify(
                           let [Stmt::Set(to, from)] = arm.as_slice() else {
                             return false;
                           };
-                          matches!((to.as_slice(), from.as_slice()),
-                          ([Reg(flag)], [Bool(_)]) if *flag < *r && later.reads().contains(*flag))
+                          match (to.as_slice(), from.as_slice()) {
+                            ([Reg(flag)], [Bool(_)])
+                              if *flag < *r && later.reads().contains(*flag) =>
+                            {
+                              true
+                            }
+                            ([Reg(flag)], [K(_) | Bool(_)])
+                              if *flag < *r && !later.reads().contains(*r) =>
+                            {
+                              [left, right].iter().any(|arm| {
+                                matches!(arm.first(),
+                                Some(Stmt::Call { base, expression })
+                                  if *base == *r + 1 && expression.reads().contains(*flag))
+                              })
+                            }
+                            _ => false,
+                          }
                         })
                     } else {
                       false

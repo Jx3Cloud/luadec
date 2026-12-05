@@ -7088,6 +7088,61 @@ fn keeps_guard_locals_below_prepared_comparisons_and_stores() -> Result<()> {
 }
 
 #[test]
+fn keeps_guard_results_before_parallel_and_conditional_calls() -> Result<()> {
+  let sample = r#"
+    function ChooseLimit(actor)
+      local color = 10
+      local measure = ReadMeasure(actor)
+      if measure >= 90 then color = 30 end
+      local current, maximum = ReadLimits(actor)
+      if current and maximum then
+        Record(actor, color, current / maximum)
+      end
+      return color
+    end
+
+    function ChooseAndReport(actor)
+      local color = 10
+      local measure = ReadMeasure(actor)
+      if measure >= 90 then color = 30 end
+      if CanReport(actor) then Record(actor, color) end
+      Finish(actor)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(entry) trace[#trace + 1] = entry end
+      function ReadMeasure(actor)
+        record(actor .. ':measure')
+        return actor == 'Ari' and 90 or 15
+      end
+      function ReadLimits(actor)
+        record(actor .. ':limits')
+        if actor == 'Ari' then return 5, 100 end
+        return nil, 100
+      end
+      function CanReport(actor)
+        record(actor .. ':report?')
+        return actor == 'Ari'
+      end
+      function Record(actor, color, ratio)
+        assert(color == 30 and (ratio == nil or ratio == 0.05))
+        record(actor .. ':record ' .. color)
+      end
+      function Finish(actor) record(actor .. ':finish') end
+      assert(ChooseLimit('Ari') == 30 and ChooseLimit('Bo') == 10)
+      assert(select('#', ChooseAndReport('Ari')) == 0)
+      assert(select('#', ChooseAndReport('Bo')) == 0)
+      return table.concat(trace, ',')
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_guard_slot_before_an_effectful_branch_call() -> Result<()> {
   let sample = r#"
     local callbacks = {}
