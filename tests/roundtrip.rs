@@ -9398,6 +9398,55 @@ fn keeps_stored_values_below_following_method_results() -> Result<()> {
 }
 
 #[test]
+fn retains_entry_declarations_before_concatenated_call_arguments() -> Result<()> {
+  let sample = r#"
+    function ShowLabel(panel, suffix, visible)
+      local label
+      label = panel:Lookup("Text_" .. suffix .. "_Press")
+      label:Show(visible)
+    end
+
+    function ShowInline(panel, suffix, visible)
+      local label = panel:Lookup("Text_" .. suffix .. "_Press")
+      label:Show(visible)
+    end
+  "#;
+  let exercise = r#"
+    local calls = {}
+    local function record(event) calls[#calls + 1] = event end
+    local suffix = setmetatable({}, {
+      __concat = function(_, tail)
+        assert(tail == "_Press")
+        record("concat")
+        return "Apply" .. tail
+      end,
+    })
+    local label = {}
+    function label:Show(visible)
+      assert(self == label)
+      record("show:" .. tostring(visible))
+    end
+    local panel = {}
+    setmetatable(panel, {__index = function(_, key)
+      assert(key == "Lookup")
+      record("lookup")
+      return function(self, name)
+        assert(self == panel)
+        record(name)
+        return label
+      end
+    end})
+    ShowLabel(panel, suffix, true)
+    ShowInline(panel, suffix, false)
+    local actual = table.concat(calls, ",")
+    assert(actual == "lookup,concat,Text_Apply_Press,show:true,lookup,concat,Text_Apply_Press,show:false")
+    return actual
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_empty_table_writes_before_loop_reassignment() -> Result<()> {
   let sample = r#"
     function TryGroup(counts)
@@ -9446,6 +9495,50 @@ fn keeps_empty_table_writes_before_loop_reassignment() -> Result<()> {
     "#,
     &[],
   )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_a_global_read_below_the_call_after_an_upvalue_store() -> Result<()> {
+  let sample = r#"
+    local pending
+    function Notify(action)
+      if action == "add" then
+        local next_id = NewIdleAction
+        pending = next_id
+        DispatchEvent()
+      end
+    end
+
+    function ReadPending()
+      return pending
+    end
+  "#;
+  let exercise = r#"
+    local calls = {}
+    local next_id
+    setmetatable(_G, {__index = function(_, key)
+      assert(key == "NewIdleAction")
+      calls[#calls + 1] = "read"
+      return next_id
+    end})
+    function DispatchEvent()
+      calls[#calls + 1] = "dispatch:" .. tostring(ReadPending())
+    end
+    Notify("ignore")
+    next_id = 0
+    Notify("add")
+    next_id = 731
+    Notify("add")
+    next_id = nil
+    Notify("add")
+    setmetatable(_G, nil)
+    assert(ReadPending() == nil)
+    local actual = table.concat(calls, ",")
+    assert(actual == "read,dispatch:0,read,dispatch:731,read,dispatch:nil")
+    return actual
+  "#;
+  check(sample, exercise, &[])?;
   check_executable_roundtrip(sample)
 }
 

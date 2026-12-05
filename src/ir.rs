@@ -508,6 +508,7 @@ fn first_call_assigns_entry_locals(f: &Function, base: usize, locals: Registers)
   if next > slots {
     return false;
   }
+  let first_argument = next;
   // Each argument is prepared in the next free slot. SELF already prepared
   // the receiver. Open calls and other argument expressions need more proof.
   let results = loop {
@@ -516,6 +517,13 @@ fn first_call_assigns_entry_locals(f: &Function, base: usize, locals: Registers)
         if register == base && args == next - base && count > 1 && base + count - 1 <= slots =>
       {
         break count - 1;
+      }
+      // A concatenation replaces its operands at the top of the stack
+      // with a single argument.
+      Some((21, register, first, last, _))
+        if register == first && first >= first_argument && first < last && last + 1 == next =>
+      {
+        next = register + 1;
       }
       Some((3, register, last, ..)) if register == next && last >= next && last < slots => {
         next = last + 1;
