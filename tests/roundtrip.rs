@@ -3398,6 +3398,62 @@ fn retains_a_member_call_result_before_its_first_field_write() -> Result<()> {
 }
 
 #[test]
+fn retains_field_assignment_call_results_with_fixed_arguments() -> Result<()> {
+  let sample = r#"
+    function Member(owner, entry, first, last)
+      local result = owner.Lookup(first, last)
+      entry.ready = result
+    end
+    function Method(owner, entry, first, last)
+      local result = owner:Lookup(first, last)
+      entry.ready = result
+    end
+    function NoArguments(owner, entry)
+      local result = owner.Lookup()
+      entry.ready = result
+    end
+    function Inline(owner, entry, first, last)
+      entry.ready = owner:Lookup(first, last)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local owner, entry, tested, observed, trace
+      owner = setmetatable({}, {__index = function(_, key)
+        assert(key == 'Lookup')
+        trace[#trace + 1] = 'lookup'
+        return function(...)
+          local n = select('#', ...)
+          local first, last = ...
+          if n == 3 then assert(first == owner); first, last = select(2, ...) end
+          if n ~= 0 then assert(first == false and last == 18) end
+          trace[#trace + 1] = tostring(n)
+          return tested, 'extra result'
+        end
+      end})
+      entry = setmetatable({}, {__newindex = function(_, key, value)
+        assert(key == 'ready')
+        trace[#trace + 1] = 'store'
+        observed = value
+      end})
+      local function run(update, value, expected)
+        tested, trace = value, {}
+        update(owner, entry, false, 18)
+        assert(observed == value and table.concat(trace, ',') == expected)
+      end
+      run(Member, false, 'lookup,2,store')
+      run(Method, 'ready', 'lookup,3,store')
+      run(NoArguments, nil, 'lookup,0,store')
+      run(Inline, false, 'lookup,3,store')
+      return 'ok'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_guard_local_below_continuing_field_and_call_locals() -> Result<()> {
   let sample = r#"
     function Handle()

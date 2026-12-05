@@ -1053,15 +1053,34 @@ impl<'a> Lift<'a> {
       || key < 256
       || result <= table
       || result >= 256
-      || pc < 3
-      || !matches!(self.ins(pc - 1), Some((28, a, 2, 2, _)) if a == result)
-      || !matches!(self.ins(pc - 2), Some((0, a, b, _, _)) if a == result + 1 && b < result)
+      || pc < 2
     {
       return false;
     }
-    let callee = match self.ins(pc - 3) {
-      Some((5, function, _, _, callee)) if function == result => callee,
-      Some((6, function, receiver, member, _))
+    let Some((28, function, count @ 1.., 2, _)) = self.ins(pc - 1) else {
+      return false;
+    };
+    if function != result {
+      return false;
+    }
+    let mut setup = pc - 2;
+    let mut remaining_arguments = count - 1;
+    // The last argument is copied into the highest slot. A method's
+    // receiver is prepared by SELF along with the callee.
+    while remaining_arguments > 0
+      && matches!(self.ins(setup), Some((0, target, source, ..))
+        if target == result + remaining_arguments && source < result)
+    {
+      let Some(previous) = setup.checked_sub(1) else {
+        return false;
+      };
+      setup = previous;
+      remaining_arguments -= 1;
+    }
+    let callee = match (remaining_arguments, self.ins(setup)) {
+      (0, Some((5, function, _, _, callee))) if function == result => callee,
+      (0, Some((6, function, receiver, member, _)))
+      | (1, Some((11, function, receiver, member, _)))
         if function == result && receiver < result && member >= 256 =>
       {
         member - 256
@@ -1071,7 +1090,7 @@ impl<'a> Lift<'a> {
     // Parsing an inline assignment would intern the field before the callee.
     let key = key - 256;
     let first = self.first_constant_references();
-    callee < key && first.get(callee) == Some(&(pc - 3)) && first.get(key) == Some(&pc)
+    callee < key && first.get(callee) == Some(&setup) && first.get(key) == Some(&pc)
   }
   fn retains_key_before_next_store(
     &self,
