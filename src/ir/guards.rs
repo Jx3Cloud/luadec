@@ -850,18 +850,21 @@ impl Lift<'_> {
     end: usize,
     exit: usize,
     depth: usize,
+    local_target: impl Fn(usize) -> usize,
   ) -> Option<Vec<Stmt>> {
     let then_end = end.checked_sub(2)?;
-    let jump_to =
-      |pc, target| matches!(self.ins(pc), Some((22, ..))) && self.target(pc) == Some(target);
+    let jumps_to_exit = |pc| {
+      matches!(self.ins(pc), Some((22, ..))) && self.target(pc).map(&local_target) == Some(exit)
+    };
     // Lua can send the test straight to the exit while leaving the
     // skipped else-break and the jump over it before the iterator.
     if self.iterator_latch(exit) != Some(end)
       || start >= then_end
-      || !jump_to(then_end, end)
-      || !jump_to(end - 1, exit)
+      || !matches!(self.ins(then_end), Some((22, ..)))
+      || self.target(then_end) != Some(end)
+      || !jumps_to_exit(end - 1)
       || (start..then_end)
-        .any(|pc| matches!(self.ins(pc), Some((23..=27, ..))) && jump_to(pc + 1, exit))
+        .any(|pc| matches!(self.ins(pc), Some((23..=27, ..))) && jumps_to_exit(pc + 1))
     {
       return None;
     }

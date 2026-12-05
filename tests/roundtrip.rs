@@ -12317,7 +12317,7 @@ fn recovers_a_shared_break_after_a_conditional_loop_body() -> Result<()> {
 }
 
 #[test]
-fn recovers_a_shared_break_forwarded_past_an_outer_else() -> Result<()> {
+fn recovers_breaks_forwarded_past_an_outer_else() -> Result<()> {
   let sample = r#"
     function Dispatch(member, primary)
       if primary then
@@ -12341,9 +12341,12 @@ fn recovers_a_shared_break_forwarded_past_an_outer_else() -> Result<()> {
       end
     end
   "#;
-  check(
-    sample,
-    r#"
+  let explicit_else = sample.replace(
+    "              NotifyOther(member, index)\n            end\n            break",
+    "              NotifyOther(member, index)\n            else\n              break\n            end",
+  );
+  assert_ne!(sample, explicit_else);
+  let exercise = r#"
       local function run(primary, firstOccupied, acceptsMarker)
         local trace = {}
         local markers = {[1] = firstOccupied and {} or nil}
@@ -12376,10 +12379,12 @@ fn recovers_a_shared_break_forwarded_past_an_outer_else() -> Result<()> {
       assert(run(true, false, false) == "get:1,add:1,get:1")
       assert(run(false, false, false) == "fallback")
       return "checked"
-    "#,
-    &["break"],
-  )?;
-  check_executable_roundtrip(sample)
+    "#;
+  for variant in [sample, explicit_else.as_str()] {
+    check(variant, exercise, &["break"])?;
+    check_executable_roundtrip(variant)?;
+  }
+  Ok(())
 }
 
 #[test]

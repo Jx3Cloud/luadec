@@ -1808,7 +1808,9 @@ impl<'a> Lift<'a> {
           let dest = local_target(self.target(pc + 1)?);
           if dest > end {
             if op != 27 && Some(dest) == loop_exit {
-              if let Some(yes) = self.terminal_else_break(pc + 2, end, dest, depth + 1) {
+              if let Some(yes) =
+                self.terminal_else_break(pc + 2, end, dest, depth + 1, local_target)
+              {
                 body.push(Stmt::If(cond, yes, vec![Stmt::Break]));
                 pc = end;
                 continue;
