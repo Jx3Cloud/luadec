@@ -12317,6 +12317,72 @@ fn recovers_a_shared_break_after_a_conditional_loop_body() -> Result<()> {
 }
 
 #[test]
+fn recovers_a_shared_break_forwarded_past_an_outer_else() -> Result<()> {
+  let sample = r#"
+    function Dispatch(member, primary)
+      if primary then
+        for index = 1, 2 do
+          if not member.GetMarker(index) then
+            member.AddMarker(index)
+            local marker = member.GetMarker(index)
+            if marker then
+              marker.owner = member.id
+              if index == 1 then
+                Notify(member, index)
+                break
+              end
+              NotifyOther(member, index)
+            end
+            break
+          end
+        end
+      else
+        Fallback(member)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local function run(primary, firstOccupied, acceptsMarker)
+        local trace = {}
+        local markers = {[1] = firstOccupied and {} or nil}
+        local member = {id = 28}
+        function member.GetMarker(index)
+          trace[#trace + 1] = "get:" .. index
+          return markers[index]
+        end
+        function member.AddMarker(index)
+          trace[#trace + 1] = "add:" .. index
+          if acceptsMarker then markers[index] = {} end
+        end
+        function Notify(actor, index)
+          assert(actor == member and index == 1 and markers[index].owner == 28)
+          trace[#trace + 1] = "notify"
+        end
+        function NotifyOther(actor, index)
+          assert(actor == member and index == 2 and markers[index].owner == 28)
+          trace[#trace + 1] = "other"
+        end
+        function Fallback(actor)
+          assert(actor == member)
+          trace[#trace + 1] = "fallback"
+        end
+        Dispatch(member, primary)
+        return table.concat(trace, ",")
+      end
+      assert(run(true, false, true) == "get:1,add:1,get:1,notify")
+      assert(run(true, true, true) == "get:1,get:2,add:2,get:2,other")
+      assert(run(true, false, false) == "get:1,add:1,get:1")
+      assert(run(false, false, false) == "fallback")
+      return "checked"
+    "#,
+    &["break"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn breaks_exit_their_own_loops_with_live_values() -> Result<()> {
   check(
     include_str!("fixtures/break.lua"),

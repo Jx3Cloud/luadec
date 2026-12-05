@@ -1813,7 +1813,9 @@ impl<'a> Lift<'a> {
                 pc = end;
                 continue;
               }
-              if let Some(yes) = self.terminal_shared_break(pc + 2, end, dest, depth + 1) {
+              if let Some(yes) =
+                self.terminal_shared_break(pc + 2, end, dest, depth + 1, local_target)
+              {
                 body.push(Stmt::If(cond, yes, vec![]));
                 body.push(Stmt::Break);
                 pc = end;

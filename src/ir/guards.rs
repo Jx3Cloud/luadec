@@ -875,19 +875,21 @@ impl Lift<'_> {
   }
 
   // A failed guard can jump directly to the iterator exit when the
-  // guarded code and the skipped arm share the same final break.
+  // guarded code and the skipped arm share the same final break. Lua can
+  // forward either edge past the jump that follows the iterator.
   pub(super) fn terminal_shared_break(
     &mut self,
     start: usize,
     end: usize,
     exit: usize,
     depth: usize,
+    local_target: impl Fn(usize) -> usize,
   ) -> Option<Vec<Stmt>> {
     let last = end.checked_sub(1)?;
     if self.iterator_latch(exit) != Some(end)
       || start >= last
       || !matches!(self.ins(last), Some((22, ..)))
-      || self.target(last) != Some(exit)
+      || self.target(last).map(local_target) != Some(exit)
     {
       return None;
     }
