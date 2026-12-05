@@ -818,12 +818,21 @@ fn unused_entry_locals(
       && f
         .initial_write_base(after_stores)
         .is_some_and(|next| next > register);
+    // Testing an earlier local uses its existing register. A new operand
+    // above this initializer on the fallthrough still needs the slot.
+    let guard_keeps_slot = roundtrip
+      && matches!(op, 1 | 2)
+      && matches!(f.code.get(pc + 1..pc + 3), Some([test, jump])
+        if matches!(fields(*test), (26, tested, ..) if tested < register)
+          && matches!(fields(*jump), (22, _, _, _, offset) if offset > 131071))
+      && f.initial_write_base(pc + 3) == Some(register + 1);
     if dest != register
       || !(inert || matches!(op, 5 | 6))
       || stmt.local_initializer() != Some(slot(register))
       || !(direct_store_after_copy
         || before_closure_or_return
         || stores_keep_slot
+        || guard_keeps_slot
         || f
           .initial_write_base(pc + 1)
           .is_some_and(|next| next > register))

@@ -3064,6 +3064,16 @@ fn simplify(
               let updates_local_after_call = keep_unused_initializers
                 && matches!(value, K(_) | Bool(_))
                 && matches!(remaining.last(), Some(Stmt::Call { base, .. }) if *base > *r);
+              // Two direct stores use existing operands. The intervening
+              // flag write does not supply a temporary to either store.
+              let direct_field_store = |stmt: &Stmt| {
+                uses_only_lower_registers(stmt, *r, cells)
+                  && matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Field(..)]))
+              };
+              let between_field_stores = keep_unused_initializers
+                && matches!(value, Bool(_))
+                && remaining.last().is_some_and(direct_field_store)
+                && rev.last().is_some_and(|(stmt, _)| direct_field_store(stmt));
               // A terminal scalar write can be an unused local initializer.
               let before_empty_return = keep_unused_initializers
                 && matches!(value, K(_) | Bool(_))
@@ -3100,10 +3110,10 @@ fn simplify(
                   }
                   _ => false,
                 };
-              // Keep a nil local that reserves the destination for a
-              // conditional call or the slot below a branch-local result.
+              // A local can reserve the slot below a branch-local result
+              // even when its value is ignored by the condition and body.
               let before_guard_results = keep_unused_initializers
-                && matches!(value, Nil)
+                && matches!(value, Nil | Bool(_) | K(_))
                 && match rev.last() {
                   Some((Stmt::If(test, yes, no), _)) if !test.reads().contains(*r) => {
                     [yes, no].iter().any(|arm| {
@@ -3113,10 +3123,12 @@ fn simplify(
                           ([Reg(dst)], [Call(..) | Method(..)]) if dst == r));
                       // Both arms can overwrite the same reserved local
                       // before any statement reads its initial value.
-                      first.is_some_and(assigns_call_result)
-                        || matches!(first, Some(Stmt::If(nested_test, left, right))
+                      matches!(value, Nil)
+                        && (first.is_some_and(assigns_call_result)
+                          || matches!(first, Some(Stmt::If(nested_test, left, right))
                           if !nested_test.reads().contains(*r)
                             && [left, right].iter().all(|arm| arm.first().is_some_and(assigns_call_result)))
+                        )
                         || {
                           let next = *r + 1;
                           let first = arm.iter().find(|stmt| {
@@ -3125,7 +3137,8 @@ fn simplify(
                           });
                           matches!(first, Some(Stmt::Set(to, from))
                             if matches!((to.as_slice(), from.as_slice()),
-                              ([Reg(dst)], [Call(..) | Method(..)]) if *dst == next))
+                              ([Reg(dst)], [Call(_, _, base) | Method(_, _, _, base)])
+                                if *dst == next && (matches!(value, Nil) || *base == next)))
                         }
                     })
                   }
@@ -3161,6 +3174,7 @@ fn simplify(
                 && !initialized_before_effect
                 && !between_calls
                 && !updates_local_after_call
+                && !between_field_stores
                 && !before_empty_return
                 && !after_call_result
                 && !before_iterator_or_results

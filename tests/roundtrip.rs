@@ -9363,6 +9363,70 @@ fn keeps_guard_locals_before_later_returns_and_constructor_inputs() -> Result<()
 }
 
 #[test]
+fn keeps_unused_scalars_that_reserve_slots_across_guards() -> Result<()> {
+  let sample = r#"
+    function Choose(preferred, alternate, result)
+      if preferred then
+        result.kind = preferred.kind
+      else
+        local flag = false
+        if alternate then
+          local view = alternate.GetView()
+          if Check(view) then
+            result.kind = 'accepted'
+          else
+            result.kind = 'rejected'
+          end
+        end
+      end
+      return result
+    end
+
+    function ChooseAndKeepFlag(result, option)
+      local flag = false
+      if option then
+        if option.accept then
+          result.kind = 'accepted'
+          flag = true
+          result.allowed = true
+        else
+          result.allowed = false
+        end
+      end
+      result.trace = ReadTrace()
+      return result
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, allow = {}, true
+      local view = {}
+      local function record(message) trace[#trace + 1] = message end
+      local alternate = {GetView = function() record('view'); return view end}
+      function Check(value) assert(value == view); record('check'); return allow end
+      function ReadTrace() record('trace'); return #trace end
+      local chosen = Choose({kind = 'preferred'}, alternate, {})
+      assert(chosen.kind == 'preferred' and #trace == 0)
+      assert(Choose(nil, nil, {}).kind == nil and #trace == 0)
+      assert(Choose(nil, alternate, {}).kind == 'accepted')
+      allow = false
+      assert(Choose(nil, alternate, {}).kind == 'rejected')
+
+      local writes = setmetatable({}, {__newindex = function(_, key, value) record(key .. '=' .. tostring(value)) end})
+      assert(ChooseAndKeepFlag(writes, {accept = true}) == writes)
+      assert(ChooseAndKeepFlag(writes, {accept = false}) == writes)
+      assert(ChooseAndKeepFlag(writes, nil) == writes)
+      local result = table.concat(trace, ',')
+      assert(result == 'view,check,view,check,kind=accepted,allowed=true,trace,trace=7,allowed=false,trace,trace=10,trace,trace=12')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_guard_slot_before_an_effectful_branch_call() -> Result<()> {
   let sample = r#"
     local callbacks = {}
