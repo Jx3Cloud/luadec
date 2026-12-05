@@ -2113,9 +2113,9 @@ fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)
   Some((producer, Stmt::Set(targets, values.to_vec())))
 }
 
-// In a two-field assignment Lua can store the last scalar directly and then
-// copy the first staged result. The receivers were both resolved before
-// either store, so a pair of sequential source assignments would differ.
+// The second value of a two-field assignment can already be inlined into its
+// store. Both receivers were resolved before the values, so the assignment
+// must keep those reads ahead of any call and still store the right field first.
 fn staged_field_pair(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   fn target<'a>(store: &'a Stmt, receiver: &Stmt) -> Option<(usize, usize, Expr, &'a Expr)> {
     let (Stmt::Set(to, from), Stmt::Set(slots, inputs)) = (store, receiver) else {
@@ -2152,13 +2152,14 @@ fn staged_field_pair(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   let ([Reg(result)], [first]) = (scratch.as_slice(), staged.as_slice()) else {
     return None;
   };
+  let temporaries = crate::registers::range(left, right + 2);
   if right != left + 1
     || *first_result != right + 1
     || result != first_result
     || left_key >= right_key
-    || !matches!(last, K(_) | Bool(_) | Nil)
+    || !matches!(last, K(_) | Bool(_) | Nil | Call(..) | Method(..))
       && !matches!(last, Reg(r) | RetainedLocal(r) if *r < left)
-    || (live | first.reads()) & crate::registers::range(left, right + 2) != Live::EMPTY
+    || (live | first.reads() | last.reads()) & temporaries != Live::EMPTY
   {
     return None;
   }
@@ -2228,9 +2229,37 @@ fn staged_local_field_pair(
   ))
 }
 
-// A multiple-result call can follow table operands already evaluated for
-// the left-hand side. Recover the assignment without moving any table read
-// past the call or changing the right-to-left order of the stores.
+// The last call can supply all the results or follow scalar values that
+// already occupy the first result slots.
+fn staged_call_values(body: &[Stmt], base: usize, count: usize) -> Option<(usize, Vec<Expr>)> {
+  let (last, before) = body.split_last()?;
+  let Stmt::Set(results, _) = last else {
+    return None;
+  };
+  let prefix = count.checked_sub(results.len())?;
+  let start = before.len().checked_sub(prefix)?;
+  let tail = copied_results(last, base + prefix, results.len())?;
+  let mut values = Vec::with_capacity(prefix + tail.len());
+  for (offset, stmt) in before[start..].iter().enumerate() {
+    let Stmt::Set(to, from) = stmt else {
+      return None;
+    };
+    let ([Reg(slot)], [value @ (Reg(_) | RetainedLocal(_) | K(_) | Nil | Bool(_))]) =
+      (to.as_slice(), from.as_slice())
+    else {
+      return None;
+    };
+    if *slot != base + offset {
+      return None;
+    }
+    values.push(value.clone());
+  }
+  values.extend_from_slice(tail);
+  Some((start, values))
+}
+
+// Recover calls and stores without moving any receiver read past the call
+// or changing the right-to-left order of the stores.
 fn staged_field_assignment(body: &[Stmt], live: Live, parameters: Live) -> Option<(usize, Stmt)> {
   let mut base = None;
   let mut targets = Vec::new();
@@ -2261,9 +2290,8 @@ fn staged_field_assignment(body: &[Stmt], live: Live, parameters: Live) -> Optio
   if fields == 0 || count < 2 {
     return None;
   }
-  let producer = body.len().checked_sub(count + 1)?;
-  let values = copied_results(&body[producer], base, count)?;
-  let occupied = live | reads(values);
+  let (producer, values) = staged_call_values(&body[..body.len() - count], base, count)?;
+  let occupied = live | reads(&values);
   // Literal keys on ordinary parameter slots need no receiver temporaries.
   // The parallel assignment keeps Lua's right-to-left stores and restores
   // the order in which the compiler sees the field names.
@@ -2273,7 +2301,7 @@ fn staged_field_assignment(body: &[Stmt], live: Live, parameters: Live) -> Optio
     })
     && occupied & crate::registers::range(base, base + count) == Live::EMPTY
   {
-    return Some((producer, Stmt::Set(targets.into_iter().cloned().collect(), values.to_vec())));
+    return Some((producer, Stmt::Set(targets.into_iter().cloned().collect(), values)));
   }
   let first_table = base.checked_sub(fields)?;
   let start = producer.checked_sub(fields)?;
@@ -2284,6 +2312,8 @@ fn staged_field_assignment(body: &[Stmt], live: Live, parameters: Live) -> Optio
 
   // Lua evaluates the indexed targets from left to right before the call,
   // even when only some destinations are fields.
+  let lower_register =
+    |expr: &Expr| matches!(expr, Reg(slot) | RetainedLocal(slot) if *slot < first_table);
   let mut staged = (first_table..base).zip(&body[start..producer]);
   let targets = targets
     .into_iter()
@@ -2293,8 +2323,12 @@ fn staged_field_assignment(body: &[Stmt], live: Live, parameters: Live) -> Optio
           return None;
         };
         match (to.as_slice(), from.as_slice()) {
-          ([Reg(dst)], [receiver @ (Up(_) | Global(_))])
-            if *dst == slot && matches!(table.as_ref(), Reg(table) if *table == slot) =>
+          ([Reg(dst)], [receiver])
+            if *dst == slot
+              && matches!(table.as_ref(), Reg(table) if *table == slot)
+              && (matches!(receiver, Up(_) | Global(_))
+                || matches!(receiver, Field(table, index) if lower_register(table)
+                  && (lower_register(index) || matches!(index.as_ref(), K(k) if *k < 256)))) =>
           {
             Some(Field(Box::new(receiver.clone()), key.clone()))
           }
@@ -2305,7 +2339,7 @@ fn staged_field_assignment(body: &[Stmt], live: Live, parameters: Live) -> Optio
       _ => Some(target.clone()),
     })
     .collect::<Option<Vec<_>>>()?;
-  Some((start, Stmt::Set(targets, values.to_vec())))
+  Some((start, Stmt::Set(targets, values)))
 }
 
 // Look for the register in the first test of the choice. A register used

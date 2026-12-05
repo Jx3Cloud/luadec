@@ -5959,6 +5959,61 @@ fn recovers_parallel_field_stores_on_a_local_receiver() -> Result<()> {
 }
 
 #[test]
+fn recovers_staged_table_receivers_before_parallel_call_results() -> Result<()> {
+  let sample = r#"
+    function Layout(width, image)
+      Panel.x, Panel.y = width, image:GetHeight()
+    end
+
+    function Upgrade(slots, key)
+      slots[key].row, slots[key].col = Read()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      local function target(name)
+        return setmetatable({}, {__newindex = function(_, field, value)
+          record(name .. '.' .. field .. '=' .. value)
+        end})
+      end
+      local left, right = target('left'), target('right')
+      local reads = 0
+      setfenv(Layout, setmetatable({}, {__index = function(_, key)
+        assert(key == 'Panel')
+        reads = reads + 1
+        record('panel' .. reads)
+        return reads == 1 and left or right
+      end}))
+      local image = {GetHeight = function()
+        record('height')
+        return 47, 'unused'
+      end}
+      Layout(81, image)
+      reads = 0
+      local slots = setmetatable({}, {__index = function(_, key)
+        assert(key == 9)
+        reads = reads + 1
+        record('slot' .. reads)
+        return reads == 1 and left or right
+      end})
+      function Read()
+        record('read')
+        return 3, 5, 'unused'
+      end
+      Upgrade(slots, 9)
+      local result = table.concat(trace, ',')
+      assert(result == 'panel1,panel2,height,right.y=47,left.x=81,slot1,slot2,read,right.col=5,left.row=3')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
   let sample = r#"
     local last
