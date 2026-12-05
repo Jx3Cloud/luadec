@@ -470,6 +470,31 @@ impl Lift<'_> {
     body
   }
 
+  // A failed guard can jump directly to the iterator exit when the
+  // guarded code and the skipped arm share the same final break.
+  pub(super) fn terminal_shared_break(
+    &mut self,
+    start: usize,
+    end: usize,
+    exit: usize,
+    depth: usize,
+  ) -> Option<Vec<Stmt>> {
+    let last = end.checked_sub(1)?;
+    if self.iterator_latch(exit) != Some(end)
+      || start >= last
+      || !matches!(self.ins(last), Some((22, ..)))
+      || self.target(last) != Some(exit)
+    {
+      return None;
+    }
+    let budget = self.graph_budget;
+    let body = self.region(start, last, depth, Some(exit));
+    if body.is_none() {
+      self.graph_budget = budget;
+    }
+    body
+  }
+
   fn next_guard_test(&self, start: usize, end: usize) -> Option<usize> {
     for pc in start..end.saturating_sub(1).min(start + 32) {
       let (op, _, _, _, _) = self.ins(pc)?;

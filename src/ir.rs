@@ -1330,6 +1330,12 @@ impl<'a> Lift<'a> {
                 pc = end;
                 continue;
               }
+              if let Some(yes) = self.terminal_shared_break(pc + 2, end, dest, depth + 1) {
+                body.push(Stmt::If(cond, yes, vec![]));
+                body.push(Stmt::Break);
+                pc = end;
+                continue;
+              }
               body.push(Stmt::If(negate(cond), vec![Stmt::Break], vec![]));
               pc += 2;
               continue;

@@ -7977,6 +7977,82 @@ fn recovers_an_else_break_after_the_last_guard_in_a_for_loop() -> Result<()> {
 }
 
 #[test]
+fn recovers_a_shared_break_after_a_conditional_loop_body() -> Result<()> {
+  let sample = r#"
+    function SendEvent(source, wanted)
+      local entries = source.GetEntries()
+      if not entries then return end
+      local row = nil
+      for _, entry in pairs(entries) do
+        if entry.id == wanted then
+          row = GetRow(entry.key)
+          if row then row.Fire(2001, 0, 4) end
+          break
+        end
+      end
+    end
+
+    function SendWithEarlyBreak(source, wanted)
+      local entries = source.GetEntries()
+      if not entries then return end
+      local row = nil
+      for _, entry in pairs(entries) do
+        if entry.id == wanted then
+          row = GetRow(entry.key)
+          if not row then break end
+          row.Fire(2001, 0, 4)
+          break
+        end
+      end
+    end
+
+    function SendNumbered(entries, wanted)
+      local row = nil
+      for index = 1, #entries do
+        local entry = entries[index]
+        if entry.id == wanted then
+          row = GetRow(entry.key)
+          if row then row.Fire(2001, 0, 4) end
+          break
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local function run(callback, found)
+        local trace = {}
+        function GetRow(key)
+          assert(key == "match", "iteration continued after the first match")
+          trace[#trace + 1] = key
+          if found then
+            return {Fire = function(event, first, second)
+              assert(event == 2001 and first == 0 and second == 4)
+              trace[#trace + 1] = "fire"
+            end}
+          end
+        end
+        callback({{id = 1}, {id = 2, key = "match"}, {id = 2, key = "unread"}}, 2)
+        return table.concat(trace, ",")
+      end
+      pairs = ipairs
+      SendEvent({GetEntries = function() end}, 2)
+      for _, send in ipairs({SendEvent, SendWithEarlyBreak}) do
+        local function wrapped(entries, wanted)
+          send({GetEntries = function() return entries end}, wanted)
+        end
+        assert(run(wrapped, true) == "match,fire" and run(wrapped, false) == "match")
+      end
+      assert(run(SendNumbered, true) == "match,fire" and run(SendNumbered, false) == "match")
+      return "checked"
+    "#,
+    &["break"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn breaks_exit_their_own_loops_with_live_values() -> Result<()> {
   check(
     include_str!("fixtures/break.lua"),
