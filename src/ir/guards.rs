@@ -68,7 +68,7 @@ impl Lift<'_> {
 
   // Expressions prepared for a call, return or store use free slots. If
   // the fallthrough starts above a tested register, it can still be a local.
-  fn branch_value_base(&self, mut test: usize) -> Option<usize> {
+  pub(super) fn branch_value_base(&self, mut test: usize) -> Option<usize> {
     for _ in 0..8 {
       let start = test + 2;
       let jump = self.target(test + 1)?;
@@ -95,6 +95,7 @@ impl Lift<'_> {
           .or_else(|| self.disjunction_value_base(test, start, jump))
           .or_else(|| self.comparison_base_after_update(test, start, jump))
           .or_else(|| self.branch_base_after_writes(test, start, jump))
+          .or_else(|| self.branch_base_after_nested_tests(test, start, jump))
           .or_else(|| self.boolean_choice_base(test, start, jump));
       }
 
@@ -279,6 +280,51 @@ impl Lift<'_> {
     self
       .prepared_value_base(next, end)
       .filter(|&base| base > tested)
+  }
+
+  fn branch_base_after_nested_tests(
+    &self,
+    test: usize,
+    mut start: usize,
+    mut end: usize,
+  ) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (28, result, _, 2, _) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    let tests_result = match self.ins(test)? {
+      (26, tested, ..) => tested == result,
+      (23..=25, _, left, right, _) => left == result || right == result,
+      _ => false,
+    };
+    if !tests_result {
+      return None;
+    }
+    for _ in 0..8 {
+      let (23..=25, _, left, right, _) = self.ins(start)? else {
+        return None;
+      };
+      // These comparisons need no setup and leave the guard result untouched.
+      if [left, right]
+        .into_iter()
+        .any(|r| (result..256).contains(&r))
+        || self.ins(start + 1)?.0 != 22
+      {
+        return None;
+      }
+      let jump = self.target(start + 1)?;
+      start += 2;
+      if jump <= start || jump > end {
+        return None;
+      }
+      end = jump;
+      if let Some(base) = self.prepared_value_base(start, end) {
+        return (base == result + 1).then_some(base);
+      }
+    }
+    None
   }
 
   fn prepared_value_base(&self, start: usize, end: usize) -> Option<usize> {

@@ -6410,6 +6410,89 @@ fn scopes_a_captured_method_result_in_an_elseif_arm() -> Result<()> {
 }
 
 #[test]
+fn preserves_locals_used_before_guarded_calls() -> Result<()> {
+  let sample = r#"
+    function OpenAction(quiet)
+      if IsOpen() then return end
+      local window = Windows.OpenPanelView('ActionWindow')
+      window.startTime = ReadClock()
+      if not quiet then PlayCue(AUDIO_SETTINGS.SOUND_CHANNEL, cues.OnShow) end
+    end
+
+    function OpenInline(quiet)
+      Windows.OpenPanelView('InlineWindow').startTime = ReadClock()
+      if not quiet then PlayCue(AUDIO_SETTINGS.SOUND_CHANNEL, cues.OnShow) end
+    end
+
+    function OnKey()
+      local name = this:GetName()
+      local key = FormatInputName(Desktop.GetInputKey())
+      if key == 'Enter' then
+        if name == 'Min' then
+          SetMin(this)
+        elseif name == 'Max' then
+          SetMax(this)
+        end
+      end
+    end
+
+    function OnInlineKey()
+      local name = this:GetName()
+      if FormatInputName(Desktop.GetInputKey()) == 'Enter' then
+        if name == 'Min' then SetMin(this) end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(event) trace[#trace + 1] = event end
+      local open, now = true, 0
+      function IsOpen() return open end
+      Windows = {OpenPanelView = function(name)
+        record(name)
+        return setmetatable({}, {__newindex = function(_, key, value) record(key .. '=' .. value) end})
+      end}
+      AUDIO_SETTINGS, cues = {SOUND_CHANNEL = 'ui'}, {OnShow = 'open'}
+      function PlayCue(channel, action) record(channel .. '/' .. action) end
+      function ReadClock() now = now + 7; return now end
+      OpenAction(false)
+      assert(#trace == 0)
+      open = false
+      OpenAction(false)
+      OpenAction(true)
+      OpenInline(false)
+      assert(table.concat(trace, ',') ==
+        'ActionWindow,startTime=7,ui/open,ActionWindow,startTime=14,InlineWindow,startTime=21,ui/open')
+
+      trace = {}
+      local key = 'Escape'
+      this = {name = 'Min', GetName = function(self) assert(self == this); return self.name end}
+      Desktop = {GetInputKey = function() record('key'); return key, true end}
+      function FormatInputName(a, modified) assert(modified == true); return a end
+      function SetMin(edit) assert(edit == this and edit.name == 'Min'); record('min') end
+      function SetMax(edit) assert(edit == this and edit.name == 'Max'); record('max') end
+      OnKey()
+      key = 'Enter'
+      OnKey()
+      OnInlineKey()
+      this.name = 'Max'
+      OnKey()
+      this.name = 'Other'
+      OnKey()
+      assert(table.concat(trace, ',') == 'key,key,min,key,min,key,max,key')
+      return 'checked'
+    "#,
+    &[
+      " = FormatInputName(Desktop.GetInputKey())",
+      "Windows.OpenPanelView(\"InlineWindow\").startTime",
+    ],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_call_result_assignments_before_arithmetic() -> Result<()> {
   let sample = r#"
     function AfterAssignment(t, update)

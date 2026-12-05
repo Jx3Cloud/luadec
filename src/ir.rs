@@ -1491,11 +1491,23 @@ impl<'a> Lift<'a> {
               .and_then(|prev| self.ins(prev))
               .is_some_and(|(op, dest, _, _, _)| op == 6 && dest == a)
             && matches!(self.ins(pc + 1), Some((11, base, receiver, _, _)) if base == a + 1 && receiver < a);
-          let receiver = if before_method || self.retains_assigned_field_receiver(pc, a, c) {
-            Expr::RetainedLocal(a)
-          } else {
-            Reg(a)
-          };
+          // The guard's branch still allocates above the field receiver.
+          let before_guard = self.optimization == OptimizationLevel::Roundtrip
+            && b >= 256
+            && c == a + 1
+            && pc >= 3
+            && matches!(self.ins(pc - 3), Some((28, base, _, 2, _)) if base == a)
+            && matches!(self.ins(pc - 2), Some((4 | 5, base, ..)) if base == c)
+            && matches!(self.ins(pc - 1), Some((28, base, 1, 2, _)) if base == c)
+            && matches!(self.ins(pc + 1), Some((23..=26, ..)))
+            && matches!(self.ins(pc + 2), Some((22, ..)))
+            && self.branch_value_base(pc + 1) == Some(a + 1);
+          let receiver =
+            if before_method || before_guard || self.retains_assigned_field_receiver(pc, a, c) {
+              Expr::RetainedLocal(a)
+            } else {
+              Reg(a)
+            };
           let key = if self.retains_key_before_next_store(pc, a, b, c) {
             Expr::RetainedLocal(b)
           } else {
