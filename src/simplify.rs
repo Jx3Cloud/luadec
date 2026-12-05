@@ -4,6 +4,7 @@ use crate::func::Constant;
 use crate::ir::{binary, boolean, invert_guard, negate, Capture, Expr, Stmt};
 use crate::registers::{range, slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
+use std::collections::HashSet;
 use Expr::*;
 impl Expr {
   fn can_invert_without_not(&self) -> bool {
@@ -2350,65 +2351,6 @@ fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)
   Some((producer, Stmt::Set(targets, values.to_vec())))
 }
 
-// The second value of a two-field assignment can already be inlined into its
-// store. Both receivers were resolved before the values, so the assignment
-// must keep those reads ahead of any call and still store the right field first.
-fn staged_field_pair(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
-  fn target<'a>(store: &'a Stmt, receiver: &Stmt) -> Option<(usize, usize, Expr, &'a Expr)> {
-    let (Stmt::Set(to, from), Stmt::Set(slots, inputs)) = (store, receiver) else {
-      return None;
-    };
-    let ([Field(table, key)], [value], [Reg(slot)], [base @ (Global(_) | Up(_))]) = (
-      to.as_slice(),
-      from.as_slice(),
-      slots.as_slice(),
-      inputs.as_slice(),
-    ) else {
-      return None;
-    };
-    let (Reg(table), K(index)) = (table.as_ref(), key.as_ref()) else {
-      return None;
-    };
-    (*table == *slot).then(|| {
-      (
-        *slot,
-        *index,
-        Field(Box::new(base.clone()), key.clone()),
-        value,
-      )
-    })
-  }
-  let [.., left_table, right_table, Stmt::Set(scratch, staged), right_store, left_store] = body
-  else {
-    return None;
-  };
-  let (left, left_key, left_target, Reg(first_result)) = target(left_store, left_table)? else {
-    return None;
-  };
-  let (right, right_key, right_target, last) = target(right_store, right_table)?;
-  let ([Reg(result)], [first]) = (scratch.as_slice(), staged.as_slice()) else {
-    return None;
-  };
-  let temporaries = crate::registers::range(left, right + 2);
-  if right != left + 1
-    || *first_result != right + 1
-    || result != first_result
-    || left_key >= right_key
-    || !matches!(last, K(_) | Bool(_) | Nil | Call(..) | Method(..))
-      && !matches!(last, Reg(r) | RetainedLocal(r) if *r < left)
-    || (live | first.reads() | last.reads()) & temporaries != Live::EMPTY
-  {
-    return None;
-  }
-  Some((
-    body.len() - 5,
-    Stmt::Set(
-      vec![left_target, right_target],
-      vec![first.clone(), last.clone()],
-    ),
-  ))
-}
-
 // With local receivers, Lua can stage the first value and write the second
 // directly. The next expression must reuse the staging slot to establish
 // where the temporary ends.
@@ -2504,6 +2446,265 @@ fn staged_call_values(body: &[Stmt], base: usize, count: usize) -> Option<(usize
   }
   values.extend_from_slice(tail);
   Some((start, values))
+}
+
+fn single_store(stmt: &Stmt) -> Option<(&Expr, &Expr)> {
+  let Stmt::Set(to, from) = stmt else {
+    return None;
+  };
+  let ([target], [value]) = (to.as_slice(), from.as_slice()) else {
+    return None;
+  };
+  Some((target, value))
+}
+
+fn index_operands(target: &mut Expr) -> impl Iterator<Item = &mut Expr> {
+  match target {
+    Field(table, key) => [Some(table.as_mut()), Some(key.as_mut())],
+    _ => [None, None],
+  }
+  .into_iter()
+  .flatten()
+}
+
+// Replay the assignment's LHS preparation in source order. An indexed
+// operand evaluates into the next temporary. Assigning to a local can
+// instead save it for any earlier indexed destination that uses it.
+fn prepared_assignment_targets(
+  targets: &[&Expr],
+  producers: &[&Expr],
+  base: usize,
+  cells: Live,
+) -> Option<Vec<Expr>> {
+  let first = base - producers.len();
+  let temporaries = range(first, base);
+  let mut next = first;
+  let mut targets: Vec<_> = targets.iter().map(|target| (*target).clone()).collect();
+  for index in 0..targets.len() {
+    let (previous, current) = targets.split_at_mut(index);
+    let target = &mut current[0];
+    if let Reg(dst) = target {
+      if *dst >= first || cells.contains(*dst) {
+        return None;
+      }
+      let saved = producers.get(next - first);
+      let mut used = false;
+      for operand in previous.iter_mut().flat_map(index_operands) {
+        if matches!(operand, Reg(local) | RetainedLocal(local) if local == dst) {
+          return None;
+        }
+        if matches!(operand, Reg(slot) | RetainedLocal(slot) if *slot == next)
+          && matches!(saved, Some(Reg(local) | RetainedLocal(local)) if local == dst)
+        {
+          *operand = Reg(*dst);
+          used = true;
+        }
+      }
+      next += usize::from(used);
+    } else {
+      for operand in index_operands(target) {
+        let (Reg(slot) | RetainedLocal(slot)) = operand else {
+          continue;
+        };
+        if !temporaries.contains(*slot) {
+          continue;
+        }
+        let producer = producers[*slot - first];
+        if matches!(producer, Reg(_) | RetainedLocal(_)) {
+          continue;
+        }
+        if *slot != next || producer.reads() & (temporaries | cells) != Live::EMPTY {
+          return None;
+        }
+        *operand = producer.clone();
+        next += 1;
+      }
+    }
+  }
+  (next == base && reads(&targets) & (temporaries | cells) == Live::EMPTY).then_some(targets)
+}
+
+// Moving indexed operands into the left-hand side can change when Lua
+// interns their constants. Keep the order of their first appearances.
+fn assignment_constants_in_order(
+  prefix: &[Stmt],
+  targets: &[Expr],
+  values: &[Expr],
+  constants: &[Constant],
+) -> bool {
+  fn visit(expr: &Expr, constants: &[Constant], check: &mut impl FnMut(usize) -> bool) -> bool {
+    match expr {
+      K(index) | Global(index) => check(*index),
+      Field(table, key) | Binary(_, table, key, _) => {
+        visit(table, constants, check) && visit(key, constants, check)
+      }
+      Call(f, args, _) => {
+        visit(f, constants, check) && args.iter().all(|arg| visit(arg, constants, check))
+      }
+      Method(receiver, name, args, _) => {
+        visit(receiver, constants, check)
+          && constants
+            .iter()
+            .position(|constant| {
+              matches!(constant, Constant::String(bytes)
+            if crate::source::identifier(bytes) == Some(name.as_str()))
+            })
+            .is_some_and(&mut *check)
+          && args.iter().all(|arg| visit(arg, constants, check))
+      }
+      Unary(_, operand) | Spread(operand) => visit(operand, constants, check),
+      Table { fields, .. } => fields.iter().all(|(key, value)| {
+        key.as_ref().is_none_or(|key| visit(key, constants, check))
+          && visit(value, constants, check)
+      }),
+      _ => true,
+    }
+  }
+  let mut seen = HashSet::new();
+  for stmt in prefix {
+    if let Stmt::Set(lhs, rhs) = stmt {
+      for expr in lhs.iter().chain(rhs) {
+        visit(expr, constants, &mut |index| {
+          seen.insert(index);
+          true
+        });
+      }
+    }
+  }
+  let mut last = None;
+  targets.iter().chain(values).all(|expr| {
+    visit(expr, constants, &mut |index| {
+      if !seen.insert(index) {
+        return true;
+      }
+      let ordered = last.is_none_or(|last| last < index);
+      last = Some(index);
+      ordered
+    })
+  })
+}
+
+fn staged_indexed_assignment(
+  body: &[Stmt],
+  following: &[(Stmt, Live)],
+  live: Live,
+  settings: &Simplification<'_>,
+) -> Option<(usize, Stmt)> {
+  let (Field(..), Reg(base)) = single_store(body.last()?)? else {
+    return None;
+  };
+  let base = *base;
+  let valid_target = |target: &Expr| match target {
+    Field(table, key) => {
+      matches!(table.as_ref(), Reg(slot) if *slot < base)
+        && matches!(key.as_ref(), Reg(_) | RetainedLocal(_) | K(_))
+        && (target.reads() & !Live::below(base)) == Live::EMPTY
+    }
+    Reg(dst) => *dst < base,
+    Global(_) | Up(_) => true,
+    _ => false,
+  };
+  let mut targets = Vec::new();
+  for stmt in body.iter().rev() {
+    let Some((target, Reg(value))) = single_store(stmt) else {
+      break;
+    };
+    if *value != base + targets.len() || !valid_target(target) {
+      break;
+    }
+    targets.push(target);
+  }
+  let before_stores = &body[..body.len() - targets.len()];
+  let (producer, values) =
+    if let Some(results) = staged_call_values(before_stores, base, targets.len()) {
+      results
+    } else {
+      let (last, staged) = before_stores.split_last()?;
+      let (target, value) = single_store(last)?;
+      if !valid_target(target)
+        || !matches!(
+          value,
+          Reg(_) | RetainedLocal(_) | K(_) | Bool(_) | Nil | Call(..) | Method(..)
+        )
+      {
+        return None;
+      }
+      let producer = staged.len().checked_sub(targets.len())?;
+      let mut values = staged[producer..]
+        .iter()
+        .enumerate()
+        .map(|(offset, stmt)| {
+          let (Reg(slot), value) = single_store(stmt)? else {
+            return None;
+          };
+          (*slot == base + offset).then(|| value.clone())
+        })
+        .collect::<Option<Vec<_>>>()?;
+      values.push(value.clone());
+      targets.push(target);
+      (producer, values)
+    };
+  if targets.len() < 2 {
+    return None;
+  }
+
+  let indexed = targets.iter().fold(Live::EMPTY, |slots, target| {
+    slots
+      | match target {
+        Field(..) => target.reads(),
+        _ => Live::EMPTY,
+      }
+  });
+  let reuses = |slot| {
+    following_call_at(following, slot)
+      || match following.last() {
+        Some((Stmt::For(first, ..) | Stmt::Each(first, ..), _)) => {
+          first.checked_sub(3) == Some(slot)
+        }
+        Some((Stmt::If(test, ..), _)) => guard_call_at(test, slot),
+        Some((
+          Stmt::Return {
+            base: Some(start),
+            values,
+          },
+          _,
+        )) => *start == slot && (values.len() > 1 || matches!(values.as_slice(), [Spread(_)])),
+        _ => false,
+      }
+  };
+  // A following statement that allocates at this base proves the prepared
+  // operands were temporary. An adjacent write alone does not prove that.
+  let mut prepared = Vec::new();
+  let mut slot = base;
+  loop {
+    slot = slot.checked_sub(1)?;
+    let index = producer.checked_sub(prepared.len() + 1)?;
+    let (Reg(dst), value) = single_store(&before_stores[index])? else {
+      return None;
+    };
+    if *dst != slot || !indexed.contains(slot) {
+      return None;
+    }
+    prepared.push(value);
+    // A pair of nonlocal receivers also exposes the staging base without a
+    // subsequent allocation. Lua loads both before storing either field.
+    let nonlocal_pair = matches!(prepared.as_slice(), [Global(_) | Up(_), Global(_) | Up(_)])
+      && matches!(targets.as_slice(), [Field(left, left_key), Field(right, right_key)]
+        if matches!((&**left, &**right, &**left_key, &**right_key),
+          (Reg(a), Reg(b), K(x), K(y)) if *a == slot && *b == slot + 1 && x < y));
+    if reuses(slot) || nonlocal_pair {
+      break;
+    }
+  }
+  let temporaries = range(slot, base + targets.len());
+  if (live | reads(&values) | settings.cells) & temporaries != Live::EMPTY {
+    return None;
+  }
+  prepared.reverse();
+  let recovered = prepared_assignment_targets(&targets, &prepared, base, settings.cells)?;
+  let start = producer - prepared.len();
+  assignment_constants_in_order(&body[..start], &recovered, &values, settings.constants)
+    .then_some((start, Stmt::Set(recovered, values)))
 }
 
 // Lua interns the field keys on the left before it emits the method lookup
@@ -3020,7 +3221,8 @@ fn simplify(
       // and no longer expose the call's original result registers.
       let following_call_base = recovered_call_base.take();
       let mut call_base = None;
-      let assignment = staged_assignment(&remaining, live | pins)
+      let assignment = staged_indexed_assignment(&remaining, &rev, live | pins, settings)
+        .or_else(|| staged_assignment(&remaining, live | pins))
         .or_else(|| staged_nonlocal_assignment(&remaining, live | pins))
         .or_else(|| {
           staged_field_assignment(
@@ -3036,7 +3238,6 @@ fn simplify(
             (start, assignment)
           })
         })
-        .or_else(|| staged_field_pair(&remaining, live | pins))
         .or_else(|| staged_local_field_pair(&remaining, &rev, live | pins, cells));
       let mut s = if let Some((start, assignment)) = assignment {
         remaining.truncate(start);

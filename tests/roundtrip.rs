@@ -295,6 +295,196 @@ fn retains_scalar_writes_below_guard_call_base() -> Result<()> {
 }
 
 #[test]
+fn generated_parallel_assignments_preserve_lookup_and_store_order() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(label) trace[#trace + 1] = label end
+    local function receiver(name)
+      return setmetatable({}, {
+        __index = function(_, key) record("read " .. name .. "." .. key); return 17 end,
+        __newindex = function(_, key, value) record("write " .. name .. "." .. key .. "=" .. value) end,
+      })
+    end
+    local receivers = {
+      size = receiver("size"), width = receiver("width"), height = receiver("height"),
+      first = receiver("first"), second = receiver("second"), alternate = receiver("alternate"),
+    }
+    local function get(_, key)
+      record("get " .. key)
+      return receivers[key]
+    end
+    local frame = setmetatable({}, {
+      __index = get,
+      __newindex = function(_, key, value) record("write frame." .. key .. "=" .. value) end,
+    })
+    receivers.GetInstance = function() record("instance"); return 11 end
+    receivers.GetPosition = function() record("position"); return 23 end
+    receivers.UpdateSize = function() record("update") end
+    local nextKey = "first"
+    function SizeKey()
+      local key = nextKey
+      nextKey = "second"
+      record("key " .. key)
+      return key
+    end
+    function Dimensions(table)
+      assert(table == frame)
+      record("dimensions")
+      receivers.size, receivers.first, receivers.second = receivers.alternate, receivers.alternate, receivers.alternate
+      return 31, 47
+    end
+    local a, b, c, d = Resize(frame, 5, 7)
+    if a == frame then assert(b == nil) else assert(a == 11 and b == 17 and c == 17) end
+    if d then assert(d == 23) end
+    return table.concat(trace, ",")
+  "#;
+  for destinations in [
+    "frame.w, frame.h",
+    "frame.size.w, frame.size.h",
+    "frame.width.value, frame.height.value",
+    "frame[SizeKey()].w, frame[SizeKey()].h",
+  ] {
+    for (prefix, result) in [
+      ("", "frame"),
+      (
+        "local instance = frame:GetInstance()\nlocal w0, h0 = frame.size.w, frame.size.h",
+        "instance, w0, h0",
+      ),
+      (
+        "local instance = frame:GetInstance()\nlocal w0, h0 = frame.size.w, frame.size.h",
+        "instance, w0, h0, frame:GetPosition()",
+      ),
+    ] {
+      for values in ["w, h", "h, w", "Dimensions(frame)"] {
+        let sample = format!(
+          r#"
+          function Resize(frame, w, h)
+            {prefix}
+            {destinations} = {values}
+            frame:UpdateSize()
+            return {result}
+          end
+          "#,
+        );
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &["function Resize("]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn generated_parallel_assignments_keep_conflicting_indexed_operands() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function indexed(name)
+      return setmetatable({}, {
+        __newindex = function(_, key, value) trace[#trace + 1] = name .. "." .. key .. "=" .. value end,
+      })
+    end
+    local frame, replacement = indexed("old"), indexed("new")
+    rawset(frame, "size", indexed("size"))
+    function Replacement(table, key)
+      assert(table == frame and key == "w")
+      trace[#trace + 1] = "results"
+      return 31, replacement, "newKey"
+    end
+    function Update(table, key)
+      trace[#trace + 1] = (table == frame and "old" or "new") .. ":" .. key
+    end
+    local actual, key = UpdateFields(frame, "w", 5, 7, replacement, "newKey")
+    if actual then Update(actual, key) end
+    return table.concat(trace, ",")
+  "#;
+  for assignment in [
+    "frame.w, frame = w, replacement",
+    "frame[key], key = w, newKey",
+    "frame[key], frame, key = w, replacement, newKey",
+    "frame[key], frame, key = Replacement(frame, key)",
+    "frame[key], frame.w, frame, key = w, h, replacement, newKey",
+    "frame.size[key], frame.size.w, key = w, h, newKey",
+  ] {
+    for after in ["return frame, key", "Update(frame, key)", ""] {
+      let sample = format!(
+        r#"
+        function UpdateFields(frame, key, w, h, replacement, newKey)
+          {assignment}
+          {after}
+        end
+        "#,
+      );
+      check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+      check(&sample, exercise, &["function UpdateFields("]).with_context(|| sample.clone())?;
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn generated_parallel_assignments_with_three_to_five_destinations() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(event) trace[#trace + 1] = event end
+    local function write(name, key, value) record(name .. "." .. key .. "=" .. tostring(value)) end
+    local frame = setmetatable({}, {
+      __index = function(_, key)
+        record("read " .. key)
+        return setmetatable({}, {__newindex = function(_, field, value) write(key, field, value) end})
+      end,
+      __newindex = function(_, key, value) write("frame", key, value) end,
+    })
+    function Pick(index)
+      record("pick " .. index)
+      return "slot" .. index
+    end
+    function Values(table, key)
+      assert(table == frame and key == "initial")
+      record("values")
+      return 31, 37, 41, 43, 47
+    end
+    local actual, key = Probe(frame, "initial", 11, 13, 17, 19, 23)
+    record(actual == frame and "frame" or tostring(actual))
+    record(tostring(key))
+    return table.concat(trace, ",")
+  "#;
+  for count in 3..=5 {
+    for computed in [false, true] {
+      for replaced in [None, Some("frame"), Some("key")] {
+        let field_count = count - usize::from(replaced.is_some());
+        let destinations = (0..field_count)
+          .map(|index| {
+            if computed {
+              format!("frame[Pick({})].value", index + 1)
+            } else if index == 0 {
+              "frame[key]".into()
+            } else {
+              format!("frame.slot{index}.value")
+            }
+          })
+          .chain(replaced.into_iter().map(str::to_owned))
+          .collect::<Vec<_>>()
+          .join(", ");
+        let scalars = ["a", "b", "c", "d", "e"][..count].join(", ");
+        for values in [&scalars, "Values(frame, key)"] {
+          let sample = format!(
+            r#"
+            function Probe(frame, key, a, b, c, d, e)
+              {destinations} = {values}
+              return frame, key
+            end
+            "#,
+          );
+          check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+          check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn recovers_parallel_field_pair_before_call_guard() -> Result<()> {
   let sample = r#"
     function RecordQuota(actor, record, cap)
