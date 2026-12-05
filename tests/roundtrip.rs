@@ -1219,6 +1219,83 @@ fn keeps_nil_initialized_locals_before_assignment() -> Result<()> {
 }
 
 #[test]
+fn preserves_unused_local_copies_in_roundtrip_mode() -> Result<()> {
+  let sample = r#"
+    function Pick(useCurrent)
+      local entry, owner
+      if useCurrent then
+        entry = GetCurrent()
+        owner = entry
+      else
+        entry = GetFallback()
+        owner = entry.Owner
+      end
+      return entry
+    end
+
+    function Send(target, mode)
+      if not target then return end
+      target.Default(mode)
+      local count = math.floor(target.Value)
+      local spare = mode
+      if count >= 109 then target.Alert(mode) end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      local current = {label = "current"}
+      local fallback = setmetatable({label = "fallback"}, {__index = function(_, key)
+        assert(key == "Owner")
+        record("owner")
+        return nil
+      end})
+      function GetCurrent() record("current"); return current end
+      function GetFallback() record("fallback"); return fallback end
+      assert(Pick(true) == current and Pick(false) == fallback)
+      local target = {
+        Default = function(mode) record("default " .. mode) end,
+        Alert = function(mode) record("alert " .. mode) end,
+      }
+      Send(nil, "skipped")
+      target.Value = 108.9
+      Send(target, "below")
+      target.Value = 109.2
+      Send(target, "above")
+      local result = table.concat(trace, ",")
+      assert(result == "current,fallback,owner,default below,default above,alert above", result)
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)?;
+
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let mut recovered = Vec::new();
+  reconstruct_with_optimization(&original, &mut recovered, OptimizationLevel::Readable)?;
+  let optimized = Chunk::decode(&lua.load(&recovered).into_function()?.dump(true))?;
+  for (prototype, copy) in [(0, abc(0, 2, 1, 0)), (1, abc(0, 3, 1, 0))] {
+    let occurrences = |f: &Function| {
+      f.code
+        .iter()
+        .filter(|&&instruction| instruction == copy)
+        .count()
+    };
+    assert_eq!(
+      occurrences(&original.main.children[prototype]),
+      occurrences(&optimized.main.children[prototype]) + 1,
+      "{}",
+      String::from_utf8_lossy(&recovered),
+    );
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_unused_copies_until_a_parallel_call_assignment_is_recovered() -> Result<()> {
   let sample = r#"
     function Update(actor)

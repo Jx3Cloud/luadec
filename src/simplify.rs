@@ -2242,6 +2242,10 @@ fn simplify(
                 }
                 _ => false,
               };
+              // A copy from a known local can reserve a register even
+              // when its destination is never read.
+              let preserve_local_copy =
+                keep_unused_initializers && matches!(value, RetainedLocal(_));
               // The receiver copy from SELF remains until the method call is folded.
               let following_assignment = match rev.as_slice() {
                 [.., (call @ Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]
@@ -2375,6 +2379,7 @@ fn simplify(
               if !overwritten_in_branches
                 && !initialized_before_assignment
                 && !assigned_call
+                && !preserve_local_copy
                 && !adjacent_local
                 && !clears_local
                 && !initialized_before_effect
