@@ -248,6 +248,99 @@ fn roundtrip_distinguishes_identical_code_from_unreachable_code() -> Result<()> 
 }
 
 #[test]
+fn roundtrip_explains_boolean_conversion_bytecode() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let lua = Lua::new();
+  let bytes = lua
+    .load("return function(flag) return not not flag end")
+    .into_function()?
+    .dump(true);
+  let plain = Chunk::decode(&bytes)?;
+  let mut branched = Chunk::decode(&bytes)?;
+  let child = &mut branched.main.children[0];
+  let start = child
+    .code
+    .windows(2)
+    .position(|w| w.iter().all(|word| word & 63 == 19))
+    .unwrap();
+  let result = (child.code[start] >> 6) & 255;
+  let input = child.code[start] >> 23;
+  let abc = |op: u32, a: u32, b: u32, c: u32| op | (a << 6) | (b << 23) | (c << 14);
+  let jump = |offset: u32| 22 | ((131_071 + offset) << 14);
+  child.code.splice(
+    start..start + 2,
+    [
+      abc(26, input, 0, 0),
+      jump(1),
+      jump(3),
+      abc(2, result, 0, 0),
+      jump(2),
+      abc(2, result, 0, 1),
+      abc(2, result, 1, 0),
+    ],
+  );
+  child.lines.clear();
+  child.locals.clear();
+  assert!(child.instructions_differ_only_in_boolean_coercion(&plain.main.children[0]));
+  let executable = branched.encode(branched.layout)?;
+  let coerces: mlua::Function = lua.load(&executable).eval()?;
+  for (value, expected) in [
+    (mlua::Value::Nil, false),
+    (mlua::Value::Boolean(false), false),
+    (mlua::Value::Integer(0), true),
+    (mlua::Value::String(lua.create_string("")?), true),
+  ] {
+    assert_eq!(coerces.call::<_, bool>(value)?, expected);
+  }
+
+  let foreign = Layout {
+    little_endian: !branched.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..branched.layout
+  };
+  let path = dir.path().join("coercion.luac");
+  for layout in [branched.layout, foreign] {
+    fs::write(&path, branched.encode(layout)?)?;
+    for mode in ["-O0", "-O3"] {
+      let output = Command::new(env!("CARGO_BIN_EXE_luadec"))
+        .args([
+          "--roundtrip",
+          "--roundtrip-details",
+          "--require-identical",
+          mode,
+        ])
+        .arg(&path)
+        .output()?;
+      assert!(!output.status.success());
+      let row: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+      assert_eq!(row["status"], "different");
+      assert_eq!(row["boolean_coercion_only"], true);
+      assert_eq!(
+        row["prototype_differences"][0]["boolean_coercion_only"],
+        true
+      );
+      assert_eq!(row["prototype_differences"][0]["prototype"], "main.0");
+    }
+  }
+
+  let mut with_entry = Chunk::decode(&executable)?;
+  let mut with_jump = Chunk::decode(&bytes)?;
+  let left = &mut with_entry.main.children[0];
+  let right = &mut with_jump.main.children[0];
+  left.code.insert(start, jump(0));
+  right.code.insert(start, jump(0));
+  assert!(left.instructions_differ_only_in_boolean_coercion(right));
+  left.code[start] = jump(1);
+  assert!(!left.instructions_differ_only_in_boolean_coercion(right));
+  left.code[start] = jump(0);
+  left.code[start + 1 + 3] = abc(2, result, 1, 0);
+  assert!(!left.instructions_differ_only_in_boolean_coercion(right));
+  Ok(())
+}
+
+#[test]
 fn roundtrip_exports_in_the_original_layout_and_preserves_the_tree() -> Result<()> {
   let dir = tempfile::tempdir()?;
   let input = dir.path().join("original");

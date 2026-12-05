@@ -1,5 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
 
+mod boolean;
+
 pub const LUA: &[u8; 4] = b"\x1bLua";
 
 /// The six scalar settings in the Lua 5.1 chunk header. Sizes are bytes.

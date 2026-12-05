@@ -28,6 +28,8 @@ cargo run --release -p luadec -- --roundtrip extracted/scripts > roundtrip.jsonl
 
 The command reconstructs and recompiles each local Lua 5.1 chunk. Each report row records whether decoding and re-encoding reproduced the input bytes and whether the recompiled executable structure matches. The source comparison uses the layouts declared by the two chunks, ignores debug metadata, and compares function signatures, instructions, constants, and child prototypes. `unreachable_suffix_only` identifies differences confined to code that control flow cannot reach. Add `--require-identical` to make any executable difference fail the command. A chunk using a different Lua number model receives its own status.
 
+The `boolean_coercion_only` field identifies chunks whose differing instructions normalize to the same boolean conversion and matching branch destinations. This comparison covers the two encodings that use either a truthiness test with boolean loads or two `NOT` instructions. With `--roundtrip-details`, the same field identifies individual prototypes. These results still have status `different` and fail `--require-identical`.
+
 Use `--roundtrip-details` to locate differences by prototype path. Paths such as `main.0.2` use zero-based child indices, as in the disassembly. Each entry gives the first differing instruction word or constant index, both sizes, and both signatures in the order upvalues, parameters, vararg flags, and stack slots. A change in the number of child functions appears on their parent.
 
 To run the bytecode produced from the recovered source, write it to a new tree.

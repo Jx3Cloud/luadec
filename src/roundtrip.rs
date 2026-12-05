@@ -15,19 +15,30 @@ use std::{
 struct Differences {
   signature: usize,
   code: usize,
+  boolean_coercions: usize,
   constants: usize,
   children: usize,
   prototypes: Option<Vec<Value>>,
 }
 
 impl Differences {
-  fn compare(&mut self, original: &Function, recompiled: &Function, path: &mut Vec<usize>) {
+  fn compare(
+    &mut self,
+    original: &Function,
+    recompiled: &Function,
+    same_number_model: bool,
+    path: &mut Vec<usize>,
+  ) {
     let signature_changed = original.signature != recompiled.signature;
     let code_changed = original.code != recompiled.code;
     let constants_changed = original.constants != recompiled.constants;
     let children_changed = original.children.len() != recompiled.children.len();
+    let boolean_coercion_only = same_number_model
+      && !children_changed
+      && original.instructions_differ_only_in_boolean_coercion(recompiled);
     self.signature += usize::from(signature_changed);
     self.code += usize::from(code_changed);
+    self.boolean_coercions += usize::from(boolean_coercion_only);
     self.constants += usize::from(constants_changed);
     self.children += usize::from(children_changed);
     if let Some(prototypes) = &mut self.prototypes {
@@ -45,6 +56,7 @@ impl Differences {
           "recompiled": prototype_shape(recompiled),
           "instruction": instruction,
           "constant_index": first_difference(&original.constants, &recompiled.constants),
+          "boolean_coercion_only": boolean_coercion_only,
         }));
       }
     }
@@ -55,7 +67,7 @@ impl Differences {
       .enumerate()
     {
       path.push(i);
-      self.compare(left, right, path);
+      self.compare(left, right, same_number_model, path);
       path.pop();
     }
   }
@@ -116,11 +128,18 @@ fn compare(
     prototypes: details.then(Vec::new),
     ..Default::default()
   };
-  diff.compare(&original.main, &recompiled.main, &mut Vec::new());
+  diff.compare(
+    &original.main,
+    &recompiled.main,
+    same_number_model,
+    &mut Vec::new(),
+  );
   let mut row = json!({
     "binary_identical": binary_identical,
     "unreachable_suffix_only": same_number_model && !diff.is_empty()
       && original.main.differs_only_after_last_reachable_instruction(&recompiled.main),
+    "boolean_coercion_only": diff.boolean_coercions != 0 && diff.boolean_coercions == diff.code
+      && diff.signature == 0 && diff.constants == 0 && diff.children == 0,
     "status": if !same_number_model {
       "different_number_model"
     } else if diff.is_empty() {
