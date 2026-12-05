@@ -2312,6 +2312,109 @@ fn returns_the_local_assigned_from_a_call_after_a_guard() -> Result<()> {
 }
 
 #[test]
+fn retains_entry_declarations_before_call_assignments() -> Result<()> {
+  let sample = r#"
+    function Apply(id)
+      local member, view, mark
+      member = ReadMember(id)
+      if not member then return end
+      view = member.GetView()
+      if not view then return end
+      mark = view.CreateMark(id)
+      mark.Show()
+      if mark then member.AfterMark(mark) end
+    end
+
+    function Resolve(slot)
+      local view, marker
+      view, marker = ReadView(slot, 47)
+      if not view then return end
+      return view, marker
+    end
+
+    function Invoke(callback, token)
+      local first, second
+      first, second = callback()
+      if not first then return end
+      return token, first, second
+    end
+
+    local function cached(value, tag) return value, tag end
+    function FromUpvalue(value)
+      local object, tag
+      object, tag = cached(value, 43)
+      if not object then return end
+      Record(tag)
+      return object, tag
+    end
+
+    function FromMethod(control)
+      local low, high
+      low, high = control:Bounds(12)
+      if not low then return end
+      return low, high
+    end
+
+    function FromMember(provider)
+      local value
+      value = provider.Read(nil, false)
+      if not value then return end
+      Record(value)
+      return value
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      function Record(value) trace[#trace + 1] = tostring(value) end
+      local mark = {Show = function() Record('show') end}
+      local actor = {
+        GetView = function()
+          Record('view')
+          return {CreateMark = function(id)
+            assert(id == 7)
+            Record('create')
+            return mark
+          end}
+        end,
+        AfterMark = function(created) assert(created == mark) Record('after') end,
+      }
+      function ReadMember(id)
+        Record(id)
+        if id == 7 then return actor end
+        if id == 8 then return {GetView = function() Record('no view') end} end
+      end
+      member, view = 'global member', 'global view'
+      Apply(7)
+      Apply(8)
+      Apply(9)
+      assert(member == 'global member' and view == 'global view')
+      function ReadView(slot, argument)
+        assert(argument == 47)
+        if slot == 1 then return member, nil, 'discarded' end
+      end
+      assert(select('#', Resolve(0)) == 0 and select('#', Resolve(1)) == 2)
+      local resolved, marker = Resolve(1)
+      assert(resolved == member and marker == nil)
+      assert(select('#', Invoke(function() return nil, 4 end, 'token')) == 0)
+      local token, first, second = Invoke(function() return 0, false end, 'token')
+      assert(token == 'token' and first == 0 and second == false)
+      local object, tag = FromUpvalue(actor)
+      assert(object == actor and tag == 43)
+      local control = {}
+      function control:Bounds(n) assert(self == control and n == 12) return 2, 8 end
+      local low, high = FromMethod(control)
+      assert(low == 2 and high == 8)
+      assert(FromMember{Read = function(a, b) assert(a == nil and b == false) return 4 end} == 4)
+      return table.concat(trace, ',')
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_a_comparison_local_below_the_returned_choice() -> Result<()> {
   let sample = r#"
     function CanPreview(actor)

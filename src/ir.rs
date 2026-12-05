@@ -486,12 +486,73 @@ impl<'a> Node<'a> {
     // in its original register.
     let bare = candidates & (bare | returned_local);
     let preserve_prefix = optimization == OptimizationLevel::Roundtrip && self.f.signature[2] == 0;
-    if bare == candidates || (preserve_prefix && bare != Registers::EMPTY) {
+    if bare == candidates
+      || (preserve_prefix
+        && (bare != Registers::EMPTY || first_call_assigns_entry_locals(self.f, end, candidates)))
+    {
       candidates
     } else {
       Registers::EMPTY
     }
   }
+}
+
+// A call that prepares its operands above entry locals and copies the results
+// down uses existing bindings. Keep these declarations before the call.
+fn first_call_assigns_entry_locals(f: &Function, base: usize, locals: Registers) -> bool {
+  let mut code = f.code.iter().map(|&word| fields(word));
+  let Some((op, register, object, key, _)) = code.next() else {
+    return false;
+  };
+  if register != base {
+    return false;
+  }
+  let slots = f.signature[3] as usize;
+  let available_key = |key, top| key >= 256 || key < top;
+  let mut next = match op {
+    4 | 5 => base + 1,
+    0 if object < base => base + 1,
+    6 if object < base && available_key(key, base) => base + 1,
+    11 if object < base && available_key(key, base) => base + 2,
+    _ => return false,
+  };
+  if next > slots {
+    return false;
+  }
+  // Each argument is prepared in the next free slot. SELF already prepared
+  // the receiver. Open calls and other argument expressions need more proof.
+  let results = loop {
+    match code.next() {
+      Some((28, register, args, count, _))
+        if register == base && args == next - base && count > 1 && base + count - 1 <= slots =>
+      {
+        break count - 1;
+      }
+      Some((3, register, last, ..)) if register == next && last >= next && last < slots => {
+        next = last + 1;
+      }
+      Some((op, register, b, c, _)) if register == next && next < slots => match op {
+        0 if b < next => next += 1,
+        1 | 4 | 5 => next += 1,
+        2 if c == 0 => next += 1,
+        6 if b < next && available_key(c, next) => next += 1,
+        _ => return false,
+      },
+      _ => return false,
+    }
+  };
+  let mut destinations = Registers::EMPTY;
+  (base..base + results)
+    .rev()
+    .all(|result| match code.next() {
+      Some((0, dst, src, ..))
+        if src == result && locals.contains(dst) && !destinations.contains(dst) =>
+      {
+        destinations |= slot(dst);
+        true
+      }
+      _ => false,
+    })
 }
 
 // A call can copy its single result into a local that was implicitly nil
