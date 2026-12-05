@@ -8531,6 +8531,63 @@ fn keeps_a_nil_declaration_before_an_effectful_call() -> Result<()> {
 }
 
 #[test]
+fn keeps_nil_local_groups_below_loop_controls() -> Result<()> {
+  let sample = r#"
+    function PickRow(actor, rows, count)
+      local choice = 1
+      local spare, rejected, selected
+      for index = 1, count do
+        rejected = false
+        if not rows[index] or not rows[index][actor.kind] then
+          rejected = true
+        end
+        if not rejected then
+          choice = Pick(#rows[index][actor.kind])
+          if not rows[index][actor.kind][choice] then rejected = true end
+        end
+        if not rejected then
+          selected = rows[index][actor.kind][choice]
+          if selected == actor.skip then rejected = true end
+        end
+        if not rejected then return selected end
+      end
+      return false
+    end
+
+    function PickFromIterator(rows)
+      local index = 0
+      local spare, rejected, selected
+      for key, row in ipairs(rows) do
+        rejected = not row.enabled
+        if not rejected then
+          selected = row.name
+          index = key
+          break
+        end
+      end
+      return selected, index
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local picks = {}
+      function Pick(count) picks[#picks + 1] = count; return 1 end
+      local rows = {{other = {'ignored'}}, {good = {'skip'}}, {good = {'selected', 'unused'}}}
+      assert(PickRow({kind = 'good', skip = 'skip'}, rows, 3) == 'selected')
+      assert(PickRow({kind = 'missing'}, rows, 3) == false and table.concat(picks, ',') == '1,2')
+      local label, index = PickFromIterator({{enabled = false}, {enabled = true, name = 'second'}})
+      assert(label == 'second' and index == 2)
+      label, index = PickFromIterator({{enabled = false}})
+      assert(label == nil and index == 0)
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_nil_declaration_before_iterator_slots() -> Result<()> {
   let sample = r#"
     function WalkNumeric(rows, record)

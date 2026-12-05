@@ -2850,6 +2850,12 @@ fn simplify(
         let declared_locals = keep_unused_initializers
           && nil_group
           && match &*next {
+            // Both loop forms allocate three hidden control slots before
+            // the first visible variable. A preceding declaration can
+            // reserve the entire range below those controls.
+            Stmt::For(index, ..) | Stmt::Each(index, ..) => {
+              matches!(slots.last(), Some(Reg(last)) if index.checked_sub(3) == Some(*last + 1))
+            }
             Stmt::If(test, ..) => {
               let inputs = test.reads();
               slots
