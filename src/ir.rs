@@ -1251,16 +1251,38 @@ impl<'a> Lift<'a> {
   ) -> bool {
     // The second store still uses the slot above the first key after the
     // first assignment has completed. Keep that key's slot reserved.
-    self.optimization == OptimizationLevel::Roundtrip
-      && key < 256
-      && key > table
-      && value == key + 1
-      && pc >= 2
-      && matches!(self.ins(pc - 2), Some((28, a, _, 2, _)) if a == key)
-      && matches!(self.ins(pc - 1), Some((6, a, _, _, _)) if a == value)
-      && matches!(self.ins(pc + 1), Some((5, a, _, _, _)) if a == value)
-      && matches!(self.ins(pc + 2), Some((6, a, b, _, _)) if a == value && b == value)
-      && matches!(self.ins(pc + 3), Some((9, a, b, _, _)) if a == table && b == value)
+    if self.optimization != OptimizationLevel::Roundtrip
+      || key >= 256
+      || key <= table
+      || value != key + 1
+      || pc < 2
+      || !matches!(self.ins(pc - 2), Some((28, a, _, 2, _)) if a == key)
+      || !matches!(self.ins(pc - 1), Some((6, a, _, _, _)) if a == value)
+      || !matches!(self.ins(pc + 1), Some((5, a, _, _, _)) if a == value)
+      || !matches!(self.ins(pc + 2), Some((6, a, b, _, _)) if a == value && b == value)
+    {
+      return false;
+    }
+    if matches!(self.ins(pc + 3), Some((9, a, b, _, _)) if a == table && b == value) {
+      return true;
+    }
+
+    // A short-circuit value can keep the computed key live until either
+    // operand has supplied the value for the second store.
+    let result = value + 1;
+    let supplies_result = |at| {
+      self
+        .f
+        .code
+        .get(at)
+        .is_some_and(|&word| fields(word).1 == result && values::value_instruction(word))
+    };
+    supplies_result(pc + 3)
+      && matches!(self.ins(pc + 4), Some((26, tested, _, _, _)) if tested == result)
+      && matches!(self.ins(pc + 5), Some((22, ..)))
+      && self.target(pc + 5) == Some(pc + 7)
+      && supplies_result(pc + 6)
+      && matches!(self.ins(pc + 7), Some((9, a, b, c, _)) if a == table && b == value && c == result)
   }
   fn target(&self, pc: usize) -> Option<usize> {
     (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)

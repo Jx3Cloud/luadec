@@ -594,6 +594,64 @@ fn keeps_a_computed_store_key_below_the_next_assignment() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_computed_store_key_below_a_short_circuit_assignment() -> Result<()> {
+  let sample = r#"
+    local styleState = {}
+    function SetStyle(value) styleState = value end
+    function UpdateItemOffset(position, item)
+      local activeMember = GetActiveMember()
+      if not activeMember then return end
+      local receiver = styleState
+      local key = GetStyleSlot(item.partition, item.detail)
+      receiver[key] = item.styleId
+      receiver[STYLE_FIELDS.ITEM_OFFSET] = position.offset or 0
+    end
+  "#;
+  let exercise = r#"
+    local current, rawPosition
+    local trace = {}
+    function GetActiveMember() return current end
+    function GetStyleSlot(sub, detail)
+      trace[#trace + 1] = "key"
+      return sub + detail
+    end
+    local slots = setmetatable({}, {__newindex = function(_, key, value)
+      trace[#trace + 1] = key .. "=" .. value
+    end})
+    local position = setmetatable({}, {__index = function(_, key)
+      assert(key == "offset")
+      trace[#trace + 1] = "position"
+      return rawPosition
+    end})
+    STYLE_FIELDS = setmetatable({}, {__index = function(_, key)
+      assert(key == "ITEM_OFFSET")
+      trace[#trace + 1] = "position-key"
+      return "slot"
+    end})
+    local item = {partition = 10, detail = 2, styleId = 31}
+    SetStyle(slots)
+    UpdateItemOffset(position, item)
+    assert(#trace == 0)
+    current, rawPosition = {}, 4
+    UpdateItemOffset(position, item)
+    rawPosition = nil
+    UpdateItemOffset(position, item)
+    local expected = "key,12=31,position-key,position,slot=4,key,12=31,position-key,position,slot=0"
+    assert(table.concat(trace, ",") == expected)
+    return expected
+  "#;
+  let inline = sample.replace(
+    "local key = GetStyleSlot(item.partition, item.detail)\n      receiver[key]",
+    "receiver[GetStyleSlot(item.partition, item.detail)]",
+  );
+  for source in [sample, &inline] {
+    check_executable_roundtrip(source)?;
+    check(source, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_call_before_the_first_reference_to_a_direct_field_key() -> Result<()> {
   let sample = r#"
     function UpdateBody(result, index)
