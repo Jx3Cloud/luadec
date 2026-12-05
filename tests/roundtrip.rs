@@ -9830,6 +9830,101 @@ fn preserves_empty_table_declarations_before_reassignment() -> Result<()> {
 }
 
 #[test]
+fn preserves_entry_initializers_and_reassigned_results() -> Result<()> {
+  let sample = r#"
+    function Group(key)
+      local member = {}
+      member = Directory.rows[key]
+      local group = GetGroup().Lookup(member.id, 3)
+      group = group or Directory.missing
+      return group
+    end
+
+    function GroupInline()
+      return GetGroup().Lookup(1, 3) or Directory.missing
+    end
+
+    function Search(level)
+      local marker = {}
+      return (Tables.Settings:Search(level))
+    end
+
+    function Filename(url)
+      local filename = ''
+      local parts = Split(url, '/')
+      filename = parts[4]
+      return filename .. '.jpg'
+    end
+
+    function Sort()
+      local items, keys = {}, {}
+      items, keys = GetItems()
+      BeginSort(items, keys)
+    end
+
+    function Constructor(input)
+      return {input, Lookup()}
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, fallbackReads = {}, 0
+      local function record(event) trace[#trace + 1] = event end
+      Directory = setmetatable({rows = {{id = 1}, {id = 2}, {id = 3}}}, {
+        __index = function(_, key)
+          assert(key == 'missing')
+          fallbackReads = fallbackReads + 1
+          return 'none'
+        end,
+      })
+      function GetGroup()
+        return {Lookup = function(id, request)
+          assert(request == 3)
+          record('group/' .. id)
+          if id == 1 then return 'Orchid' end
+          if id == 2 then return false end
+        end}
+      end
+      assert(Group(1) == 'Orchid' and GroupInline() == 'Orchid' and fallbackReads == 0)
+      assert(Group(2) == 'none' and Group(3) == 'none' and fallbackReads == 2)
+
+      local video = {}
+      function video:Search(level)
+        assert(self == video)
+        record('search/' .. level)
+        return 'settings', false
+      end
+      Tables = {Settings = video}
+      local settings, extra = Search(4)
+      assert(settings == 'settings' and extra == nil)
+      function Split(url, separator)
+        assert(url == '/plans/parts' and separator == '/')
+        record('split')
+        return setmetatable({}, {__index = function(_, index)
+          assert(index == 4)
+          record('filename')
+          return 'preview'
+        end})
+      end
+      assert(Filename('/plans/parts') == 'preview.jpg')
+
+      local items, keys = {}, {}
+      function GetItems() record('items'); return items, keys end
+      function BeginSort(gotItems, gotKeys) assert(gotItems == items and gotKeys == keys); record('sort') end
+      Sort()
+      function Lookup() record('lookup'); return items, keys end
+      local list = Constructor('prefix')
+      assert(#list == 3 and list[1] == 'prefix' and list[2] == items and list[3] == keys)
+      assert(table.concat(trace, ',') == 'group/1,group/1,group/2,group/3,search/4,split,filename,items,sort,lookup')
+      return 'checked'
+    "#,
+    &[" = GetGroup().Lookup", " = Split(", " = {}"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_initialized_slots_before_call_reassignment() -> Result<()> {
   let sample = r#"
     function Estimate(input)

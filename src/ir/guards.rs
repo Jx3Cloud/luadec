@@ -63,7 +63,29 @@ impl Lift<'_> {
   }
 
   pub(super) fn branch_predicate(&self, pc: usize) -> Option<Expr> {
-    self.predicate_with_base(pc, self.branch_value_base(pc).unwrap_or(0))
+    let base = self
+      .branch_value_base(pc)
+      .or_else(|| self.returned_field_fallback(pc).map(|slot| slot + 1));
+    self.predicate_with_base(pc, base.unwrap_or(0))
+  }
+
+  pub(super) fn returned_field_fallback(&self, test: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (26, slot, ..) = self.ins(test)? else {
+      return None;
+    };
+    // The fallback loads its table above the tested local and overwrites
+    // that local before returning it. An inline choice reuses the slot.
+    (matches!(self.ins(test.checked_sub(1)?), Some((28, base, _, 2, _)) if base == slot)
+      && self.ins(test + 1)?.0 == 22
+      && self.target(test + 1)? == test + 4
+      && matches!(self.ins(test + 2), Some((4 | 5, temp, ..)) if temp == slot + 1)
+      && matches!(self.ins(test + 3), Some((6, dst, table, key, _))
+        if dst == slot && table == slot + 1 && key >= 256)
+      && matches!(self.ins(test + 4), Some((30, base, 2, _, _)) if base == slot))
+    .then_some(slot)
   }
 
   // Expressions prepared for a call, return or store use free slots. If

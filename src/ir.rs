@@ -737,8 +737,8 @@ fn entry_method_setup(f: &Function, incoming: usize) -> Option<usize> {
   (base == incoming && called == base && receiver_ready).then_some(start + 3)
 }
 
-// Consecutive entry assignments may reserve low local slots even when only
-// higher slots are used by the rest of the function.
+// Consecutive entry assignments can reserve low local slots even when the
+// initial values are never read.
 fn unused_entry_locals(
   f: &Function,
   body: &[Stmt],
@@ -746,21 +746,25 @@ fn unused_entry_locals(
   optimization: OptimizationLevel,
 ) -> usize {
   let parameters = f.signature[1] as usize;
+  let roundtrip = optimization == OptimizationLevel::Roundtrip;
   let mut preserve = 0;
   for (pc, (stmt, word)) in body.iter().zip(&f.code).enumerate() {
     let register = incoming + pc;
     let (op, dest, b, c, _) = fields(*word);
-    let inert = (op == 0 && b < register) || op == 1 || (op == 2 && c == 0);
+    let inert = (op == 0 && b < register)
+      || op == 1
+      || (op == 2 && c == 0)
+      || (roundtrip && op == 10 && b == 0 && c == 0);
     // A direct constant store into a parameter allocates no temporaries.
     // The preceding parameter copy still has its own slot.
-    let direct_store_after_copy = optimization == OptimizationLevel::Roundtrip
+    let direct_store_after_copy = roundtrip
       && op == 0
       && b < parameters
       && f.code.get(pc + 1).is_some_and(|word| {
         matches!(fields(*word), (9, table, key, value, _)
           if table < parameters && key >= 256 && value >= 256)
       });
-    let before_closure_or_return = optimization == OptimizationLevel::Roundtrip
+    let before_closure_or_return = roundtrip
       && inert
       && f.code.get(pc + 1).is_some_and(|word| match fields(*word) {
         (36, base, ..) => base > register,
@@ -775,9 +779,17 @@ fn unused_entry_locals(
         || f
           .initial_write_base(pc + 1)
           .is_some_and(|next| next > register))
-      || body[pc + 1..]
-        .iter()
-        .any(|stmt| stmt.free_registers().contains(register))
+    {
+      break;
+    }
+    let rest = &body[pc + 1..];
+    let used = rest
+      .iter()
+      .any(|stmt| stmt.free_registers().contains(register));
+    if used
+      && (!roundtrip
+        || !inert
+        || crate::simplify::before(rest, Registers::EMPTY, Registers::EMPTY).contains(register))
     {
       break;
     }
@@ -1471,10 +1483,25 @@ impl<'a> Lift<'a> {
         3 => Stmt::Set(regs(a, b.checked_sub(a)? + 1), vec![Expr::Nil]),
         4 => assign(Expr::Up(b)),
         5 => assign(Expr::Global(bx)),
-        6 => assign(field(
-          retain_local_operand(b, a),
-          retain_local_operand(c, a),
-        )),
+        6 => {
+          // A value read from the call result is stored in a lower local.
+          // The return then starts above both locals when it concatenates it.
+          let table_is_local = self.optimization == OptimizationLevel::Roundtrip
+            && b == a + 1
+            && pc > start
+            && matches!(self.ins(pc - 1), Some((28, base, _, 2, _)) if base == b)
+            && matches!(self.ins(pc + 1), Some((0, dst, src, ..)) if dst == b + 1 && src == a)
+            && matches!(self.ins(pc + 2), Some((1, dst, ..)) if dst == b + 2)
+            && matches!(self.ins(pc + 3), Some((21, dst, first, last, _))
+              if dst == b + 1 && first == b + 1 && last == b + 2)
+            && matches!(self.ins(pc + 4), Some((30, base, 2, ..)) if base == b + 1);
+          let table = if table_is_local {
+            Expr::RetainedLocal(b)
+          } else {
+            retain_local_operand(b, a)
+          };
+          assign(field(table, retain_local_operand(c, a)))
+        }
         7 => {
           let value = if self.retain_call_before_global_store(pc, a, bx) {
             Expr::RetainedLocal(a)
@@ -1901,7 +1928,12 @@ impl<'a> Lift<'a> {
               });
           Stmt::Return {
             base: Some(a),
-            values: if updated_local {
+            values: if updated_local
+              || pc
+                .checked_sub(4)
+                .and_then(|test| self.returned_field_fallback(test))
+                == Some(a)
+            {
               vec![Expr::RetainedLocal(a)]
             } else {
               values(a, b)?

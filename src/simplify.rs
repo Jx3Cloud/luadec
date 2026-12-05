@@ -82,7 +82,7 @@ pub(super) fn initial_nil(body: &mut [Stmt], mut fresh: Live) {
     }
   }
 }
-fn before(body: &[Stmt], after: Live, on_break: Live) -> Live {
+pub(super) fn before(body: &[Stmt], after: Live, on_break: Live) -> Live {
   body
     .iter()
     .rev()
