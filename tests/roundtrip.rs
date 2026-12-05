@@ -3287,6 +3287,65 @@ fn scopes_arm_locals_independently_of_mixed_literal_returns() -> Result<()> {
 }
 
 #[test]
+fn retains_the_guard_local_of_a_conditional_field_write() -> Result<()> {
+  let sample = r#"
+    function UpdateState(item)
+      local button = item.button
+      local allowed = CanStoreChoice(item.kind, item.id)
+      button.disabled = not allowed or item.owned
+      PaintState(button)
+    end
+
+    function UpdateStateInline(item)
+      local button = item.button
+      button.disabled = not CanStoreChoice(item.kind, item.id) or item.owned
+      PaintState(button)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local allowed, owned, disabled
+      local trace = {}
+      local button = setmetatable({}, {__newindex = function(_, key, value)
+        assert(key == "disabled")
+        trace[#trace + 1] = "store"
+        disabled = value
+      end})
+      local item = setmetatable({button = button, kind = "pattern", id = 18}, {__index = function(_, key)
+        assert(key == "owned")
+        trace[#trace + 1] = "owned"
+        return owned
+      end})
+      function CanStoreChoice(kind, id)
+        assert(kind == "pattern" and id == 18)
+        trace[#trace + 1] = "check"
+        return allowed
+      end
+      function PaintState(value)
+        assert(value == button)
+        trace[#trace + 1] = "paint"
+      end
+      local function checkState(update, mayStore, ownership, expected, expectedTrace)
+        allowed, owned, trace = mayStore, ownership, {}
+        update(item)
+        assert(disabled == expected and table.concat(trace, ",") == expectedTrace)
+      end
+      for _, update in ipairs({UpdateState, UpdateStateInline}) do
+        checkState(update, nil, false, true, "check,store,paint")
+        checkState(update, false, nil, true, "check,store,paint")
+        checkState(update, true, false, false, "check,owned,store,paint")
+        checkState(update, true, nil, nil, "check,owned,store,paint")
+        checkState(update, "available", "owned", "owned", "check,owned,store,paint")
+      end
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_scalar_initializer_before_a_copy_into_the_same_local() -> Result<()> {
   let sample = r#"
     function Choose(panel, input)
@@ -6947,6 +7006,52 @@ fn long_event_dispatch_keeps_later_conditions_lazy() -> Result<()> {
     "#,
     &["elseif ", "300)"],
   )
+}
+
+#[test]
+fn keeps_a_long_disjunction_in_one_event_arm() -> Result<()> {
+  let refresh_events = (1..=30)
+    .map(|index| format!("event == 'REFRESH_{index}'"))
+    .collect::<Vec<_>>()
+    .join(" or ");
+  let sample = format!(
+    r#"
+    function OnEvent(event, collected)
+      if event == 'UI_SCALED' then
+      elseif event == 'COUNTER' or event == 'SYNC_COUNTER' then
+        Counter()
+      elseif {refresh_events} then
+        Refresh()
+      elseif event == 'COLLECT' or event == 'COLLECT_EXTRA' then
+        if collected then Refresh() end
+      elseif event == 'SYNC_DATA' then
+        Sync()
+      end
+    end
+  "#
+  );
+  check(
+    &sample,
+    r#"
+      local trace = {}
+      function Counter() trace[#trace + 1] = 'counter' end
+      function Refresh() trace[#trace + 1] = 'refresh' end
+      function Sync() trace[#trace + 1] = 'sync' end
+      OnEvent('COUNTER')
+      OnEvent('SYNC_COUNTER')
+      for index = 1, 30 do OnEvent('REFRESH_' .. index) end
+      OnEvent('UI_SCALED')
+      OnEvent('REFRESH_31')
+      OnEvent('COLLECT', false)
+      OnEvent('COLLECT_EXTRA', true)
+      OnEvent('SYNC_DATA')
+      local result = table.concat(trace, ',')
+      assert(result == 'counter,counter,' .. string.rep('refresh,', 31) .. 'sync')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(&sample)
 }
 
 #[test]

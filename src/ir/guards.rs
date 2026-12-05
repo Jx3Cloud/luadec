@@ -95,7 +95,7 @@ impl Lift<'_> {
           .or_else(|| self.disjunction_value_base(test, start, jump))
           .or_else(|| self.comparison_base_after_update(test, start, jump))
           .or_else(|| self.branch_base_after_writes(test, start, jump))
-          .or_else(|| self.returned_choice_base(test, start, jump));
+          .or_else(|| self.boolean_choice_base(test, start, jump));
       }
 
       // A bare return has no operands to inspect. Follow the continuing
@@ -114,15 +114,13 @@ impl Lift<'_> {
     None
   }
 
-  fn returned_choice_base(&self, test: usize, start: usize, jump: usize) -> Option<usize> {
+  fn boolean_choice_base(&self, test: usize, start: usize, jump: usize) -> Option<usize> {
     if self.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
-    let (23..=25, _, left, right, _) = self.ins(test)? else {
-      return None;
-    };
-    // The comparison can jump to either boolean load. The selected
-    // expression skips both loads and returns from their common result slot.
+    let (op, tested, left, right, _) = self.ins(test)?;
+    // The test can jump to either boolean load. The selected expression
+    // skips both loads to reach the consumer of their common result slot.
     let fallback = match self.ins(jump)? {
       (2, _, 1, 0, _) => jump.checked_sub(1)?,
       _ => jump,
@@ -131,11 +129,17 @@ impl Lift<'_> {
       return None;
     }
     let join = self.target(fallback - 1)?;
-    let (30, result, 2, _, _) = self.ins(join)? else {
-      return None;
+    let result = match self.ins(join)? {
+      (30, result, 2, _, _) if matches!(op, 23..=25) && left.min(right) < result => result,
+      // A short-circuit field write can test a local below the value slots.
+      (9, table, key, result, _)
+        if op == 26 && tested < result && table < result && (key < result || key >= 256) =>
+      {
+        result
+      }
+      _ => return None,
     };
     (join == fallback + 2
-      && left.min(right) < result
       && matches!(self.ins(fallback), Some((2, dest, 0, 1, _)) if dest == result)
       && matches!(self.ins(fallback + 1), Some((2, dest, 1, 0, _)) if dest == result)
       && self.f.code[start..fallback - 1]
@@ -410,7 +414,9 @@ impl Lift<'_> {
     }];
     let mut start = first + 2;
     let mut best = None;
-    for _ in 1..24 {
+    // Long dispatch conditions can share one arm across dozens of tests.
+    // Bound the resulting expression's nesting depth.
+    for _ in 1..64 {
       let Some(test) = self.next_guard_test(start, end) else {
         break;
       };
