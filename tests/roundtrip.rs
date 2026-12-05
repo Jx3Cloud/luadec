@@ -1491,6 +1491,208 @@ fn folds_a_call_with_a_final_closure_before_its_slots_are_captured_later() -> Re
 }
 
 #[test]
+fn generated_callback_factories_keep_inline_and_saved_callables() -> Result<()> {
+  let exercise = r#"
+    local trace, readers = {}, {}
+    local function record(value) trace[#trace + 1] = value end
+    local context
+    local function register(a, b)
+      if b then assert(a == context); record("self") end
+      local cb = b or a
+      local name, id = cb()
+      record("register:" .. tostring(name) .. ":" .. tostring(id))
+      return {name = name or "empty"}
+    end
+    local fields = {Control = {Name = "control"}, ID = 41, Register = register}
+    context = setmetatable({}, {__index = function(_, key)
+      record("context:" .. key)
+      return fields[key]
+    end})
+    Register = register
+    Publisher = setmetatable({}, {__index = function(_, key)
+      record("publisher:" .. key)
+      return register
+    end})
+    function Remember(reader)
+      record("remember")
+      readers[#readers + 1] = type(reader) == "table" and reader.read or reader
+    end
+    function Result(handle, branch)
+      record("result:" .. handle.name .. ":" .. tostring(branch))
+      return handle.name
+    end
+    for _, enabled in ipairs({true, false}) do
+      local factory, handle = Setup(context, enabled, register)
+      if handle then assert(factory == register and handle.name == "control") end
+    end
+    for _, read in ipairs(readers) do assert(type(read()) == "string") end
+    return table.concat(trace, ",")
+  "#;
+  let check_setup = |factory: &str, prepare: &str, argument: &str, tail: &str| -> Result<()> {
+    let sample = format!(
+      r#"
+      function Setup(context, enabled, register)
+        local control = context.Control
+        {prepare}
+        local handle = {factory}(function() {argument} end)
+        {tail}
+      end
+      "#,
+    );
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+    check(&sample, exercise, &["function Setup("]).with_context(|| sample.clone())
+  };
+  for callable in [
+    "Register",
+    "Publisher.Register",
+    "context:Register",
+    "register",
+  ] {
+    for callback in ["", "return control.Name", "return control.Name, context.ID"] {
+      for tail in [
+        "Remember(function() return Result(handle) end)",
+        "if enabled then Remember(function() return Result(handle, 1) end) else Remember(function() return Result(handle, 2) end) end",
+        "Remember({count = 1, read = function() return Result(handle) end})",
+      ] {
+        check_setup(callable, "", callback, tail)?;
+      }
+    }
+  }
+  for callable in ["Register", "Publisher.Register", "register"] {
+    let prepare = format!("local factory = {callable}");
+    for callback in ["return control.Name", "return control.Name, context.ID"] {
+      for returned in ["", "return factory, handle"] {
+        let tail = format!("Remember(function() return Result(handle) end)\n{returned}");
+        check_setup("factory", &prepare, callback, &tail)?;
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn generated_callback_arguments_preserve_evaluation_order_and_result_arity() -> Result<()> {
+  let exercise = r#"
+    local trace, reader = {}, nil
+    local function record(value) trace[#trace + 1] = tostring(value) end
+    local control = {Name = "first"}
+    local context
+    function Make(...)
+      record("make")
+      for i = 1, select('#', ...) do
+        local value = select(i, ...)
+        if value == context then record("self")
+        elseif type(value) == "function" then record(value())
+        else record(value) end
+      end
+      return 31, 37, 41
+    end
+    local fields = {Control = control, ID = 53, Make = Make}
+    context = setmetatable({}, {__index = function(_, key)
+      record("context:" .. key)
+      return fields[key]
+    end})
+    Publisher = setmetatable({}, {__index = function(_, key)
+      record("publisher:" .. key)
+      return Make
+    end})
+    function Before(received)
+      assert(received == context)
+      record("before")
+      control.Name = "before"
+      return 11, 13
+    end
+    function After(received)
+      assert(received == context)
+      record("after")
+      control.Name = "after"
+      return 17, 19
+    end
+    function Extra(received)
+      assert(received == context)
+      record("extra")
+      control.Name = "extra"
+      return 23, 29
+    end
+    function Remember(get) reader = get end
+    local results = {Register(context)}
+    if reader then results = {reader()} end
+    record("results:" .. table.concat(results, "/"))
+    return table.concat(trace, ",")
+  "#;
+  for callable in ["Make", "context:Make", "Publisher.Make"] {
+    for arguments in [
+      "function() return control.Name end, Before(context), context.ID",
+      "Before(context), function() return control.Name end, After(context)",
+      "Before(context), After(context), function() return control.Name end",
+      "function() return control.Name end, function() return context.ID end",
+      "function() return control.Name end, Extra(context)",
+    ] {
+      for (target, tail) in [
+        ("", ""),
+        ("local result = ", "Remember(function() return result end)"),
+        ("local a, b = ", "Remember(function() return a, b end)"),
+        ("return ", ""),
+      ] {
+        let sample = format!(
+          r#"
+          function Register(context)
+            local control = context.Control
+            {target}{callable}({arguments})
+            {tail}
+          end
+          "#,
+        );
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &["function Register("]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_a_guard_local_below_a_call_with_a_captured_argument() -> Result<()> {
+  let sample = r#"
+    local interval = 6
+    local function report(value) Report(value) end
+    function Install(value)
+      Prepare(value)
+      local ready = GetReady()
+      if not ready then return end
+      Register("ready", interval * 1000, function() report(value) end)
+    end
+  "#;
+  let exercise = r#"
+    local ready, trace, pending = false, {}, {}
+    function Prepare(value) trace[#trace + 1] = "prepare:" .. value end
+    function GetReady() trace[#trace + 1] = "check"; return ready end
+    function Register(label, delay, callback)
+      trace[#trace + 1] = label .. ":" .. delay
+      pending[#pending + 1] = callback
+    end
+    function Report(value) trace[#trace + 1] = "report:" .. value end
+    Install(7)
+    ready = true
+    Install(11)
+    Install(13)
+    assert(#pending == 2)
+    pending[2]()
+    pending[1]()
+    return table.concat(trace, ",")
+  "#;
+  let inline = sample.replace(
+    "local ready = GetReady()\n      if not ready then return end",
+    "if not GetReady() then return end",
+  );
+  for source in [sample, inline.as_str()] {
+    check_executable_roundtrip(source)?;
+    check(source, exercise, &["Register("])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn folds_the_field_receiver_before_a_later_capture_of_its_slot() -> Result<()> {
   let sample = r#"
     function Install()

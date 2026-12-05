@@ -1659,43 +1659,6 @@ fn attach_exported_table(body: &mut Vec<Stmt>) {
   }
 }
 
-fn final_closure_argument_start(body: &[Stmt], capture: usize, pins: Live) -> Option<usize> {
-  let [Stmt::Set(result, value), Stmt::Call {
-    base,
-    expression: Call(callee, args, _),
-  }] = body.get(capture..capture + 2)?
-  else {
-    return None;
-  };
-  let ([Reg(slot)], [closure @ Closure { .. }], Reg(callable)) =
-    (result.as_slice(), value.as_slice(), callee.as_ref())
-  else {
-    return None;
-  };
-  if base != callable
-    || *slot != base + args.len()
-    || !args
-      .iter()
-      .enumerate()
-      .all(|(i, arg)| matches!(arg, Reg(r) if *r == base + i + 1))
-    || (pins | closure.reads()) & range(*base, *slot + 1) != Live::EMPTY
-  {
-    return None;
-  }
-  // Keep the callable and argument setup with the final closure. The
-  // ordinary substitution checks still control evaluation order.
-  let start = capture.checked_sub(args.len())?;
-  body[start..capture]
-    .iter()
-    .enumerate()
-    .all(|(i, stmt)| {
-      new_captures(stmt) == Live::EMPTY
-        && matches!(stmt, Stmt::Set(to, from)
-      if matches!((to.as_slice(), from.as_slice()), ([Reg(r)], [_]) if *r == base + i))
-    })
-    .then_some(start)
-}
-
 fn global_field_closure_start(body: &[Stmt], capture: usize, pins: Live) -> Option<usize> {
   let [Stmt::Set(result, value), Stmt::Set(target, source)] = body.get(capture..capture + 2)?
   else {
@@ -1744,9 +1707,7 @@ fn capture_setup_start(
   pins: Live,
   optimization: OptimizationLevel,
 ) -> usize {
-  if let Some(start) = final_closure_argument_start(body, capture, pins)
-    .or_else(|| global_field_closure_start(body, capture, pins))
-  {
+  if let Some(start) = global_field_closure_start(body, capture, pins) {
     return start;
   }
   let Some(start) = capture.checked_sub(1) else {
@@ -1790,6 +1751,120 @@ fn capture_setup_start(
   capture
 }
 
+fn staged_call(stmt: &Stmt) -> Option<(&Expr, Live)> {
+  match stmt {
+    Stmt::Call { expression, .. } => Some((expression, Live::EMPTY)),
+    Stmt::Set(results, values) => {
+      let [call @ (Call(_, _, base) | Method(_, _, _, base))] = values.as_slice() else {
+        return None;
+      };
+      copied_results(stmt, *base, results.len())?;
+      Some((call, range(*base, *base + results.len())))
+    }
+    Stmt::Return { values, .. } => {
+      let [Spread(call)] = values.as_slice() else {
+        return None;
+      };
+      Some((call, Live::EMPTY))
+    }
+    _ => None,
+  }
+}
+
+fn assemble_captured_call(
+  body: &[Stmt],
+  call_index: usize,
+  open: &[Live],
+  after: Live,
+  constants: &[Constant],
+  cells: Live,
+) -> Option<(usize, Expr)> {
+  let (call @ Call(callee, args, base), results) = staged_call(&body[call_index])? else {
+    return None;
+  };
+  if !matches!(callee.as_ref(), Reg(r) if r == base)
+    || !args.iter().enumerate().all(|(i, arg)| {
+      matches!(arg, Reg(r) if *r == base + i + 1) || i + 1 == args.len() && matches!(arg, Spread(_))
+    })
+  {
+    return None;
+  }
+  let temps = !Live::below(*base);
+  let blocked = open[call_index] | (after & !results) | cells;
+  let mut remaining = call.reads() & temps;
+  let mut expression = Stmt::Return {
+    base: None,
+    values: vec![call.clone()],
+  };
+  let mut captures_argument = false;
+  for (index, stmt) in body[..call_index].iter().enumerate().rev() {
+    let (Reg(slot), value) = single_store(stmt)? else {
+      return None;
+    };
+    if !remaining.contains(*slot)
+      || blocked.contains(*slot)
+      || !substitute_with_cells(&mut expression, *slot, value, open[call_index], cells)
+    {
+      return None;
+    }
+    // Substituting a SELF lookup ties its receiver to the first argument.
+    let Stmt::Return { values, .. } = &mut expression else {
+      unreachable!()
+    };
+    if matches!(value, Field(..)) {
+      simplify_expr(&mut values[0], open[call_index], constants);
+    }
+    captures_argument |= expression_captures(value) != Live::EMPTY;
+    remaining = values[0].reads() & temps;
+    if remaining == Live::EMPTY {
+      return captures_argument.then(|| (index, values.pop().unwrap()));
+    }
+  }
+  None
+}
+
+// Assemble calls with captured arguments before splitting the block by
+// upvalue lifetime. Lua can reuse the callable's slot for a result that
+// becomes captured later in the block.
+fn fold_captured_calls(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live) {
+  let Some(first) = body.iter().position(|stmt| {
+    matches!(single_store(stmt),
+    Some((Reg(_), closure @ Closure { .. })) if closure.reads() != Live::EMPTY)
+  }) else {
+    return;
+  };
+  let mut open = Live::EMPTY;
+  let open_before = body
+    .iter()
+    .map(|stmt| {
+      let before = open;
+      open |= new_captures(stmt);
+      if let Stmt::Close(slots) = stmt {
+        open &= !*slots;
+      }
+      before
+    })
+    .collect::<Vec<_>>();
+  let mut after = open;
+  let mut index = body.len();
+  while index > first {
+    index -= 1;
+    if let Some((start, call)) =
+      assemble_captured_call(body, index, &open_before, after, constants, cells)
+    {
+      match &mut body[index] {
+        Stmt::Call { expression, .. } => *expression = call,
+        Stmt::Set(_, values) => values[0] = call,
+        Stmt::Return { values, .. } => values[0] = Spread(Box::new(call)),
+        _ => unreachable!(),
+      }
+      body.drain(start..index);
+      index = start;
+    }
+    after = live_in(&body[index], after, Live::EMPTY);
+  }
+}
+
 pub fn block(
   body: &mut Vec<Stmt>,
   constants: &[Constant],
@@ -1807,6 +1882,7 @@ pub fn block(
     branch_inputs: Live::EMPTY,
     optimization,
   };
+  fold_captured_calls(body, constants, cells);
   let mut segments = vec![(0, Live::EMPTY, Live::EMPTY)];
   let boundaries = window_boundaries(body);
   let split_long_block = !boundaries.is_empty();
@@ -1827,6 +1903,11 @@ pub fn block(
           Stmt::For(_, bounds, ..) | Stmt::Each(_, _, bounds, ..)
             if operand_captures(bounds) & !prior_pins == Live::EMPTY =>
           {
+            i + 1
+          }
+          // The call already contains the closures that create these
+          // upvalues. Preserve its allocation base in the preceding window.
+          _ if staged_call(stmt).is_some_and(|(call, _)| matches!(call, Call(..) | Method(..))) => {
             i + 1
           }
           _ => capture_setup_start(body, i, pins, optimization),
