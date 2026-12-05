@@ -9013,6 +9013,49 @@ fn keeps_short_circuit_operands_in_separate_local_slots() -> Result<()> {
 }
 
 #[test]
+fn branch_locals_can_reuse_nil_slots_before_a_boolean_argument() -> Result<()> {
+  let sample = r#"
+    function Confirm(view, click)
+      if click == "close" then
+        Close(view)
+      elseif click == "save" then
+        local price = Quote(nil, nil, true)
+        if price > 0 then
+          local source, scope = Context()
+          Book(source, scope, price)
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local price, trace = 125, {}
+      function Quote(...)
+        local first, second, enabled = ...
+        assert(select('#', ...) == 3 and first == nil and second == nil and enabled == true)
+        trace[#trace + 1] = 'quote'
+        return price
+      end
+      function Context() return 'market', 17 end
+      function Book(source, scope, cost)
+        trace[#trace + 1] = table.concat({source, scope, cost}, '/')
+      end
+      function Close(view) trace[#trace + 1] = view end
+      Confirm('panel', 'save')
+      price = 0
+      Confirm('panel', 'save')
+      Confirm('panel', 'close')
+      local actual = table.concat(trace, ',')
+      assert(actual == 'quote,market/17/125,quote,panel')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn branch_locals_can_reuse_nil_argument_slots() -> Result<()> {
   let sample = r#"
     function Refresh(model)

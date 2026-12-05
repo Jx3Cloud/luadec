@@ -1047,7 +1047,9 @@ impl<'a> Lift<'a> {
     // One LOADNIL can supply several argument slots. The argument setup
     // above the range can end in a nested call with open results.
     let mut call = pc + 1;
-    while matches!(self.ins(call), Some((0 | 1 | 4..=6 | 11..=21, dst, ..)) if dst > last) {
+    while self.ins(call).is_some_and(|(op, dst, _, skip, _)| {
+      dst > last && (matches!(op, 0 | 1 | 4..=6 | 11..=21) || op == 2 && skip == 0)
+    }) {
       call += 1;
     }
     let consumer = match self.ins(call) {
