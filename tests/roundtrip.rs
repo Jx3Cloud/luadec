@@ -1066,6 +1066,156 @@ fn folds_a_global_callback_receiver_with_a_loaded_field_key() -> Result<()> {
 }
 
 #[test]
+fn generated_record_literals_and_field_stores_roundtrip() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(event, value)
+      trace[#trace + 1] = event
+      return value
+    end
+    setmetatable(_G, {__index = function(_, key)
+      assert(key == 'Default')
+      return record('global', 13)
+    end})
+    function SelectKey(input) return record('key:' .. input.key, input.key) end
+    function Build(input) return record('build:' .. input.value, input.value * 2), nil, 61 end
+    function Element(input) return record('list:' .. input.value, input.value * 3), nil, 62 end
+    function Tail(input) return record('tail:' .. input.value, input.value + 7) end
+    function Finish(value)
+      if type(value) == 'table' then value = value.value end
+      return record('finish:' .. value, value + 1), nil
+    end
+    local function input(key, value)
+      return setmetatable({key = key, count = 2}, {__index = function(_, field)
+        assert(field == 'value')
+        return record('field:' .. value, value)
+      end})
+    end
+    local function describe(...)
+      local items = {}
+      for index = 1, select('#', ...) do
+        local value = select(index, ...)
+        if type(value) == 'table' then
+          local fields = {}
+          for key, field in pairs(value) do fields[#fields + 1] = key .. '=' .. field end
+          items[index] = table.concat(fields, ',')
+        else
+          items[index] = tostring(value)
+        end
+      end
+      return #items .. ':' .. table.concat(items, '/')
+    end
+    local numeric = describe(Step(input(1, 5)))
+    local named = describe(Step(input('ready', 7)))
+    return numeric .. '|' .. named .. '|' .. table.concat(trace, ',')
+  "#;
+  let check_constructor = |setup: &str, initialization: &str, consume: &str| {
+    let sample = format!(
+      "{setup}\n    function Step(input)\n      {initialization}\n      {consume}\n    end"
+    );
+    check_executable_roundtrip(&sample)?;
+    check(&sample, exercise, &[]).with_context(|| sample.clone())
+  };
+  let fields = [
+    ("ready", ".ready"),
+    ("[1]", "[1]"),
+    ("[SelectKey(input)]", "[SelectKey(input)]"),
+  ];
+  let initializers = [
+    ("", "Default"),
+    ("local preset = 19", "preset"),
+    ("", "input.value"),
+    ("", "Build(input)"),
+  ];
+  for (literal_key, store_key) in fields {
+    for (setup, value) in initializers {
+      for element in ["", "Element(input)"] {
+        let separator = if element.is_empty() { "" } else { ", " };
+        let literal = format!("local result = {{{element}{separator}{literal_key} = {value}}}");
+        let stores = format!("local result = {{{element}}}\n      result{store_key} = {value}");
+        let scoped = format!("do\n      {stores}\n      end");
+        for (initialization, consumers) in [
+          (
+            &literal,
+            &[
+              "return input.value",
+              "return result[1], result.ready",
+              "return result",
+            ][..],
+          ),
+          (
+            &stores,
+            &[
+              "return input.value",
+              "return result[1], result.ready",
+              "return result",
+            ][..],
+          ),
+          (&scoped, &["return input.value"][..]),
+        ] {
+          for consume in consumers {
+            check_constructor(setup, initialization, consume)?;
+          }
+        }
+      }
+    }
+  }
+  // The compiler rounds larger record counts and packs list fields in
+  // batches of 50. Exercise both sides of those boundaries.
+  let returns = ["return input.value", "return result"];
+  for count in [0, 1, 7, 8, 15, 16, 17, 18, 31, 32, 33] {
+    let mut entries: Vec<_> = (0..count)
+      .map(|index| format!("key{index} = {}", index + 101))
+      .collect();
+    if let Some(last) = entries.last_mut() {
+      *last = format!("key{} = Build(input)", count - 1);
+    }
+    let initial = entries.join(", ");
+    for late in 0..=2 {
+      let stores: String = (0..late)
+        .map(|index| format!("\n      result.extra{index} = Tail(input)"))
+        .collect();
+      let source = format!("local result = {{{initial}}}{stores}");
+      for consume in returns {
+        check_constructor("", &source, consume)?;
+      }
+    }
+  }
+  for count in [49, 50, 51, 99, 100, 101] {
+    let entries = (101..101 + count)
+      .map(|value| value.to_string())
+      .collect::<Vec<_>>()
+      .join(", ");
+    for (literal_key, store_key) in [fields[0], fields[2]] {
+      for source in [
+        format!("local result = {{{entries}, {literal_key} = Build(input)}}"),
+        format!("local result = {{{entries}}}\n      result{store_key} = Build(input)"),
+      ] {
+        for consume in returns {
+          check_constructor("", &source, consume)?;
+        }
+      }
+    }
+  }
+  for element in ["", "Element(input)"] {
+    let stores =
+      format!("local result = {{{element}}}\n      result[SelectKey(input)] = Build(input)");
+    let scoped = format!("do\n        {stores}\n      end");
+    for continuation in [
+      "Finish(input)",
+      "return Finish(input)",
+      "local other = input.value\n      Finish(other)",
+      "for index = 1, input.count do Finish(index) end",
+    ] {
+      for initialization in [&stores, &scoped] {
+        check_constructor("", initialization, continuation)?;
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_nested_records_in_a_large_table_constructor() -> Result<()> {
   use std::fmt::Write;
 

@@ -439,61 +439,76 @@ fn list_literals(body: &mut [Stmt], captured: Live) -> bool {
   changed
 }
 
+fn append_constructor_record(
+  table: &mut Expr,
+  owner: usize,
+  store: &mut Stmt,
+  constants: &[Constant],
+  list_length: &mut Option<usize>,
+) -> bool {
+  let Table {
+    fields,
+    remaining_records,
+    ..
+  } = table
+  else {
+    return false;
+  };
+  let Stmt::Set(to, from) = store else {
+    return false;
+  };
+  let ([Field(receiver, key)], [value]) = (to.as_slice(), from.as_mut_slice()) else {
+    return false;
+  };
+  if *remaining_records == 0
+    || matches!(fields.last(), Some((None, Spread(_))))
+    || !matches!(receiver.as_ref(), Reg(slot) if *slot == owner)
+    || (key.reads() | value.reads()).contains(owner)
+  {
+    return false;
+  }
+  // Lua writes records before flushing a partial list. A key that can
+  // overlap list entries must keep its original position after the flush.
+  let non_numeric = matches!(**key, Bool(_))
+    || matches!(**key, K(i)
+      if matches!(constants.get(i), Some(Constant::String(_) | Constant::Bool(_))));
+  if !non_numeric
+    && *list_length.get_or_insert_with(|| fields.iter().filter(|(key, _)| key.is_none()).count())
+      % 50
+      != 0
+  {
+    return false;
+  }
+  *remaining_records -= 1;
+  fields.push((Some(*key.clone()), std::mem::replace(value, Nil)));
+  true
+}
+
 fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) -> bool {
   let mut merged = Vec::with_capacity(body.len());
   let mut list_length = None;
   let mut changed = false;
   for mut stmt in body.drain(..) {
     if let Some(Stmt::Set(lhs, values)) = merged.last_mut() {
-      if let (
-        [Reg(r)],
-        [Table {
-          fields,
-          remaining_records,
-          ..
-        }],
-      ) = (&lhs[..], &mut values[..])
-      {
-        if captured & bit(*r) == Live::EMPTY && !matches!(fields.last(), Some((None, Spread(_)))) {
-          match &mut stmt {
-            Stmt::Set(to, values) => {
-              if let ([Field(table, key)], [value]) = (&to[..], &mut values[..]) {
-                let same_table = matches!(**table, Reg(slot) if slot==*r);
-                // A record after a partial list flush would be written before
-                // those list entries by Lua's constructor. An overlapping
-                // key (including a computed one) must keep its write order.
-                let non_numeric = matches!(**key, Bool(_))
-                  || matches!(**key, K(i)
-                  if matches!(constants.get(i), Some(Constant::String(_) | Constant::Bool(_))));
-                if same_table
-                  && *remaining_records > 0
-                  && (key.reads() | value.reads()) & bit(*r) == Live::EMPTY
-                  && (non_numeric
-                    || *list_length
-                      .get_or_insert_with(|| fields.iter().filter(|(k, _)| k.is_none()).count())
-                      % 50
-                      == 0)
-                {
-                  *remaining_records -= 1;
-                  fields.push((Some(*key.clone()), std::mem::replace(value, Nil)));
-                  changed = true;
-                  continue;
-                }
-              }
-            }
-            Stmt::List(i, offset, v)
-              if *i == *r
-                && *offset
-                  == *list_length
-                    .get_or_insert_with(|| fields.iter().filter(|(k, _)| k.is_none()).count())
-                && reads(v) & bit(*r) == Live::EMPTY =>
+      if let ([Reg(owner)], [table]) = (lhs.as_slice(), values.as_mut_slice()) {
+        if !captured.contains(*owner) {
+          if append_constructor_record(table, *owner, &mut stmt, constants, &mut list_length) {
+            changed = true;
+            continue;
+          }
+          if let (Table { fields, .. }, Stmt::List(slot, offset, values)) = (table, &mut stmt) {
+            if *slot == *owner
+              && !matches!(fields.last(), Some((None, Spread(_))))
+              && *offset
+                == *list_length
+                  .get_or_insert_with(|| fields.iter().filter(|(key, _)| key.is_none()).count())
+              && !reads(values).contains(*owner)
             {
-              list_length = Some(*offset + v.len());
-              fields.extend(v.drain(..).map(|x| (None, x)));
+              list_length = Some(*offset + values.len());
+              fields.extend(values.drain(..).map(|value| (None, value)));
               changed = true;
               continue;
             }
-            _ => {}
           }
         }
       }
@@ -508,22 +523,42 @@ fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) ->
 // Within a constructor, Lua evaluates each positional expression into the
 // next register, but delays the writes until SETLIST. Record writes happen
 // immediately. Put both kinds of field back in their evaluation order.
-fn staged_constructor(stmt: &mut Stmt, tail: &mut Vec<(Stmt, Live)>, pins: Live) -> Option<Live> {
+fn staged_constructor(
+  stmt: &mut Stmt,
+  tail: &mut Vec<(Stmt, Live)>,
+  pins: Live,
+  constants: &[Constant],
+) -> Option<Live> {
   let Stmt::Set(to, from) = stmt else {
     return None;
   };
-  let (
-    [Reg(owner)],
-    [Table {
-      fields,
-      remaining_records,
-      ..
-    }],
-  ) = (to.as_slice(), from.as_mut_slice())
+  let ([Reg(owner)], [table]) = (to.as_slice(), from.as_mut_slice()) else {
+    return None;
+  };
+  if pins.contains(*owner) {
+    return None;
+  }
+  // Backward propagation can finish a field's operands after the forward
+  // pass has run. When this is the table's last use, attach the field before
+  // inlining the table into its store.
+  if let Some((next, after)) = tail.last_mut() {
+    if !after.contains(*owner)
+      && append_constructor_record(table, *owner, next, constants, &mut None)
+    {
+      let after = *after;
+      tail.pop();
+      return Some(after);
+    }
+  }
+  let Table {
+    fields,
+    remaining_records,
+    ..
+  } = table
   else {
     return None;
   };
-  if pins.contains(*owner) || matches!(fields.last(), Some((None, Spread(_)))) {
+  if matches!(fields.last(), Some((None, Spread(_)))) {
     return None;
   }
   let mut staged = Live::EMPTY;
@@ -2905,8 +2940,7 @@ fn simplify(
     live = live_in(s, live, on_break) | pins;
   }
   for _ in 0..12 {
-    let mut changed = list_literals(body, pins);
-    changed |= constructors(body, pins, constants);
+    let mut changed = constructors(body, pins, constants);
     let mut rev: Vec<(Stmt, Live)> = Vec::with_capacity(body.len());
     let mut live = exit;
     let mut remaining = std::mem::take(body);
@@ -2942,7 +2976,7 @@ fn simplify(
         remaining.pop().unwrap()
       };
       operands(&mut s, |e| changed |= simplify_expr(e, pins, constants));
-      if let Some(after) = staged_constructor(&mut s, &mut rev, pins) {
+      if let Some(after) = staged_constructor(&mut s, &mut rev, pins, constants) {
         live = after;
         changed = true;
       }
@@ -3546,9 +3580,19 @@ fn simplify(
                   }
                   // A value read by the store can still reserve a local below
                   // the next call, even though the store is its last use.
-                  (Stmt::Set(to, from), _) => {
+                  (Stmt::Set(to, from), following_stmt) => {
                     let receiver_used = matches!(to.as_slice(), [Field(receiver, _)]
                       if matches!(receiver.as_ref(), Reg(src) if src == r));
+                    // The next statement can allocate above the table
+                    // even when the field store is the table's last read.
+                    let table_still_allocated = matches!(value, Table { base, .. } if base == r)
+                      && following_stmt.is_some_and(|(stmt, _)| {
+                        uses_next_slot(stmt)
+                          || matches!(stmt, Stmt::Call { base, .. } if *base == *r + 1)
+                          || stmt.local_initializer().is_some_and(|slots| {
+                            slots.contains(*r + 1) && slots & Live::below(*r + 1) == Live::EMPTY
+                          })
+                      });
                     (following_call_at(following, *r + 1)
                       || following_open_call_at(following, *r + 1))
                       && matches!(value, Call(..) | Method(..) | Field(..) | Global(_) | Up(_))
@@ -3556,8 +3600,9 @@ fn simplify(
                         ([Up(_) | Global(_) | Field(..)], [Reg(src)]) if src == r)
                         || receiver_used)
                       || receiver_used
-                        && matches!(value, Up(_))
-                        && field_store_before_guarded_call(following, *r)
+                        && (table_still_allocated
+                          || matches!(value, Up(_))
+                            && field_store_before_guarded_call(following, *r))
                   }
                   _ => false,
                 };
@@ -3658,6 +3703,11 @@ fn simplify(
     }
     body.extend(rev.into_iter().rev().map(|(s, _)| s));
     if !changed {
+      // Give staged constructors a chance to preserve where each list
+      // operand was evaluated before folding literals into a later flush.
+      if list_literals(body, pins) {
+        continue;
+      }
       // Keep the next call's original slots available to earlier assignments
       // until the main pass has finished. At block end, field ordering can
       // recover a final snapshot without reserving slots for later statements.

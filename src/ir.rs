@@ -1661,8 +1661,8 @@ impl<'a> Lift<'a> {
           Stmt::Set(vec![field(receiver, key)], vec![value])
         }
         10 => {
-          // NEWTABLE's C operand is Lua's floating-byte hash capacity. The
-          // compiler leaves it zero when source code assigns fields later.
+          // Lua encodes the literal's record count as a floating-byte hash
+          // capacity in NEWTABLE's C operand.
           let remaining_records = match c >> 3 {
             0 => c as u64,
             exponent => (1u64 << (exponent - 1)).saturating_mul((8 + (c & 7)) as u64),
