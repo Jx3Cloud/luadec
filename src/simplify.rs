@@ -8,15 +8,15 @@ use Expr::*;
 impl Expr {
   fn can_invert_without_not(&self) -> bool {
     match self {
-      Unary("not", _) | Binary("==" | "~=", _, _) => true,
-      Binary("and" | "or", a, b) => a.can_invert_without_not() && b.can_invert_without_not(),
+      Unary("not", _) | Binary("==" | "~=", _, _, _) => true,
+      Binary("and" | "or", a, b, _) => a.can_invert_without_not() && b.can_invert_without_not(),
       _ => false,
     }
   }
   pub fn reads(&self) -> Live {
     match self {
       Reg(r) | RetainedLocal(r) => bit(*r),
-      Field(a, b) | Binary(_, a, b) => a.reads() | b.reads(),
+      Field(a, b) | Binary(_, a, b, _) => a.reads() | b.reads(),
       Call(f, args, _) | Method(f, _, args, _) => f.reads() | reads(args),
       Unary(_, a) | Spread(a) => a.reads(),
       Table { fields, .. } => fields.iter().fold(Live::EMPTY, |m, (k, v)| {
@@ -244,12 +244,12 @@ impl UseSite {
       return;
     }
     match e {
-      Binary("and" | "or", a, b) => {
+      Binary("and" | "or", a, b, _) => {
         self.visit(a, level + 1);
         self.earlier_effect = true; // the right operand can be skipped
         self.visit(b, level + 1);
       }
-      Field(a, b) | Binary(_, a, b) => {
+      Field(a, b) | Binary(_, a, b, _) => {
         self.visit(a, level + 1);
         self.visit(b, level + 1)
       }
@@ -310,7 +310,7 @@ pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live)
   // Keep compound expressions shallow enough for Lua 5.1's parser.
   fn depth(e: &Expr) -> usize {
     match e {
-      Field(a, b) | Binary(_, a, b) => 1 + depth(a).max(depth(b)),
+      Field(a, b) | Binary(_, a, b, _) => 1 + depth(a).max(depth(b)),
       Unary(_, x) | Spread(x) => 1 + depth(x),
       Call(f, v, _) | Method(f, _, v, _) => {
         1 + depth(f).max(v.iter().map(depth).max().unwrap_or(0))
@@ -335,7 +335,7 @@ pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live)
 pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) -> bool {
   let mut changed = false;
   match e {
-    Field(a, b) | Binary(_, a, b) => {
+    Field(a, b) | Binary(_, a, b, _) => {
       changed |= simplify_expr(a, pins, constants);
       changed |= simplify_expr(b, pins, constants)
     }
@@ -358,7 +358,7 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
     }
     _ => {}
   }
-  if let Binary(op @ ("and" | "or"), left, _) = e {
+  if let Binary(op @ ("and" | "or"), left, _, _) = e {
     // The left operand still executes, including effects in table fields.
     if left.truth(constants) == Some(*op == "or") {
       *e = std::mem::replace(&mut **left, Nil);
@@ -366,7 +366,7 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
     }
   }
   if let Unary("not", inner) = e {
-    if matches!(**inner, Binary("and" | "or", _, _)) && inner.can_invert_without_not() {
+    if matches!(**inner, Binary("and" | "or", _, _, _)) && inner.can_invert_without_not() {
       *e = boolean(invert_guard(std::mem::replace(&mut **inner, Nil)));
       return true;
     }
@@ -1840,7 +1840,7 @@ fn simplify_test(test: &mut Expr) {
         simplify_test(inner);
       }
     }
-    Binary("and" | "or", left, right) => {
+    Binary("and" | "or", left, right, _) => {
       simplify_test(left);
       simplify_test(right);
     }
@@ -2059,7 +2059,7 @@ fn uses_only_lower_registers(stmt: &Stmt, limit: usize, cells: Live) -> bool {
     K(index) => *index < 256,
     _ => false,
   };
-  let binary_rk = |expr: &Expr, operators: &[&str]| matches!(expr, Binary(op, a, b) if operators.contains(op) && rk(a) && rk(b));
+  let binary_rk = |expr: &Expr, operators: &[&str]| matches!(expr, Binary(op, a, b, _) if operators.contains(op) && rk(a) && rk(b));
   match stmt {
     Stmt::Set(targets, values) => match (targets.as_slice(), values.as_slice()) {
       ([Reg(r)], [value]) if local(*r) => {
@@ -2347,9 +2347,13 @@ fn staged_field_assignment(
   let reused_for_assignment = matches!(following.last(), Some((Stmt::Set(to, from), _))
     if matches!((to.as_slice(), from.as_slice()),
       ([Reg(dst)], [Call(_, _, slot) | Method(_, _, _, slot)]) if *dst < base && *slot == base));
+  let reused_for_arithmetic = matches!(following.last(), Some((Stmt::Set(to, from), _))
+    if matches!((to.as_slice(), from.as_slice()),
+      ([Field(..)], [Binary(_, _, _, Some(slot))]) if *slot == base));
   let receivers = if reused_for_loop
     || reused_for_return
     || reused_for_assignment
+    || reused_for_arithmetic
     || following_call_base == Some(base)
     || following_call_at(following, base)
     || terminal && ordered_method_fields(&targets, &values, settings.constants)
@@ -2411,8 +2415,8 @@ fn staged_field_assignment(
 fn choice_tests_register(mut expression: &Expr, register: usize) -> bool {
   loop {
     match expression {
-      Binary("and" | "or", first, _) | Unary("not", first) => expression = first,
-      Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right) => {
+      Binary("and" | "or", first, _, _) | Unary("not", first) => expression = first,
+      Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) => {
         return [left.as_ref(), right.as_ref()]
           .into_iter()
           .any(|operand| matches!(operand, Reg(r) | RetainedLocal(r) if *r == register));
@@ -2573,7 +2577,7 @@ fn simplify(
     match s {
       Stmt::If(test, a, b) => {
         if keep_unused_initializers && loop_outer_slots != Live::EMPTY {
-          if let Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right) = test {
+          if let Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) = test {
             for operand in [left, right] {
               if let Reg(slot) = operand.as_ref() {
                 if [&*a, &*b]
@@ -2904,7 +2908,7 @@ fn simplify(
                     ([Reg(next)], [source]) if next == r
                       && (matches!(source, Call(..) | Method(..))
                         || keep_unused_initializers && matches!(source,
-                          Binary("or" | "and", left, _) if matches!(&**left, Call(..) | Method(..)))
+                          Binary("or" | "and", left, _, _) if matches!(&**left, Call(..) | Method(..)))
                         || keep_unused_initializers && matches!(value, K(_) | Bool(_))
                           && matches!(source, Reg(src) | RetainedLocal(src) if src < r)
                         || keep_unused_initializers && matches!(value, Nil)
@@ -3015,7 +3019,7 @@ fn simplify(
                 && matches!(rev.last(), Some((Stmt::If(test, yes, no), _)) if !test.reads().contains(*r)
                   && [yes, no].iter().any(|arm| matches!(arm.first(), Some(Stmt::Set(to, from))
                     if matches!((to.as_slice(), from.as_slice()),
-                      ([Reg(dst)], [Binary("..", _, _)]) if dst == r))));
+                      ([Reg(dst)], [Binary("..", _, _, _)]) if dst == r))));
               // A returning guard can leave a slot unread until both
               // branches of the next test assign a field into it.
               let before_returning_guard = keep_unused_initializers
@@ -3254,7 +3258,7 @@ fn simplify(
                 && matches!(value, K(_) | Bool(_) | Nil)
                 && matches!(&*next, Stmt::Set(to, from)
                   if matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(dst)], [Binary("or" | "and", left, right)])
+                    ([Reg(dst)], [Binary("or" | "and", left, right, _)])
                       if dst == r && matches!(&**left, Call(..) | Method(..))
                         && matches!(&**right, Reg(fallback) if fallback == r)));
               // Keep a separate result slot when the return reads a choice

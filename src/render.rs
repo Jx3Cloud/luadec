@@ -317,7 +317,7 @@ impl Render {
         };
         format!("{op}{space}{rhs}")
       }
-      Binary(op, l, r) => {
+      Binary(op, l, r, _) => {
         let prec = precedence(e);
         let right_assoc = matches!(*op, ".." | "^");
         let left = operand(l, sub(l)?, prec, right_assoc || prec == 3);
@@ -505,11 +505,11 @@ impl Render {
     self.block(std::slice::from_ref(scope), n, s, id, level)
   }
   fn condition(&mut self, e: &Expr, n: &Node, s: &Scope, id: &str, d: usize) -> Result<String> {
-    let Expr::Binary(op @ ("and" | "or"), _, _) = e else {
+    let Expr::Binary(op @ ("and" | "or"), _, _, _) = e else {
       return self.expr(e, n, s, id, d);
     };
     fn terms<'a>(e: &'a Expr, op: &str, out: &mut Vec<&'a Expr>) {
-      if let Expr::Binary(inner, a, b) = e {
+      if let Expr::Binary(inner, a, b, _) = e {
         if *inner == op {
           terms(a, op, out);
           terms(b, op, out);
@@ -762,7 +762,7 @@ fn key<'a>(n: &'a Node, k: &Expr) -> Option<&'a str> {
 }
 fn precedence(e: &Expr) -> u8 {
   match e {
-    Expr::Binary(op, _, _) => match *op {
+    Expr::Binary(op, _, _, _) => match *op {
       "or" => 1,
       "and" => 2,
       "==" | "~=" | "<" | "<=" | ">" | ">=" => 3,

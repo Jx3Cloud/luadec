@@ -71,7 +71,7 @@ fn alias_prefix<'a>(f: &'a Function, dst: &Expr, record: usize, key: usize) -> O
   let Expr::Field(table, subscript) = dst else {
     return None;
   };
-  let Expr::Binary("..", prefix, suffix) = subscript.as_ref() else {
+  let Expr::Binary("..", prefix, suffix, _) = subscript.as_ref() else {
     return None;
   };
   if matches!(table.as_ref(), Expr::Reg(r) | Expr::RetainedLocal(r) if *r == record)

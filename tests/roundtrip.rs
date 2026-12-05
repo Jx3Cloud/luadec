@@ -6287,6 +6287,87 @@ fn recovers_parallel_field_results_before_an_assigned_call_reuses_the_slots() ->
 }
 
 #[test]
+fn recovers_parallel_field_results_before_arithmetic_reuses_the_slots() -> Result<()> {
+  let sample = r#"
+    function ScaleDirect(create)
+      local row = create()
+      row.x, row.y = row:ReadPosition()
+      row.w, row.h = row:ReadSize()
+      row.x = row.x / GridView.defaultScale
+      row.y = row.y / GridView.defaultScale
+      row.w = row.w / GridView.defaultScale
+      row.h = row.h / GridView.defaultScale
+    end
+
+    function ScaleExplicit(create)
+      local row = create()
+      row.x, row.y = row:ReadPosition()
+      local w, h = row:ReadSize()
+      row.h = h
+      row.w = w
+      row.x = row.x / GridView.defaultScale
+      row.y = row.y / GridView.defaultScale
+      row.w = row.w / GridView.defaultScale
+      row.h = row.h / GridView.defaultScale
+    end
+
+    function ScaleReassigned(create)
+      local row = create()
+      row.x, row.y = row:ReadPosition()
+      local w, h = row:ReadSize()
+      row.h = h
+      row.w = w
+      w = row.x
+      w = w / GridView.defaultScale
+      row.x = w
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      for index, scale in ipairs({ScaleDirect, ScaleExplicit, ScaleReassigned}) do
+        local entries, row, trace = {}, {}, {}
+        local function record(value) trace[#trace + 1] = value end
+        function row:ReadPosition()
+          assert(self == row)
+          record('position')
+          return 18, 22, 'discarded'
+        end
+        function row:ReadSize()
+          assert(self == row and entries.x == 18 and entries.y == 22)
+          record('size')
+          return 30, 34, 'discarded'
+        end
+        setmetatable(row, {
+          __index = function(_, key)
+            record('read:' .. key)
+            return entries[key]
+          end,
+          __newindex = function(_, key, value)
+            record(key .. '=' .. value)
+            entries[key] = value
+          end,
+        })
+        GridView = setmetatable({}, {__index = function(_, key)
+          assert(key == 'defaultScale')
+          record('scale')
+          return 2
+        end})
+        scale(function() return row end)
+        local expected = 'position,y=22,x=18,size,h=34,w=30,read:x,scale,x=9'
+        if index ~= 3 then
+          expected = expected .. ',read:y,scale,y=11,read:w,scale,w=15,read:h,scale,h=17'
+        end
+        assert(table.concat(trace, ',') == expected)
+      end
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_field_results_before_return_slots_are_reused() -> Result<()> {
   let sample = r#"
     function Snapshot(read, context)

@@ -673,8 +673,8 @@ struct Guard {
 // grouped pair of comparisons can render as e.g. "a == b and c == d".
 pub(crate) fn invert_guard(e: Expr) -> Expr {
   match e {
-    Expr::Binary("and", a, b) => binary("or", invert_guard(*a), invert_guard(*b)),
-    Expr::Binary("or", a, b) => binary("and", invert_guard(*a), invert_guard(*b)),
+    Expr::Binary("and", a, b, _) => binary("or", invert_guard(*a), invert_guard(*b)),
+    Expr::Binary("or", a, b, _) => binary("and", invert_guard(*a), invert_guard(*b)),
     e => negate(e),
   }
 }

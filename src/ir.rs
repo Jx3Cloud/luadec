@@ -31,7 +31,8 @@ pub(crate) enum Expr {
   Nil,
   Field(Box<Expr>, Box<Expr>),
   Unary(&'static str, Box<Expr>),
-  Binary(&'static str, Box<Expr>, Box<Expr>),
+  // A field update can retain the first slot of its prepared operands.
+  Binary(&'static str, Box<Expr>, Box<Expr>, Option<usize>),
   // The original call base remains available after folding its operands.
   Call(Box<Expr>, Vec<Expr>, usize),
   Method(Box<Expr>, String, Vec<Expr>, usize),
@@ -870,7 +871,7 @@ fn regs(start: usize, n: usize) -> Vec<Expr> {
   (start..start + n).map(Reg).collect()
 }
 pub(crate) fn binary(op: &'static str, a: Expr, b: Expr) -> Expr {
-  Expr::Binary(op, Box::new(a), Box::new(b))
+  Expr::Binary(op, Box::new(a), Box::new(b), None)
 }
 fn field(t: Expr, k: Expr) -> Expr {
   Expr::Field(Box::new(t), Box::new(k))
@@ -878,8 +879,8 @@ fn field(t: Expr, k: Expr) -> Expr {
 pub(crate) fn negate(e: Expr) -> Expr {
   match e {
     Expr::Unary("not", x) => *x,
-    Expr::Binary("==", a, b) => Expr::Binary("~=", a, b),
-    Expr::Binary("~=", a, b) => Expr::Binary("==", a, b),
+    Expr::Binary("==", a, b, _) => Expr::Binary("~=", a, b, None),
+    Expr::Binary("~=", a, b, _) => Expr::Binary("==", a, b, None),
     e => Expr::Unary("not", Box::new(e)),
   }
 }
@@ -888,8 +889,8 @@ impl Expr {
     match self {
       Expr::Bool(_)
       | Expr::Unary("not", _)
-      | Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", _, _) => true,
-      Expr::Binary("and" | "or", left, right) => left.is_boolean() && right.is_boolean(),
+      | Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", _, _, _) => true,
+      Expr::Binary("and" | "or", left, right, _) => left.is_boolean() && right.is_boolean(),
       _ => false,
     }
   }
@@ -943,6 +944,11 @@ fn while_loop(mut body: Vec<Stmt>) -> Stmt {
   }
   Stmt::While(Vec::new(), Expr::Bool(true), body)
 }
+enum FieldArithmetic {
+  Temporaries,
+  ResultLocal,
+}
+
 struct Lift<'a> {
   f: &'a Function,
   optimization: OptimizationLevel,
@@ -1044,6 +1050,45 @@ impl<'a> Lift<'a> {
       && matches!(self.ins(pc - 3), Some((0, dst, src, ..)) if dst == table && src == result)
       && matches!(self.ins(pc - 2), Some((4 | 5, slot, ..)) if slot == result)
       && matches!(self.ins(pc - 1), Some((28, slot, 1, 2, _)) if slot == result)
+  }
+
+  fn field_arithmetic(&self, pc: usize, start: usize, end: usize) -> Option<FieldArithmetic> {
+    let (12..=17, base, left, right, _) = self.ins(pc)? else {
+      return None;
+    };
+    let setup = pc.checked_sub(3)?;
+    if setup < start || pc + 1 >= end || left != base || right <= base || right >= 256 {
+      return None;
+    }
+    let (6, loaded, receiver, key, _) = self.ins(setup)? else {
+      return None;
+    };
+    if loaded != base
+      || receiver >= base
+      || key < 256
+      || !matches!(self.ins(setup + 1), Some((4 | 5, dst, ..)) if dst == right)
+      || !matches!(self.ins(setup + 2), Some((6, dst, table, member, _))
+        if dst == right && table == right && member >= 256)
+      || !matches!(self.ins(pc + 1), Some((9, table, member, value, _))
+        if table == receiver && member == key && value == base)
+    {
+      return None;
+    }
+    // Both arithmetic operands occupy the slots just used by the field
+    // results. Otherwise a call may have reserved both as result locals.
+    if right == base + 1 {
+      return Some(FieldArithmetic::Temporaries);
+    }
+    let count = right - base;
+    let call = setup.checked_sub(count + 1)?;
+    (call >= start
+      && matches!(self.ins(call), Some((28, result, _, results, _))
+        if result == base && results == count + 1)
+      && (call + 1..setup).rev().zip(base..right).all(|(pc, slot)| {
+        matches!(self.ins(pc), Some((9, table, member, value, _))
+          if table < base && member >= 256 && value == slot)
+      }))
+    .then_some(FieldArithmetic::ResultLocal)
   }
 
   fn retain_call_before_direct_field_store(
@@ -1449,7 +1494,13 @@ impl<'a> Lift<'a> {
           } else {
             retain_local_operand(b, a)
           };
-          let value = if self.retain_call_before_direct_field_store(pc, a, b, c) {
+          let value = if self.retain_call_before_direct_field_store(pc, a, b, c)
+            || pc.checked_sub(1).is_some_and(|arithmetic| {
+              matches!(
+                self.field_arithmetic(arithmetic, start, end),
+                Some(FieldArithmetic::ResultLocal)
+              )
+            }) {
             Expr::RetainedLocal(c)
           } else {
             retain_local_operand(c, a)
@@ -1476,11 +1527,20 @@ impl<'a> Lift<'a> {
           body.push(Stmt::Set(vec![Reg(a + 1)], vec![receiver]));
           assign(field(Reg(a + 1), rk(c)))
         }
-        12..=17 => assign(binary(
-          ["+", "-", "*", "/", "%", "^"][op - 12],
-          retain_local_operand(b, a),
-          retain_local_operand(c, a),
-        )),
+        12..=17 => {
+          let layout = self.field_arithmetic(pc, start, end);
+          let left = if matches!(layout, Some(FieldArithmetic::ResultLocal)) {
+            Expr::RetainedLocal(b)
+          } else {
+            retain_local_operand(b, a)
+          };
+          assign(Expr::Binary(
+            ["+", "-", "*", "/", "%", "^"][op - 12],
+            Box::new(left),
+            Box::new(retain_local_operand(c, a)),
+            matches!(layout, Some(FieldArithmetic::Temporaries)).then_some(a),
+          ))
+        }
         18..=20 => assign(Expr::Unary(
           ["-", "not", "#"][op - 18],
           Box::new(retain_local_operand(b, a)),

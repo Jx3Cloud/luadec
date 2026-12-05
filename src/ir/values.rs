@@ -16,8 +16,10 @@ pub(super) fn value_instruction(word: u32) -> bool {
 // already be true, since the original bytecode writes a boolean literal.
 fn truthy_result_is_true(value: &Expr) -> bool {
   match value {
-    Expr::Binary("and", _, right) => truthy_result_is_true(right),
-    Expr::Binary("or", left, right) => truthy_result_is_true(left) && truthy_result_is_true(right),
+    Expr::Binary("and", _, right, _) => truthy_result_is_true(right),
+    Expr::Binary("or", left, right, _) => {
+      truthy_result_is_true(left) && truthy_result_is_true(right)
+    }
     _ => value.is_boolean(),
   }
 }
