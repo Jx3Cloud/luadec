@@ -3184,6 +3184,18 @@ fn simplify(
                 };
               let reserved_across_guard =
                 keep_unused_initializers && preserve_slot && guard_keeps_initializer(&rev, *r);
+              // The constructor and guarded call both start above this
+              // captured value, even though neither reads it.
+              let reserved_before_guarded_call = keep_unused_initializers
+                && matches!(value, Up(_))
+                && matches!(rev.as_slice(), [.., (Stmt::If(test, yes, no), _), (Stmt::Set(to, from), _)]
+                if matches!(test, Reg(test) | RetainedLocal(test) if test < r)
+                  && matches!((to.as_slice(), from.as_slice()),
+                    ([Field(..)], [Table { base, .. }]) if base > r)
+                  && [(yes, no), (no, yes)].into_iter().any(|(arm, other)| {
+                    other.is_empty()
+                      && matches!(arm.as_slice(), [Stmt::Call { base, .. }] if *base == *r + 1)
+                  }));
               // A local can reserve the slot below a branch-local result
               // even when its value is ignored by the condition and body.
               let before_guard_results = keep_unused_initializers
@@ -3253,6 +3265,7 @@ fn simplify(
                 && !after_call_result
                 && !before_iterator_or_results
                 && !reserved_across_guard
+                && !reserved_before_guarded_call
                 && !before_guard_results
                 && !before_guard_concat
                 && !before_returning_guard

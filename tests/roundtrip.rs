@@ -144,6 +144,49 @@ fn retains_captured_table_receiver_below_later_calls() -> Result<()> {
 }
 
 #[test]
+fn retains_unused_capture_before_field_store_and_guarded_call() -> Result<()> {
+  let sample = r#"
+    local previous = {}
+    local preview = { item = { id = 17 }, attachment = 42 }
+    function GetPreviousStyle()
+      return previous
+    end
+    function GetPreviewState()
+      return preview
+    end
+    function ClearPreviewEntry(notify)
+      local oldStyle = previous
+      preview[OPTIONS_FIELDS.ITEM] = {}
+      if notify then
+        EmitEvent("OPTIONS_ENTRY_CLEARED")
+      end
+    end
+  "#;
+  let exercise = r#"
+    OPTIONS_FIELDS = { ITEM = "item" }
+    local preview, prior = GetPreviewState(), GetPreviousStyle()
+    local initial, events = preview.item, 0
+    function EmitEvent(event)
+      assert(event == "OPTIONS_ENTRY_CLEARED")
+      assert(preview.item ~= initial and next(preview.item) == nil)
+      events = events + 1
+    end
+    ClearPreviewEntry(false)
+    assert(events == 0 and preview.item ~= initial and next(preview.item) == nil)
+    initial = preview.item
+    ClearPreviewEntry(true)
+    assert(events == 1 and GetPreviousStyle() == prior and preview.attachment == 42)
+    return "cleared"
+  "#;
+  let without_capture = sample.replace("      local oldStyle = previous\n", "");
+  for source in [sample, &without_capture] {
+    check_executable_roundtrip(source)?;
+    check(source, exercise, &["OPTIONS_FIELDS.ITEM"])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn recovers_the_else_join_after_a_return_in_a_loop() -> Result<()> {
   let sample = r#"
     function ChooseUnit(bytes)
