@@ -52,7 +52,7 @@ pub(super) fn parameter_names<'a>(
           collect(f, b, names, rejected);
         }
         Stmt::Close { slots, .. } => *rejected |= *slots,
-        Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
+        Stmt::If(_, a, b) | Stmt::While(a, _, b, ..) => {
           collect(f, a, names, rejected);
           collect(f, b, names, rejected);
         }
@@ -62,7 +62,7 @@ pub(super) fn parameter_names<'a>(
           }
           collect(f, tail, names, rejected);
         }
-        Stmt::Repeat(b, _) => collect(f, b, names, rejected),
+        Stmt::Repeat(b, _, ..) => collect(f, b, names, rejected),
         Stmt::Break | Stmt::Empty | Stmt::Return { .. } | Stmt::List(..) | Stmt::Call { .. } => {}
       }
     }

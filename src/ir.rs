@@ -58,6 +58,13 @@ pub(crate) struct IterationCaptures {
   pub carried: Registers,
 }
 
+#[derive(Debug)]
+pub(crate) struct ConditionalScope {
+  pub first_local: usize,
+  pub captures: IterationCaptures,
+  pub closes_after_test: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LocalScopeEnd {
   Inferred,
@@ -100,8 +107,8 @@ pub(crate) enum Stmt {
   ElseIf(Vec<(Expr, Vec<Stmt>)>, Vec<Stmt>),
   For(usize, Vec<Expr>, Vec<Stmt>, IterationCaptures),
   Each(usize, usize, Vec<Expr>, Vec<Stmt>, IterationCaptures),
-  While(Vec<Stmt>, Expr, Vec<Stmt>),
-  Repeat(Vec<Stmt>, Expr),
+  While(Vec<Stmt>, Expr, Vec<Stmt>, Option<ConditionalScope>),
+  Repeat(Vec<Stmt>, Expr, Option<ConditionalScope>),
 }
 
 impl Stmt {
@@ -160,8 +167,8 @@ impl Stmt {
         .fold(block(tail), |m, (c, b)| m | c.reads() | block(b)),
       Stmt::For(i, v, b, _) => all(v) | (block(b) & !slot(*i)),
       Stmt::Each(i, n, v, b, _) => all(v) | (block(b) & !range(*i, *i + *n)),
-      Stmt::While(a, c, b) => block(a) | c.reads() | block(b),
-      Stmt::Repeat(b, c) => block(b) | c.reads(),
+      Stmt::While(a, c, b, ..) => block(a) | c.reads() | block(b),
+      Stmt::Repeat(b, c, ..) => block(b) | c.reads(),
     }
   }
 }
@@ -675,10 +682,12 @@ fn returned_entry_locals(
               locals | returned(arm, candidates)
             }),
           Stmt::Locals(slots, inner, ..) => returned(inner, candidates & !*slots),
-          Stmt::For(_, _, inner, _) | Stmt::Each(_, _, _, inner, _) | Stmt::Repeat(inner, _) => {
-            returned(inner, candidates)
+          Stmt::For(_, _, inner, _)
+          | Stmt::Each(_, _, _, inner, _)
+          | Stmt::Repeat(inner, _, ..) => returned(inner, candidates),
+          Stmt::While(setup, _, inner, ..) => {
+            returned(setup, candidates) | returned(inner, candidates)
           }
-          Stmt::While(setup, _, inner) => returned(setup, candidates) | returned(inner, candidates),
           _ => Registers::EMPTY,
         }
     })
@@ -848,13 +857,13 @@ fn fits_wide_frame(f: &Function, body: &[Stmt], cells: Registers, entry_locals: 
         Stmt::Locals(slots, b, ..) => slots.count() + scoped_locals(b, cells & !*slots),
         Stmt::For(_, _, b, _) => 4 + scoped_locals(b, cells),
         Stmt::Each(_, n, _, b, _) => 3 + n + scoped_locals(b, cells),
-        Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
+        Stmt::If(_, a, b) | Stmt::While(a, _, b, ..) => {
           scoped_locals(a, cells).max(scoped_locals(b, cells))
         }
         Stmt::ElseIf(arms, tail) => arms.iter().fold(scoped_locals(tail, cells), |n, (_, b)| {
           n.max(scoped_locals(b, cells))
         }),
-        Stmt::Repeat(b, _) => scoped_locals(b, cells),
+        Stmt::Repeat(b, _, ..) => scoped_locals(b, cells),
         _ => 0,
       };
       peak = peak.max(shadows + nested);
@@ -909,8 +918,8 @@ pub(super) fn explicit_closes(stmt: &Stmt, allow_loop_breaks: bool) -> Registers
       .fold(block(tail, allow_loop_breaks), |m, (_, b)| {
         m | block(b, allow_loop_breaks)
       }),
-    Stmt::While(a, _, b) => block(a, false) | block(b, false),
-    Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Repeat(b, _) => block(b, false),
+    Stmt::While(a, _, b, ..) => block(a, false) | block(b, false),
+    Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Repeat(b, _, ..) => block(b, false),
     _ => Registers::EMPTY,
   }
 }
@@ -1022,10 +1031,30 @@ fn record_scope_close(slots: &mut Registers, kind: &mut CloseKind, open: Registe
   *slots = physical;
 }
 
+fn loop_close_base(body: &[Stmt]) -> Option<usize> {
+  body
+    .iter()
+    .filter_map(|stmt| match stmt {
+      Stmt::Close { base, .. } => Some(*base),
+      Stmt::If(_, yes, no) => loop_close_base(yes)
+        .into_iter()
+        .chain(loop_close_base(no))
+        .min(),
+      Stmt::ElseIf(arms, tail) => arms
+        .iter()
+        .filter_map(|(_, arm)| loop_close_base(arm))
+        .chain(loop_close_base(tail))
+        .min(),
+      Stmt::Locals(_, body, ..) => loop_close_base(body),
+      _ => None,
+    })
+    .min()
+}
+
 // A loop with several back edges can still have one entry condition.
 // Peel its first break guard, keeping any receiver or call setup inside
 // the loop so it runs again on every iteration.
-fn while_loop(mut body: Vec<Stmt>) -> Stmt {
+fn while_loop(mut body: Vec<Stmt>, scope: Option<ConditionalScope>, has_entry_break: bool) -> Stmt {
   fn break_guard(stmt: &Stmt) -> Option<Expr> {
     let Stmt::If(test, yes, no) = stmt else {
       return None;
@@ -1044,14 +1073,29 @@ fn while_loop(mut body: Vec<Stmt>) -> Stmt {
   if let Some(i) = body
     .iter()
     .position(|stmt| !matches!(stmt, Stmt::Set(..) | Stmt::Call { .. }))
+    .filter(|_| !has_entry_break)
   {
     if let Some(guard) = break_guard(&body[i]) {
-      let rest = body.split_off(i + 1);
-      body.pop();
-      return Stmt::While(body, guards::invert_guard(guard), rest);
+      let rest = &body[i + 1..];
+      let captures_a_binding = scope.as_ref().is_some_and(|scope| {
+        let private = crate::simplify::captures(rest)
+          & crate::simplify::before(rest, Registers::EMPTY, Registers::EMPTY)
+          & !(Registers::below(scope.first_local) | scope.captures.carried);
+        body[..i].iter().any(|stmt| {
+          matches!(stmt, Stmt::Set(to, _) if to.iter().any(|value|
+            matches!(value, Reg(reg) if private.contains(*reg))))
+        })
+      });
+      // An early break may follow the initializer of a local that spans
+      // the rest of the body. Keep that initializer in the loop's scope.
+      if !captures_a_binding {
+        let rest = body.split_off(i + 1);
+        body.pop();
+        return Stmt::While(body, guards::invert_guard(guard), rest, scope);
+      }
     }
   }
-  Stmt::While(Vec::new(), Expr::Bool(true), body)
+  Stmt::While(Vec::new(), Expr::Bool(true), body, scope)
 }
 enum FieldArithmetic {
   Temporaries,
@@ -1439,12 +1483,58 @@ impl<'a> Lift<'a> {
     depth: usize,
   ) -> Option<(Vec<Stmt>, IterationCaptures)> {
     let mut body = self.region(start, latch, depth, Some(exit))?;
+    let (_, base, ..) = self.ins(latch)?;
+    let captures = self.iteration_captures(&mut body, start..latch, exit, base, bindings);
+    Some((body, captures))
+  }
+  fn conditional_scope(
+    &self,
+    body: &mut Vec<Stmt>,
+    start: usize,
+    latch: usize,
+    exit: usize,
+  ) -> Option<ConditionalScope> {
+    if self.all_captures == Registers::EMPTY {
+      return None;
+    }
+    let base = loop_close_base(body)?;
+    let captures = self.iteration_captures(body, start..latch, exit, base, Registers::EMPTY);
+    Some(ConditionalScope {
+      first_local: base,
+      captures,
+      closes_after_test: self.closes_after_loop_test(latch, exit),
+    })
+  }
+  fn closes_after_loop_test(&self, latch: usize, exit: usize) -> bool {
+    let Some(test) = latch.checked_sub(5) else {
+      return false;
+    };
+    // Lua emits one close for a true until test and another for a false
+    // test. The false edge lands on its CLOSE before going around again.
+    matches!(
+      (self.ins(test), self.ins(latch - 3), self.ins(latch - 1)),
+      (Some((23..=26, ..)), Some((35, exit_base, ..)), Some((35, repeat_base, ..)))
+        if exit_base == repeat_base
+    ) && self.target(test + 1) == Some(latch - 1)
+      && self.ins(test + 1).is_some_and(|ins| ins.0 == 22)
+      && self.ins(latch - 2).is_some_and(|ins| ins.0 == 22)
+      && self.target(latch - 2) == Some(exit)
+  }
+  fn iteration_captures(
+    &self,
+    body: &mut Vec<Stmt>,
+    region: std::ops::Range<usize>,
+    exit: usize,
+    base: usize,
+    bindings: Registers,
+  ) -> IterationCaptures {
+    let (start, latch) = (region.start, region.end);
     let mut captures = IterationCaptures {
       lexical: Registers::EMPTY,
       carried: self.captured_at(start),
     };
     if self.all_captures == Registers::EMPTY {
-      return Some((body, captures));
+      return captures;
     }
     let targets = if self.graph_budget.is_some() {
       self.exit_targets(exit)
@@ -1452,7 +1542,7 @@ impl<'a> Lift<'a> {
       vec![exit]
     };
     if targets.iter().any(|&target| target >= self.f.code.len()) {
-      return Some((body, captures));
+      return captures;
     }
     let open = targets.iter().fold(
       captures.carried | self.captured_at(latch),
@@ -1469,7 +1559,6 @@ impl<'a> Lift<'a> {
       [Stmt::Close { slots, .. }] => *slots & bindings & private,
       _ => Registers::EMPTY,
     };
-    let (_, base, ..) = self.ins(latch)?;
     // Lua's breakstat closes at the base of the loop, including its
     // hidden control registers, then jumps to the loop's exit.
     let exits_loop = |pc| {
@@ -1508,7 +1597,7 @@ impl<'a> Lift<'a> {
       }
     }
     captures.lexical = native;
-    Some((body, captures))
+    captures
   }
   fn else_arms(
     &mut self,
@@ -1676,12 +1765,20 @@ impl<'a> Lift<'a> {
         if let Some(&latch) = self.loop_headers().get(&pc) {
           if open.is_none() && latch < end && self.ins(latch)?.0 == 22 {
             let repeated = if self.unconditional_back_edge(latch) == Some(pc) {
-              let inner = self.region(pc, latch, depth + 1, Some(latch + 1))?;
-              Some(while_loop(inner))
+              let mut inner = self.region(pc, latch, depth + 1, Some(latch + 1))?;
+              let scope = self.conditional_scope(&mut inner, pc, latch, latch + 1);
+              let has_entry_break = scope.as_ref().is_some_and(|scope| scope.closes_after_test)
+                && self.next_guard_test(pc, latch).is_some_and(|test| {
+                  self.target(test + 1) == Some(test + 3)
+                    && self.ins(test + 2).is_some_and(|ins| ins.0 == 22)
+                    && self.target(test + 2) == Some(latch + 1)
+                });
+              Some(while_loop(inner, scope, has_entry_break))
             } else if latch > pc && matches!(self.ins(latch - 1)?.0, 23..=26) {
               let condition = self.predicate(latch - 1)?;
-              let inner = self.region(pc, latch - 1, depth + 1, Some(latch + 1))?;
-              Some(Stmt::Repeat(inner, condition))
+              let mut inner = self.region(pc, latch - 1, depth + 1, Some(latch + 1))?;
+              let scope = self.conditional_scope(&mut inner, pc, latch - 1, latch + 1);
+              Some(Stmt::Repeat(inner, condition, scope))
             } else {
               None
             };
@@ -2016,12 +2113,13 @@ impl<'a> Lift<'a> {
             return None;
           }
           if dest <= pc && op != 27 {
-            let repeated = body.split_off(*offsets.get(&dest)?);
+            let mut repeated = body.split_off(*offsets.get(&dest)?);
             offsets.retain(|&offset, _| offset < dest);
             if has_free_break(&repeated) {
               return None;
             }
-            body.push(Stmt::Repeat(repeated, cond));
+            let scope = self.conditional_scope(&mut repeated, dest, pc, pc + 2);
+            body.push(Stmt::Repeat(repeated, cond, scope));
             pc += 2;
             continue;
           }
@@ -2163,11 +2261,9 @@ impl<'a> Lift<'a> {
               if has_free_break(&setup) {
                 return None;
               }
-              Stmt::While(
-                setup,
-                cond,
-                self.region(pc + 2, dest - 1, depth + 1, Some(dest))?,
-              )
+              let mut inner = self.region(pc + 2, dest - 1, depth + 1, Some(dest))?;
+              let scope = self.conditional_scope(&mut inner, head, dest - 1, dest);
+              Stmt::While(setup, cond, inner, scope)
             }
             Some(exit) if exit == dest && Some(exit) != loop_exit => {
               // An explicit empty else can leave a jump to the next instruction.

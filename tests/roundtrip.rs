@@ -5785,6 +5785,137 @@ fn generated_loop_breaks_follow_the_lexical_order_of_captures() -> Result<()> {
 }
 
 #[test]
+fn generated_condition_loops_close_captures_after_their_tests() -> Result<()> {
+  let exercise = r#"
+    local callbacks, trace = {}, {}
+    function Lookup(item) trace[#trace + 1] = "lookup:" .. item; return 10 * item end
+    function Load(item) trace[#trace + 1] = "load:" .. item; return 100 * item end
+    function Remember(read) callbacks[#callbacks + 1] = read end
+    function StopWhen(read, item, count)
+      trace[#trace + 1] = "test:" .. read()
+      Remember(read)
+      return item >= count
+    end
+    function Finish(items) trace[#trace + 1] = "finish:" .. #items end
+    for _, stop in ipairs({0, 1, 2, 3, 4}) do Probe({1, 2, 3}, stop) end
+    for _, read in ipairs(callbacks) do
+      for _, amount in ipairs({3, -1}) do
+        local first, second = read(amount)
+        trace[#trace + 1] = tostring(first) .. "/" .. tostring(second)
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  for (begin, end, readable) in [
+    ("while item < #items do", "end", "while "),
+    ("repeat", "until item >= #items", "until "),
+  ] {
+    for callback in ["return value", "value = value + 1; return value, item"] {
+      let save = format!("Remember(function() {callback} end)");
+      for (guard, body) in [
+        (
+          "if stop == 0 then break end",
+          format!("local value = Lookup(item)\n{save}"),
+        ),
+        (
+          "",
+          format!(
+            "local value = Lookup(item)\nif item == stop then break end\n{save}\n\
+           if item == stop + 1 then break end"
+          ),
+        ),
+        (
+          "",
+          format!("local value = Lookup(item)\nif item ~= stop then {save} else break end"),
+        ),
+        (
+          "",
+          format!(
+            "local value = Lookup(item)\n{save}\nif item == stop then break end\n\
+           local other = Load(value)\nRemember(function() return other end)"
+          ),
+        ),
+        (
+          "",
+          format!(
+            "local value = Lookup(item)\n{save}\nif stop > 0 then\n\
+           local other = Load(value)\nRemember(function() return other end)\n\
+           if item == stop then break end end"
+          ),
+        ),
+        (
+          "",
+          format!(
+            "do local value = Lookup(item); {save} end\n\
+           do local value = Load(item); {save} end\nif item == stop then break end"
+          ),
+        ),
+        (
+          "",
+          format!(
+            "local value = Lookup(item)\nfor trial = 1, 2 do\n\
+           if trial == stop then break end\n{save}\nend\nif item == stop then break end"
+          ),
+        ),
+      ] {
+        let sample = format!(
+          r#"
+          function Probe(items, stop)
+            local item = 0
+            {begin}
+              {guard}
+              item = item + 1
+              {body}
+            {end}
+            Finish(items)
+          end
+          "#,
+        );
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &[readable]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+
+  for (before_test, test) in [
+    ("", "StopWhen(function() return value end, item, #items)"),
+    (
+      "",
+      "item == stop or StopWhen(function() return value end, item, #items)",
+    ),
+    (
+      "Remember(function() return value end)",
+      "value >= 10 * #items and Lookup(item) > 0",
+    ),
+    (
+      "Remember(function() return value end)",
+      "value > 20 or item >= #items",
+    ),
+    (
+      "Remember(function() return value end)\nif item == stop then break end",
+      "value > 10 * stop or item >= #items",
+    ),
+  ] {
+    let sample = format!(
+      r#"
+      function Probe(items, stop)
+        local item = 0
+        repeat
+          item = item + 1
+          local value = Lookup(item)
+          {before_test}
+        until {test}
+        Finish(items)
+      end
+      "#,
+    );
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+    check(&sample, exercise, &["repeat", "until "]).with_context(|| sample.clone())?;
+  }
+  Ok(())
+}
+
+#[test]
 fn retains_the_source_local_of_a_single_testset_before_return() -> Result<()> {
   let sample = r#"
     function Convert(value)

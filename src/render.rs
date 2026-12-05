@@ -459,37 +459,51 @@ impl Render {
     }
     Ok(())
   }
+  fn local_bindings<'a>(
+    &mut self,
+    slots: Registers,
+    body: &'a [Stmt],
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<(Scope, &'a [Stmt])> {
+    let mut inner = s.clone();
+    let mut names = Vec::new();
+    for (r, name) in s.regs.iter().enumerate() {
+      if slots.contains(r) {
+        names.push(name.as_str());
+        inner.cells.remove(&r);
+      }
+    }
+    if let Some((first, rest)) = body.split_first() {
+      if first.local_initializer() == Some(slots) {
+        self.statement(first, n, &inner, id, level, true)?;
+        return Ok((inner, rest));
+      }
+    }
+    if !names.is_empty() {
+      self.line(level, &format!("local {}", names.join(", ")));
+    }
+    Ok((inner, body))
+  }
   fn block(&mut self, b: &[Stmt], n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
     if let [Stmt::Locals(slots, body, end)] = b {
-      let mut inner = s.clone();
-      let mut names = Vec::new();
-      for (r, name) in s.regs.iter().enumerate() {
-        if slots.contains(r) {
-          names.push(name.as_str());
-          inner.cells.remove(&r);
+      let (inner, rest) = self.local_bindings(*slots, body, n, s, id, level)?;
+      if rest.len() != body.len() {
+        // Suffix locals share the same end unless the original compiler
+        // emitted distinct closes for nested captures.
+        if *end == crate::ir::LocalScopeEnd::Shared
+          || !s.consecutive_closes
+          || n.captured & *slots == Registers::EMPTY
+        {
+          return self.branch(rest, n, &inner, id, level);
+        }
+        if let [nested @ Stmt::Locals(..)] = rest {
+          return self.statement(nested, n, &inner, id, level, false);
         }
       }
-      if let Some((first, rest)) = body.split_first() {
-        if first.local_initializer() == Some(*slots) {
-          self.statement(first, n, &inner, id, level, true)?;
-          // Suffix locals share the same end unless the original compiler
-          // emitted distinct closes for nested captures.
-          if *end == crate::ir::LocalScopeEnd::Shared
-            || !s.consecutive_closes
-            || n.captured & *slots == Registers::EMPTY
-          {
-            return self.branch(rest, n, &inner, id, level);
-          }
-          if let [nested @ Stmt::Locals(..)] = rest {
-            return self.statement(nested, n, &inner, id, level, false);
-          }
-          return self.block(rest, n, &inner, id, level);
-        }
-      }
-      if !names.is_empty() {
-        self.line(level, &format!("local {}", names.join(", ")));
-      }
-      return self.block(body, n, &inner, id, level);
+      return self.block(rest, n, &inner, id, level);
     }
     for stmt in b {
       self.statement(stmt, n, s, id, level, false)?
@@ -506,6 +520,39 @@ impl Render {
       self.statement(stmt, n, s, id, level, false)?;
     }
     self.block(std::slice::from_ref(scope), n, s, id, level)
+  }
+  fn captured_repeat_condition(body: &[Stmt], base: usize, has_locals: bool) -> bool {
+    match body.last() {
+      Some(Stmt::Locals(slots, body, ..)) => {
+        Self::captured_repeat_condition(body, base, has_locals || slots.contains(base))
+      }
+      Some(Stmt::If(_, yes, no)) if has_locals && no.is_empty() => {
+        matches!(yes.as_slice(), [prefix @ .., Stmt::Break] if prefix.iter().all(|stmt|
+          matches!(stmt, Stmt::Close { slots, .. } if *slots == Registers::EMPTY)))
+      }
+      _ => false,
+    }
+  }
+  fn captured_repeat(
+    &mut self,
+    body: &[Stmt],
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<String> {
+    let (last, prefix) = body.split_last().unwrap();
+    for stmt in prefix {
+      self.statement(stmt, n, s, id, level, false)?;
+    }
+    match last {
+      Stmt::Locals(slots, body, ..) => {
+        let (inner, rest) = self.local_bindings(*slots, body, n, s, id, level)?;
+        self.captured_repeat(rest, n, &inner, id, level)
+      }
+      Stmt::If(test, ..) => self.condition(test, n, s, id, level - 1),
+      _ => unreachable!(),
+    }
   }
   fn condition(&mut self, e: &Expr, n: &Node, s: &Scope, id: &str, d: usize) -> Result<String> {
     let Expr::Binary(op @ ("and" | "or"), _, _, _) = e else {
@@ -692,12 +739,20 @@ impl Render {
         self.block(body, n, &inner, id, d + 1)?;
         "end".into()
       }
-      Stmt::Repeat(b, cond) => {
+      Stmt::Repeat(b, cond, ..) => {
         self.line(d, "repeat");
         self.block(b, n, s, id, d + 1)?;
         format!("until {}", self.condition(cond, n, s, id, d)?)
       }
-      Stmt::While(setup, cond, b) => {
+      Stmt::While(setup, Expr::Bool(true), b, Some(scope))
+        if setup.is_empty()
+          && scope.closes_after_test
+          && Self::captured_repeat_condition(b, scope.first_local, false) =>
+      {
+        self.line(d, "repeat");
+        format!("until {}", self.captured_repeat(b, n, s, id, d + 1)?)
+      }
+      Stmt::While(setup, cond, b, ..) => {
         let c = self.condition(cond, n, s, id, d + usize::from(!setup.is_empty()))?;
         if setup.is_empty() {
           self.line(d, &format!("while {c} do"))
@@ -891,8 +946,8 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
         }
         infer_names(n, b, hints)
       }
-      Stmt::Repeat(b, _) | Stmt::Locals(_, b, ..) => infer_names(n, b, hints),
-      Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
+      Stmt::Repeat(b, _, ..) | Stmt::Locals(_, b, ..) => infer_names(n, b, hints),
+      Stmt::If(_, a, b) | Stmt::While(a, _, b, ..) => {
         infer_names(n, a, hints);
         infer_names(n, b, hints)
       }

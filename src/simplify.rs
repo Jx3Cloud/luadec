@@ -130,7 +130,7 @@ fn through(stmt: &Stmt, after: Live, on_break: Live) -> Live {
       after,
       (*r..r + n).fold(Live::EMPTY, |m, i| m | bit(i)),
     ),
-    Stmt::Repeat(body, cond) => {
+    Stmt::Repeat(body, cond, ..) => {
       let mut head = Live::EMPTY;
       loop {
         let next = head | before(body, cond.reads() | after | head, after);
@@ -140,7 +140,7 @@ fn through(stmt: &Stmt, after: Live, on_break: Live) -> Live {
         head = next;
       }
     }
-    Stmt::While(setup, cond, body) => {
+    Stmt::While(setup, cond, body, ..) => {
       let mut head = after;
       loop {
         let next = head
@@ -717,7 +717,7 @@ fn operand_captures(values: &[Expr]) -> Live {
 fn new_captures(stmt: &Stmt) -> Live {
   match stmt {
     Stmt::Set(lhs, rhs) => operand_captures(lhs) | operand_captures(rhs),
-    Stmt::If(test, a, b) | Stmt::While(a, test, b) => {
+    Stmt::If(test, a, b) | Stmt::While(a, test, b, ..) => {
       expression_captures(test) | captures(a) | captures(b)
     }
     Stmt::ElseIf(arms, tail) => arms.iter().fold(captures(tail), |slots, (test, b)| {
@@ -727,7 +727,7 @@ fn new_captures(stmt: &Stmt) -> Live {
     Stmt::For(_, bounds, b, slots) | Stmt::Each(_, _, bounds, b, slots) => {
       operand_captures(bounds) | (captures(b) & !slots.lexical)
     }
-    Stmt::Repeat(b, test) => captures(b) | expression_captures(test),
+    Stmt::Repeat(b, test, ..) => captures(b) | expression_captures(test),
     Stmt::Call { expression, .. } => expression_captures(expression),
     Stmt::Return { values, .. } | Stmt::List(_, _, values) => operand_captures(values),
     _ => Live::EMPTY,
@@ -995,7 +995,8 @@ fn trim_closes(
         *slots &= open;
         open &= !*slots;
       }
-      Stmt::If(_, yes, no) => {
+      Stmt::If(test, yes, no) => {
+        open |= expression_captures(test);
         let from_yes = trim_closes(yes, open, after, iteration, settings);
         let from_no = trim_closes(no, open, after, iteration, settings);
         scope_branch(yes, open, after, iteration, settings);
@@ -1004,13 +1005,27 @@ fn trim_closes(
       }
       Stmt::ElseIf(arms, tail) => {
         let mut joined = Live::EMPTY;
-        for b in arms.iter_mut().map(|(_, b)| b).chain(std::iter::once(tail)) {
+        for (test, b) in arms {
+          open |= expression_captures(test);
           joined |= trim_closes(b, open, after, iteration, settings);
           scope_branch(b, open, after, iteration, settings);
         }
-        open = joined;
+        let from_tail = trim_closes(tail, open, after, iteration, settings);
+        scope_branch(tail, open, after, iteration, settings);
+        open = joined | from_tail;
       }
-      Stmt::While(setup, _, b) => {
+      Stmt::While(setup, test, b, Some(scope)) => {
+        open |= trim_closes(
+          setup,
+          open | scope.captures.carried,
+          Live::ALL,
+          None,
+          settings,
+        );
+        open |= expression_captures(test);
+        open |= scope_iteration(b, open, after, scope.first_local, &scope.captures, settings);
+      }
+      Stmt::While(setup, _, b, None) => {
         open |= captures(setup) | captures(b);
         trim_closes(setup, open, Live::ALL, None, settings);
         trim_closes(b, open, Live::ALL, None, settings);
@@ -1021,7 +1036,10 @@ fn trim_closes(
       Stmt::Each(first, count, _, b, slots) => {
         open |= scope_iteration(b, open, after, *first + *count, slots, settings);
       }
-      Stmt::Repeat(b, _) => {
+      Stmt::Repeat(b, _, Some(scope)) => {
+        open |= scope_iteration(b, open, after, scope.first_local, &scope.captures, settings);
+      }
+      Stmt::Repeat(b, _, None) => {
         open |= captures(b);
         trim_closes(b, open, Live::ALL, None, settings);
       }
@@ -1826,7 +1844,7 @@ pub(super) fn scope_initializers(
         }
         scope_arm(tail, earlier, sibling_nil, Live::EMPTY);
       }
-      Stmt::While(setup, test, body) => {
+      Stmt::While(setup, test, body, ..) => {
         scope_suffix(
           body,
           earlier | live_after | registers(setup) | test.reads(),
@@ -1845,7 +1863,7 @@ pub(super) fn scope_initializers(
           }
         }
       }
-      Stmt::Repeat(body, test) => scope_suffix(
+      Stmt::Repeat(body, test, ..) => scope_suffix(
         body,
         earlier | live_after | test.reads(),
         Block::ConditionalLoop,
@@ -1877,7 +1895,7 @@ pub(super) fn count_scoped_nil(body: &[Stmt], counts: &mut [usize; 256]) {
         }
         count_scoped_nil(scope, counts);
       }
-      Stmt::If(_, yes, no) | Stmt::While(yes, _, no) => {
+      Stmt::If(_, yes, no) | Stmt::While(yes, _, no, ..) => {
         count_scoped_nil(yes, counts);
         count_scoped_nil(no, counts);
       }
@@ -1887,7 +1905,7 @@ pub(super) fn count_scoped_nil(body: &[Stmt], counts: &mut [usize; 256]) {
         }
         count_scoped_nil(tail, counts);
       }
-      Stmt::For(_, _, block, _) | Stmt::Each(_, _, _, block, _) | Stmt::Repeat(block, _) => {
+      Stmt::For(_, _, block, _) | Stmt::Each(_, _, _, block, _) | Stmt::Repeat(block, _, ..) => {
         count_scoped_nil(block, counts);
       }
       _ => {}
@@ -2517,7 +2535,7 @@ fn fold_returns(body: &mut Vec<Stmt>, fold_values: bool) {
         }
         fold_returns(tail, fold_values);
       }
-      Stmt::While(_, test, b) | Stmt::Repeat(b, test) => {
+      Stmt::While(_, test, b, ..) | Stmt::Repeat(b, test, ..) => {
         simplify_test(test);
         fold_returns(b, fold_values);
       }
@@ -3604,7 +3622,7 @@ fn simplify(
         let body_pins = pins | captures(b) | local.lexical;
         simplify_capture_scope(b, across, live, body_pins, local.lexical & !pins, &inner);
       }
-      Stmt::Repeat(b, c) => {
+      Stmt::Repeat(b, c, ..) => {
         b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
         simplify(b, across | live, live, pins, settings);
         let Some(Stmt::If(value, _, _)) = b.pop() else {
@@ -3612,7 +3630,7 @@ fn simplify(
         };
         *c = value;
       }
-      Stmt::While(setup, c, b) => {
+      Stmt::While(setup, c, b, ..) => {
         simplify(b, across, live, pins, settings);
         // Optimize the operand and its setup together. The temporary return
         // represents one condition evaluation each time around the loop.

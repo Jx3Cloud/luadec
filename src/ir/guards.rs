@@ -919,13 +919,21 @@ impl Lift<'_> {
     body
   }
 
-  fn next_guard_test(&self, start: usize, end: usize) -> Option<usize> {
-    for pc in start..end.saturating_sub(1).min(start + 32) {
-      let (op, _, _, _, _) = self.ins(pc)?;
+  pub(super) fn next_guard_test(&self, start: usize, end: usize) -> Option<usize> {
+    let stop = end.saturating_sub(1).min(start + 32);
+    let mut pc = start;
+    while pc < stop {
+      let (op, _, _, _, prototype) = self.ins(pc)?;
       if matches!(op, 23..=26) {
         return (self.ins(pc + 1)?.0 == 22).then_some(pc);
       }
-      if !super::values::value_instruction(self.f.code[pc]) {
+      if op == 36 {
+        // These instructions bind the closure's upvalues. They are part of
+        // the operand's allocation, rather than instructions to evaluate.
+        pc += 1 + usize::from(self.f.children.get(prototype)?.signature[0]);
+      } else if super::values::value_instruction(self.f.code[pc]) {
+        pc += 1;
+      } else {
         break;
       }
     }
