@@ -2171,6 +2171,63 @@ fn staged_field_pair(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   ))
 }
 
+// With local receivers, Lua can stage the first value and write the second
+// directly. The next call must reuse the staging slot to establish that it
+// was not reserved for a local declaration.
+fn staged_local_field_pair(
+  body: &[Stmt],
+  following: &[(Stmt, Live)],
+  live: Live,
+  cells: Live,
+) -> Option<(usize, Stmt)> {
+  let [.., Stmt::Set(temporary, staged), Stmt::Set(right, right_value), Stmt::Set(left, left_value)] =
+    body
+  else {
+    return None;
+  };
+  let ([Reg(slot)], [first @ (Reg(source) | RetainedLocal(source))]) =
+    (temporary.as_slice(), staged.as_slice())
+  else {
+    return None;
+  };
+  let ([Reg(result)], [last]) = (left_value.as_slice(), right_value.as_slice()) else {
+    return None;
+  };
+  let ([left @ Field(left_table, left_key)], [right @ Field(right_table, right_key)]) =
+    (left.as_slice(), right.as_slice())
+  else {
+    return None;
+  };
+  let (Reg(left_slot), K(left_index), Reg(right_slot), K(right_index)) = (
+    left_table.as_ref(),
+    left_key.as_ref(),
+    right_table.as_ref(),
+    right_key.as_ref(),
+  ) else {
+    return None;
+  };
+  if result != slot
+    || source >= slot
+    || left_slot >= slot
+    || right_slot >= slot
+    || left_index >= right_index
+    || cells.contains(*left_slot)
+    || cells.contains(*right_slot)
+    || live.contains(*slot)
+    || !following_call_at(following, *slot)
+    || !matches!(last, K(_)) && !matches!(last, Reg(r) | RetainedLocal(r) if r < slot)
+  {
+    return None;
+  }
+  Some((
+    body.len() - 3,
+    Stmt::Set(
+      vec![left.clone(), right.clone()],
+      vec![first.clone(), last.clone()],
+    ),
+  ))
+}
+
 // A multiple-result call can follow table operands already evaluated for
 // the left-hand side. Recover the assignment without moving any table read
 // past the call or changing the right-to-left order of the stores.
@@ -2524,7 +2581,8 @@ fn simplify(
       let assignment = staged_assignment(&remaining, live | pins)
         .or_else(|| staged_nonlocal_assignment(&remaining, live | pins))
         .or_else(|| staged_field_assignment(&remaining, live | pins, parameters & !cells))
-        .or_else(|| staged_field_pair(&remaining, live | pins));
+        .or_else(|| staged_field_pair(&remaining, live | pins))
+        .or_else(|| staged_local_field_pair(&remaining, &rev, live | pins, cells));
       let mut s = if let Some((start, assignment)) = assignment {
         remaining.truncate(start);
         changed = true;

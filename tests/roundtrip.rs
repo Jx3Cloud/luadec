@@ -5922,6 +5922,43 @@ fn late_call_results_can_be_declared_in_the_for_body() -> Result<()> {
 }
 
 #[test]
+fn recovers_parallel_field_stores_on_a_local_receiver() -> Result<()> {
+  let sample = r#"
+    function Move(record, x, y)
+      record.x, record.y = x, y
+      Show(true, x, y)
+    end
+
+    function Save(record, x, y)
+      local copy = x
+      record.y = y
+      record.x = copy
+      Show(true, x, y)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local record = setmetatable({}, {__newindex = function(_, key, value)
+        trace[#trace + 1] = key .. '=' .. value
+      end})
+      function Show(enabled, x, y)
+        assert(enabled)
+        trace[#trace + 1] = 'show=' .. x .. '/' .. y
+      end
+      Move(record, 12, 31)
+      Save(record, 18, 55)
+      local result = table.concat(trace, ',')
+      assert(result == 'y=31,x=12,show=12/31,y=55,x=18,show=18/55')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
   let sample = r#"
     local last
