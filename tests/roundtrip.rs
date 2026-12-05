@@ -10128,6 +10128,68 @@ fn preserves_field_locals_across_guard_exits_and_stores() -> Result<()> {
 }
 
 #[test]
+fn recovers_methods_before_capturing_their_reused_slots() -> Result<()> {
+  let sample = r#"
+    function Pick()
+      if Widget:GetName() == 'member' then
+        local name = Widget:Lookup('name'):GetText()
+        local id = Widget.id
+        PopupMenu({action = function() Notify(name, id) end})
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, pending = {}, {}
+      local function record(message) trace[#trace + 1] = message end
+      local function widget(kind, name, id)
+        local object, text = {}, {}
+        setmetatable(text, {__index = function(_, key)
+          assert(key == 'GetText')
+          record('find/' .. key)
+          return function(self)
+            assert(self == text)
+            record('text/' .. name)
+            return name
+          end
+        end})
+        return setmetatable(object, {__index = function(_, key)
+          record('find/' .. key)
+          if key == 'GetName' then
+            return function(self) assert(self == object); return kind end
+          end
+          assert(key == 'Lookup')
+          Widget = {id = id}
+          return function(self, section)
+            assert(self == object and section == 'name')
+            record('lookup/' .. name)
+            return text
+          end
+        end})
+      end
+      function PopupMenu(options) pending[#pending + 1] = options.action end
+      function Notify(name, id) record('notify/' .. name .. '/' .. id) end
+      Widget = widget('heading', 'Ignored', 0)
+      Pick()
+      assert(#pending == 0)
+      Widget = widget('member', 'Mira', 71)
+      Pick()
+      Widget = widget('member', 'Lin', 82)
+      Pick()
+      Widget = {id = 0}
+      assert(#pending == 2)
+      pending[2]()
+      pending[1]()
+      assert(table.concat(trace, ',') == 'find/GetName,find/GetName,find/Lookup,lookup/Mira,find/GetText,text/Mira,find/GetName,find/Lookup,lookup/Lin,find/GetText,text/Lin,notify/Lin/82,notify/Mira/71')
+      return 'checked'
+    "#,
+    &[":Lookup(", ":GetText()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_tested_locals_before_branch_constructors_and_stores() -> Result<()> {
   let sample = r#"
     function HandleClick()

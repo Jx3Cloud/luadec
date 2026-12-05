@@ -1,7 +1,10 @@
 //! Reconstruct short-circuit expressions that return the selected Lua value.
 use super::guards::invert_guard;
-use super::{binary, boolean, negate, Expr, Lift, OptimizationLevel, Stmt};
-use crate::registers::{slot, Registers};
+use super::{
+  binary, boolean, entry_method_setup, negate, regs, retain_local_operand, Expr, Lift,
+  OptimizationLevel, Stmt,
+};
+use crate::registers::{range, slot, Registers};
 use crate::source::fields;
 
 pub(super) fn value_instruction(word: u32) -> bool {
@@ -25,6 +28,90 @@ fn truthy_result_is_true(value: &Expr) -> bool {
 }
 
 impl Lift<'_> {
+  pub(super) fn method_before_capture(
+    &mut self,
+    start: usize,
+    end: usize,
+    depth: usize,
+    body: &mut Vec<Stmt>,
+  ) -> Option<(usize, Stmt)> {
+    let (11, base, receiver, key, _) = self.ins(start)? else {
+      return None;
+    };
+    let slots = range(base, base + 2);
+    if receiver > base || self.all_captures == Registers::EMPTY {
+      return None;
+    }
+    // Keep the entry setup available to the pass that scopes explicit
+    // CLOSE instructions before folding its method call.
+    if start < 2
+      && self.all_captures.contains(base + 1)
+      && entry_method_setup(self.f, usize::from(self.f.signature[1])).is_some()
+    {
+      return None;
+    }
+    let super::Constant::String(name) = self.f.constants.get(key.checked_sub(256)?)? else {
+      return None;
+    };
+    let name = crate::source::identifier(name)?.to_owned();
+    let call = (start + 1..end.min(start + 32))
+      .find(|&pc| !value_instruction(self.f.code[pc]) || fields(self.f.code[pc]).1 < base + 2)?;
+    let (28, function, arity @ 2.., results @ 1.., _) = self.ins(call)? else {
+      return None;
+    };
+    let limit = usize::from(self.f.signature[3]);
+    let call_slots = range(base, base + arity.max(results - 1));
+    if function != base
+      || base + arity > limit
+      || base + results - 1 > limit
+      || call_slots & self.all_captures == Registers::EMPTY
+      || self.enters_span_after_start(start, call)
+    {
+      return None;
+    }
+    let method = Expr::Method(
+      Box::new(retain_local_operand(receiver, base)),
+      name,
+      regs(base + 2, arity - 2),
+      base,
+    );
+    let (mut method, written) = self.inline_operand(start + 1, call, method, depth)?;
+    let temporary = slots | written;
+    let outputs = range(base, base + results - 1);
+    let Expr::Method(object, _, arguments, _) = &mut method else {
+      return None;
+    };
+    // The receiver and callee occupy scratch slots until the call. A
+    // closure bound later to either slot does not see those scratch writes.
+    if temporary & (self.captured_at(start) | self.captured_at(call)) != Registers::EMPTY
+      || arguments
+        .iter()
+        .any(|arg| arg.reads() & temporary != Registers::EMPTY)
+      || !self.dead_from(vec![(call + 1, temporary & !outputs)])
+    {
+      return None;
+    }
+    if receiver == base && start > 0 && !self.enters_span_after_start(start - 1, start) {
+      if let Some(Stmt::Set(to, from)) = body.last() {
+        if let ([Expr::Reg(dst)], [value]) = (to.as_slice(), from.as_slice()) {
+          if *dst == base {
+            **object = value.clone();
+            body.pop();
+          }
+        }
+      }
+    }
+    let statement = if results == 1 {
+      Stmt::Call {
+        base,
+        expression: method,
+      }
+    } else {
+      Stmt::Set(regs(base, results - 1), vec![method])
+    };
+    Some((call + 1, statement))
+  }
+
   // Different edges can reach a boolean literal through forwarding jumps.
   // LOADBOOL can itself skip the literal for the opposite result.
   fn bool_arm(&self, start: usize, end: usize) -> Option<(usize, bool, usize, bool)> {

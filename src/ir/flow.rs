@@ -215,6 +215,19 @@ impl Lift<'_> {
       .any(|(_, &latch)| latch >= end)
   }
 
+  // A folded instruction span must still have a single entry.
+  pub(super) fn enters_span_after_start(&self, start: usize, end: usize) -> bool {
+    (0..self.f.code.len()).any(|pc| {
+      self.instruction_flow(pc).is_some_and(|flow| {
+        flow
+          .successors
+          .into_iter()
+          .flatten()
+          .any(|(next, _)| next != pc + 1 && (start + 1..=end).contains(&next))
+      })
+    })
+  }
+
   pub(super) fn unconditional_back_edge(&self, pc: usize) -> Option<usize> {
     if self.ins(pc)?.0 != 22
       || pc

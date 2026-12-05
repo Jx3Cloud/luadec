@@ -251,9 +251,17 @@ impl<'a> Node<'a> {
       returned_entry_locals(f, body, optimization)
     });
     if let Some(body) = &mut node.body {
-      if let Some(length) = entry_method_setup(f, incoming)
-        .filter(|&length| length <= body.len() && lift.all_captures.contains(incoming + 1))
-      {
+      if let Some(length) = entry_method_setup(f, incoming).filter(|&length| {
+        lift.all_captures.contains(incoming + 1)
+          && matches!(body.get(length - 3..length), Some([
+            Stmt::Set(saved, _), Stmt::Set(lookup, field), Stmt::Set(to, from)
+          ]) if matches!((saved.as_slice(), lookup.as_slice(), field.as_slice(), to.as_slice(), from.as_slice()),
+              ([Reg(receiver)], [Reg(callee)], [Expr::Field(object, _)], [Reg(result)], [Expr::Call(method, args, _)])
+              if *receiver == incoming + 1 && *callee == incoming && *result == incoming
+                && matches!(object.as_ref(), Reg(r) if r == receiver)
+                && matches!(method.as_ref(), Reg(r) if r == callee)
+                && matches!(args.as_slice(), [Reg(r)] if r == receiver)))
+      }) {
         // Fold the receiver copy before scoping branches that reuse its slot.
         let mut setup = body.drain(..length).collect();
         crate::simplify::block(
@@ -1651,6 +1659,13 @@ impl<'a> Lift<'a> {
           })
         }
         11 => {
+          let budget = self.graph_budget;
+          if let Some((after, call)) = self.method_before_capture(pc, end, depth, &mut body) {
+            body.push(call);
+            pc = after;
+            continue;
+          }
+          self.graph_budget = budget;
           // Lua releases a temporary receiver before reserving the call
           // slots. A receiver below the call base retains its local slot.
           let receiver = retain_local_operand(b, a);
@@ -1877,6 +1892,13 @@ impl<'a> Lift<'a> {
           }
           if op != 27 && single_test {
             cond = self.branch_predicate(pc)?;
+            let budget = self.graph_budget;
+            if self
+              .inline_guard_before_capture(pc, start, depth, &mut body, &mut cond)
+              .is_none()
+            {
+              self.graph_budget = budget;
+            }
           }
           if self.graph_budget.is_some() {
             // A then-arm can return before its jump over the else-arm, so

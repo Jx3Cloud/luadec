@@ -185,6 +185,88 @@ impl Lift<'_> {
     .then_some(base)
   }
 
+  pub(super) fn inline_guard_before_capture(
+    &mut self,
+    test: usize,
+    start: usize,
+    depth: usize,
+    body: &mut Vec<Stmt>,
+    condition: &mut Expr,
+  ) -> Option<()> {
+    let prev = test.checked_sub(1)?;
+    let (op, result, input, count, _) = self.ins(prev)?;
+    let first = test + 2;
+    let reuses_slot = match self.ins(first)? {
+      (11, base, ..) => base == result,
+      (4..=6, dst, ..) if dst == result => {
+        matches!(self.ins(first + 1), Some((11, base, receiver, ..))
+          if base == result && receiver == result)
+      }
+      _ => false,
+    };
+    if !reuses_slot || !self.all_captures.contains(result) || !condition.reads().contains(result) {
+      return None;
+    }
+    let Some(Stmt::Set(to, values)) = body.last() else {
+      return None;
+    };
+    let ([Expr::Reg(dst)], [value]) = (to.as_slice(), values.as_slice()) else {
+      return None;
+    };
+    if *dst != result {
+      return None;
+    }
+    let (begin, receiver, statements) = match (op, value) {
+      (6, Expr::Field(..)) => (prev, input, 1),
+      (28, Expr::Method(..)) => {
+        if self.enters_span_after_start(prev, test) || !self.dead_on_edges(test, slot(result)) {
+          return None;
+        }
+        let mut branch = Stmt::Return {
+          base: None,
+          values: vec![condition.clone()],
+        };
+        if !crate::simplify::substitute(&mut branch, result, value, self.captured_at(test)) {
+          return None;
+        }
+        let Stmt::Return { mut values, .. } = branch else {
+          unreachable!()
+        };
+        *condition = values.pop()?;
+        body.pop();
+        return Some(());
+      }
+      (28, Expr::Call(..)) if input == 2 && count == 2 => {
+        let method = prev.checked_sub(1)?;
+        let (11, base, object, ..) = self.ins(method)? else {
+          return None;
+        };
+        if base != result {
+          return None;
+        }
+        (method, object, 3)
+      }
+      _ => return None,
+    };
+    let load = receiver == result
+      && begin > start
+      && matches!(self.ins(begin - 1), Some((4 | 5, dst, ..)) if dst == result);
+    let begin = begin - usize::from(load);
+    let statements = statements + usize::from(load);
+    if begin < start || body.len() < statements || self.enters_span_after_start(begin, test) {
+      return None;
+    }
+    // The guard's value is dead on both exits. A later closure can bind
+    // that slot to a new local, independently of the guard's temporary.
+    let (expression, written) = self.inline_operand(begin, test, condition.clone(), depth)?;
+    if !self.dead_on_edges(test, written) {
+      return None;
+    }
+    *condition = expression;
+    body.truncate(body.len() - statements);
+    Some(())
+  }
+
   fn boolean_choice_base(&self, test: usize, start: usize, jump: usize) -> Option<usize> {
     if self.optimization != OptimizationLevel::Roundtrip {
       return None;
