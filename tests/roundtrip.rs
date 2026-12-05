@@ -6346,6 +6346,70 @@ fn scopes_direct_call_results_after_a_nil_argument() -> Result<()> {
 }
 
 #[test]
+fn scopes_a_captured_method_result_in_an_elseif_arm() -> Result<()> {
+  let sample = r#"
+    function OnClick()
+      local name = this:GetName()
+      if name == 'close' then
+        Close()
+      elseif name == 'choices' then
+        local label = this:Lookup('Label')
+        local x, y = label:GetRelativePosition()
+        local width, height = label:GetSize()
+        local root = this:GetRoot()
+        local items = {x = x + width, y = y + height}
+        for _, choice in ipairs(choices) do
+          if choice.enabled then
+            table.insert(items, {label = choice.label, action = function()
+              Apply(root, choice)
+            end})
+          end
+        end
+        ShowMenu(items)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events, menus = {}, {}
+      function Apply(root, choice) events[#events + 1] = root.name .. '/' .. choice.label end
+      function ShowMenu(items)
+        assert(items.x == 19 and items.y == 29 and #items == 2)
+        menus[#menus + 1] = items
+      end
+      function Close() events[#events + 1] = 'close' end
+      local function click(name, member)
+        this = {name = name, root = {name = member}}
+        function this:GetName() return self.name end
+        function this:Lookup(name)
+          assert(self == this and name == 'Label' and self.name == 'choices')
+          return {GetRelativePosition = function() return 3, 5 end, GetSize = function() return 16, 24 end}
+        end
+        function this:GetRoot()
+          assert(self == this and self.name == 'choices')
+          return self.root
+        end
+        choices = {{enabled = true, label = 'first'}, {label = 'locked'}, {enabled = true, label = 'last'}}
+        OnClick()
+      end
+      click('choices', 'Ari')
+      click('close', 'Bo')
+      click('choices', 'Bo')
+      click('ignored', 'other')
+      assert(#menus == 2 and #events == 1)
+      for menu = #menus, 1, -1 do
+        for action = #menus[menu], 1, -1 do menus[menu][action].action() end
+      end
+      assert(table.concat(events, ',') == 'close,Bo/last,Bo/first,Ari/last,Ari/first')
+      return 'checked'
+    "#,
+    &["elseif ", ":GetRoot()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_call_result_assignments_before_arithmetic() -> Result<()> {
   let sample = r#"
     function AfterAssignment(t, update)

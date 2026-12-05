@@ -650,7 +650,7 @@ fn method_result_slots(setup: &[Stmt]) -> Option<Live> {
     || !matches!(**key, K(_))
     || !matches!(**target, Reg(reg) if reg == *base)
     || !matches!(args.as_slice(), [Reg(reg)] if reg == saved)
-    || results.len() < 2
+    || results.is_empty()
     || !results
       .iter()
       .enumerate()
@@ -748,6 +748,14 @@ pub(super) fn scope_terminal_captures(
   ) -> Live {
     if !ends_function && !matches!(arm.last(), Some(Stmt::Return { .. })) {
       return Live::EMPTY;
+    }
+    if ends_function {
+      // An elseif is still a nested if here. Its arms also exit the function.
+      if let [Stmt::If(test, yes, no)] = arm.as_mut_slice() {
+        let incoming = incoming | test.reads();
+        return scope(yes, incoming, constants, optimization, true)
+          | scope(no, incoming, constants, optimization, true);
+      }
     }
     let captured = captures(arm);
     if captured == Live::EMPTY {
