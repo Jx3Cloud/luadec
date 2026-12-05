@@ -2010,8 +2010,43 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   Some((start, Stmt::Set(targets, values)))
 }
 
+// These statements can use Lua's existing registers and RK operands.
+// A cell access or an expression that needs a temporary ends the scan.
+fn uses_only_lower_registers(stmt: &Stmt, limit: usize, cells: Live) -> bool {
+  let local = |register| register < limit && !cells.contains(register);
+  let rk = |operand: &Expr| match operand {
+    Reg(r) | RetainedLocal(r) => local(*r),
+    K(index) => *index < 256,
+    _ => false,
+  };
+  let binary_rk = |expr: &Expr, operators: &[&str]| matches!(expr, Binary(op, a, b) if operators.contains(op) && rk(a) && rk(b));
+  match stmt {
+    Stmt::Set(targets, values) => match (targets.as_slice(), values.as_slice()) {
+      ([Reg(r)], [value]) if local(*r) => {
+        rk(value)
+          || matches!(value, Bool(_) | Nil)
+          || binary_rk(value, &["+", "-", "*", "/", "%", "^"])
+      }
+      ([Field(table, key)], [value]) => {
+        matches!(table.as_ref(), Reg(r) | RetainedLocal(r) if local(*r)) && rk(key) && rk(value)
+      }
+      _ => false,
+    },
+    Stmt::If(condition, yes, no) => {
+      (rk(condition) || binary_rk(condition, &["==", "~=", "<", "<=", ">", ">="]))
+        && yes
+          .iter()
+          .chain(no)
+          .all(|stmt| uses_only_lower_registers(stmt, limit, cells))
+    }
+    Stmt::Empty => true,
+    _ => false,
+  }
+}
+
 // SETUPVAL and SETGLOBAL also store staged results from right to left.
-// A global write can call a metamethod that observes earlier local values.
+// Keep every store, including repeated writes that can invoke a global
+// setter and observe the state of the other destinations.
 fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   let mut base = None;
   let mut targets = Vec::new();
@@ -2023,13 +2058,6 @@ fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)
     };
     let first = *base.get_or_insert(*value);
     if *value != first + targets.len() {
-      break;
-    }
-    let duplicate = targets.iter().any(|previous| match (previous, target) {
-      (Reg(a), Reg(b)) | (Up(a), Up(b)) | (Global(a), Global(b)) => a == b,
-      _ => false,
-    });
-    if duplicate {
       break;
     }
     match target {
@@ -2687,7 +2715,24 @@ fn simplify(
                         || matches!(entry, Stmt::Set(to, from) if matches!((to.as_slice(), from.as_slice()),
                           ([Reg(dst)], [Call(..) | Method(..)]) if *dst == *r + 1)))
                     }));
+                    // A return can still start above the guard result after
+                    // statements that did not allocate over it.
+                    let before_later_return = matches!(value, Call(..) | Method(..))
+                      && yes
+                        .iter()
+                        .chain(no)
+                        .all(|stmt| uses_only_lower_registers(stmt, *r, cells))
+                      && following
+                        .iter()
+                        .rev()
+                        .find(|(stmt, _)| !uses_only_lower_registers(stmt, *r, cells))
+                        .is_some_and(|(stmt, _)| {
+                          matches!(stmt,
+                          Stmt::Return { base: Some(base), values }
+                            if *base == *r + 1 && values.len() > 1)
+                        });
                     updates_outer_local
+                      || before_later_return
                       || matches!(value, Call(..) | Method(..))
                         && (adjacent_table
                           || before_flag_guard
@@ -2720,8 +2765,16 @@ fn simplify(
                       && !stmt.free_registers().contains(*r)));
                   matches!(first, Some(Stmt::Call { base, .. }) if *base == *r + 1)
                 }));
+              // A table allocated one slot above this copy can read a
+              // separate local that records the original value.
+              let before_constructor = keep_unused_initializers
+                && matches!(value, RetainedLocal(source) if *source < *r)
+                && matches!(&*next, Stmt::Set(_, values)
+                  if matches!(values.as_slice(), [table @ Table { base, .. }]
+                    if *base == *r + 1 && table.reads().contains(*r)));
               if !returned_early
                 && !returns_reassigned_local
+                && !before_constructor
                 && !before_branch_slot
                 && !before_following_slot
                 && !before_branch_call

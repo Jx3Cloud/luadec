@@ -4863,6 +4863,14 @@ fn recovers_parallel_assignments_to_upvalues_and_globals_in_store_order() -> Res
       cached, Left, Right = Fetch()
       return cached
     end
+    function UpdateRepeatedGlobals()
+      Slot, Slot, cached = Fetch()
+      return cached
+    end
+    function UpdateRepeatedUpvalues()
+      cached, cached, Third = Fetch()
+      return cached
+    end
     function Read()
       return cached
     end
@@ -4871,22 +4879,29 @@ fn recovers_parallel_assignments_to_upvalues_and_globals_in_store_order() -> Res
     sample,
     r#"
       local events = {}
-      setfenv(Update, setmetatable({
-        Fetch = function()
-          events[#events + 1] = "fetch"
-          return 41, 44, 43
-        end,
-      }, {
-        __newindex = function(_, key, value)
-          events[#events + 1] = key .. ":" .. Read() .. ":" .. value
-        end,
-      }))
+      local function bind(callback, first, second, third)
+        setfenv(callback, setmetatable({
+          Fetch = function()
+            events[#events + 1] = "fetch"
+            return first, second, third
+          end,
+        }, {
+          __newindex = function(_, key, value)
+            events[#events + 1] = key .. ":" .. Read() .. ":" .. value
+          end,
+        }))
+      end
+      bind(Update, 41, 44, 43)
+      bind(UpdateRepeatedGlobals, 51, 54, 53)
+      bind(UpdateRepeatedUpvalues, 61, 64, 63)
       assert(Update() == 41 and Read() == 41)
+      assert(UpdateRepeatedGlobals() == 53 and Read() == 53)
+      assert(UpdateRepeatedUpvalues() == 61 and Read() == 61)
       local result = table.concat(events, ",")
-      assert(result == "fetch,Right:7:43,Left:7:44")
+      assert(result == "fetch,Right:7:43,Left:7:44,fetch,Slot:53:54,Slot:53:51,fetch,Third:53:63")
       return result
     "#,
-    &[", Left, Right = Fetch()"],
+    &[", Left, Right = Fetch()", "Slot, Slot, "],
   )?;
   check_executable_roundtrip(sample)
 }
@@ -7135,6 +7150,69 @@ fn keeps_guard_results_before_parallel_and_conditional_calls() -> Result<()> {
       assert(ChooseLimit('Ari') == 30 and ChooseLimit('Bo') == 10)
       assert(select('#', ChooseAndReport('Ari')) == 0)
       assert(select('#', ChooseAndReport('Bo')) == 0)
+      return table.concat(trace, ',')
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_guard_locals_before_later_returns_and_constructor_inputs() -> Result<()> {
+  let sample = r#"
+    function ReadTimedValue(member, data)
+      local limit = 0
+      local total = member.total
+      local days = member.days
+      local cutoff = GetCutoff()
+      local hour = GetHour()
+      if hour < 7 then cutoff = cutoff - 86400 end
+      if total > 0 then data.total = total end
+      if days < cutoff then
+        limit = 1
+      else
+        data.total = cutoff
+      end
+      return limit, cutoff, data
+    end
+
+    function CopyBeforeConstructor(data)
+      local resultValue = data.resultValue
+      local originalValue = resultValue
+      local result = { amounts = {originalValue} }
+      if resultValue > 0 then resultValue = 1 end
+      return resultValue, result
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local hour = 6
+      local trace = {}
+      function GetCutoff()
+        trace[#trace + 1] = 'cutoff'
+        return 200000
+      end
+      function GetHour()
+        trace[#trace + 1] = 'hour'
+        return hour
+      end
+      local a, b = {}, {}
+      local limit, cutoff, result = ReadTimedValue({total=3, days=113601}, a)
+      assert(limit == 0 and cutoff == 113600 and result == a and a.total == cutoff)
+      hour = 13
+      limit, cutoff, result = ReadTimedValue({total=9, days=100}, b)
+      assert(limit == 1 and cutoff == 200000 and result == b and b.total == 9)
+
+      local data = setmetatable({}, {__index = function(_, key)
+        assert(key == 'resultValue')
+        trace[#trace + 1] = 'resultValue'
+        return 12
+      end})
+      local resultValue, copy = CopyBeforeConstructor(data)
+      assert(resultValue == 1 and copy.amounts[1] == 12)
+      local none, empty = CopyBeforeConstructor{resultValue=0}
+      assert(none == 0 and empty.amounts[1] == 0)
       return table.concat(trace, ',')
     "#,
     &[],
