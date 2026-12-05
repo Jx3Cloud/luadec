@@ -3454,6 +3454,79 @@ fn retains_field_assignment_call_results_with_fixed_arguments() -> Result<()> {
 }
 
 #[test]
+fn retains_call_results_when_argument_constants_precede_the_store_key() -> Result<()> {
+  let sample = r#"
+    function StoreInField(owner, record, value)
+      local result = owner:Lookup(value, 24)
+      record.ready = result
+    end
+    function StoreInGlobal(owner, value)
+      local result = owner.Fetch(value, 48)
+      WindowState = result
+    end
+    function StoreInline(owner, record, value)
+      record.ready = owner:Lookup(value, 24)
+    end
+    function StoreAfterMemberWasUsed(owner, record, value)
+      owner.Lookup(value)
+      local result = owner.Lookup(value, Rows.Id)
+      record.ready = result
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, observed = {}
+      local function log(entry) trace[#trace + 1] = entry end
+      local owner = {}
+      function owner.Lookup(first, second, third)
+        if first == owner then
+          assert(second == 'item' and third == 24)
+          log('method')
+          return false
+        end
+        assert(first == 'item')
+        log(second or 'lookup')
+        return second
+      end
+      function owner.Fetch(first, second)
+        assert(first == 'item' and second == 48)
+        log('fetch')
+        return nil
+      end
+      Rows = setmetatable({}, {__index = function(_, key)
+        assert(key == 'Id')
+        log('id')
+        return 'row'
+      end})
+      local record = setmetatable({}, {__newindex = function(_, key, value)
+        assert(key == 'ready')
+        observed = value
+        log('field')
+      end})
+      setmetatable(_G, {__newindex = function(_, key, value)
+        assert(key == 'WindowState')
+        observed = value
+        log('global')
+      end})
+      StoreInField(owner, record, 'item')
+      assert(observed == false)
+      StoreInGlobal(owner, 'item')
+      assert(observed == nil)
+      StoreInline(owner, record, 'item')
+      assert(observed == false)
+      StoreAfterMemberWasUsed(owner, record, 'item')
+      assert(observed == 'row')
+      local result = table.concat(trace, ',')
+      assert(result == 'method,field,fetch,global,method,field,lookup,id,row,field')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_guard_local_below_continuing_field_and_call_locals() -> Result<()> {
   let sample = r#"
     function Handle()

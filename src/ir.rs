@@ -1002,10 +1002,13 @@ impl<'a> Lift<'a> {
     })
   }
   fn retain_call_before_global_store(&self, pc: usize, slot: usize, target: usize) -> bool {
-    if self.optimization != OptimizationLevel::Roundtrip
-      || pc < 2
-      || !matches!(self.ins(pc - 1), Some((28, a, 2, 2, _)) if a == slot)
-    {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return false;
+    }
+    if self.call_constant_before_store(pc, slot, target) {
+      return true;
+    }
+    if pc < 2 || !matches!(self.ins(pc - 1), Some((28, a, 2, 2, _)) if a == slot) {
       return false;
     }
     let reference = match self.ins(pc - 2) {
@@ -1049,12 +1052,15 @@ impl<'a> Lift<'a> {
     key: usize,
     result: usize,
   ) -> bool {
-    if self.optimization != OptimizationLevel::Roundtrip
-      || key < 256
-      || result <= table
-      || result >= 256
-      || pc < 2
-    {
+    self.optimization == OptimizationLevel::Roundtrip
+      && key >= 256
+      && result > table
+      && result < 256
+      && self.call_constant_before_store(pc, result, key - 256)
+  }
+
+  fn call_constant_before_store(&self, pc: usize, result: usize, target: usize) -> bool {
+    if pc < 2 {
       return false;
     }
     let Some((28, function, count @ 1.., 2, _)) = self.ins(pc - 1) else {
@@ -1063,34 +1069,70 @@ impl<'a> Lift<'a> {
     if function != result {
       return false;
     }
+    // Inline assignments intern the destination before parsing the call.
+    // Earlier first references in the call setup distinguish a saved result.
+    let references = self.first_constant_references();
+    if references.get(target) != Some(&pc) {
+      return false;
+    }
+    let before_target =
+      |constant, reference| constant < target && references.get(constant) == Some(&reference);
     let mut setup = pc - 2;
     let mut remaining_arguments = count - 1;
-    // The last argument is copied into the highest slot. A method's
-    // receiver is prepared by SELF along with the callee.
-    while remaining_arguments > 0
-      && matches!(self.ins(setup), Some((0, target, source, ..))
-        if target == result + remaining_arguments && source < result)
-    {
+    let mut earlier_argument = false;
+    // Walk back through the fixed arguments. SELF prepares the receiver
+    // together with the callee, leaving one argument to account for.
+    while remaining_arguments > 0 {
+      let Some((op, destination, source, c, bx)) = self.ins(setup) else {
+        return false;
+      };
+      if destination != result + remaining_arguments {
+        break;
+      }
+      match op {
+        0 if source < result => {}
+        1 | 5 => earlier_argument |= before_target(bx, setup),
+        2 if source <= 1 && c == 0 => {}
+        4 => {}
+        6 if source < result && c >= 256 => earlier_argument |= before_target(c - 256, setup),
+        6 if source == destination && c >= 256 => {
+          earlier_argument |= before_target(c - 256, setup);
+          let Some(receiver) = setup.checked_sub(1) else {
+            return false;
+          };
+          match self.ins(receiver) {
+            Some((5, dst, _, _, global)) if dst == destination => {
+              earlier_argument |= before_target(global, receiver);
+            }
+            Some((4, dst, ..)) if dst == destination => {}
+            _ => return false,
+          }
+          setup = receiver;
+        }
+        _ => break,
+      }
       let Some(previous) = setup.checked_sub(1) else {
         return false;
       };
       setup = previous;
       remaining_arguments -= 1;
     }
-    let callee = match (remaining_arguments, self.ins(setup)) {
-      (0, Some((5, function, _, _, callee))) if function == result => callee,
+    match (remaining_arguments, self.ins(setup)) {
+      (0, Some((0, function, source, ..))) if function == result && source < result => {
+        earlier_argument
+      }
+      (0, Some((4, function, ..))) if function == result => earlier_argument,
+      (0, Some((5, function, _, _, callee))) if function == result => {
+        earlier_argument || before_target(callee, setup)
+      }
       (0, Some((6, function, receiver, member, _)))
       | (1, Some((11, function, receiver, member, _)))
         if function == result && receiver < result && member >= 256 =>
       {
-        member - 256
+        earlier_argument || before_target(member - 256, setup)
       }
-      _ => return false,
-    };
-    // Parsing an inline assignment would intern the field before the callee.
-    let key = key - 256;
-    let first = self.first_constant_references();
-    callee < key && first.get(callee) == Some(&setup) && first.get(key) == Some(&pc)
+      _ => false,
+    }
   }
   fn retains_key_before_next_store(
     &self,
