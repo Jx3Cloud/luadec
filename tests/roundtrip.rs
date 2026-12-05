@@ -300,6 +300,39 @@ fn keeps_a_call_before_the_first_reference_to_a_direct_field_key() -> Result<()>
 }
 
 #[test]
+fn folds_a_global_callback_receiver_with_a_loaded_field_key() -> Result<()> {
+  let numbers = (200..460)
+    .map(|n| n.to_string())
+    .collect::<Vec<_>>()
+    .join(", ");
+  let sample = format!(
+    r#"
+      Handlers = {{}}
+      local credits = {{{numbers}}}
+      local resultValues = {{function() return 9 end}}
+      function Handlers.GetCredit() return credits[3] end
+      function Handlers.GetBonus() return credits[4] + resultValues[1]() end
+      function Handlers.Next() return 71 end
+      local last = 5
+      function Handlers.Last() return last end
+    "#
+  );
+  check(
+    &sample,
+    r#"
+      assert(Handlers.GetCredit() == 202 and Handlers.GetBonus() == 212)
+      assert(Handlers.Next() == 71 and Handlers.Last() == 5)
+      return "ok"
+    "#,
+    &[
+      "function Handlers.GetCredit(",
+      "function Handlers.GetBonus(",
+    ],
+  )?;
+  check_executable_roundtrip(&sample)
+}
+
+#[test]
 fn keeps_nested_records_in_a_large_table_constructor() -> Result<()> {
   use std::fmt::Write;
 

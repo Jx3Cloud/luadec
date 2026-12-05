@@ -1597,13 +1597,57 @@ fn final_closure_argument_start(body: &[Stmt], capture: usize, pins: Live) -> Op
     .then_some(start)
 }
 
+fn global_field_closure_start(body: &[Stmt], capture: usize, pins: Live) -> Option<usize> {
+  let [Stmt::Set(result, value), Stmt::Set(target, source)] = body.get(capture..capture + 2)?
+  else {
+    return None;
+  };
+  let ([Reg(closure)], [Closure { .. }], [Field(receiver, key)], [Reg(stored)]) = (
+    result.as_slice(),
+    value.as_slice(),
+    target.as_slice(),
+    source.as_slice(),
+  ) else {
+    return None;
+  };
+  let Reg(receiver) = receiver.as_ref() else {
+    return None;
+  };
+  if closure != stored || pins.contains(*receiver) {
+    return None;
+  }
+
+  let previous = capture.checked_sub(1)?;
+  let start = match key.as_ref() {
+    K(_) => previous,
+    // Keys beyond the constant operand limit are loaded before CLOSURE.
+    Reg(key) if *key == receiver + 1 && *closure == key + 1 && !pins.contains(*key) => {
+      let Stmt::Set(target, value) = &body[previous] else {
+        return None;
+      };
+      if !matches!((target.as_slice(), value.as_slice()), ([Reg(slot)], [K(_)]) if slot == key) {
+        return None;
+      }
+      previous.checked_sub(1)?
+    }
+    _ => return None,
+  };
+  // Keep the lookup and store together before later captures can pin the
+  // same register for an unrelated local.
+  matches!(&body[start], Stmt::Set(target, value)
+    if matches!((target.as_slice(), value.as_slice()), ([Reg(slot)], [Global(_)]) if slot == receiver))
+  .then_some(start)
+}
+
 fn capture_setup_start(
   body: &[Stmt],
   capture: usize,
   pins: Live,
   optimization: OptimizationLevel,
 ) -> usize {
-  if let Some(start) = final_closure_argument_start(body, capture, pins) {
+  if let Some(start) = final_closure_argument_start(body, capture, pins)
+    .or_else(|| global_field_closure_start(body, capture, pins))
+  {
     return start;
   }
   let Some(start) = capture.checked_sub(1) else {
@@ -1644,20 +1688,7 @@ fn capture_setup_start(
       return start - adjacent;
     }
   }
-  if matches!(
-    (target.as_slice(), input.as_slice(), result.as_slice(), value.as_slice(), field.as_slice(), source.as_slice()),
-    ([Reg(receiver)], [Global(_)], [Reg(closure)], [Closure { .. }], [Field(base, key)], [Reg(stored)])
-      if !pins.contains(*receiver)
-        && matches!(**base, Reg(slot) if slot == *receiver)
-        && matches!(**key, K(_))
-        && closure == stored
-  ) {
-    // Keep the global lookup with its closure store before a later capture
-    // can pin the same physical register for an unrelated local.
-    start
-  } else {
-    capture
-  }
+  capture
 }
 
 pub fn block(
