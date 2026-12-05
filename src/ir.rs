@@ -1529,15 +1529,25 @@ impl<'a> Lift<'a> {
         }
         12..=17 => {
           let layout = self.field_arithmetic(pc, start, end);
-          let left = if matches!(layout, Some(FieldArithmetic::ResultLocal)) {
-            Expr::RetainedLocal(b)
-          } else {
-            retain_local_operand(b, a)
+          // A call result copied into this local before it is read by the
+          // arithmetic was a separate assignment in the original chunk.
+          let preserve_local = matches!(layout, Some(FieldArithmetic::ResultLocal))
+            || self.optimization == OptimizationLevel::Roundtrip
+              && pc >= start + 2
+              && matches!(self.ins(pc - 1), Some((0, local, result, ..))
+                if local == a && result > a
+                  && matches!(self.ins(pc - 2), Some((28, call, _, 2, _)) if call == result));
+          let operand = |slot| {
+            if preserve_local && slot == a {
+              Expr::RetainedLocal(slot)
+            } else {
+              retain_local_operand(slot, a)
+            }
           };
           assign(Expr::Binary(
             ["+", "-", "*", "/", "%", "^"][op - 12],
-            Box::new(left),
-            Box::new(retain_local_operand(c, a)),
+            Box::new(operand(b)),
+            Box::new(operand(c)),
             matches!(layout, Some(FieldArithmetic::Temporaries)).then_some(a),
           ))
         }

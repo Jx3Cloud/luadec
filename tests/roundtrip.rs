@@ -6287,6 +6287,64 @@ fn recovers_parallel_field_results_before_an_assigned_call_reuses_the_slots() ->
 }
 
 #[test]
+fn preserves_call_result_assignments_before_arithmetic() -> Result<()> {
+  let sample = r#"
+    function AfterAssignment(t, update)
+      local score = t.count
+      if t.active then
+        score = update(t)
+        score = score + 1
+      end
+      return score
+    end
+
+    function Inline(t, update)
+      local score = t.count
+      if t.active then
+        score = update(t) + 1
+      end
+      return score
+    end
+
+    function AfterMethodAssignment(t, update)
+      local score = t.count
+      if t.active then
+        score = update:Read(t)
+        score = 5 - score
+      end
+      return score
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local row, trace = {count = 29}, {}
+      local function update(value)
+        assert(value == row and value.active)
+        trace[#trace + 1] = 'call'
+        return 14, 'discarded'
+      end
+      local method = {Read = function(self, value)
+        assert(self ~= value and value == row and value.active)
+        trace[#trace + 1] = 'method'
+        return 7, 'discarded'
+      end}
+      assert(AfterAssignment(row, update) == 29)
+      assert(Inline(row, update) == 29)
+      assert(AfterMethodAssignment(row, method) == 29 and #trace == 0)
+      row.active = true
+      assert(AfterAssignment(row, update) == 15)
+      assert(Inline(row, update) == 15)
+      assert(AfterMethodAssignment(row, method) == -2)
+      assert(table.concat(trace, ',') == 'call,call,method')
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_field_results_before_arithmetic_reuses_the_slots() -> Result<()> {
   let sample = r#"
     function ScaleDirect(create)
