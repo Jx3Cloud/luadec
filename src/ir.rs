@@ -212,6 +212,9 @@ impl<'a> Node<'a> {
           );
         }
         crate::simplify::trim_closes(body, Registers::EMPTY, Registers::EMPTY);
+        if optimization == OptimizationLevel::Roundtrip {
+          crate::simplify::scope_function_closes(body, Registers::below(incoming));
+        }
       }
       let mut shadows = 0;
       for stmt in body.iter() {
@@ -1578,7 +1581,20 @@ impl<'a> Lift<'a> {
           } else {
             retain_local_operand(b, a)
           };
-          let value = if self.retain_call_before_direct_field_store(pc, a, b, c)
+          // The first declaration after a close can reuse that slot. Keep
+          // the declaration if the following guard still allocates above it.
+          let table_after_close = self.optimization == OptimizationLevel::Roundtrip
+            && a < c
+            && c < 256
+            && b >= 256
+            && pc >= 2
+            && matches!(self.ins(pc - 2), Some((35, closed, ..)) if closed == c)
+            && matches!(self.ins(pc - 1), Some((10, dst, 0, 0, _)) if dst == c)
+            && matches!(self.ins(pc + 1), Some((23..=26, ..)))
+            && matches!(self.ins(pc + 2), Some((22, ..)))
+            && self.branch_value_base(pc + 1) == Some(c + 1);
+          let value = if table_after_close
+            || self.retain_call_before_direct_field_store(pc, a, b, c)
             || pc.checked_sub(1).is_some_and(|arithmetic| {
               matches!(
                 self.field_arithmetic(arithmetic, start, end),

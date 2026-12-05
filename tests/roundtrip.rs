@@ -10516,6 +10516,118 @@ fn loadbool_skips_an_observable_instruction() -> Result<()> {
 }
 
 #[test]
+fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
+  let sample = r#"
+    function Build(level)
+      local result = {}
+      do
+        local visit
+        visit = function(node)
+          result[#result + 1] = node
+          if node < level then visit(node + 1) end
+        end
+        visit(1)
+      end
+      Publish(result)
+      return result
+    end
+
+    function Install()
+      do
+        local pending = {}
+        function Append(value) pending[#pending + 1] = value end
+        Register('flush', function() return pending end)
+      end
+      local pending = {}
+      function Unrelated(value) pending[#pending + 1] = value end
+      return pending
+    end
+
+    function Multi(updateNow)
+      local result = {}
+      do
+        local first = {}
+        local offset = 7
+        local last = {}
+        local function update(value)
+          local old = first[1]
+          first[1] = value
+          last[1] = value + offset
+          return old, last[1]
+        end
+        result[1] = update
+      end
+      local next = {}
+      result[2] = next
+      if updateNow then result[1](9) end
+      return result
+    end
+
+    function Staged()
+      local first, second
+      do
+        local bag = {}
+        first = function(value) bag[1] = value end
+        second = function() return bag[1] end
+      end
+      local bag = {}
+      DoSomething(bag)
+      return first, second, bag
+    end
+
+    function OnClick()
+      local name = this:GetName()
+      if name == 'edit' then
+        Popup.Close()
+        local edit = this
+        Defer(10, function() edit:SetFocus() end)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local published, deferred, recorded
+      function Publish(result) published = result end
+      local result = Build(3)
+      assert(result == published and table.concat(result, ',') == '1,2,3')
+      function Register(name, f) assert(name == 'flush'); recorded = f end
+      local replacement = Install()
+      Append('original')
+      Unrelated('replacement')
+      assert(recorded() ~= replacement and recorded()[1] == 'original' and replacement[1] == 'replacement')
+      local first = Multi(true)
+      local second = Multi(false)
+      local old, last = first[1](4)
+      assert(old == 9 and last == 11 and next(first[2]) == nil)
+      old, last = second[1](3)
+      assert(old == nil and last == 10 and first[2] ~= second[2])
+      function DoSomething(bag) bag[1] = 12 end
+      local write, read, bag = Staged()
+      assert(read() == nil and bag[1] == 12)
+      write(6)
+      assert(read() == 6 and bag[1] == 12)
+
+      local button = {GetName = function(self) return self.name end}
+      local edit = {SetFocus = function(self) self.focused = true end}
+      Popup = {Close = function() assert(this == button); this = edit end}
+      function Defer(delay, callback) assert(delay == 10 and not deferred); deferred = callback end
+      this, button.name = button, 'ignored'
+      OnClick()
+      assert(deferred == nil)
+      button.name = 'edit'
+      OnClick()
+      this = button
+      deferred()
+      assert(edit.focused and not button.focused)
+      return 'checked'
+    "#,
+    &["do\n", "Popup.Close()", "Defer(10, function()"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn closed_locals_keep_sibling_writes_and_separate_loop_iterations() -> Result<()> {
   let fixture = include_str!("fixtures/captured_locals.lua");
   check(

@@ -929,14 +929,49 @@ fn scope_iteration(
 enum ClosePosition {
   BeforeEnd,
   End,
-  BranchTable,
+  BranchEnd,
+  Function,
+}
+
+fn adjacent_close_locals(
+  prefix: &[Stmt],
+  slots: Live,
+  outside: Live,
+) -> Option<(usize, Vec<Live>)> {
+  let first = (0..256).find(|&reg| slots.contains(reg))?;
+  let end = (first..256).rfind(|&reg| slots.contains(reg))? + 1;
+  if range(first, end) & outside != Live::EMPTY {
+    return None;
+  }
+  let start = prefix.iter().rposition(|stmt| {
+    stmt
+      .local_initializer()
+      .is_some_and(|locals| locals.contains(first))
+  })?;
+  let mut next = first;
+  let mut declarations = Vec::new();
+  // Adjacent declarations can include an uncaptured local between bindings
+  // that share a close. Preserve their original order and slot positions.
+  for stmt in &prefix[start..] {
+    let locals = stmt.local_initializer()?;
+    let limit = next + locals.count();
+    if limit > end || locals != range(next, limit) {
+      return None;
+    }
+    declarations.push(locals);
+    next = limit;
+    if next == end {
+      return Some((start, declarations));
+    }
+  }
+  None
 }
 
 // Explicit closes can belong to a local block whose enclosing arm or loop
 // continues. Only recover a block when its initializer and uses are private.
 fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePosition) -> Live {
   let mut scoped = Live::EMPTY;
-  let mut next = if position != ClosePosition::BeforeEnd {
+  let mut next = if matches!(position, ClosePosition::End | ClosePosition::BranchEnd) {
     body.len().saturating_sub(1)
   } else {
     0
@@ -947,7 +982,8 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
   {
     let close = next + offset;
     next = close + 1;
-    if next == body.len() && position == ClosePosition::BeforeEnd {
+    if next == body.len() && matches!(position, ClosePosition::BeforeEnd | ClosePosition::Function)
+    {
       break;
     }
     let (prefix, rest) = body.split_at(close);
@@ -969,25 +1005,43 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
       continue;
     };
     // Earlier operands can reuse the same register before the binding starts.
-    let Some(start) = prefix[..capture]
+    let initializers = &prefix[..capture];
+    let start = initializers
       .iter()
       .rposition(|stmt| stmt.local_initializer() == Some(slots))
-    else {
+      .map(|index| (index, vec![slots]));
+    let start = start.or_else(|| {
+      (position == ClosePosition::Function && new_captures(&prefix[capture]) & slots == slots)
+        .then(|| adjacent_close_locals(initializers, slots, outside))
+        .flatten()
+        .filter(|(start, declarations)| start + declarations.len() == capture)
+    });
+    let Some((start, declarations)) = start else {
       continue;
     };
-    if position == ClosePosition::BranchTable
-      && !prefix[start]
+    if position == ClosePosition::BranchEnd {
+      let starts_table = prefix[start]
         .table_destination()
-        .is_some_and(|slot| slots == bit(slot))
-    {
-      continue;
+        .is_some_and(|slot| slots == bit(slot));
+      // A call that discards its results can prepare its operands in the
+      // same slot before the branch declares the captured binding there.
+      let after_call = start.checked_sub(1).is_some_and(
+        |prior| matches!(&prefix[prior], Stmt::Call { base, .. } if slots == bit(*base)),
+      );
+      if !starts_table && !after_call {
+        continue;
+      }
     }
     if captures(&prefix[capture..]) & slots != slots || crate::ir::has_free_break(&prefix[start..])
     {
       continue;
     }
-    let local = body.drain(start..close).collect();
-    body[start] = Stmt::Locals(slots, local);
+    let mut local: Vec<_> = body.drain(start..close).collect();
+    for (index, &bindings) in declarations.iter().enumerate().skip(1).rev() {
+      let suffix = local.split_off(index);
+      local.push(Stmt::Locals(bindings, suffix));
+    }
+    body[start] = Stmt::Locals(declarations[0], local);
     scoped |= slots;
     next = start + 1;
   }
@@ -996,7 +1050,7 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
 
 fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
   scope_closes(body, open, after, ClosePosition::BeforeEnd);
-  scope_closes(body, open, after, ClosePosition::BranchTable);
+  scope_closes(body, open, after, ClosePosition::BranchEnd);
   let Some((Stmt::Close(slots), prefix)) = body.split_last() else {
     return;
   };
@@ -1018,6 +1072,10 @@ fn scope_branch(body: &mut Vec<Stmt>, open: Live, after: Live) {
   }
   let scoped = std::mem::take(body);
   body.push(Stmt::Locals(private, scoped));
+}
+
+pub(super) fn scope_function_closes(body: &mut Vec<Stmt>, incoming: Live) {
+  scope_closes(body, incoming, Live::EMPTY, ClosePosition::Function);
 }
 
 #[derive(Clone, Copy)]
