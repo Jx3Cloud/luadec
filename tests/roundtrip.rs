@@ -126,6 +126,107 @@ fn recovers_the_else_join_after_a_return_in_a_loop() -> Result<()> {
 }
 
 #[test]
+fn ends_local_scope_before_reusing_iterator_slots() -> Result<()> {
+  let sample = r#"
+    function CheckGroups(groups, report)
+      local found = nil
+      do
+        local needle = ReadNeedle()
+        ObserveNeedle(needle)
+        local result = ReadResult(needle)
+        for key, group in pairs(groups) do
+          for _, value in pairs(group) do
+            if value == needle then
+              found = key
+              break
+            end
+          end
+        end
+        if found then report(found, result) end
+      end
+      found = false
+      for _, group in pairs(groups) do
+        for _, _ in pairs(group) do found = true end
+      end
+      return found
+    end
+
+    function CheckLimit(values, emit)
+      local count = 0
+      do
+        local needle = ReadNeedle()
+        for i = 1, #values do
+          if values[i] == needle then count = count + 1 end
+        end
+        if count > 0 then emit(needle, count) end
+      end
+      for i = 1, #values do
+        if values[i] ~= 0 then count = count + 1 end
+      end
+      return count
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events, reports = {}, {}
+      function ReadNeedle()
+        events[#events + 1] = "read"
+        return 7
+      end
+      function ObserveNeedle(value) events[#events + 1] = "observe:" .. value end
+      function ReadResult(value)
+        events[#events + 1] = "result:" .. value
+        return "selected"
+      end
+      local function report(key, result) reports[#reports + 1] = key .. ":" .. result end
+      assert(CheckGroups({ari = {7}}, report))
+      assert(CheckGroups({bo = {3}}, report))
+      assert(not CheckGroups({empty = {}}, report))
+      assert(CheckLimit({7, 0, 7, 2}, report) == 5)
+      assert(table.concat(reports, ",") == "ari:selected,7:2")
+      return table.concat(events, ",")
+    "#,
+    &["\n  do\n", "ObserveNeedle("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_a_capture_when_a_later_loop_reuses_the_slot() -> Result<()> {
+  check(
+    r#"
+      function KeepCapture(values)
+        local read
+        do
+          local needle = ReadNeedle()
+          for _, value in ipairs(values) do
+            if value == needle then
+              read = function() return needle end
+              break
+            end
+          end
+        end
+        for i = 1, #values do values[i] = values[i] + 1 end
+        return read
+      end
+    "#,
+    r#"
+      local nextNeedle = 7
+      function ReadNeedle() return nextNeedle end
+      local values = {2, 7, 9}
+      local first = assert(KeepCapture(values))
+      nextNeedle = 3
+      local second = assert(KeepCapture(values))
+      assert(not KeepCapture({0}))
+      assert(first() == 7 and second() == 3 and values[2] == 9)
+      return table.concat({first(), second(), values[2]}, "/")
+    "#,
+    &[],
+  )
+}
+
+#[test]
 fn keeps_a_computed_store_key_below_the_next_assignment() -> Result<()> {
   let sample = r#"
     function Update(slots, owner)

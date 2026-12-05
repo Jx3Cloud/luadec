@@ -377,6 +377,7 @@ impl<'a> Node<'a> {
         nil: reserved_nil,
         moves: reserved_moves,
         copied_results,
+        captured: lift.all_captures,
         keep_nil_declarations: optimization == OptimizationLevel::Roundtrip,
       };
       crate::simplify::scope_initializers(body, outer, reservations);

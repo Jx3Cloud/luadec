@@ -989,14 +989,96 @@ pub(super) struct ScopeReservations {
   pub nil: Live,
   pub moves: Live,
   pub copied_results: Live,
+  pub captured: Live,
   pub keep_nil_declarations: bool,
+}
+
+// A for loop's three hidden controls start above its enclosing locals.
+// A later loop with a lower base can reuse a suffix of those local slots.
+fn scope_reused_loop_slots(body: &mut Vec<Stmt>, occupied: Live) {
+  let loops: Vec<_> = body
+    .iter()
+    .enumerate()
+    .filter_map(|(index, stmt)| match stmt {
+      Stmt::For(first, ..) | Stmt::Each(first, ..) => Some((index, first.checked_sub(3)?)),
+      _ => None,
+    })
+    .collect();
+  if !loops.windows(2).any(|pair| pair[0].1 > pair[1].1) {
+    return;
+  }
+  let mut live = Live::EMPTY;
+  let mut live_at = vec![Live::EMPTY; body.len()];
+  for (stmt, entry) in body.iter().zip(&mut live_at).rev() {
+    live = live_in(stmt, live, Live::ALL);
+    *entry = live;
+  }
+  let mut scopes = Vec::new();
+  let mut last_end = 0;
+  for pair in loops.windows(2) {
+    let (previous, old_base) = pair[0];
+    let (mut end, base) = pair[1];
+    if base >= old_base {
+      continue;
+    }
+    // A scalar write to an outer local does not need the reclaimed slots.
+    while end > previous + 1
+      && matches!(&body[end - 1], Stmt::Set(to, from)
+        if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [Bool(_) | Nil | K(_)]) if *dst < base))
+    {
+      end -= 1;
+    }
+    if (occupied | live_at[end]) & range(base, old_base) != Live::EMPTY {
+      continue;
+    }
+    // Each reclaimed slot must first be used by its own initializer, in
+    // register order. Keep any intervening effects in their original order.
+    let mut next = base;
+    let mut declarations = Vec::new();
+    for (index, stmt) in body[..previous].iter().enumerate() {
+      let used = stmt.free_registers() & range(next, old_base);
+      if used == Live::EMPTY {
+        continue;
+      }
+      let Stmt::Set(targets, _) = stmt else { break };
+      let limit = next + targets.len();
+      let locals = range(next, limit);
+      if index < last_end
+        || limit > old_base
+        || used != locals
+        || stmt.local_initializer() != Some(locals)
+        || !targets
+          .iter()
+          .zip(next..limit)
+          .all(|(target, register)| matches!(target, Reg(slot) if *slot == register))
+      {
+        break;
+      }
+      declarations.push((index, locals));
+      next = limit;
+      if next == old_base {
+        scopes.push((end, declarations));
+        last_end = end;
+        break;
+      }
+    }
+  }
+  for (end, declarations) in scopes.into_iter().rev() {
+    let start = declarations[0].0;
+    let mut span: Vec<_> = body.drain(start..end).collect();
+    for (index, slots) in declarations.into_iter().rev() {
+      let scope = span.split_off(index - start);
+      span.push(Stmt::Locals(slots, scope));
+    }
+    body.splice(start..start, span);
+  }
 }
 
 // An initializer can introduce a lexical local inside a branch or an
 // iteration when it writes before any use and the slot is private to the body.
 // Keep captured slots and values used outside that body in their scope.
 pub(super) fn scope_initializers(
-  body: &mut [Stmt],
+  body: &mut Vec<Stmt>,
   mut earlier: Live,
   reservations: ScopeReservations,
 ) {
@@ -1007,6 +1089,7 @@ pub(super) fn scope_initializers(
     ConditionalLoop,
   }
 
+  let occupied = earlier | reservations.captured;
   let mut later = Live::EMPTY;
   let mut later_values = Live::EMPTY;
   let mut live_after = Live::EMPTY;
@@ -1219,6 +1302,7 @@ pub(super) fn scope_initializers(
     // Recovered block locals no longer reserve slots in later statements.
     earlier |= stmt.free_registers();
   }
+  scope_reused_loop_slots(body, occupied);
 }
 
 pub(super) fn count_scoped_nil(body: &[Stmt], counts: &mut [usize; 256]) {
