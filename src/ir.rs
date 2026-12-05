@@ -1063,6 +1063,22 @@ impl<'a> Lift<'a> {
     }
     Some((body, lexical_captures))
   }
+  fn else_arms(
+    &mut self,
+    fallthrough: usize,
+    otherwise: usize,
+    join: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+  ) -> Option<(Vec<Stmt>, Vec<Stmt>)> {
+    let yes = self.region(fallthrough, otherwise - 1, depth, loop_exit)?;
+    let no = if otherwise == join {
+      vec![Stmt::Empty]
+    } else {
+      self.region(otherwise, join, depth, loop_exit)?
+    };
+    Some((yes, no))
+  }
   fn region(
     &mut self,
     start: usize,
@@ -1452,6 +1468,29 @@ impl<'a> Lift<'a> {
             cond = self.branch_predicate(pc)?;
           }
           if self.graph_budget.is_some() {
+            // A then-arm can return before its jump over the else-arm, so
+            // finding joins through reachable paths alone can miss that split.
+            if self.optimization == OptimizationLevel::Roundtrip
+              && op != 27
+              && dest > pc + 2
+              && matches!(self.ins(dest - 1), Some((22, ..)))
+              && !matches!(
+                self.ins(dest - 2),
+                Some((23..=27 | 33, ..) | (34, _, _, 0, _))
+              )
+            {
+              if let Some(exit) = self.target(dest - 1).map(local_target).filter(|&exit| {
+                exit >= dest && exit <= end && Some(exit) != loop_exit && !self.cuts_loop(pc, exit)
+              }) {
+                let budget = self.graph_budget;
+                if let Some((yes, no)) = self.else_arms(pc + 2, dest, exit, depth + 1, loop_exit) {
+                  body.push(Stmt::If(cond, yes, no));
+                  pc = exit;
+                  continue;
+                }
+                self.graph_budget = budget;
+              }
+            }
             if let Some(join) = self
               .forward_join(pc + 2, dest, end, loop_exit, local_target)
               .filter(|&join| !self.cuts_loop(pc, join))
@@ -1497,8 +1536,8 @@ impl<'a> Lift<'a> {
             Some(exit) if exit == dest && Some(exit) != loop_exit => {
               // An explicit empty else can leave a jump to the next instruction.
               let budget = self.graph_budget;
-              if let Some(yes) = self.region(pc + 2, dest - 1, depth + 1, loop_exit) {
-                Stmt::If(cond, yes, vec![Stmt::Empty])
+              if let Some((yes, no)) = self.else_arms(pc + 2, dest, exit, depth + 1, loop_exit) {
+                Stmt::If(cond, yes, no)
               } else {
                 // Nested edges can still need the final jump to identify their join.
                 self.graph_budget = budget;
@@ -1511,11 +1550,8 @@ impl<'a> Lift<'a> {
             }
             Some(exit) if exit > dest && exit <= end && Some(exit) != loop_exit => {
               next = exit;
-              Stmt::If(
-                cond,
-                self.region(pc + 2, dest - 1, depth + 1, loop_exit)?,
-                self.region(dest, exit, depth + 1, loop_exit)?,
-              )
+              let (yes, no) = self.else_arms(pc + 2, dest, exit, depth + 1, loop_exit)?;
+              Stmt::If(cond, yes, no)
             }
             _ => Stmt::If(
               cond,

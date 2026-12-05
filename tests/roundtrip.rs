@@ -93,6 +93,39 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn recovers_the_else_join_after_a_return_in_a_loop() -> Result<()> {
+  let sample = r#"
+    function ChooseUnit(bytes)
+      local factor, index = 1, 1
+      while true do
+        local value = bytes / factor
+        if index >= 4 then
+          return value, index
+        else
+          if value < 1024 then return value, index end
+          factor = factor * 1024
+          index = index + 1
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local kb, unitsKB = ChooseUnit(2500)
+      local gb, unitsGB = ChooseUnit(2048 * 1024 ^ 3)
+      local bytes, unitsBytes = ChooseUnit(32)
+      assert(kb == 2500 / 1024 and unitsKB == 2)
+      assert(gb == 2048 and unitsGB == 4)
+      assert(bytes == 32 and unitsBytes == 1)
+      return table.concat({unitsKB, unitsGB, unitsBytes}, "/")
+    "#,
+    &["while true do", "else\n"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_computed_store_key_below_the_next_assignment() -> Result<()> {
   let sample = r#"
     function Update(slots, owner)
