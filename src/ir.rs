@@ -1734,14 +1734,6 @@ impl<'a> Lift<'a> {
         }
         12..=17 => {
           let layout = self.field_arithmetic(pc, start, end);
-          // A call result copied into this local before it is read by the
-          // arithmetic was a separate assignment in the original chunk.
-          let preserve_local = matches!(layout, Some(FieldArithmetic::ResultLocal))
-            || self.optimization == OptimizationLevel::Roundtrip
-              && pc >= start + 2
-              && matches!(self.ins(pc - 1), Some((0, local, result, ..))
-                if local == a && result > a
-                  && matches!(self.ins(pc - 2), Some((28, call, _, 2, _)) if call == result));
           // A computation in a higher temporary can assign back to a local
           // before a second expression reads it into a lower destination.
           let reassigned = match self.ins(pc.saturating_sub(1)) {
@@ -1759,30 +1751,9 @@ impl<'a> Lift<'a> {
             }
             _ => None,
           };
-          // A field read can reuse the call's temporary once the result has
-          // been copied to an existing local. The arithmetic reads that copy.
-          let copied_before_field = if self.optimization == OptimizationLevel::Roundtrip
-            && pc >= start + 3
-          {
-            match (self.ins(pc - 3), self.ins(pc - 2), self.ins(pc - 1)) {
-              (Some((28, result, _, 2, _)), Some((0, local, source, ..)), Some((6, field, ..)))
-                if local < result
-                  && source == result
-                  && field == result
-                  && ((b == local && c == field) || (b == field && c == local))
-                  && !self.enters_span_after_start(pc - 3, pc) =>
-              {
-                Some(local)
-              }
-              _ => None,
-            }
-          } else {
-            None
-          };
           let operand = |slot| {
-            if (preserve_local && slot == a)
+            if (matches!(layout, Some(FieldArithmetic::ResultLocal)) && slot == a)
               || reassigned == Some(slot)
-              || copied_before_field == Some(slot)
             {
               Expr::RetainedLocal(slot)
             } else {

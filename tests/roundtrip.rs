@@ -800,6 +800,90 @@ fn keeps_a_call_result_copied_before_field_arithmetic() -> Result<()> {
 }
 
 #[test]
+fn generated_call_assignments_roundtrip_across_arithmetic_operands() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(name, value)
+      trace[#trace + 1] = name
+      return value
+    end
+    local layout = setmetatable({}, {__index = function(_, key)
+      assert(key == 'offset')
+      return record('layout offset', 5)
+    end})
+    local panel = setmetatable({
+      GetValue = function(_, input) return record('value:' .. input, input + 7) end,
+      GetSize = function(_, input) return record('size:' .. input, input + 9), nil, 10 end,
+      GetOffset = function() return record('offset method', 3) end,
+    }, {__index = function(_, key)
+      if key == 'start' then return record('start', 12) end
+      if key == 'offset' then return record('offset field', 6) end
+      if key == 'layout' then return record('layout', layout) end
+      error(key)
+    end})
+    setmetatable(_G, {__index = function(_, key)
+      assert(key == 'Offset')
+      return record('global offset', 4)
+    end})
+    local function summarize(...)
+      local values = {n = select('#', ...), ...}
+      local fields = {tostring(values.n)}
+      for index = 1, values.n do fields[#fields + 1] = tostring(values[index]) end
+      return table.concat(fields, '/')
+    end
+    local first = summarize(Step(panel, 1))
+    local second = summarize(Step(panel, 7))
+    return first .. '|' .. second .. '|' .. table.concat(trace, ',')
+  "#;
+  let assignments = [
+    ("saved = panel:GetValue(saved)", "saved", ""),
+    (
+      "local padding = 0\n      saved, padding = panel:GetSize(saved)",
+      "saved",
+      "",
+    ),
+    (
+      "local middle, depth = 0, 1\n      saved, middle, depth = panel:GetSize(saved)",
+      "saved",
+      ", middle, depth",
+    ),
+    ("", "panel:GetValue(saved)", ""),
+  ];
+  let operands = [
+    "panel.offset",
+    "panel.layout.offset",
+    "Offset",
+    "offset",
+    "panel:GetOffset()",
+    "2",
+    "-panel.offset",
+    "(panel.offset + 2)",
+  ];
+  for (assignment, selected, additional_results) in assignments {
+    for other in operands {
+      for (left, right) in [(selected, other), (other, selected)] {
+        for (target, result) in [("value", "value"), ("local result", "result")] {
+          let sample = format!(
+            r#"
+    local offset = 4
+    function Step(panel, value)
+      local saved = panel.start + value
+      {assignment}
+      {target} = {left} - {right}
+      return {result}{additional_results}
+    end
+  "#
+          );
+          check_executable_roundtrip(&sample)?;
+          check(&sample, exercise, &[]).with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_call_before_the_first_reference_to_a_direct_field_key() -> Result<()> {
   let sample = r#"
     function UpdateBody(result, index)

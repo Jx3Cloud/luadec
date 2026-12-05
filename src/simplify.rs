@@ -3110,8 +3110,9 @@ fn simplify(
               let following_assignment = match rev.as_slice() {
                 [.., (call @ Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]
                   if matches!((to.as_slice(), from.as_slice(), receiver.as_slice()),
-                    ([Reg(next)], [Call(callee, args, _)], [Reg(saved)])
-                      if (*next == *r || *next == *r + 1) && *saved == *r + 2
+                    ([Reg(next), ..], [Call(callee, args, _)], [Reg(saved)])
+                      if (to.len() == 1 || keep_unused_initializers)
+                        && (*next == *r || *next == *r + 1) && *saved == *r + 2
                         && matches!(&**callee, Field(base, _) if matches!(&**base, Reg(reg) if reg == saved))
                         && matches!(args.first(), Some(Reg(reg)) if reg == saved)) =>
                 {
@@ -3136,16 +3137,13 @@ fn simplify(
                     }
                     (
                       [Reg(next)],
-                      [K(_)
-                      | Bool(_)
-                      | Nil
-                      | Table { .. }
-                      | Call(..)
-                      | Method(..)
-                      | Field(..)
-                      | Unary(..)
-                      | Binary(..)],
+                      [K(_) | Bool(_) | Nil | Table { .. } | Field(..) | Unary(..) | Binary(..)],
                     ) => *next == *r + 1,
+                    // A call's first result reveals the same boundary
+                    // when its other results occupy adjacent slots.
+                    ([Reg(next), ..], [Call(_, _, base) | Method(_, _, _, base)]) => {
+                      *next == *r + 1 && (to.len() == 1 || keep_unused_initializers && base == next)
+                    }
                     // A folded assignment still records where its value was allocated.
                     ([Global(_) | Up(_)], [Table { base, .. } | Closure { base, .. }]) => {
                       *base == *r + 1
@@ -3160,17 +3158,31 @@ fn simplify(
               // Calls and constructors can assign back from a temporary.
               // Scalar expressions can assign directly after a nil declaration.
               let initialized_before_assignment = preserve_slot
-                && matches!(following_assignment, Some(Stmt::Set(to, from))
-                  if matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(next)], [source]) if next == r
-                      && (matches!(source, Call(..) | Method(..))
-                        || keep_unused_initializers && matches!(source,
-                          Binary("or" | "and", left, _, _) if matches!(&**left, Call(..) | Method(..)))
-                        || keep_unused_initializers && matches!(value, K(_) | Bool(_))
+                && following_assignment.is_some_and(|stmt| {
+                  let Stmt::Set(to, from) = stmt else {
+                    return false;
+                  };
+                  match (to.as_slice(), from.as_slice()) {
+                    (targets, [Call(_, _, base) | Method(_, _, _, base)]) => {
+                      (targets.len() == 1 || keep_unused_initializers && base > r)
+                        && targets
+                          .iter()
+                          .any(|target| matches!(target, Reg(dst) if dst == r))
+                    }
+                    ([Reg(next)], [source]) if next == r && keep_unused_initializers => {
+                      matches!(source, Binary("or" | "and", left, _, _)
+                        if matches!(&**left, Call(..) | Method(..)))
+                        || matches!(value, K(_) | Bool(_))
                           && matches!(source, Reg(src) | RetainedLocal(src) if src < r)
-                        || keep_unused_initializers && matches!(value, Nil)
-                          && (matches!(source, Field(..) | Global(_) | Up(_) | Binary(..) | Unary(..) | K(_) | Bool(_))
-                            || matches!(source, Table { base, .. } if *base == *r + 1)))));
+                        || matches!(value, Nil)
+                          && (matches!(
+                            source,
+                            Field(..) | Global(_) | Up(_) | Binary(..) | Unary(..) | K(_) | Bool(_)
+                          ) || matches!(source, Table { base, .. } if *base == *r + 1))
+                    }
+                    _ => false,
+                  }
+                });
               // A nil write can clear an iterator or a local already read
               // by the guard or this block. A preceding write alone can
               // instead be a reused temporary.
@@ -3353,6 +3365,17 @@ fn simplify(
                 continue;
               }
             } else if let Some(((next, after), following)) = rev.split_last_mut() {
+              // A call allocates results in temporary slots. A copy to a
+              // lower slot is a separate assignment to an existing local,
+              // whose lifetime continues after the temporaries are released.
+              let assigns_call_result = keep_unused_initializers
+                && matches!(&*next, Stmt::Set(_, values) if matches!(values.as_slice(),
+                  [Binary("+" | "-" | "*" | "/" | "%" | "^", ..)]))
+                && match value {
+                  Call(_, _, base) | Method(_, _, _, base) => base > r,
+                  Reg(source) => source > r && is_staged_result(&remaining, *source, true),
+                  _ => false,
+                };
               // Reuse a local already returned by the preceding guard.
               let returns_slot = |stmt: &Stmt| matches!(stmt, Stmt::Return { values: v, .. } if matches!(v.as_slice(), [Reg(dst)] if dst == r));
               let returned_early = returns_slot(next)
@@ -3578,7 +3601,8 @@ fn simplify(
                   }
                   _ => false,
                 };
-              if !returned_early
+              if !assigns_call_result
+                && !returned_early
                 && !returns_reassigned_local
                 && !before_choice
                 && !before_call_choice_reassignment
