@@ -13048,6 +13048,82 @@ fn sibling_loops_can_capture_the_same_register_independently() -> Result<()> {
 }
 
 #[test]
+fn generated_for_headers_keep_controls_separate_from_later_captures() -> Result<()> {
+  let prelude = r#"
+    Events, Trace = {}, {}
+    function Start()
+      Trace[#Trace + 1] = "start"
+      return {Callback = function(x) return x + 10 end, Events = EventsFor}
+    end
+    function EventsFor(state, values)
+      Trace[#Trace + 1] = "factory"
+      return function(list, previous)
+        local item = list[previous]
+        if item then
+          Trace[#Trace + 1] = item
+          return previous + 1, item
+        end
+      end, values, 1
+    end
+    function Low() Trace[#Trace + 1] = "low"; return 1 end
+    function High() Trace[#Trace + 1] = "high"; return 3 end
+    function Step() Trace[#Trace + 1] = "step"; return 1 end
+    function Stop(event)
+      Trace[#Trace + 1] = tostring(event)
+      return event == 2 or event == "two"
+    end
+    function Dispatch(a, b, c)
+      if type(a) == "table" then return b .. a.Callback(c) end
+      return a .. b
+    end
+  "#;
+  let exercise = r#"
+    local out = {table.concat(Trace, ",")}
+    for _, event in ipairs({"one", "two", "three", 1, 2, 3}) do
+      if Events[event] then out[#out + 1] = Events[event](7) end
+    end
+    out[#out + 1] = table.concat({Publish(3)}, ",")
+    return table.concat(out, "|")
+  "#;
+  for header in [
+    r#"_, event in ipairs({"one", "two", "three"})"#,
+    r#"_, event in EventsFor(state, {"one", "two", "three"})"#,
+    r#"_, event in state:Events({"one", "two", "three"})"#,
+    "event = Low(state), High(state), Step(state)",
+  ] {
+    for returned in ["first(x), second(x), third(x), fourth(x), fifth(x)", "x"] {
+      for shared in ["state, ", ""] {
+        for exit in ["if Stop(event) then break end", ""] {
+          let sample = format!(
+            r#"
+            local state = Start()
+            for {header} do
+              Events[event] = function(...) return Dispatch({shared}event, ...) end
+              {exit}
+            end
+            local function first(x) return state.Callback(x) end
+            local function second(x) return 2 * x end
+            local function third(x) return 3 * x end
+            local function fourth(x) return 4 * x end
+            local function fifth(x) return 5 * x end
+            function Publish(x) return {returned} end
+            "#,
+          );
+          check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+          check(
+            &format!("{prelude}\n{sample}"),
+            exercise,
+            &["function Publish("],
+          )
+          .with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn break_that_keeps_an_iterator_capture_open_preserves_register_reuse() -> Result<()> {
   let lua = Lua::new();
   let bytes = lua

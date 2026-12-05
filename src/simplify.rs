@@ -1806,29 +1806,30 @@ pub fn block(
     branch_inputs: Live::EMPTY,
     optimization,
   };
-  let mut segments: Vec<(usize, Live, Live)> = Vec::new();
+  let mut segments = vec![(0, Live::EMPTY, Live::EMPTY)];
   let boundaries = window_boundaries(body);
   let split_long_block = !boundaries.is_empty();
   let mut boundaries = boundaries.into_iter().peekable();
   let mut pins = Live::EMPTY;
-  let mut previous = None;
+  let mut previous = Live::EMPTY;
   for (i, stmt) in body.iter().enumerate() {
     let prior_pins = pins;
-    let local_captures = match stmt {
-      Stmt::For(_, _, _, local) | Stmt::Each(_, _, _, _, local)
-        if optimization == OptimizationLevel::Roundtrip =>
-      {
-        *local
-      }
-      _ => Live::EMPTY,
-    };
-    pins |= new_captures(stmt) & !local_captures;
+    pins |= new_captures(stmt);
     // Split long table initializers into bounded optimization windows.
     let periodic = boundaries.next_if_eq(&i).is_some();
-    let captures_changed = previous != Some(pins);
+    let captures_changed = previous != pins;
     if captures_changed || periodic {
       let start = if captures_changed {
-        let setup = capture_setup_start(body, i, pins, optimization);
+        let setup = match stmt {
+          // The for header runs before the body creates its first captures.
+          // Keep it with the preceding operands under their incoming pins.
+          Stmt::For(_, bounds, ..) | Stmt::Each(_, _, bounds, ..)
+            if operand_captures(bounds) & !prior_pins == Live::EMPTY =>
+          {
+            i + 1
+          }
+          _ => capture_setup_start(body, i, pins, optimization),
+        };
         if segments
           .last()
           .is_some_and(|(previous, ..)| setup < *previous)
@@ -1858,7 +1859,7 @@ pub fn block(
         segments.pop();
       }
       segments.push((start, pins, pins & !starts_binding));
-      previous = Some(pins);
+      previous = pins;
     }
     // Subsequent writes to this register can no longer affect the closure.
     if let Stmt::Close(slots) = stmt {
@@ -2967,11 +2968,6 @@ fn simplify(
         );
       }
       Stmt::For(index, _, b, local) | Stmt::Each(index, _, _, b, local) => {
-        let local = if keep_unused_initializers {
-          *local
-        } else {
-          Live::EMPTY
-        };
         // The three loop controls sit above the enclosing locals and
         // immediately below the first visible loop variable.
         let inner = Simplification {
@@ -2979,7 +2975,9 @@ fn simplify(
           iterator_values: iterator_values | visible_iterators,
           ..*settings
         };
-        simplify_capture_scope(b, across, live, pins | local, local & !pins, &inner);
+        // Captures created by the body can already be open on a back edge.
+        let body_pins = pins | captures(b) | *local;
+        simplify_capture_scope(b, across, live, body_pins, *local & !pins, &inner);
       }
       Stmt::Repeat(b, c) => {
         b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
