@@ -9013,6 +9013,63 @@ fn keeps_short_circuit_operands_in_separate_local_slots() -> Result<()> {
 }
 
 #[test]
+fn branch_locals_can_reuse_nil_argument_slots() -> Result<()> {
+  let sample = r#"
+    function Refresh(model)
+      local id, position = next(model.objects)
+      local selection = model.GetSelection()
+      if id and selection and selection.single and selection[1] == id then
+        local modelId = model.GetModelId(id)
+        local info = model.DescribeObject(id)
+        Update(info, position, modelId, id)
+      else
+        Update(nil, nil, nil, nil)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local selection
+      local model = {objects = {[41] = 'position'}}
+      function model.GetSelection() return selection end
+      function model.GetModelId(id)
+        assert(id == 41)
+        trace[#trace + 1] = 'model'
+        return 27
+      end
+      function model.DescribeObject(id)
+        assert(id == 41)
+        trace[#trace + 1] = 'info'
+        return 'sample'
+      end
+      function Update(...)
+        assert(select('#', ...) == 4)
+        local info, position, kind, id = ...
+        if info == nil then
+          assert(position == nil and kind == nil and id == nil)
+          trace[#trace + 1] = 'clear'
+        else
+          assert(info == 'sample' and position == 'position' and kind == 27 and id == 41)
+          trace[#trace + 1] = 'update'
+        end
+      end
+      Refresh(model)
+      selection = {single = true, 41}
+      Refresh(model)
+      selection[1] = 49
+      Refresh(model)
+      local actual = table.concat(trace, ',')
+      assert(actual == 'clear,model,info,update,clear')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn sibling_arms_reuse_slots_after_local_copies() -> Result<()> {
   let sample = r#"
     function ShowDetails(mode, view)

@@ -303,7 +303,7 @@ impl<'a> Node<'a> {
         .fold(Registers::EMPTY, |slots, (pc, word)| {
           let (op, a, b, _, _) = fields(*word);
           match op {
-            3 if a == b && lift.nil_expression_operand(pc, a) => slots,
+            3 if lift.nil_expression_operands(pc, a, b) => slots,
             // Nil values passed directly to a return or a single store
             // are temporary operands. Other branches can reuse their slots.
             3 if f.code.get(pc + 1).is_some_and(|next| {
@@ -1034,46 +1034,51 @@ impl<'a> Lift<'a> {
   fn target(&self, pc: usize) -> Option<usize> {
     (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)
   }
-  fn nil_expression_operand(&self, pc: usize, nil: usize) -> bool {
+  fn nil_expression_operands(&self, pc: usize, first: usize, last: usize) -> bool {
     // The false operand of `value or nil` writes into the tested slot.
-    if pc >= 2
-      && matches!(self.ins(pc - 2), Some((26, test, _, 1, _)) if test == nil)
+    if first == last
+      && pc >= 2
+      && matches!(self.ins(pc - 2), Some((26, test, _, 1, _)) if test == first)
       && matches!(self.ins(pc - 1), Some((22, ..)))
       && self.target(pc - 1) == Some(pc + 1)
     {
       return true;
     }
-    // A call's argument range can include a nil temporary. The argument
-    // setup above that slot can end in a nested call with open results.
+    // One LOADNIL can supply several argument slots. The argument setup
+    // above the range can end in a nested call with open results.
     let mut call = pc + 1;
-    while matches!(self.ins(call), Some((0 | 1 | 4..=6 | 11..=21, dst, ..)) if dst > nil) {
+    while matches!(self.ins(call), Some((0 | 1 | 4..=6 | 11..=21, dst, ..)) if dst > last) {
       call += 1;
     }
     let consumer = match self.ins(call) {
-      Some((28 | 29, base, b, _, _)) if base < nil && nil < base + b => Some(call),
+      Some((28 | 29, base, b, _, _)) if base < first && last < base + b => Some(call),
       Some((28, base, b, 0, _))
-        if base == nil + 1
+        if base == last + 1
           && b != 0
           && matches!(self.ins(pc + 1), Some((0 | 4 | 5 | 6 | 11, dst, ..)) if dst == base)
-          && matches!(self.ins(call + 1), Some((28 | 29, outer, 0, _, _)) if outer < nil) =>
+          && matches!(self.ins(call + 1), Some((28 | 29, outer, 0, _, _)) if outer < first) =>
       {
         Some(call + 1)
       }
       _ => None,
     };
-    if consumer.is_some_and(|end| self.dead_from(vec![(end + 1, slot(nil))])) {
+    let slots = range(first, last + 1);
+    if slots & self.captured_at(pc) == Registers::EMPTY
+      && consumer.is_some_and(|end| self.dead_from(vec![(end + 1, slots)]))
+    {
       return true;
     }
     // The first operand of `x, y = nil, table.field[key]` stays in a
     // temporary until the indexed second value has been stored into `y`.
-    matches!(
-      (self.ins(pc + 1), self.ins(pc + 2), self.ins(pc + 3)),
-      (Some((6, scratch, table, key, _)), Some((6, lookup, base, index, _)),
-        Some((0, clear, source, ..)))
-        if scratch == nil + 1 && base == scratch && source == nil
-          && clear < nil && lookup < nil && clear != lookup
-          && table != nil && key != nil && index != nil
-    )
+    first == last
+      && matches!(
+        (self.ins(pc + 1), self.ins(pc + 2), self.ins(pc + 3)),
+        (Some((6, scratch, table, key, _)), Some((6, lookup, base, index, _)),
+          Some((0, clear, source, ..)))
+          if scratch == first + 1 && base == scratch && source == first
+            && clear < first && lookup < first && clear != lookup
+            && table != first && key != first && index != first
+      )
   }
   fn for_body(
     &mut self,
