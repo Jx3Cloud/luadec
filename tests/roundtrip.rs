@@ -1083,6 +1083,122 @@ fn keeps_a_guard_local_when_the_next_guard_uses_a_higher_slot() -> Result<()> {
 }
 
 #[test]
+fn keeps_unused_copies_until_a_parallel_call_assignment_is_recovered() -> Result<()> {
+  let sample = r#"
+    function Update(actor)
+      if actor.CanCarry() then
+        local activity = 730
+        local current, metadata, total = nil
+        local bonus = 100
+        current, metadata = actor.GetProgress(activity)
+        if current then
+          total = current + bonus
+          actor.SetProgress(activity, total)
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local actor = {
+        CanCarry = function() return true end,
+        GetProgress = function(id)
+          assert(id == 730)
+          trace[#trace + 1] = "get"
+          return 17, 621
+        end,
+        SetProgress = function(id, value)
+          assert(id == 730 and value == 117)
+          trace[#trace + 1] = "set"
+        end,
+      }
+      Update(actor)
+      actor.GetProgress = function(id) assert(id == 730); return nil, 571 end
+      Update(actor)
+      assert(table.concat(trace, ",") == "get,set")
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn nil_call_arguments_leave_later_branch_locals_in_their_own_scope() -> Result<()> {
+  let template = r#"
+    function Check(actor, warn)
+      local view = actor.GetView()
+      if not view then return end
+      if warn then
+        Notify(actor, 1, 2, nil, PAYLOAD)
+      end
+      local main = actor.GetMarker(37)
+      if not main then return end
+      if main.markerCount == 8 then
+        local mark = actor.GetMarker(41)
+        local target, id = actor.GetTarget()
+        if not mark or mark.markerCount < 5 then
+          if id and target == TARGET.PEER then
+            local peer = GetPeer(id)
+            if peer and peer.schemaId == 53 then Use(view, peer) end
+          end
+        elseif target == TARGET.PEER and id and GetPeer(id).schemaId == 53 then
+          Full(view, id)
+        end
+      end
+    end
+  "#;
+  let exercise = r##"
+    TARGET = {PEER = 3}
+    local view, peer = {}, {schemaId = 53}
+    local count, full, trace = 8, false, {}
+    local actor = {
+      GetView = function() return view end,
+      GetMarker = function(id)
+        if id == 37 then return {markerCount = count} end
+        if full then return {markerCount = 5} end
+      end,
+      GetTarget = function() return TARGET.PEER, 17 end,
+    }
+    function Message(group, field)
+      assert(group == 29 and field == 67)
+      return "caption", 7
+    end
+    function Notify(...)
+      assert(select("#", ...) == 6)
+      local who, id, level, missing, caption, marker = ...
+      assert(who == actor and id == 1 and level == 2 and missing == nil)
+      assert(caption == "caption" and marker == 7)
+      trace[#trace + 1] = "notify"
+    end
+    function GetPeer(id) assert(id == 17); return peer end
+    function Use(room, target)
+      assert(room == view and target == peer)
+      trace[#trace + 1] = "use"
+    end
+    function Full(room, id)
+      assert(room == view and id == 17)
+      trace[#trace + 1] = "full"
+    end
+    Check(actor, true)
+    full = true
+    Check(actor, false)
+    count = 0
+    Check(actor, false)
+    assert(table.concat(trace, ",") == "notify,use,full")
+    return "ok"
+  "##;
+  for payload in ["Message(29, 67)", r#""caption", 7"#] {
+    let sample = template.replace("PAYLOAD", payload);
+    check(&sample, exercise, &[])?;
+    check_executable_roundtrip(&sample)?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_consecutive_locals_before_publishing_a_capturing_function() -> Result<()> {
   let sample = r#"
     local reader = false

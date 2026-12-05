@@ -2208,11 +2208,15 @@ fn simplify(
               // and the code after them still uses the slot.
               let overwritten_in_branches = preserve_slot
                 && matches!(rev.last(), Some((Stmt::If(..) | Stmt::ElseIf(..), after)) if after.contains(*r));
-              // A call's temporary result can still be assigned to an existing local.
+              // Preserve staged copies until the parallel assignment can be
+              // recovered, even when a destination has no later read.
               let assigned_call = match (value, remaining.last()) {
                 (Reg(src), Some(Stmt::Set(to, from))) if *src > *r => {
-                  matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(result)], [Call(..) | Method(..)]) if result == src)
+                  (to.len() == 1 || keep_unused_initializers)
+                    && matches!(from.as_slice(), [Call(..) | Method(..)])
+                    && to
+                      .iter()
+                      .any(|result| matches!(result, Reg(slot) if slot == src))
                 }
                 _ => false,
               };

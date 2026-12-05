@@ -955,6 +955,27 @@ impl<'a> Lift<'a> {
     {
       return true;
     }
+    // A call's argument range can include a nil temporary. The argument
+    // setup above that slot can end in a nested call with open results.
+    let mut call = pc + 1;
+    while matches!(self.ins(call), Some((0 | 1 | 4..=6 | 11..=21, dst, ..)) if dst > nil) {
+      call += 1;
+    }
+    let consumer = match self.ins(call) {
+      Some((28 | 29, base, b, _, _)) if base < nil && nil < base + b => Some(call),
+      Some((28, base, b, 0, _))
+        if base == nil + 1
+          && b != 0
+          && matches!(self.ins(pc + 1), Some((0 | 4 | 5 | 6 | 11, dst, ..)) if dst == base)
+          && matches!(self.ins(call + 1), Some((28 | 29, outer, 0, _, _)) if outer < nil) =>
+      {
+        Some(call + 1)
+      }
+      _ => None,
+    };
+    if consumer.is_some_and(|end| self.dead_from(vec![(end + 1, slot(nil))])) {
+      return true;
+    }
     // The first operand of `x, y = nil, table.field[key]` stays in a
     // temporary until the indexed second value has been stored into `y`.
     matches!(
