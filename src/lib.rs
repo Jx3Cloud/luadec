@@ -7,3 +7,4 @@ mod registers;
 mod render;
 mod simplify;
 pub mod source;
+pub mod vm;
