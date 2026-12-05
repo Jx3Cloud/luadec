@@ -233,6 +233,68 @@ fn recovers_parallel_nil_field_assignments_before_slot_reuse() -> Result<()> {
 }
 
 #[test]
+fn retains_scalar_writes_below_guard_call_base() -> Result<()> {
+  let sample = r#"
+    function Apply(actor)
+      local marker = actor.GetMarker(29, 0)
+      if not marker then return end
+      local charges = marker.customValue % 4
+      local limit = 1
+      local reserved = 1
+      if actor.GetOptionLevel(73) == 1 then
+        limit = 2
+        reserved = 2
+      end
+      if charges >= limit then return end
+      return Collect(actor, charges)
+    end
+  "#;
+  let exercise = r#"
+    local actor = {}
+    function actor.GetMarker(id, level)
+      assert(id == 29 and level == 0)
+      return actor.marker
+    end
+    local seen = {}
+    function actor.GetOptionLevel(id)
+      assert(id == 73 and actor.marker)
+      seen[#seen + 1] = actor.level
+      return actor.level
+    end
+    function Collect(target, charges)
+      assert(target == actor)
+      return charges
+    end
+    assert(Apply(actor) == nil and #seen == 0)
+    actor.marker = { customValue = 5 }
+    actor.level = 0
+    assert(Apply(actor) == nil)
+    actor.level = 1
+    assert(Apply(actor) == 1)
+    actor.marker.customValue = 6
+    assert(Apply(actor) == nil)
+    return table.concat(seen, ",")
+  "#;
+  let without_write = sample.replace("        reserved = 2\n", "");
+  for source in [sample, &without_write] {
+    check_executable_roundtrip(source)?;
+    check(source, exercise, &[])?;
+  }
+
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let mut readable = Vec::new();
+  reconstruct_with_optimization(&chunk, &mut readable, OptimizationLevel::Readable)?;
+  let source = String::from_utf8(readable)?;
+  assert_eq!(
+    source.lines().filter(|line| line.ends_with(" = 2")).count(),
+    1
+  );
+  Ok(())
+}
+
+#[test]
 fn recovers_the_else_join_after_a_return_in_a_loop() -> Result<()> {
   let sample = r#"
     function ChooseUnit(bytes)

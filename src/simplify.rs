@@ -2582,6 +2582,31 @@ fn guard_call_at(test: &Expr, slot: usize) -> bool {
   }
 }
 
+// A call tested on its own or against an RK constant starts above the
+// enclosing locals. Its result may still be in a separate register write.
+fn locals_below_test_call(test: &Expr, preceding: Option<&Stmt>) -> Live {
+  let is_rk_constant = |expr: &Expr| matches!(expr, K(index) if *index < 256);
+  let operand = match test {
+    Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) if is_rk_constant(left) => {
+      right.as_ref()
+    }
+    Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) if is_rk_constant(right) => {
+      left.as_ref()
+    }
+    _ => test,
+  };
+  match (operand, preceding) {
+    (Call(_, _, base) | Method(_, _, _, base), _) => Live::below(*base),
+    (Reg(result), Some(Stmt::Set(to, from)))
+      if matches!((to.as_slice(), from.as_slice()),
+        ([Reg(dst)], [Call(_, _, base) | Method(_, _, _, base)]) if dst == result && base == result) =>
+    {
+      Live::below(*result)
+    }
+    _ => Live::EMPTY,
+  }
+}
+
 fn guard_keeps_initializer(following: &[(Stmt, Live)], slot: usize) -> bool {
   let Some(((Stmt::If(test, yes, no), _), after)) = following.split_last() else {
     return false;
@@ -2704,8 +2729,14 @@ fn simplify(
   } = *settings;
   let keep_unused_initializers = optimization == OptimizationLevel::Roundtrip;
   let mut live = exit;
-  for s in body.iter_mut().rev() {
+  for index in (0..body.len()).rev() {
+    let (preceding, remaining) = body.split_at_mut(index);
+    let s = &mut remaining[0];
     let across = through(s, live, on_break);
+    let preceding = match s {
+      Stmt::If(..) => preceding.last(),
+      _ => None,
+    };
     let visible_iterators = match s {
       Stmt::For(index, ..) => bit(*index),
       Stmt::Each(index, count, ..) => range(*index, *index + *count),
@@ -2737,8 +2768,13 @@ fn simplify(
         Some(Unary("not", operand)) => Some(operand.as_ref()),
         test => test,
       };
+      let branch_inputs = if keep_unused_initializers {
+        across | tested.map_or(Live::EMPTY, |test| locals_below_test_call(test, preceding))
+      } else {
+        across
+      };
       let inner = Simplification {
-        branch_inputs: across,
+        branch_inputs,
         guard_slot: match tested {
           Some(Reg(slot) | RetainedLocal(slot)) => Some(*slot),
           _ => None,
