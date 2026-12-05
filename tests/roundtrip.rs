@@ -1102,6 +1102,76 @@ fn keeps_explicit_table_choices_and_short_circuit_expressions() -> Result<()> {
 }
 
 #[test]
+fn retains_unread_local_initializers_across_guards() -> Result<()> {
+  let sample = r#"
+    local values = { active = "ready" }
+    function PrepareTag(mode, actor)
+      if mode == 0 then
+        Send(actor, "normal")
+      elseif mode == 1 then
+        local tag = "empty"
+        if values[actor.key] then
+          tag = values[actor.key]
+        end
+        Notify(actor)
+      elseif mode == 2 then
+        Send(actor, "other")
+      end
+    end
+
+    function ChooseCard(index, seat, deck)
+      local picked
+      if deck[index] and deck[index][seat] then
+        local reserved = {}
+        if type(deck[index][seat]) == "table" then
+          local count = #deck[index][seat]
+          local chosen = math.random(count)
+          picked = deck[index][seat][chosen]
+          Announce(picked)
+        end
+      end
+      return picked
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, key = {}, "active"
+      local actor = setmetatable({}, {__index = function(_, name)
+        assert(name == "key")
+        trace[#trace + 1] = key
+        return key
+      end})
+      function Notify(member)
+        assert(member == actor)
+        trace[#trace + 1] = "notify"
+      end
+      function Send(member, mode)
+        assert(member == actor)
+        trace[#trace + 1] = mode
+      end
+      function Announce(card)
+        assert(card == "queen")
+        trace[#trace + 1] = card
+      end
+      PrepareTag(0, actor)
+      PrepareTag(1, actor)
+      key = "missing"
+      PrepareTag(1, actor)
+      PrepareTag(2, actor)
+      assert(ChooseCard(2, 1, {}) == nil)
+      assert(ChooseCard(1, 1, {{true}}) == nil)
+      assert(ChooseCard(1, 1, {{{"queen"}}}) == "queen")
+      local result = table.concat(trace, ",")
+      assert(result == "normal,active,active,notify,missing,notify,other,queen")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_an_unused_table_before_an_iterator() -> Result<()> {
   let sample = r#"
     function Visit(rows, save)

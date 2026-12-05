@@ -2557,6 +2557,41 @@ fn choice_tests_register(mut expression: &Expr, register: usize) -> bool {
   }
 }
 
+fn guard_call_at(test: &Expr, slot: usize) -> bool {
+  let call =
+    |value: &Expr| matches!(value, Call(_, _, base) | Method(_, _, _, base) if *base == slot);
+  let existing = |value: &Expr| match value {
+    Reg(r) | RetainedLocal(r) => *r < slot,
+    K(index) => *index < 256,
+    _ => false,
+  };
+  match test {
+    Unary("not", test) => guard_call_at(test, slot),
+    Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) => {
+      (call(left) && existing(right)) || (existing(left) && call(right))
+    }
+    _ => call(test),
+  }
+}
+
+fn guard_keeps_initializer(following: &[(Stmt, Live)], slot: usize) -> bool {
+  let Some(((Stmt::If(test, yes, no), _), after)) = following.split_last() else {
+    return false;
+  };
+  if test.reads().contains(slot) {
+    return false;
+  }
+  // A branch writing a field back into the local leaves it reserved for
+  // the first call after the join.
+  guard_call_at(test, slot + 1)
+    || matches!(after.last(), Some((Stmt::Call { base, .. }, _)) if *base == slot + 1)
+      && [(yes, no), (no, yes)].iter().any(|(arm, other)| {
+        other.is_empty()
+          && matches!(arm.as_slice(), [Stmt::Set(to, from)]
+          if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [Field(..)]) if *dst == slot))
+      })
+}
+
 fn branch_updates_outer_local_before_call_results(arm: &[Stmt], guard: usize) -> bool {
   let [update @ Stmt::Set(target, value), Stmt::Set(results, call), ..] = arm else {
     return false;
@@ -3147,6 +3182,8 @@ fn simplify(
                   }
                   _ => false,
                 };
+              let reserved_across_guard =
+                keep_unused_initializers && preserve_slot && guard_keeps_initializer(&rev, *r);
               // A local can reserve the slot below a branch-local result
               // even when its value is ignored by the condition and body.
               let before_guard_results = keep_unused_initializers
@@ -3215,6 +3252,7 @@ fn simplify(
                 && !before_empty_return
                 && !after_call_result
                 && !before_iterator_or_results
+                && !reserved_across_guard
                 && !before_guard_results
                 && !before_guard_concat
                 && !before_returning_guard
