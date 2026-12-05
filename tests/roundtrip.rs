@@ -9985,6 +9985,59 @@ fn keeps_first_use_member_keys_before_the_field_store() -> Result<()> {
 }
 
 #[test]
+fn combines_guard_arms_before_a_call_with_open_arguments() -> Result<()> {
+  let sample = r#"
+    function OnKeyDown()
+      local key = ReadKey()
+      if IsLoaded('panel') and Panel.IsActive()
+          and (key == Hotkey.Get('TOGGLE_PANEL', 1) or key == Hotkey.Get('TOGGLE_PANEL', 2)) then
+        Panel.ToggleVisible()
+        SetFocus(GetViewFrame())
+        return 1
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, key, loaded, opened, view = {}, 0, false, false, {}
+      local function record(name) trace[#trace + 1] = name end
+      function ReadKey() record('key'); return key end
+      function IsLoaded(name) assert(name == 'panel'); record('loaded'); return loaded end
+      Panel = {
+        IsActive = function() record('opened'); return opened end,
+        ToggleVisible = function() record('toggle') end,
+      }
+      Hotkey = {Get = function(name, index)
+        assert(name == 'TOGGLE_PANEL')
+        record('hotkey/' .. index)
+        return index * 10
+      end}
+      function GetViewFrame() record('view'); return view, nil, false end
+      function SetFocus(...)
+        assert(select('#', ...) == 3)
+        local actual, spare, flag = ...
+        assert(actual == view and spare == nil and flag == false)
+        record('focus')
+      end
+      assert(select('#', OnKeyDown()) == 0)
+      loaded = true
+      assert(select('#', OnKeyDown()) == 0)
+      opened = true
+      assert(select('#', OnKeyDown()) == 0)
+      key = 10
+      assert(OnKeyDown() == 1)
+      key = 20
+      assert(OnKeyDown() == 1)
+      assert(table.concat(trace, ',') == 'key,loaded,key,loaded,opened,key,loaded,opened,hotkey/1,hotkey/2,key,loaded,opened,hotkey/1,toggle,view,focus,key,loaded,opened,hotkey/1,hotkey/2,toggle,view,focus')
+      return 'checked'
+    "#,
+    &[" or ", "SetFocus(GetViewFrame())"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_result_locals_before_branch_index_updates() -> Result<()> {
   let sample = r#"
     function Pick(model, slot, offset)

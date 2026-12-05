@@ -331,6 +331,26 @@ impl Lift<'_> {
           }
         }
       }
+      for (pc, incoming) in predecessors.iter().enumerate() {
+        // An open consumer gets the upper part of its input from the
+        // preceding call or vararg. Those inputs do not read older slot
+        // values. At a shared entry, keep the conservative read set.
+        let [(previous, _)] = incoming.as_slice() else {
+          continue;
+        };
+        if *previous + 1 != pc {
+          continue;
+        }
+        let Some((28 | 29 | 30 | 34, consumer, 0, _, _)) = self.ins(pc) else {
+          continue;
+        };
+        let Some((28, producer, _, 0, _) | (37, producer, 0, _, _)) = self.ins(*previous) else {
+          continue;
+        };
+        if producer >= consumer {
+          live[pc] &= Registers::below(producer);
+        }
+      }
       let mut work: Vec<_> = (0..n).collect();
       let mut queued = vec![true; n];
       while let Some(pc) = work.pop() {
