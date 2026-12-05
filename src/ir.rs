@@ -1759,8 +1759,31 @@ impl<'a> Lift<'a> {
             }
             _ => None,
           };
+          // A field read can reuse the call's temporary once the result has
+          // been copied to an existing local. The arithmetic reads that copy.
+          let copied_before_field = if self.optimization == OptimizationLevel::Roundtrip
+            && pc >= start + 3
+          {
+            match (self.ins(pc - 3), self.ins(pc - 2), self.ins(pc - 1)) {
+              (Some((28, result, _, 2, _)), Some((0, local, source, ..)), Some((6, field, ..)))
+                if local < result
+                  && source == result
+                  && field == result
+                  && ((b == local && c == field) || (b == field && c == local))
+                  && !self.enters_span_after_start(pc - 3, pc) =>
+              {
+                Some(local)
+              }
+              _ => None,
+            }
+          } else {
+            None
+          };
           let operand = |slot| {
-            if (preserve_local && slot == a) || reassigned == Some(slot) {
+            if (preserve_local && slot == a)
+              || reassigned == Some(slot)
+              || copied_before_field == Some(slot)
+            {
               Expr::RetainedLocal(slot)
             } else {
               retain_local_operand(slot, a)

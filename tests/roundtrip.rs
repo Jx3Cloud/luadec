@@ -750,6 +750,56 @@ fn keeps_an_entry_local_assigned_after_a_returning_guard() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_call_result_copied_before_field_arithmetic() -> Result<()> {
+  let sample = r#"
+    local minH, padding = 96, 32
+    function Resize(frame, delta, apply)
+      if IsRemoteViewEnabled() then return end
+      if not apply then
+        local height = frame.originalHeight + delta
+        local width, maxHeight = Desktop.GetViewportSize()
+        height = math.max(minH, math.min(height, maxHeight - frame:GetAbsoluteY() - padding))
+        delta = height - frame.originalHeight
+        Resize(frame, delta, true)
+      else
+        frame:SetHeight(frame.originalHeight + delta)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local blocked = false
+    function IsRemoteViewEnabled() return blocked end
+    Desktop = {GetViewportSize = function()
+      trace[#trace + 1] = 'size'
+      return 1920, 200
+    end}
+    local frame = setmetatable({
+      GetAbsoluteY = function() trace[#trace + 1] = 'position'; return 20 end,
+      SetHeight = function(self, height) trace[#trace + 1] = 'height:' .. height end,
+    }, {__index = function(_, key)
+      assert(key == 'originalHeight')
+      trace[#trace + 1] = 'original'
+      return 120
+    end})
+    Resize(frame, 80, false)
+    blocked = true
+    Resize(frame, 90, false)
+    local outcome = table.concat(trace, ',')
+    assert(outcome == 'original,size,position,original,original,height:148')
+    return outcome
+  "#;
+  let inline = sample
+    .replace("        height = math.max", "        delta = math.max")
+    .replace("))\n        delta = height -", ")) -");
+  for source in [sample, &inline] {
+    check_executable_roundtrip(source)?;
+    check(source, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_call_before_the_first_reference_to_a_direct_field_key() -> Result<()> {
   let sample = r#"
     function UpdateBody(result, index)
