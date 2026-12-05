@@ -33,7 +33,7 @@ fn writes_global_key(f: &Function, body: &[Stmt], key: usize) -> bool {
       if matches!(t.as_ref(), Expr::Global(i) if global_name(f,*i)==Some("_G"))
         && matches!(k.as_ref(), Expr::Reg(r) | Expr::RetainedLocal(r) if *r==key))
     }),
-    Stmt::Locals(_, b) => writes_global_key(f, b, key),
+    Stmt::Locals(_, b, ..) => writes_global_key(f, b, key),
     Stmt::If(_, a, b) => writes_global_key(f, a, key) || writes_global_key(f, b, key),
     _ => false,
   })

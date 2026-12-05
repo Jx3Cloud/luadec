@@ -460,7 +460,7 @@ impl Render {
     Ok(())
   }
   fn block(&mut self, b: &[Stmt], n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
-    if let [Stmt::Locals(slots, body)] = b {
+    if let [Stmt::Locals(slots, body, end)] = b {
       let mut inner = s.clone();
       let mut names = Vec::new();
       for (r, name) in s.regs.iter().enumerate() {
@@ -474,7 +474,10 @@ impl Render {
           self.statement(first, n, &inner, id, level, true)?;
           // Suffix locals share the same end unless the original compiler
           // emitted distinct closes for nested captures.
-          if !s.consecutive_closes || n.captured & *slots == Registers::EMPTY {
+          if *end == crate::ir::LocalScopeEnd::Shared
+            || !s.consecutive_closes
+            || n.captured & *slots == Registers::EMPTY
+          {
             return self.branch(rest, n, &inner, id, level);
           }
           if let [nested @ Stmt::Locals(..)] = rest {
@@ -662,25 +665,25 @@ impl Render {
         }
         "end".into()
       }
-      Stmt::For(r, bounds, body, lexical) => {
+      Stmt::For(r, bounds, body, captures) => {
         let mut vals = self.values(bounds, n, s, id, d, false)?;
         if vals.last().is_some_and(|x| x == "1") {
           vals.pop();
         }
         self.line(d, &format!("for {} = {} do", s.regs[*r], vals.join(", ")));
         let mut inner = s.clone();
-        inner.cells.retain(|r, _| !lexical.contains(*r));
+        inner.cells.retain(|r, _| !captures.lexical.contains(*r));
         if let Some(cell) = inner.cells.get(r) {
           self.line(d + 1, &format!("{cell}[1] = {}", s.regs[*r]));
         }
         self.block(body, n, &inner, id, d + 1)?;
         "end".into()
       }
-      Stmt::Each(r, count, iter, body, lexical) => {
+      Stmt::Each(r, count, iter, body, captures) => {
         let (vars, mut inner) = s.iterator_bindings(n, *r..r + count, iter, body)?;
         let vals = self.values(iter, n, s, id, d, true)?.join(", ");
         self.line(d, &format!("for {vars} in {vals} do"));
-        inner.cells.retain(|r, _| !lexical.contains(*r));
+        inner.cells.retain(|r, _| !captures.lexical.contains(*r));
         for i in *r..r + count {
           if let Some(cell) = inner.cells.get(&i) {
             self.line(d + 1, &format!("{cell}[1] = {}", inner.regs[i]));
@@ -888,7 +891,7 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
         }
         infer_names(n, b, hints)
       }
-      Stmt::Repeat(b, _) | Stmt::Locals(_, b) => infer_names(n, b, hints),
+      Stmt::Repeat(b, _) | Stmt::Locals(_, b, ..) => infer_names(n, b, hints),
       Stmt::If(_, a, b) | Stmt::While(a, _, b) => {
         infer_names(n, a, hints);
         infer_names(n, b, hints)

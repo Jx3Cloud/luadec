@@ -5669,13 +5669,20 @@ fn early_loop_breaks_preserve_the_scope_of_later_captures() -> Result<()> {
 fn generated_loop_breaks_follow_the_lexical_order_of_captures() -> Result<()> {
   let exercise = r#"
     local callbacks, trace = {}, {}
-    function Lookup(item) return 10 * item end
+    function Lookup(item)
+      trace[#trace + 1] = "lookup:" .. item
+      return 10 * item
+    end
+    function Load(item)
+      trace[#trace + 1] = "load:" .. item
+      return 100 * item
+    end
     function Remember(read) callbacks[#callbacks + 1] = read end
     function Finish(items) trace[#trace + 1] = "finish:" .. #items end
     for _, stop in ipairs({0, 1, 2, 4}) do Probe({1, 2, 3}, stop) end
     for _, read in ipairs(callbacks) do
-      local first, second = read(5)
-      trace[#trace + 1] = tostring(first) .. "/" .. tostring(second)
+      local first, second, third = read(5)
+      trace[#trace + 1] = tostring(first) .. "/" .. tostring(second) .. "/" .. tostring(third)
     end
     return table.concat(trace, ",")
   "#;
@@ -5704,6 +5711,65 @@ fn generated_loop_breaks_follow_the_lexical_order_of_captures() -> Result<()> {
           function Probe(items, stop)
             for {header} do
               local value = Lookup(item)
+              {body}
+            end
+            Finish(items)
+          end
+          "#,
+        );
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())?;
+      }
+      for body in [
+        format!("do local value = Lookup(item); {keep} end\nif item == stop then break end"),
+        format!(
+          "local value = Lookup(item)\n{keep}\nif item == stop then break end\n\
+           do local other = Load(value); Remember(function() return other end) end"
+        ),
+        format!(
+          "local value = Lookup(item)\nif item == stop then {keep}; break else\n\
+           do local other = Load(value); Remember(function() return other end) end\n{keep} end"
+        ),
+        format!("local value = Lookup(item)\nif item == stop then {keep}; break end"),
+        format!("local value = Lookup(item)\nif item == stop then {keep}; return end"),
+        format!(
+          "do local value = Lookup(item); if item == stop then {keep}; break end end\nLookup(item)"
+        ),
+        format!(
+          "do local value = Lookup(item); {keep} end\n\
+           do local value = Load(item); {keep} end\nif item == stop then break end"
+        ),
+        format!(
+          "local first = Lookup(item)\nlocal value = Lookup(first)\n{keep}\n\
+           if item == stop then break end"
+        ),
+        format!(
+          "Lookup(stop)\nlocal value = Lookup(item)\nlocal other = Lookup(value)\n\
+           Remember(function() return {returned}, other end)\nif item == stop then break end"
+        ),
+        format!(
+          "local value = Lookup(item)\nlocal intermediate = Lookup(value)\n\
+           local other = Lookup(intermediate)\nRemember(function() return {returned}, other end)\n\
+           if item == stop then break end"
+        ),
+        format!(
+          "local value = Lookup(item)\n{keep}\nlocal other = Lookup(value)\n\
+           Remember(function() return other end)\nif item == stop then break end"
+        ),
+        format!(
+          "local value = Lookup(item)\n{keep}\nif item == stop then break end\n\
+           local other = Lookup(value)\nRemember(function() return other end)"
+        ),
+        format!(
+          "local value = Lookup(item)\nif stop == 0 then break end\n{keep}\n\
+           if stop > 0 then\nlocal other = Load(value)\nRemember(function() return other end)\n\
+           if item == stop then break end end"
+        ),
+      ] {
+        let sample = format!(
+          r#"
+          function Probe(items, stop)
+            for {header} do
               {body}
             end
             Finish(items)

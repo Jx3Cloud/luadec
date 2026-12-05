@@ -47,7 +47,7 @@ pub(super) fn parameter_names<'a>(
           *rejected |= range(*r, *r + count);
           collect(f, b, names, rejected);
         }
-        Stmt::Locals(slots, b) => {
+        Stmt::Locals(slots, b, ..) => {
           *rejected |= *slots;
           collect(f, b, names, rejected);
         }
