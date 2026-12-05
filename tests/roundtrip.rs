@@ -9095,6 +9095,154 @@ fn keeps_guard_locals_before_call_argument_defaults() -> Result<()> {
 }
 
 #[test]
+fn keeps_guard_locals_below_the_next_call() -> Result<()> {
+  let sample = r#"
+    function Check(view)
+      local name = view:GetName()
+      if name == "" then end
+      Preview.Refresh()
+    end
+
+    function CheckInline(view)
+      if view:GetName() == "" then end
+      Preview.Refresh()
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local view = {name = ""}
+      function view:GetName()
+        assert(self == view)
+        trace[#trace + 1] = "name:" .. self.name
+        return self.name
+      end
+      Preview = {Refresh = function()
+        trace[#trace + 1] = "refresh"
+      end}
+
+      Check(view)
+      CheckInline(view)
+      view.name = "next"
+      Check(view)
+      CheckInline(view)
+      local actual = table.concat(trace, ",")
+      assert(actual == "name:,refresh,name:,refresh,name:next,refresh,name:next,refresh")
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_call_result_locals_before_direct_comparison_guards() -> Result<()> {
+  let sample = r#"
+    function Check(member, id)
+      local info
+      local allowed = member.IsAvailable(id)
+      if allowed and id ~= 0 then
+        info = member.GetInfo(id)
+      end
+      return info
+    end
+
+    function CheckInline(member, id)
+      local info
+      if member.IsAvailable(id) and id ~= 0 then
+        info = member.GetInfo(id)
+      end
+      return info
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local member = {
+        IsAvailable = function(id)
+          trace[#trace + 1] = "available:" .. id
+          if id == 2 then return false end
+          return 0
+        end,
+        GetInfo = function(id)
+          trace[#trace + 1] = "info:" .. id
+          return id + 10
+        end,
+      }
+      for _, check in ipairs({Check, CheckInline}) do
+        assert(check(member, 0) == nil)
+        assert(check(member, 1) == 11)
+        assert(check(member, 2) == nil)
+      end
+      local actual = table.concat(trace, ",")
+      local once = "available:0,available:1,info:1,available:2"
+      assert(actual == once .. "," .. once)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_stored_values_below_following_method_results() -> Result<()> {
+  let sample = r#"
+    function Draw(panel, info)
+      local id = info.id
+      panel.id = id
+      local image = panel:Lookup("Image")
+      local label = panel:Lookup("Text")
+      image:Show()
+      label:SetText(info.title)
+    end
+
+    function DrawInline(panel, info)
+      panel.id = info.id
+      local image = panel:Lookup("Image")
+      local label = panel:Lookup("Text")
+      image:Show()
+      label:SetText(info.title)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(event) trace[#trace + 1] = event end
+      local widgets = {
+        Image = {Show = function() record("show") end},
+        Text = {SetText = function(_, title) record("title:" .. title) end},
+      }
+      for _, draw in ipairs({Draw, DrawInline}) do
+        local info = setmetatable({}, {__index = function(_, key)
+          record("read:" .. key)
+          if key == "id" then return 17 end
+          return "effect"
+        end})
+        local panel = setmetatable({}, {__newindex = function(_, key, value)
+          assert(key == "id" and value == 17)
+          record("store:" .. key)
+        end})
+        rawset(panel, "Lookup", function(self, name)
+          assert(self == panel)
+          record("lookup:" .. name)
+          return widgets[name]
+        end)
+        draw(panel, info)
+      end
+      local actual = table.concat(trace, ",")
+      local once = "read:id,store:id,lookup:Image,lookup:Text,show,read:title,title:effect"
+      assert(actual == once .. "," .. once)
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_callback_receivers_below_the_next_lookup() -> Result<()> {
   let sample = r#"
     function Attach(panel)

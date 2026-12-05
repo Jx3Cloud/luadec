@@ -2250,6 +2250,25 @@ fn branch_updates_outer_local_before_call_results(arm: &[Stmt], guard: usize) ->
       .all(|(offset, target)| matches!(target, Reg(result) if *result == guard + 1 + offset))
 }
 
+// Method preparation can still contain the receiver copy before SELF is folded.
+fn following_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
+  match following {
+    [.., (Stmt::Set(to, from), _), (Stmt::Set(copy, _), _)]
+      if matches!((to.as_slice(), from.as_slice(), copy.as_slice()),
+        ([Reg(base)], [Call(callee, args)], [Reg(receiver)])
+          if *base == slot && *receiver == slot + 1
+            && matches!(&**callee, Field(table, _) if matches!(&**table, Reg(saved) if saved == receiver))
+            && matches!(args.first(), Some(Reg(saved)) if saved == receiver)) =>
+    {
+      true
+    }
+    [.., (Stmt::Set(to, from), _)] => matches!((to.as_slice(), from.as_slice()),
+      ([Reg(base)], [Call(..) | Method(..)]) if *base == slot),
+    [.., (Stmt::Call { base, .. }, _)] => *base == slot,
+    _ => false,
+  }
+}
+
 fn simplify(
   body: &mut Vec<Stmt>,
   exit: Live,
@@ -2801,8 +2820,8 @@ fn simplify(
                   }
                   // A value read by the store can still reserve a local below
                   // the next call, even though the store is its last use.
-                  (Stmt::Set(to, from), Some((Stmt::Call { base, .. }, _))) => {
-                    *base == *r + 1
+                  (Stmt::Set(to, from), _) => {
+                    following_call_at(following, *r + 1)
                       && matches!(value, Call(..) | Method(..) | Field(..))
                       && (matches!((to.as_slice(), from.as_slice()),
                         ([Up(_) | Global(_) | Field(..)], [Reg(src)]) if src == r)
@@ -2831,20 +2850,7 @@ fn simplify(
                     ([Field(receiver, key)], [Closure { base, .. }])
                       if matches!(&**receiver, Reg(dst) if dst == r)
                         && matches!(&**key, K(_)) && *base == *r + 1))
-                && match following {
-                  [.., (Stmt::Set(to, from), _), (Stmt::Set(copy, _), _)]
-                    if matches!((to.as_slice(), from.as_slice(), copy.as_slice()),
-                      ([Reg(base)], [Call(callee, args)], [Reg(receiver)])
-                        if *base == *r + 1 && *receiver == *base + 1
-                          && matches!(&**callee, Field(table, _) if matches!(&**table, Reg(saved) if saved == receiver))
-                          && matches!(args.first(), Some(Reg(saved)) if saved == receiver)) =>
-                  {
-                    true
-                  }
-                  [.., (Stmt::Set(to, from), _)] => matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(base)], [Call(..) | Method(..)]) if *base == *r + 1),
-                  _ => false,
-                };
+                && following_call_at(following, *r + 1);
               // A table allocated one slot above this copy can read a
               // separate local that records the original value.
               let before_constructor = keep_unused_initializers

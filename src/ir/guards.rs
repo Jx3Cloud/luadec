@@ -72,6 +72,22 @@ impl Lift<'_> {
     for _ in 0..8 {
       let start = test + 2;
       let jump = self.target(test + 1)?;
+      // An empty arm leaves the next expression as evidence of the free slots.
+      if jump == start && self.optimization == OptimizationLevel::Roundtrip {
+        return self.prepared_value_base(start, self.f.code.len());
+      }
+      // A comparison of existing operands leaves the tested call slot intact.
+      if self.optimization == OptimizationLevel::Roundtrip
+        && start < jump
+        && matches!((self.ins(test), test.checked_sub(1).and_then(|pc| self.ins(pc)), self.ins(start)),
+          (Some((26, tested, ..)), Some((28, result, _, 2, _)), Some((23..=25, _, left, right, _)))
+            if tested == result && (left < tested || left >= 256) && (right < tested || right >= 256))
+        && matches!(self.ins(start + 1), Some((22, ..)))
+        && self.target(start + 1) == Some(jump)
+      {
+        test = start;
+        continue;
+      }
       if jump != start + 1 || !matches!(self.ins(start), Some((30, _, 1, ..))) {
         return self
           .prepared_value_base(start, jump)
