@@ -6099,6 +6099,68 @@ fn recovers_parallel_field_results_before_the_next_call_reuses_the_slots() -> Re
 }
 
 #[test]
+fn recovers_terminal_field_assignments_from_a_method_on_the_same_receiver() -> Result<()> {
+  let sample = r#"
+    function Snapshot(find)
+      local control = find()
+      control.width, control.height = control:GetSize()
+    end
+
+    function Explicit(find)
+      local control = find()
+      local width, height = control:GetSize()
+      control.height = height
+      control.width = width
+    end
+
+    function WithNames(find, notify)
+      local known = {'width', 'height', 'GetSize'}
+      local control = find(known)
+      local width, height = control:GetSize()
+      control.height = height
+      control.width = width
+      notify(control)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      for index, snapshot in ipairs({Snapshot, Explicit, WithNames}) do
+        local trace, control = {}, {}
+        local function record(value) trace[#trace + 1] = value end
+        function control:GetSize()
+          assert(self == control)
+          record('size')
+          return 72, 49, 'unused'
+        end
+        setmetatable(control, {__newindex = function(self, key, value)
+          record(key .. '=' .. value)
+          rawset(self, key, value)
+        end})
+        snapshot(function(names)
+          if index == 3 then
+            assert(table.concat(names, '/') == 'width/height/GetSize')
+          else
+            assert(names == nil)
+          end
+          record('find')
+          return control
+        end, function(value)
+          assert(value == control and value.width == 72 and value.height == 49)
+          record('notify')
+        end)
+        local expected = 'find,size,height=49,width=72'
+        if index == 3 then expected = expected .. ',notify' end
+        assert(table.concat(trace, ',') == expected)
+      end
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
   let sample = r#"
     local last

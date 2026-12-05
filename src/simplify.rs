@@ -2258,6 +2258,31 @@ fn staged_call_values(body: &[Stmt], base: usize, count: usize) -> Option<(usize
   Some((start, values))
 }
 
+// Lua interns the field keys on the left before it emits the method lookup
+// on the right. A receiver already in a local slot needs no additional copy.
+fn ordered_method_fields(targets: &[&Expr], values: &[Expr], constants: &[Constant]) -> bool {
+  let [Method(receiver, name, args)] = values else {
+    return false;
+  };
+  let (Reg(register) | RetainedLocal(register)) = receiver.as_ref() else {
+    return false;
+  };
+  let Some(Field(_, first)) = targets.first() else {
+    return false;
+  };
+  let K(key) = first.as_ref() else {
+    return false;
+  };
+  args.is_empty()
+    && matches!(constants.get(key + targets.len()), Some(Constant::String(bytes))
+      if crate::source::identifier(bytes) == Some(name.as_str()))
+    && targets.iter().enumerate().all(|(offset, target)| {
+      matches!(target, Field(table, field)
+        if matches!(table.as_ref(), Reg(slot) if slot == register)
+          && matches!(field.as_ref(), K(index) if *index == key + offset))
+    })
+}
+
 // Recover calls and stores without moving any receiver read past the call
 // or changing the right-to-left order of the stores.
 fn staged_field_assignment(
@@ -2266,6 +2291,7 @@ fn staged_field_assignment(
   live: Live,
   parameters: Live,
   cells: Live,
+  terminal_constants: Option<&[Constant]>,
 ) -> Option<(usize, Stmt)> {
   let mut base = None;
   let mut targets = Vec::new();
@@ -2303,7 +2329,11 @@ fn staged_field_assignment(
   let reused_for_loop = matches!(following,
     [.., (Stmt::For(index, ..) | Stmt::Each(index, ..), _), (next, _)]
       if next.table_destination() == Some(base) && index.checked_sub(3) == Some(base + 1));
-  let receivers = if reused_for_loop || following_call_at(following, base) {
+  let receivers = if reused_for_loop
+    || following_call_at(following, base)
+    || terminal_constants
+      .is_some_and(|constants| ordered_method_fields(&targets, &values, constants))
+  {
     !cells
   } else {
     parameters & !cells
@@ -2628,7 +2658,7 @@ fn simplify(
     while !remaining.is_empty() {
       let assignment = staged_assignment(&remaining, live | pins)
         .or_else(|| staged_nonlocal_assignment(&remaining, live | pins))
-        .or_else(|| staged_field_assignment(&remaining, &rev, live | pins, parameters, cells))
+        .or_else(|| staged_field_assignment(&remaining, &rev, live | pins, parameters, cells, None))
         .or_else(|| staged_field_pair(&remaining, live | pins))
         .or_else(|| staged_local_field_pair(&remaining, &rev, live | pins, cells));
       let mut s = if let Some((start, assignment)) = assignment {
@@ -3225,6 +3255,25 @@ fn simplify(
     }
     body.extend(rev.into_iter().rev().map(|(s, _)| s));
     if !changed {
+      // Keep the next call's original slots available to earlier assignments
+      // until the main pass has finished. At block end, field ordering can
+      // recover a final snapshot without reserving slots for later statements.
+      let (end, live) = match body.last() {
+        Some(ret @ Stmt::Return { values, .. }) if values.is_empty() => {
+          (body.len() - 1, live_in(ret, exit, on_break))
+        }
+        _ => (body.len(), exit),
+      };
+      if let Some((start, assignment)) = staged_field_assignment(
+        &body[..end],
+        &[],
+        live | pins,
+        parameters,
+        cells,
+        Some(constants),
+      ) {
+        body.splice(start..end, [assignment]);
+      }
       break;
     }
   }
