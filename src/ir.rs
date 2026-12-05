@@ -244,11 +244,9 @@ impl<'a> Node<'a> {
       parameter_names,
       globals,
     };
-    let returned_local = if optimization == OptimizationLevel::Roundtrip {
-      returned_entry_local(f)
-    } else {
-      Registers::EMPTY
-    };
+    let returned_local = node.body.as_deref().map_or(Registers::EMPTY, |body| {
+      returned_entry_locals(f, body, optimization)
+    });
     if let Some(body) = &mut node.body {
       if let Some(length) = entry_method_setup(f, incoming)
         .filter(|&length| length <= body.len() && lift.all_captures.contains(incoming + 1))
@@ -374,7 +372,10 @@ impl<'a> Node<'a> {
             slots
           }
         });
-      let outer = Registers::below(incoming) | (unscoped_captures & !branch_captures) | cells;
+      let outer = Registers::below(incoming)
+        | (unscoped_captures & !branch_captures)
+        | cells
+        | returned_local;
       let reservations = crate::simplify::ScopeReservations {
         nil: reserved_nil,
         copied_results,
@@ -605,30 +606,48 @@ fn first_call_assigns_entry_locals(f: &Function, base: usize, locals: Registers)
     })
 }
 
-// A call can copy its single result into a local that was implicitly nil
-// at entry. Keep the declaration and assignment before returning that slot.
-fn returned_entry_local(f: &Function) -> Registers {
-  if f.signature[2] != 0 {
+fn entry_local_slots(f: &Function, optimization: OptimizationLevel) -> Registers {
+  if optimization != OptimizationLevel::Roundtrip || f.signature[2] != 0 {
     return Registers::EMPTY;
   }
-  let params = f.signature[1] as usize;
-  let entry = range(params, f.initial_write_base(0).unwrap_or(params));
-  let [.., call, store, ret, implicit] = f.code.as_slice() else {
-    return Registers::EMPTY;
-  };
-  match (
-    fields(*call),
-    fields(*store),
-    fields(*ret),
-    fields(*implicit),
-  ) {
-    ((28, base, _, 2, _), (0, dst, copied, _, _), (30, returned, 2, _, _), (30, _, 1, _, _))
-      if dst + 1 == base && copied == base && returned == dst && entry.contains(dst) =>
-    {
-      slot(dst)
+  let params = usize::from(f.signature[1]);
+  range(params, f.initial_write_base(0).unwrap_or(params))
+}
+
+// Return operands marked by the lifter can refer to locals initialized at
+// entry even when the assignments and returns occur inside loops or branches.
+fn returned_entry_locals(
+  f: &Function,
+  body: &[Stmt],
+  optimization: OptimizationLevel,
+) -> Registers {
+  fn returned(body: &[Stmt], candidates: Registers) -> Registers {
+    if candidates == Registers::EMPTY {
+      return Registers::EMPTY;
     }
-    _ => Registers::EMPTY,
+    body.iter().fold(Registers::EMPTY, |locals, stmt| {
+      locals
+        | match stmt {
+          Stmt::Return { values, .. } => match values.as_slice() {
+            [Expr::RetainedLocal(reg)] => candidates & slot(*reg),
+            _ => Registers::EMPTY,
+          },
+          Stmt::If(_, yes, no) => returned(yes, candidates) | returned(no, candidates),
+          Stmt::ElseIf(arms, tail) => arms
+            .iter()
+            .fold(returned(tail, candidates), |locals, (_, arm)| {
+              locals | returned(arm, candidates)
+            }),
+          Stmt::Locals(slots, inner) => returned(inner, candidates & !*slots),
+          Stmt::For(_, _, inner, _) | Stmt::Each(_, _, _, inner, _) | Stmt::Repeat(inner, _) => {
+            returned(inner, candidates)
+          }
+          Stmt::While(setup, _, inner) => returned(setup, candidates) | returned(inner, candidates),
+          _ => Registers::EMPTY,
+        }
+    })
   }
+  returned(body, entry_local_slots(f, optimization))
 }
 
 fn trim_implicit_return(f: &Function, body: &mut Vec<Stmt>, optimization: OptimizationLevel) {
@@ -771,11 +790,29 @@ fn unused_entry_locals(
         (30, _, 1, _, _) => true,
         _ => false,
       });
+    // Constant field writes need no temporary. A following allocation above
+    // the initializer shows that the intervening writes kept its slot live.
+    let mut after_stores = pc + 1;
+    if roundtrip && inert {
+      while let Some(&word) = f.code.get(after_stores) {
+        match fields(word) {
+          (9, table, key, value, _) if table < register && key >= 256 && value >= 256 => {}
+          (7 | 8, value, ..) if value == register => {}
+          _ => break,
+        }
+        after_stores += 1;
+      }
+    }
+    let stores_keep_slot = after_stores > pc + 1
+      && f
+        .initial_write_base(after_stores)
+        .is_some_and(|next| next > register);
     if dest != register
       || !(inert || matches!(op, 5 | 6))
       || stmt.local_initializer() != Some(slot(register))
       || !(direct_store_after_copy
         || before_closure_or_return
+        || stores_keep_slot
         || f
           .initial_write_base(pc + 1)
           .is_some_and(|next| next > register))
@@ -787,6 +824,7 @@ fn unused_entry_locals(
       .iter()
       .any(|stmt| stmt.free_registers().contains(register));
     if used
+      && !stores_keep_slot
       && (!roundtrip
         || !inert
         || crate::simplify::before(rest, Registers::EMPTY, Registers::EMPTY).contains(register))
@@ -1926,9 +1964,20 @@ impl<'a> Lift<'a> {
                       && pc >= 2
                       && matches!(self.ins(pc - 2), Some((28, call, _, 2, _)) if call == source))
               });
+          let entry_local = b == 2
+            && entry_local_slots(self.f, self.optimization).contains(a)
+            && match body.last() {
+              Some(Stmt::Set(to, from)) => {
+                matches!((to.as_slice(), from.as_slice()),
+                ([Reg(dst)], [Reg(src)]) if *dst == a && *src > a)
+                  || matches!(to.as_slice(), [Expr::Field(table, _)] if matches!(table.as_ref(), Reg(receiver) if *receiver == a))
+              }
+              _ => false,
+            };
           Stmt::Return {
             base: Some(a),
             values: if updated_local
+              || entry_local
               || pc
                 .checked_sub(4)
                 .and_then(|test| self.returned_field_fallback(test))

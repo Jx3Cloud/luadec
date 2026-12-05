@@ -9925,6 +9925,94 @@ fn preserves_entry_initializers_and_reassigned_results() -> Result<()> {
 }
 
 #[test]
+fn preserves_entry_slots_across_writes_and_early_returns() -> Result<()> {
+  let sample = r#"
+    function FirstAbsent(max)
+      local result
+      for index = 1, max do
+        if not Lookup(index) then
+          result = index
+          return result
+        end
+      end
+    end
+
+    function FirstEnabled(rows)
+      local result
+      for _, row in ipairs(rows) do
+        if row.enabled then
+          result = row
+          return result
+        end
+      end
+    end
+
+    function Update(preview)
+      local limit = 5
+      preview.mode = 0
+      preview.phase = 0
+      Apply(preview)
+      return true
+    end
+
+    function UpdateMany(preview)
+      local reserved = false
+      local limit = 4
+      preview.ignore = true
+      preview.radius = UNIT_SCALE * 20
+      return true
+    end
+
+    function Store()
+      local version = 1
+      VERSION = version
+      Notify(VERSION)
+    end
+
+    function Invalidate(key)
+      local pending
+      Notify(key)
+      pending.reason = key
+      return pending
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, found = {}, false
+      local function record(event) trace[#trace + 1] = event end
+      function Lookup(index)
+        record('find/' .. index)
+        return found or index ~= 2
+      end
+      assert(FirstAbsent(3) == 2)
+      found = true
+      assert(select('#', FirstAbsent(2)) == 0)
+      local candidate = {enabled = true}
+      assert(FirstEnabled({{}, candidate, {enabled = true}}) == candidate)
+      assert(select('#', FirstEnabled({{enabled = false}})) == 0)
+
+      local preview = setmetatable({}, {__newindex = function(_, key, value)
+        record(key .. '/' .. tostring(value))
+      end})
+      function Apply(obj) assert(obj == preview); record('apply') end
+      UNIT_SCALE = 6
+      assert(Update(preview) and UpdateMany(preview))
+      function Notify(value) record('notice/' .. value) end
+      Store()
+      assert(VERSION == 1)
+      local ok, message = pcall(Invalidate, 'reason')
+      assert(not ok and message:find('nil value', 1, true))
+      assert(table.concat(trace, ',') ==
+        'find/1,find/2,find/1,find/2,mode/0,phase/0,apply,ignore/true,radius/120,notice/1,notice/reason')
+      return 'checked'
+    "#,
+    &["for index =", " in ipairs(", "phase = 0"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_initialized_slots_before_call_reassignment() -> Result<()> {
   let sample = r#"
     function Estimate(input)
