@@ -12916,6 +12916,196 @@ fn closed_locals_keep_sibling_writes_and_separate_loop_iterations() -> Result<()
 }
 
 #[test]
+fn loop_exits_preserve_captured_iterator_lifetimes() -> Result<()> {
+  for iterator in [
+    "item = 1, #items",
+    "_, item in ipairs(items)",
+    "_, item in pairs(items)",
+  ] {
+    for (before, after) in [
+      ("", ""),
+      ("if item == stop then break end", ""),
+      ("", "if item == stop then break end"),
+      ("", "if item == stop then return results end"),
+    ] {
+      for callback in ["", ", read = function() return item end"] {
+        for (setup, selected) in [
+          ("", "item == config.current"),
+          ("local current = config.current", "item == current"),
+        ] {
+          let sample = format!(
+            r#"
+            local config = {{current = 2}}
+            function Choose(items, stop)
+              local results = {{}}
+              for {iterator} do
+                {before}
+                {setup}
+                local entry = {{label = item, selected = {selected}{callback}}}
+                table.insert(results, entry)
+                {after}
+              end
+              return results
+            end
+          "#,
+          );
+          let exercise = r#"
+            local trace = {}
+            for _, stop in ipairs({0, 1, 2, 3}) do
+              local results = Choose({1, 2, 3}, stop)
+              table.insert(trace, tostring(#results))
+              for _, entry in ipairs(results) do
+                assert(entry.selected == (entry.label == 2))
+                if entry.read then assert(entry.read() == entry.label) end
+                table.insert(trace, tostring(entry.label))
+              end
+            end
+            return table.concat(trace, ",")
+          "#;
+          check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+          check(&sample, exercise, &["function Choose(", "table.insert("])
+            .with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn nested_breaks_close_only_the_iterations_they_exit() -> Result<()> {
+  let sample = r#"
+    function Nested(stop)
+      local out = {}
+      for i = 1, 3 do
+        for j = 1, 3 do
+          out[#out + 1] = function(delta)
+            i = i + delta
+            j = j - delta
+            return i, j
+          end
+          if j == stop then break end
+        end
+        if i == stop then break end
+      end
+      return out
+    end
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(
+    sample,
+    r#"
+    local callbacks = Nested(2)
+    assert(#callbacks == 4)
+    local i, j = callbacks[1](10)
+    assert(i == 11 and j == -9)
+    i, j = callbacks[2](0)
+    assert(i == 11 and j == 2)
+    i, j = callbacks[3](0)
+    assert(i == 2 and j == 1)
+    i, j = callbacks[1](0)
+    assert(i == 11 and j == -9)
+    return #callbacks
+  "#,
+    &["function Nested(", "break"],
+  )
+}
+
+#[test]
+fn sibling_loops_can_capture_the_same_register_independently() -> Result<()> {
+  let sample = r#"
+    function Choose(items, ascending, stop)
+      local callbacks = {}
+      if ascending then
+        for _, value in ipairs(items) do
+          callbacks[#callbacks + 1] = function() return value end
+          if value == stop then break end
+        end
+      else
+        for _, value in pairs(items) do
+          callbacks[#callbacks + 1] = function() return value end
+          if value == stop then break end
+        end
+      end
+      return callbacks
+    end
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(
+    sample,
+    r#"
+    local out = {}
+    for _, stop in ipairs({0, 1, 2}) do
+      for _, ascending in ipairs({true, false}) do
+        local callbacks = Choose({1, 2, 3}, ascending, stop)
+        for _, read in ipairs(callbacks) do table.insert(out, read()) end
+      end
+    end
+    return table.concat(out, ",")
+  "#,
+    &[" in ipairs(", " in pairs("],
+  )
+}
+
+#[test]
+fn break_that_keeps_an_iterator_capture_open_preserves_register_reuse() -> Result<()> {
+  let lua = Lua::new();
+  let bytes = lua
+    .load(
+      r#"
+      function Escaped(stop)
+        local out = {}
+        for i = 1, 3 do
+          out[#out + 1] = function() return i end
+          if i == stop then break end
+        end
+        for i = 1, 3 do
+          out[#out + 1] = function() return i end
+          if i == stop then break end
+        end
+        sink(88, 79, 70, 61)
+        return out
+      end
+    "#,
+    )
+    .into_function()?
+    .dump(false);
+  let mut chunk = Chunk::decode(&bytes)?;
+  let code = &mut chunk.main.children[0].code;
+  let close = code
+    .iter()
+    .enumerate()
+    .filter(|(_, word)| *word & 63 == 35)
+    .nth(2)
+    .unwrap()
+    .0;
+  assert_eq!(code[close + 1] & 63, 22);
+  // Both loops use the same slot. Leave the second break's upvalue open
+  // so a later write changes its value but none of the first loop's values.
+  let iterator = ((code[close] >> 6) & 255) + 3;
+  code[close] = abc(0, iterator, iterator, 0);
+  strip_debug(&mut chunk.main);
+  let exercise = r#"
+    function sink() end
+    local out = Escaped(2)
+    return table.concat({out[1](), out[2](), out[3](), out[4]()}, ",")
+  "#;
+  let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
+  assert_eq!(expected, "1,2,1,70");
+  for mode in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+    let mut recovered = Vec::new();
+    reconstruct_with_optimization(&chunk, &mut recovered, mode)?;
+    assert_eq!(
+      run(&recovered, exercise)?,
+      expected,
+      "{}",
+      String::from_utf8_lossy(&recovered)
+    );
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_menu_callbacks_bound_to_their_iterator_values() -> Result<()> {
   let sample = r#"
     function BuildMenu(control, mapRows)

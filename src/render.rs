@@ -662,22 +662,25 @@ impl Render {
         }
         "end".into()
       }
-      Stmt::For(r, bounds, body, _) => {
+      Stmt::For(r, bounds, body, lexical) => {
         let mut vals = self.values(bounds, n, s, id, d, false)?;
         if vals.last().is_some_and(|x| x == "1") {
           vals.pop();
         }
         self.line(d, &format!("for {} = {} do", s.regs[*r], vals.join(", ")));
-        if let Some(cell) = s.cells.get(r) {
+        let mut inner = s.clone();
+        inner.cells.retain(|r, _| !lexical.contains(*r));
+        if let Some(cell) = inner.cells.get(r) {
           self.line(d + 1, &format!("{cell}[1] = {}", s.regs[*r]));
         }
-        self.block(body, n, s, id, d + 1)?;
+        self.block(body, n, &inner, id, d + 1)?;
         "end".into()
       }
-      Stmt::Each(r, count, iter, body, _) => {
-        let (vars, inner) = s.iterator_bindings(n, *r..r + count, iter, body)?;
+      Stmt::Each(r, count, iter, body, lexical) => {
+        let (vars, mut inner) = s.iterator_bindings(n, *r..r + count, iter, body)?;
         let vals = self.values(iter, n, s, id, d, true)?.join(", ");
         self.line(d, &format!("for {vars} in {vals} do"));
+        inner.cells.retain(|r, _| !lexical.contains(*r));
         for i in *r..r + count {
           if let Some(cell) = inner.cells.get(&i) {
             self.line(d + 1, &format!("{cell}[1] = {}", inner.regs[i]));

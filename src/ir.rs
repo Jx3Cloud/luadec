@@ -925,6 +925,30 @@ pub(super) fn has_free_break(body: &[Stmt]) -> bool {
   })
 }
 
+// A close at the end of a break arm can be implicit in the enclosing loop.
+// Breaks in nested loops do not exit this iteration's scope.
+fn loop_break_closes<'a>(body: &'a mut [Stmt], exits: &mut Vec<&'a mut Registers>) -> Registers {
+  let body = match body {
+    [prefix @ .., Stmt::Close(slots), Stmt::Break] => {
+      exits.push(slots);
+      prefix
+    }
+    _ => body,
+  };
+  body.iter_mut().fold(Registers::EMPTY, |closed, stmt| {
+    closed
+      | match stmt {
+        Stmt::If(_, yes, no) => loop_break_closes(yes, exits) | loop_break_closes(no, exits),
+        Stmt::ElseIf(arms, tail) => arms
+          .iter_mut()
+          .fold(loop_break_closes(tail, exits), |m, (_, b)| {
+            m | loop_break_closes(b, exits)
+          }),
+        _ => closed_slots(stmt),
+      }
+  })
+}
+
 // A loop with several back edges can still have one entry condition.
 // Peel its first break guard, keeping any receiver or call setup inside
 // the loop so it runs again on every iteration.
@@ -1342,35 +1366,58 @@ impl<'a> Lift<'a> {
     depth: usize,
   ) -> Option<(Vec<Stmt>, Registers)> {
     let mut body = self.region(start, latch, depth, Some(exit))?;
-    let mut lexical_captures = Registers::EMPTY;
+    let Some((Stmt::Close(tail), statements)) = body.split_last_mut() else {
+      return Some((body, Registers::EMPTY));
+    };
     // Lua creates fresh lexical for variables on every iteration. Use them
     // directly if this loop accounts for the entire captured lifetime.
-    if let Some(Stmt::Close(slots)) = body.last() {
-      let mut native = *slots & bindings;
-      if native != Registers::EMPTY && self.ins(latch - 1)?.0 == 35 && !has_free_break(&body) {
-        native &= !(flow::captures_in(self.f, 0..start)
-          | flow::captures_in(self.f, latch..self.f.code.len()));
-        // A prior close cannot close a binding of this iteration. Any
-        // captures used before the loop were excluded above.
-        for (pc, word) in self.f.code.iter().enumerate().skip(start) {
-          let (op, a, _, _, _) = fields(*word);
-          if pc != latch - 1 && op == 35 {
-            native &= Registers::below(a);
-          }
-        }
-        if native != Registers::EMPTY && self.dead_from(vec![(exit, native)]) {
-          let Some(Stmt::Close(slots)) = body.last_mut() else {
-            unreachable!()
-          };
-          *slots &= !native;
-          lexical_captures = native;
-          if *slots == Registers::EMPTY {
-            body.pop();
-          }
-        }
+    let mut native = *tail & bindings;
+    if native == Registers::EMPTY || self.ins(latch - 1)?.0 != 35 {
+      return Some((body, Registers::EMPTY));
+    }
+    native &= !(self.captured_at(start) | self.captured_at(latch));
+
+    let targets = if self.graph_budget.is_some() {
+      self.exit_targets(exit)
+    } else {
+      vec![exit]
+    };
+    if targets.iter().any(|&target| target >= self.f.code.len()) {
+      return Some((body, Registers::EMPTY));
+    }
+    for &target in &targets {
+      native &= !self.captured_at(target);
+    }
+    let (_, base, ..) = self.ins(latch)?;
+    for (pc, word) in self.f.code.iter().enumerate().take(latch - 1).skip(start) {
+      let (op, a, _, _, _) = fields(*word);
+      if op != 35 {
+        continue;
+      }
+      // Lua's breakstat closes at the base of the loop, including its
+      // hidden control registers, then jumps to the loop's exit.
+      let exits_loop = a == base
+        && self.ins(pc + 1).is_some_and(|i| i.0 == 22)
+        && self
+          .target(pc + 1)
+          .is_some_and(|target| targets.contains(&target));
+      if !exits_loop {
+        native &= !(self.captured_at(pc) & !Registers::below(a));
       }
     }
-    Some((body, lexical_captures))
+    let mut break_closes = Vec::new();
+    native &= !loop_break_closes(statements, &mut break_closes);
+    if native == Registers::EMPTY || !self.dead_from(vec![(exit, native)]) {
+      return Some((body, Registers::EMPTY));
+    }
+    for slots in break_closes {
+      *slots &= !native;
+    }
+    *tail &= !native;
+    if *tail == Registers::EMPTY {
+      body.pop();
+    }
+    Some((body, native))
   }
   fn else_arms(
     &mut self,

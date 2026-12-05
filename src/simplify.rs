@@ -718,8 +718,8 @@ fn new_captures(stmt: &Stmt) -> Live {
       slots | expression_captures(test) | captures(b)
     }),
     Stmt::Locals(slots, b) => captures(b) & !*slots,
-    Stmt::For(_, bounds, b, _) | Stmt::Each(_, _, bounds, b, _) => {
-      operand_captures(bounds) | captures(b)
+    Stmt::For(_, bounds, b, lexical) | Stmt::Each(_, _, bounds, b, lexical) => {
+      operand_captures(bounds) | (captures(b) & !*lexical)
     }
     Stmt::Repeat(b, test) => captures(b) | expression_captures(test),
     Stmt::Call { expression, .. } => expression_captures(expression),
@@ -986,11 +986,11 @@ pub fn trim_closes(body: &mut Vec<Stmt>, mut open: Live, exit: Live) -> Live {
         trim_closes(setup, open, Live::ALL);
         trim_closes(b, open, Live::ALL);
       }
-      Stmt::For(first, _, b, _) => {
-        open |= scope_iteration(b, open, after, *first, 1);
+      Stmt::For(first, _, b, lexical) => {
+        open |= scope_iteration(b, open, after, *first + 1, *lexical);
       }
-      Stmt::Each(first, count, _, b, _) => {
-        open |= scope_iteration(b, open, after, *first, *count);
+      Stmt::Each(first, count, _, b, lexical) => {
+        open |= scope_iteration(b, open, after, *first + *count, *lexical);
       }
       Stmt::Repeat(b, _) => {
         open |= captures(b);
@@ -1007,25 +1007,16 @@ fn scope_iteration(
   body: &mut Vec<Stmt>,
   open: Live,
   after: Live,
-  first: usize,
-  count: usize,
+  first_body_local: usize,
+  lexical: Live,
 ) -> Live {
-  // Lua closes the visible iterator variables separately from the locals in
-  // the body. A binding closed on another path still needs that transition.
-  let mut scoped = Live::EMPTY;
-  if let Some((Stmt::Close(closes), prefix)) = body.split_last_mut() {
-    let earlier_closes = prefix
-      .iter()
-      .fold(open, |slots, stmt| slots | crate::ir::closed_slots(stmt));
-    scoped = *closes & range(first, first + count) & !earlier_closes;
-    *closes &= !scoped;
-  }
-  let inside = captures(body);
+  let inside = captures(body) & !lexical;
   trim_closes(body, open | inside, Live::ALL);
-  // Slots below the ended iterator scope still belong to enclosing code.
-  scoped |= scope_closes(
+  // The lift already decided which iterator bindings close lexically.
+  // Only declarations made in the body can introduce another scope here.
+  let scoped = scope_closes(
     body,
-    open | Live::below(first + count),
+    open | Live::below(first_body_local),
     after,
     ClosePosition::End,
   );
