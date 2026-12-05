@@ -3064,6 +3064,47 @@ fn retains_an_overwritten_scalar_below_the_loop_controls() -> Result<()> {
 }
 
 #[test]
+fn retains_a_scalar_write_to_a_local_read_in_the_other_branch() -> Result<()> {
+  let sample = r#"
+    function CheckTarget(member)
+      local allowed = 1
+      local target = member.GetTarget()
+      if not target then
+        allowed = 0
+        member.PlayCue()
+      else
+        if target.Blocked then allowed = 0 end
+        if allowed == 1 then member.Apply(target) end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local target, trace = nil, {}
+      local member = {
+        GetTarget = function() return target end,
+        PlayCue = function() trace[#trace + 1] = "sound" end,
+        Apply = function(selected)
+          assert(selected == target and not selected.Blocked)
+          trace[#trace + 1] = selected.name
+        end,
+      }
+      CheckTarget(member)
+      target = {name = "blocked", Blocked = true}
+      CheckTarget(member)
+      target = {name = "ready"}
+      CheckTarget(member)
+      local result = table.concat(trace, ",")
+      assert(result == "sound,ready")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_scalar_initializer_before_a_copy_into_the_same_local() -> Result<()> {
   let sample = r#"
     function Choose(panel, input)

@@ -1364,6 +1364,7 @@ struct Simplification<'a> {
   loop_outer_slots: Live,
   iterator_values: Live,
   guard_slot: Option<usize>,
+  branch_inputs: Live,
   optimization: OptimizationLevel,
 }
 
@@ -1566,6 +1567,7 @@ pub fn block(
     loop_outer_slots: Live::EMPTY,
     iterator_values: Live::EMPTY,
     guard_slot: None,
+    branch_inputs: Live::EMPTY,
     optimization,
   };
   let mut segments: Vec<(usize, Live, Live)> = Vec::new();
@@ -2336,6 +2338,7 @@ fn simplify(
     loop_outer_slots,
     iterator_values,
     guard_slot,
+    branch_inputs,
     optimization,
   } = *settings;
   let keep_unused_initializers = optimization == OptimizationLevel::Roundtrip;
@@ -2374,6 +2377,7 @@ fn simplify(
         test => test,
       };
       let inner = Simplification {
+        branch_inputs: across,
         guard_slot: match tested {
           Some(Reg(slot) | RetainedLocal(slot)) => Some(*slot),
           _ => None,
@@ -2609,13 +2613,15 @@ fn simplify(
               // recovered, even when a destination has no later read.
               let assigned_result = matches!(value, Reg(src) if *src > *r
                 && is_staged_result(&remaining, *src, keep_unused_initializers));
-              // Keep explicit writes to locals below the loop controls.
+              // Keep explicit writes to locals below the loop controls or
+              // live at the branch entry.
               // A copy from a known local can also reserve an unread slot.
               let preserve_local_write = keep_unused_initializers
                 && (matches!(value, RetainedLocal(_))
+                  || (loop_outer_slots | branch_inputs).contains(*r)
+                    && matches!(value, K(_) | Bool(_) | Nil)
                   || loop_outer_slots.contains(*r)
-                    && (matches!(value, K(_) | Bool(_) | Nil)
-                      || matches!(value, Reg(source) if iterator_values.contains(*source))));
+                    && matches!(value, Reg(source) if iterator_values.contains(*source)));
               // The receiver copy from SELF remains until the method call is folded.
               let following_assignment = match rev.as_slice() {
                 [.., (call @ Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]
