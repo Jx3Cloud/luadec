@@ -6107,6 +6107,46 @@ fn large_array_constructors_preserve_native_iteration_across_optimization_window
 }
 
 #[test]
+fn finishes_callback_lists_before_reused_slots_are_captured() -> Result<()> {
+  let sample = r#"
+    local first = 3
+    local second = 5
+    local callbacks = {
+      function(amount)
+        first = first + amount
+        return first
+      end,
+      function(amount)
+        second = second + amount
+        return second
+      end,
+    }
+    local nextCallback = 1
+    local function advance()
+      nextCallback = 3 - nextCallback
+    end
+    function Dispatch(amount)
+      local result = callbacks[nextCallback](amount)
+      advance()
+      return result
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local first = Dispatch(1)
+      local second = Dispatch(2)
+      local third = Dispatch(4)
+      local fourth = Dispatch(8)
+      assert(first == 4 and second == 7 and third == 8 and fourth == 15)
+      return table.concat({first, second, third, fourth}, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn list_write_uses_the_destination_left_by_the_element_call() -> Result<()> {
   let lua = Lua::new();
   let sample = "function Fill() local t={}; return function() t={}; return 'written' end end";

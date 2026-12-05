@@ -1634,16 +1634,19 @@ pub fn block(
         && pins & !*next == Live::EMPTY
         && part.len() + tail.len() <= OPTIMIZATION_WINDOW
     }) {
-      // Finish earlier record stores before treating their destination as
-      // captured. Liveness still includes the later closure's read of it.
+      // Finish earlier constructors before applying captures of reused
+      // slots. Liveness still protects values read by the later closure.
       let fresh = more_pins & !pins;
       if optimization == OptimizationLevel::Roundtrip
         && pins != initial_pins
-        && part.iter().any(|stmt| {
-          matches!(stmt, Stmt::Set(to, values)
-          if matches!((to.as_slice(), values.as_slice()),
+        && part.iter().any(|stmt| match stmt {
+          Stmt::Set(to, values) => matches!((to.as_slice(), values.as_slice()),
             ([Reg(owner)], [Table {remaining_records, ..}])
-              if fresh.contains(*owner) && *remaining_records > 0))
+              if fresh.contains(*owner) && *remaining_records > 0),
+          Stmt::List(owner, _, values) => {
+            fresh.contains(*owner) || reads(values) & fresh != Live::EMPTY
+          }
+          _ => false,
         })
       {
         simplify(&mut part, exit, Live::EMPTY, pins, &settings);
