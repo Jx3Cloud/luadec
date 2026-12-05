@@ -258,7 +258,8 @@ impl Lift<'_> {
       let ready = |operand| operand < base || operand >= 256 || prepared.contains(operand);
       let uses_base = (count == base && ready(other)) || (other == base && ready(count));
       let nested_comparison = roundtrip && matches!(op, 23..=25) && uses_base;
-      let tested = matches!(first, 5 | 6)
+      // A captured table can start the next test above an existing guard local.
+      let tested = (matches!(first, 5 | 6) || roundtrip && first == 4)
         && (op == 26 && dest == base || nested_comparison)
         && matches!(self.ins(pc + 1), Some((22, ..)));
       let indexed_store = roundtrip && op == 9 && dest < base && uses_base;

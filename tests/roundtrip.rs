@@ -9013,6 +9013,45 @@ fn keeps_short_circuit_operands_in_separate_local_slots() -> Result<()> {
 }
 
 #[test]
+fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<()> {
+  let sample = r#"
+    function InstallRates(factors)
+      function ApplyRate(key, amount)
+        local allowed = HasRate(key)
+        if allowed and factors[key] then
+          amount = amount * factors[key]
+        end
+        return amount
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      function HasRate(key)
+        record('check:' .. key)
+        if key == 'skip' then return false end
+        return 0
+      end
+      InstallRates(setmetatable({}, {__index = function(_, key)
+        record('lookup:' .. key)
+        if key == 'rate' then return 3 end
+      end}))
+      assert(ApplyRate('skip', 8) == 8)
+      assert(ApplyRate('missing', 8) == 8)
+      assert(ApplyRate('rate', 8) == 24)
+      local actual = table.concat(trace, ',')
+      assert(actual == 'check:skip,check:missing,lookup:missing,check:rate,lookup:rate,lookup:rate')
+      return actual
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn branch_locals_can_reuse_nil_slots_before_a_boolean_argument() -> Result<()> {
   let sample = r#"
     function Confirm(view, click)
