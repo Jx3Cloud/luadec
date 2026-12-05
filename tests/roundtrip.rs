@@ -3701,6 +3701,66 @@ fn recovers_a_callback_stored_under_a_captured_local_key() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_field_comparison_local_across_a_scalar_write_and_else() -> Result<()> {
+  let sample = r#"
+    function CanUseAction(member, item)
+      local eligible = false
+      local info = GetActionItem(item)
+      local subtype = info.subtype
+      if subtype ~= 10 then
+        eligible = false
+      else
+        local action = info.action
+        if member.HasAction(action) then
+          eligible = true
+        end
+      end
+      return eligible
+    end
+
+    function CanUseActionInline(member, item)
+      local eligible = false
+      local info = GetActionItem(item)
+      if info.subtype ~= 10 then
+        eligible = false
+      else
+        local action = info.action
+        if member.HasAction(action) then
+          eligible = true
+        end
+      end
+      return eligible
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace
+      function GetActionItem(item)
+        return setmetatable({}, {__index = function(_, key)
+          trace[#trace + 1] = key
+          return key == 'subtype' and item or 42
+        end})
+      end
+      local member = {HasAction = function(action)
+        assert(action == 42)
+        trace[#trace + 1] = 'owned'
+        return true
+      end}
+      for _, check in ipairs({CanUseAction, CanUseActionInline}) do
+        trace = {}
+        assert(not check(member, 9) and table.concat(trace, ',') == 'subtype')
+        trace = {}
+        assert(check(member, 10) and table.concat(trace, ',') == 'subtype,action,owned')
+      end
+      return 'ok'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_guard_local_below_continuing_field_and_call_locals() -> Result<()> {
   let sample = r#"
     function Handle()

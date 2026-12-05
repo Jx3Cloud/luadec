@@ -373,17 +373,31 @@ impl Lift<'_> {
     {
       return None;
     }
-    let (12..=17, dest, source, value, _) = self.ins(start)? else {
-      return None;
-    };
-    if dest >= tested || source != dest || value < 256 {
+    let (op, dest, source, value, _) = self.ins(start)?;
+    if dest >= tested {
       return None;
     }
-    // Updating an older local uses no new slot. The next expression shows
-    // whether the field value is still reserved as a local in the arm.
-    self
-      .prepared_value_base(start + 1, end)
-      .filter(|&base| base == tested + 1)
+    // Updating an older local uses no new slot. Look for the first prepared
+    // expression, following the else edge if the update ends the first arm.
+    let base = match op {
+      12..=17 if source == dest && value >= 256 => self.prepared_value_base(start + 1, end),
+      1 | 2
+        if self.optimization == OptimizationLevel::Roundtrip
+          && (op == 1 || value == 0)
+          && start + 2 == end
+          && self.ins(start + 1)?.0 == 22 =>
+      {
+        let join = self.target(start + 1)?;
+        if end >= join {
+          return None;
+        }
+        self
+          .prepared_value_base(end, join)
+          .or_else(|| self.branch_base_before_field_local(end, join))
+      }
+      _ => None,
+    };
+    base.filter(|&base| base == tested + 1)
   }
 
   fn branch_base_after_writes(&self, test: usize, start: usize, end: usize) -> Option<usize> {
