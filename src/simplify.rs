@@ -2772,8 +2772,28 @@ fn simplify(
                 && matches!(&*next, Stmt::Set(_, values)
                   if matches!(values.as_slice(), [table @ Table { base, .. }]
                     if *base == *r + 1 && table.reads().contains(*r)));
+              // The choice is written one slot above the operand it reads.
+              // Keep that operand reserved while the choice is evaluated.
+              let before_choice = keep_unused_initializers
+                && (matches!(
+                  value,
+                  Call(..) | Method(..) | Field(..) | Global(_) | Up(_) | Reg(_) | RetainedLocal(_)
+                ) || value.is_boolean())
+                && matches!(&*next, Stmt::Set(to, from)
+                  if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [choice @ Binary("and" | "or", ..)])
+                    if *dst == *r + 1 && choice.reads().contains(*r)));
+              // Keep a separate result slot when the return reads a choice
+              // that was compiled above its prepared operand.
+              let before_choice_return = keep_unused_initializers
+                && matches!(value, Binary("and" | "or", ..))
+                && matches!(&*next, Stmt::Return { base: Some(base), values }
+                  if *base == *r && matches!(values.as_slice(), [Reg(dst)] if dst == r))
+                && matches!(remaining.last(), Some(Stmt::Set(to, _))
+                  if matches!(to.as_slice(), [Reg(prior)] if *prior + 1 == *r && value.reads().contains(*prior)));
               if !returned_early
                 && !returns_reassigned_local
+                && !before_choice
+                && !before_choice_return
                 && !before_constructor
                 && !before_branch_slot
                 && !before_following_slot

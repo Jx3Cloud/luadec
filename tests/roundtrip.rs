@@ -8910,6 +8910,82 @@ fn all_five_operand_shapes_preserve_branches_values_and_call_order() -> Result<(
 }
 
 #[test]
+fn keeps_short_circuit_operands_in_separate_local_slots() -> Result<()> {
+  let sample = r#"
+    function Decoration(pin, owner)
+      local special = IsSpecial(pin)
+      local index = special and Icons.special or Icons.normal
+      Mark(owner, pin, index)
+    end
+
+    function FromField(panel)
+      local enabled = panel.enabled
+      local style = enabled and panel.special or panel.regular
+      return style
+    end
+
+    function CompareProfile(panel)
+      local hasProfile = panel.profile ~= nil
+      local tag = hasProfile and panel.label or panel.default
+      return tag
+    end
+
+    function FromGlobal(panel)
+      local enabled = StyleAvailable
+      local value = enabled and panel.special or panel.regular
+      return value
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(value) trace[#trace + 1] = value end
+      local special = 456
+      function IsSpecial(pin)
+        record('test:' .. pin)
+        return pin ~= 2
+      end
+      Icons = setmetatable({}, {__index = function(_, key)
+        record('icon:' .. key)
+        if key == 'special' then return special end
+        assert(key == 'normal')
+        return 453
+      end})
+      function Mark(owner, pin, icon)
+        assert(owner == 'Ari')
+        record('mark:' .. pin .. ':' .. icon)
+      end
+      Decoration(1, 'Ari')
+      Decoration(2, 'Ari')
+      special = false
+      Decoration(3, 'Ari')
+      assert(table.concat(trace, ',') ==
+        'test:1,icon:special,mark:1:456,test:2,icon:normal,mark:2:453,test:3,icon:special,icon:normal,mark:3:453')
+
+      local fields = {enabled = 0, special = 'featured', regular = 'normal', label = 'profile', default = 'empty'}
+      local panel = setmetatable({}, {__index = function(_, key)
+        record('field:' .. key)
+        return fields[key]
+      end})
+      assert(FromField(panel) == 'featured')
+      fields.special = nil
+      assert(FromField(panel) == 'normal')
+      assert(CompareProfile(panel) == 'empty')
+      fields.profile = 2
+      assert(CompareProfile(panel) == 'profile')
+      StyleAvailable = false
+      assert(FromGlobal(panel) == 'normal')
+      StyleAvailable, fields.special = true, 'special'
+      assert(FromGlobal(panel) == 'special')
+      return table.concat(trace, ',')
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn value_choices_keep_lazy_lookups_and_return_one_value() -> Result<()> {
   check(
     include_str!("fixtures/value_choices.lua"),
