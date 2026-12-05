@@ -2649,9 +2649,15 @@ fn simplify(
               // A call assignment requests a result even when the local is
               // unread. Keep it distinct from a zero-result call statement.
               // Keep the declaration when the branches overwrite its value
-              // and the code after them still uses the slot.
+              // and the code after them still uses the slot. Earlier
+              // statements can operate entirely below that local.
               let overwritten_in_branches = preserve_slot
-                && matches!(rev.last(), Some((Stmt::If(..) | Stmt::ElseIf(..), after)) if after.contains(*r));
+                && {
+                  let next_use = rev.iter().rev().find(|(stmt, _)| {
+                    !matches!(value, K(_) | Bool(_)) || !uses_only_lower_registers(stmt, *r, cells)
+                  });
+                  matches!(next_use, Some((Stmt::If(..) | Stmt::ElseIf(..), after)) if after.contains(*r))
+                };
               // Preserve staged copies until the parallel assignment can be
               // recovered, even when a destination has no later read.
               let assigned_result = matches!(value, Reg(src) if *src > *r

@@ -3576,6 +3576,54 @@ fn retains_a_guard_local_before_parallel_field_assignments() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_scalar_initializer_across_a_guard_that_uses_lower_slots() -> Result<()> {
+  let sample = r#"
+    function Draw(image, level, selected)
+      local frame = 0
+      if level > 3 then level = 3 end
+      if selected then
+        frame = level * 2
+      else
+        frame = level * 2 + 1
+      end
+      image:SelectFrame(frame)
+    end
+
+    function DrawWithoutInitializer(image, level, selected)
+      if level > 3 then level = 3 end
+      local frame
+      if selected then
+        frame = level * 2
+      else
+        frame = level * 2 + 1
+      end
+      image:SelectFrame(frame)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local frames, image = {}, {}
+      function image:SelectFrame(frame)
+        assert(self == image)
+        frames[#frames + 1] = frame
+      end
+      for _, draw in ipairs({Draw, DrawWithoutInitializer}) do
+        draw(image, 1, true)
+        draw(image, 2, false)
+        draw(image, 7, true)
+        draw(image, 7, nil)
+      end
+      local result = table.concat(frames, ',')
+      assert(result == '2,5,6,7,2,5,6,7')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_a_callback_stored_under_a_captured_local_key() -> Result<()> {
   let sample = r#"
     local callbacks, observers = {}, {}
