@@ -6213,6 +6213,74 @@ fn preserves_result_slots_across_consecutive_parallel_field_assignments() -> Res
 }
 
 #[test]
+fn recovers_parallel_field_results_before_return_slots_are_reused() -> Result<()> {
+  let sample = r#"
+    function Snapshot(read, context)
+      local record = {}
+      record.id, record.level = read()
+      return record, context
+    end
+
+    function Explicit(read, context)
+      local record = {}
+      local id, level = read()
+      record.level = level
+      record.id = id
+      return record, context
+    end
+
+    function SnapshotTail(read, emit)
+      local record = {}
+      record.id, record.level = read()
+      return emit(record)
+    end
+
+    function ExplicitTail(read, emit)
+      local record = {}
+      local id, level = read()
+      record.level = level
+      record.id = id
+      return emit(record)
+    end
+
+    function ReturnSaved(read)
+      local record = {}
+      local id, level = read()
+      record.level = level
+      record.id = id
+      return id
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local context = {}
+      local function read() return false, 73, 'discarded' end
+      local function emit(record)
+        assert(record.id == false and record.level == 73)
+        return 91, nil, false
+      end
+      for _, snapshot in ipairs({Snapshot, Explicit}) do
+        local record, owner = snapshot(read, context)
+        assert(record.id == false and record.level == 73 and owner == context)
+      end
+      local function verifyTail(first, middle, last, ...)
+        assert(first == 91 and middle == nil and last == false and select('#', ...) == 0)
+      end
+      verifyTail(SnapshotTail(read, emit))
+      verifyTail(ExplicitTail(read, emit))
+      local function verifySaved(first, ...)
+        assert(first == false and select('#', ...) == 0)
+      end
+      verifySaved(ReturnSaved(read))
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
   let sample = r#"
     local last

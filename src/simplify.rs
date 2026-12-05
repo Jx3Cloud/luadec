@@ -2329,7 +2329,13 @@ fn staged_field_assignment(
   let reused_for_loop = matches!(following,
     [.., (Stmt::For(index, ..) | Stmt::Each(index, ..), _), (next, _)]
       if next.table_destination() == Some(base) && index.checked_sub(3) == Some(base + 1));
+  // Multiple return values and returned calls occupy temporary slots.
+  // A single returned local can still refer directly to a reserved slot.
+  let reused_for_return = matches!(following.last(),
+    Some((Stmt::Return { base: Some(slot), values }, _)) if *slot == base
+      && (values.len() > 1 || matches!(values.as_slice(), [Call(..) | Method(..) | Varargs | Spread(_)])));
   let receivers = if reused_for_loop
+    || reused_for_return
     || following_call_base == Some(base)
     || following_call_at(following, base)
     || terminal && ordered_method_fields(&targets, &values, settings.constants)
