@@ -6213,6 +6213,80 @@ fn preserves_result_slots_across_consecutive_parallel_field_assignments() -> Res
 }
 
 #[test]
+fn recovers_parallel_field_results_before_an_assigned_call_reuses_the_slots() -> Result<()> {
+  let sample = r#"
+    function ReadBounds(create, total)
+      local panel = create()
+      panel.x, panel.y = panel:ReadPosition()
+      panel.width, panel.height = panel:ReadSize()
+      total = math.max(total, panel.x + panel.width)
+      return total
+    end
+
+    function ReadBoundsUsingLocals(create, total)
+      local panel = create()
+      panel.x, panel.y = panel:ReadPosition()
+      local width, height = panel:ReadSize()
+      panel.height = height
+      panel.width = width
+      total = math.max(total, panel.x + panel.width)
+      return total
+    end
+
+    function ReadBoundsWithNestedCall(create, limit, getOffset)
+      local panel = create()
+      panel.x, panel.y = panel:ReadPosition()
+      panel.width, panel.height = panel:ReadSize()
+      limit = math.max(limit, getOffset(panel.x))
+      return limit
+    end
+
+    function ReadBoundsWithMethodResult(create, report)
+      local panel = create()
+      panel.x, panel.y = panel:ReadPosition()
+      panel.width, panel.height = panel:ReadSize()
+      report = panel:Measure(report, panel.width)
+      return report
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      for index, read in ipairs({ReadBounds, ReadBoundsUsingLocals,
+                                 ReadBoundsWithNestedCall, ReadBoundsWithMethodResult}) do
+        local trace, panel = {}, {}
+        local function record(value) trace[#trace + 1] = value end
+        function panel:ReadPosition()
+          assert(self == panel)
+          return 11, 17, 'discarded'
+        end
+        function panel:ReadSize()
+          assert(self == panel and self.x == 11 and self.y == 17)
+          return 72, 49, 'discarded'
+        end
+        function panel:Measure(current, width)
+          assert(self == panel and current == 80 and width == 72)
+          return current + width, 'discarded'
+        end
+        setmetatable(panel, {__newindex = function(self, key, value)
+          record(key .. '=' .. value)
+          rawset(self, key, value)
+        end})
+        local result = read(function() return panel end, 80, function(x)
+          assert(index == 3 and x == 11 and panel.width == 72)
+          return x * 8, 97
+        end)
+        assert(result == ({83, 83, 97, 152})[index])
+        assert(table.concat(trace, ',') == 'y=17,x=11,height=49,width=72')
+      end
+      return 'checked'
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_field_results_before_return_slots_are_reused() -> Result<()> {
   let sample = r#"
     function Snapshot(read, context)

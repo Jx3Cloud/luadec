@@ -17,7 +17,7 @@ fn pairs_table<'a>(f: &Function, iter: &'a [Expr]) -> Option<&'a Expr> {
   let [Expr::Spread(call)] = iter else {
     return None;
   };
-  let Expr::Call(func, args) = call.as_ref() else {
+  let Expr::Call(func, args, _) = call.as_ref() else {
     return None;
   };
   let [table] = args.as_slice() else {

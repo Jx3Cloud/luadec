@@ -32,8 +32,9 @@ pub(crate) enum Expr {
   Field(Box<Expr>, Box<Expr>),
   Unary(&'static str, Box<Expr>),
   Binary(&'static str, Box<Expr>, Box<Expr>),
-  Call(Box<Expr>, Vec<Expr>),
-  Method(Box<Expr>, String, Vec<Expr>),
+  // The original call base remains available after folding its operands.
+  Call(Box<Expr>, Vec<Expr>, usize),
+  Method(Box<Expr>, String, Vec<Expr>, usize),
   Varargs,
   LegacyArgs,
   Spread(Box<Expr>),
@@ -1754,7 +1755,7 @@ impl<'a> Lift<'a> {
           }
         }
         28 | 29 => {
-          let call = Expr::Call(Box::new(Reg(a)), values(a + 1, b)?);
+          let call = Expr::Call(Box::new(Reg(a)), values(a + 1, b)?, a);
           if op == 29 {
             if self.ins(next).is_some_and(|i| i.0 == 30 && i.2 == 0) && next < end {
               next += 1

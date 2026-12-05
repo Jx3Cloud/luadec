@@ -95,7 +95,7 @@ fn iterator_roles(n: &Node, iter: &[Expr]) -> &'static [&'static str] {
   let [Expr::Spread(call)] = iter else {
     return &[];
   };
-  let Expr::Call(func, _) = call.as_ref() else {
+  let Expr::Call(func, _, _) = call.as_ref() else {
     return &[];
   };
   let Expr::Global(k) = func.as_ref() else {
@@ -337,14 +337,14 @@ impl Render {
           format!("{table}[{}]", sub(k)?)
         }
       }
-      Call(f, args) => {
+      Call(f, args, _) => {
         let func = prefix(f, sub(f)?);
         format!(
           "{func}({})",
           self.values(args, n, s, id, level, false)?.join(", ")
         )
       }
-      Method(obj, name, args) => {
+      Method(obj, name, args, _) => {
         let obj = prefix(obj, sub(obj)?);
         format!(
           "{obj}:{name}({})",
@@ -849,12 +849,12 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
         for (i, lhs) in to.iter().enumerate() {
           if let Expr::Reg(r) = lhs {
             let hint = match v.get(i) {
-              Some(Expr::Call(f, _)) => match f.as_ref() {
+              Some(Expr::Call(f, _, _)) => match f.as_ref() {
                 Expr::Global(k) => global_name(n.f, *k).and_then(call_result_name),
                 Expr::Field(_, k) => key(n, k).and_then(call_result_name),
                 _ => None,
               },
-              Some(Expr::Method(_, name, _)) => call_result_name(name),
+              Some(Expr::Method(_, name, _, _)) => call_result_name(name),
               Some(Expr::Field(_, k)) => key(n, k).map(str::to_owned),
               _ => None,
             };

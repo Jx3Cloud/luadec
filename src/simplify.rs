@@ -17,7 +17,7 @@ impl Expr {
     match self {
       Reg(r) | RetainedLocal(r) => bit(*r),
       Field(a, b) | Binary(_, a, b) => a.reads() | b.reads(),
-      Call(f, args) | Method(f, _, args) => f.reads() | reads(args),
+      Call(f, args, _) | Method(f, _, args, _) => f.reads() | reads(args),
       Unary(_, a) | Spread(a) => a.reads(),
       Table { fields, .. } => fields.iter().fold(Live::EMPTY, |m, (k, v)| {
         m | k.as_ref().map_or(Live::EMPTY, Expr::reads) | v.reads()
@@ -254,14 +254,14 @@ impl UseSite {
         self.visit(b, level + 1)
       }
       Unary(_, a) | Spread(a) => self.visit(a, level + 1),
-      Method(f, _, args) => {
+      Method(f, _, args, _) => {
         self.visit(f, level + 1);
         self.earlier_effect = true; // method lookup precedes argument evaluation
         for v in args {
           self.visit(v, level + 1)
         }
       }
-      Call(f, args) => {
+      Call(f, args, _) => {
         self.visit(f, level + 1);
         for v in args {
           self.visit(v, level + 1)
@@ -312,7 +312,9 @@ pub(super) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live)
     match e {
       Field(a, b) | Binary(_, a, b) => 1 + depth(a).max(depth(b)),
       Unary(_, x) | Spread(x) => 1 + depth(x),
-      Call(f, v) | Method(f, _, v) => 1 + depth(f).max(v.iter().map(depth).max().unwrap_or(0)),
+      Call(f, v, _) | Method(f, _, v, _) => {
+        1 + depth(f).max(v.iter().map(depth).max().unwrap_or(0))
+      }
       Table { fields, .. } => {
         1 + fields
           .iter()
@@ -338,7 +340,7 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
       changed |= simplify_expr(b, pins, constants)
     }
     Unary(_, a) | Spread(a) => changed |= simplify_expr(a, pins, constants),
-    Call(f, args) | Method(f, _, args) => {
+    Call(f, args, _) | Method(f, _, args, _) => {
       changed |= simplify_expr(f, pins, constants);
       for v in args.iter_mut() {
         changed |= simplify_expr(v, pins, constants)
@@ -377,13 +379,18 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
   }
   // SELF caches the receiver before lookup. Colon syntax preserves that
   // evaluation order for an uncaptured local.
-  if let Call(f, args) = e {
+  if let Call(f, args, call_base) = e {
     if let Field(base, k) = &**f {
       if let (Reg(r), K(i), Some(Reg(arg))) = (&**base, &**k, args.first()) {
         if r == arg && pins & bit(*r) == Live::EMPTY {
           if let Some(Constant::String(bytes)) = constants.get(*i) {
             if let Some(name) = crate::source::identifier(bytes) {
-              *e = Method(base.clone(), name.into(), args.drain(1..).collect());
+              *e = Method(
+                base.clone(),
+                name.into(),
+                args.drain(1..).collect(),
+                *call_base,
+              );
               return true;
             }
           }
@@ -632,7 +639,8 @@ fn method_result_slots(setup: &[Stmt]) -> Option<Live> {
   ) else {
     return None;
   };
-  let ([Field(receiver, key)], [Call(target, args)]) = (lookup.as_slice(), call.as_slice()) else {
+  let ([Field(receiver, key)], [Call(target, args, _)]) = (lookup.as_slice(), call.as_slice())
+  else {
     return None;
   };
   if *saved != *base + 1
@@ -658,10 +666,10 @@ fn fixed_call_setup(body: &[Stmt], base: usize) -> Option<(usize, Live)> {
     let (dst, callee, args) = match statement {
       Stmt::Call {
         base: dst,
-        expression: Call(callee, args),
+        expression: Call(callee, args, _),
       } => (dst, callee, args),
       Stmt::Set(dst, source) => match (dst.as_slice(), source.as_slice()) {
-        ([Reg(dst)], [Call(callee, args)]) => (dst, callee, args),
+        ([Reg(dst)], [Call(callee, args, _)]) => (dst, callee, args),
         ([Reg(dst)], [value])
           if *dst >= base && !matches!(value, Method(..) | Closure { .. } | Spread(_)) =>
         {
@@ -1456,7 +1464,7 @@ fn attach_exported_table(body: &mut Vec<Stmt>) {
 fn final_closure_argument_start(body: &[Stmt], capture: usize, pins: Live) -> Option<usize> {
   let [Stmt::Set(result, value), Stmt::Call {
     base,
-    expression: Call(callee, args),
+    expression: Call(callee, args, _),
   }] = body.get(capture..capture + 2)?
   else {
     return None;
@@ -2261,7 +2269,7 @@ fn staged_call_values(body: &[Stmt], base: usize, count: usize) -> Option<(usize
 // Lua interns the field keys on the left before it emits the method lookup
 // on the right. A receiver already in a local slot needs no additional copy.
 fn ordered_method_fields(targets: &[&Expr], values: &[Expr], constants: &[Constant]) -> bool {
-  let [Method(receiver, name, args)] = values else {
+  let [Method(receiver, name, args, _)] = values else {
     return false;
   };
   let (Reg(register) | RetainedLocal(register)) = receiver.as_ref() else {
@@ -2334,8 +2342,14 @@ fn staged_field_assignment(
   let reused_for_return = matches!(following.last(),
     Some((Stmt::Return { base: Some(slot), values }, _)) if *slot == base
       && (values.len() > 1 || matches!(values.as_slice(), [Call(..) | Method(..) | Varargs | Spread(_)])));
+  // An assigned call uses the same temporary base after its result has
+  // been folded into the destination's existing local slot.
+  let reused_for_assignment = matches!(following.last(), Some((Stmt::Set(to, from), _))
+    if matches!((to.as_slice(), from.as_slice()),
+      ([Reg(dst)], [Call(_, _, slot) | Method(_, _, _, slot)]) if *dst < base && *slot == base));
   let receivers = if reused_for_loop
     || reused_for_return
+    || reused_for_assignment
     || following_call_base == Some(base)
     || following_call_at(following, base)
     || terminal && ordered_method_fields(&targets, &values, settings.constants)
@@ -2448,7 +2462,7 @@ fn following_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
   match following {
     [.., (Stmt::Set(to, from), _), (Stmt::Set(copy, _), _)]
       if matches!((to.as_slice(), from.as_slice(), copy.as_slice()),
-        ([Reg(base)], [Call(callee, args)], [Reg(receiver)])
+        ([Reg(base)], [Call(callee, args, _)], [Reg(receiver)])
           if *base == slot && *receiver == slot + 1
             && matches!(&**callee, Field(table, _) if matches!(&**table, Reg(saved) if saved == receiver))
             && matches!(args.first(), Some(Reg(saved)) if saved == receiver)) =>
@@ -2482,7 +2496,7 @@ fn following_open_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
       Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(temp)] if *temp > slot) => continue,
       Stmt::Call {
         base,
-        expression: Call(callee, args),
+        expression: Call(callee, args, _),
       } => {
         return *base == slot
           && matches!(&**callee, Reg(callee) if *callee == slot)
@@ -2835,7 +2849,7 @@ fn simplify(
               let following_assignment = match rev.as_slice() {
                 [.., (call @ Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]
                   if matches!((to.as_slice(), from.as_slice(), receiver.as_slice()),
-                    ([Reg(next)], [Call(callee, args)], [Reg(saved)])
+                    ([Reg(next)], [Call(callee, args, _)], [Reg(saved)])
                       if (*next == *r || *next == *r + 1) && *saved == *r + 2
                         && matches!(&**callee, Field(base, _) if matches!(&**base, Reg(reg) if reg == saved))
                         && matches!(args.first(), Some(Reg(reg)) if reg == saved)) =>
