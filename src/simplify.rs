@@ -2609,12 +2609,13 @@ fn simplify(
               // recovered, even when a destination has no later read.
               let assigned_result = matches!(value, Reg(src) if *src > *r
                 && is_staged_result(&remaining, *src, keep_unused_initializers));
-              // A copy from a known local can reserve a register even
-              // when its destination is never read.
-              let preserve_local_copy = keep_unused_initializers
+              // Keep explicit writes to locals below the loop controls.
+              // A copy from a known local can also reserve an unread slot.
+              let preserve_local_write = keep_unused_initializers
                 && (matches!(value, RetainedLocal(_))
                   || loop_outer_slots.contains(*r)
-                    && matches!(value, Reg(source) if iterator_values.contains(*source)));
+                    && (matches!(value, K(_) | Bool(_) | Nil)
+                      || matches!(value, Reg(source) if iterator_values.contains(*source))));
               // The receiver copy from SELF remains until the method call is folded.
               let following_assignment = match rev.as_slice() {
                 [.., (call @ Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]
@@ -2711,15 +2712,19 @@ fn simplify(
               let updates_local_after_call = keep_unused_initializers
                 && matches!(value, K(_) | Bool(_))
                 && matches!(remaining.last(), Some(Stmt::Call { base, .. }) if *base > *r);
+              // A terminal scalar write can be an unused local initializer.
+              let before_empty_return = keep_unused_initializers
+                && matches!(value, K(_) | Bool(_))
+                && matches!(following_assignment, Some(Stmt::Return { base: Some(_), values })
+                  if values.is_empty());
               // A scalar initialized above a call result can go unread when
-              // the next branch assigns it or the function ends.
+              // the next branch assigns it.
               let after_call_result = keep_unused_initializers
                 && matches!(value, K(_) | Bool(_))
                 && matches!(remaining.last(), Some(Stmt::Set(to, from))
                   if matches!((to.as_slice(), from.as_slice()),
                     ([Reg(dst)], [Call(..) | Method(..)]) if *dst + 1 == *r))
                 && match following_assignment {
-                  Some(Stmt::Return { values, .. }) => values.is_empty(),
                   Some(Stmt::If(test, yes, no)) if !test.reads().contains(*r) => {
                     [yes, no].iter().any(|arm| {
                       matches!(arm.iter().find(|stmt| stmt.free_registers().contains(*r)),
@@ -2798,12 +2803,13 @@ fn simplify(
                 && !reassigns_empty_table
                 && !initialized_before_assignment
                 && !assigned_result
-                && !preserve_local_copy
+                && !preserve_local_write
                 && !adjacent_local
                 && !clears_local
                 && !initialized_before_effect
                 && !between_calls
                 && !updates_local_after_call
+                && !before_empty_return
                 && !after_call_result
                 && !before_iterator_or_results
                 && !before_guard_results

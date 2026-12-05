@@ -3001,6 +3001,69 @@ fn retains_a_terminal_scalar_after_a_call_result() -> Result<()> {
 }
 
 #[test]
+fn retains_a_terminal_scalar_after_a_returning_guard() -> Result<()> {
+  let sample = r#"
+    function Inspect(id)
+      local entry = FindEntry(id)
+      if not entry then return end
+      local unused = false
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local checks = {}
+      function FindEntry(id)
+        checks[#checks + 1] = id
+        if id == "Bo" then return {id = id} end
+      end
+      assert(select('#', Inspect("Ari")) == 0)
+      assert(select('#', Inspect("Bo")) == 0)
+      local result = table.concat(checks, ",")
+      assert(result == "Ari,Bo")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_an_overwritten_scalar_below_the_loop_controls() -> Result<()> {
+  let sample = r#"
+    function LayoutRows(widths)
+      local cursor = 5
+      local previous = 0
+      for _, width in ipairs(widths) do
+        if cursor + width > 10 then
+          previous = 0
+          cursor = 5
+        end
+        PlaceRow(cursor)
+        cursor = cursor + width
+        previous = cursor
+      end
+      return previous
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local positions = {}
+      function PlaceRow(x) positions[#positions + 1] = x end
+      assert(LayoutRows({}) == 0)
+      assert(LayoutRows({2, 2}) == 9)
+      assert(LayoutRows({3, 4, 2}) == 7)
+      local result = table.concat(positions, ",")
+      assert(result == "5,7,5,5,5")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_scalar_initializer_before_a_copy_into_the_same_local() -> Result<()> {
   let sample = r#"
     function Choose(panel, input)
