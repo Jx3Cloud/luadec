@@ -1447,6 +1447,34 @@ fn keeps_unused_copies_until_a_parallel_call_assignment_is_recovered() -> Result
         end
       end
     end
+
+    function Attach(bank, locker)
+      local x, y = bank:GetAbsolutePosition()
+      local width, height = locker:GetSize()
+      locker:SetAbsolutePosition(x, y - height)
+      locker:AlignPosition()
+      x, y = locker:GetAbsolutePosition()
+      width, height = locker:GetSize()
+      bank:SetAbsolutePosition(x, y + height)
+    end
+
+    function ChooseRow(panel, selected)
+      local width = nil
+      local row = panel.default
+      if selected then
+        width, row = Choose(panel.default)
+      end
+      panel:SetRow(row)
+    end
+
+    function UseInput(panel, selected, ...)
+      local width = nil
+      local row = panel.default
+      if selected then
+        width, row = ...
+      end
+      panel:SetRow(row)
+    end
   "#;
   check(
     sample,
@@ -1467,8 +1495,29 @@ fn keeps_unused_copies_until_a_parallel_call_assignment_is_recovered() -> Result
       Update(actor)
       actor.GetProgress = function(id) assert(id == 730); return nil, 571 end
       Update(actor)
-      assert(table.concat(trace, ",") == "get,set")
-      return "ok"
+
+      local function record(action) trace[#trace + 1] = action end
+      local bank = {
+        GetAbsolutePosition = function() record("bank position"); return 2, 8 end,
+        SetAbsolutePosition = function(_, x, y) assert(x == 2 and y == 9); record("bank moved") end,
+      }
+      local locker = {
+        GetSize = function() record("locker size"); return 10, 9 end,
+        SetAbsolutePosition = function(_, x, y) assert(x == 2 and y == -1); record("locker moved") end,
+        AlignPosition = function() record("clamp") end,
+        GetAbsolutePosition = function() record("locker position"); return 2, 0 end,
+      }
+      Attach(bank, locker)
+      function Choose(default) assert(default == 4); record("choose"); return 17, 15 end
+      local panel = {default = 4, SetRow = function(_, row) record("row " .. tostring(row)) end}
+      ChooseRow(panel, false)
+      ChooseRow(panel, true)
+      UseInput(panel, false, nil, 23)
+      UseInput(panel, true, nil, 23)
+      UseInput(panel, true, 8)
+      local actual = table.concat(trace, ",")
+      assert(actual == "get,set,bank position,locker size,locker moved,clamp,locker position,locker size,bank moved,row 4,choose,row 15,row 4,row 23,row nil", actual)
+      return actual
     "#,
     &[],
   )?;

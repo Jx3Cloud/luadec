@@ -1835,6 +1835,21 @@ fn copied_results(stmt: &Stmt, base: usize, count: usize) -> Option<&[Expr]> {
   .then_some(values)
 }
 
+fn is_staged_result(body: &[Stmt], result: usize, roundtrip: bool) -> bool {
+  // Lua copies the highest result first. The producer of an unread lower
+  // result can sit before several other copies from the same assignment.
+  let producer = body.iter().rev().enumerate().find(|(offset, stmt)| {
+    !roundtrip
+      || !matches!(stmt, Stmt::Set(to, from) if matches!((to.as_slice(), from.as_slice()),
+        ([Reg(dst)], [Reg(src)]) if *dst < result && *src == result + offset + 1))
+  });
+  matches!(producer, Some((_, Stmt::Set(to, from)))
+    if (to.len() == 1 || roundtrip)
+      && (matches!(from.as_slice(), [Call(..) | Method(..)])
+        || roundtrip && matches!(from.as_slice(), [Varargs]))
+      && to.iter().any(|target| matches!(target, Reg(slot) if *slot == result)))
+}
+
 // Lua evaluates parallel assignment values from left to right and copies
 // them to their destinations from right to left. Recover that assignment
 // once each temporary is independent of the other values and dead afterward.
@@ -2323,16 +2338,8 @@ fn simplify(
                 && matches!(rev.last(), Some((Stmt::If(..) | Stmt::ElseIf(..), after)) if after.contains(*r));
               // Preserve staged copies until the parallel assignment can be
               // recovered, even when a destination has no later read.
-              let assigned_call = match (value, remaining.last()) {
-                (Reg(src), Some(Stmt::Set(to, from))) if *src > *r => {
-                  (to.len() == 1 || keep_unused_initializers)
-                    && matches!(from.as_slice(), [Call(..) | Method(..)])
-                    && to
-                      .iter()
-                      .any(|result| matches!(result, Reg(slot) if slot == src))
-                }
-                _ => false,
-              };
+              let assigned_result = matches!(value, Reg(src) if *src > *r
+                && is_staged_result(&remaining, *src, keep_unused_initializers));
               // A copy from a known local can reserve a register even
               // when its destination is never read.
               let preserve_local_copy =
@@ -2469,7 +2476,7 @@ fn simplify(
                           ([Reg(dst)], [Field(..)]) if dst == r))));
               if !overwritten_in_branches
                 && !initialized_before_assignment
-                && !assigned_call
+                && !assigned_result
                 && !preserve_local_copy
                 && !adjacent_local
                 && !clears_local

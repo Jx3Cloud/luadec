@@ -456,7 +456,17 @@ impl<'a> Node<'a> {
     let Some(end) = self.f.initial_write_base(0) else {
       return Registers::EMPTY;
     };
-    let mut declared = Registers::below(self.f.signature[1] as usize);
+    let parameters = self.f.signature[1] as usize;
+    // Lua 5.1 can reserve the compatibility `arg` slot even when `...`
+    // disables the argument table. The compiler supplies that unused slot
+    // when it recompiles the function, so it is not a source declaration.
+    let unused_compat_arg = optimization == OptimizationLevel::Roundtrip
+      && self.f.signature[2] == 3
+      && !self.captured.contains(parameters)
+      && body
+        .iter()
+        .all(|stmt| !stmt.free_registers().contains(parameters));
+    let mut declared = Registers::below(parameters + usize::from(unused_compat_arg));
     let candidates = Registers::below(end) & !declared;
     if self.cells != Registers::EMPTY || candidates == Registers::EMPTY {
       return Registers::EMPTY;
