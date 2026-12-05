@@ -1083,6 +1083,64 @@ fn keeps_a_guard_local_when_the_next_guard_uses_a_higher_slot() -> Result<()> {
 }
 
 #[test]
+fn keeps_locals_below_published_tables_and_functions() -> Result<()> {
+  let sample = r#"
+    local slots, reader = {}, false
+
+    function PublishTables()
+      BeforePublish("tables")
+      local marker = "items"
+      Values = {{id = 7}, {id = 9}}
+    end
+
+    function PublishUpvalueTable()
+      BeforePublish("upvalue table")
+      local marker = "other items"
+      slots = {{id = 11}, {id = 13}}
+    end
+
+    function PublishReader()
+      BeforePublish("reader")
+      local marker = "caseload"
+      function LoadCase(member)
+        return member.id + 2
+      end
+    end
+
+    function PublishUpvalueReader()
+      BeforePublish("upvalue reader")
+      local marker = "upvalue caseload"
+      reader = function(member)
+        return member.id + 3
+      end
+    end
+
+    function ReadLocals(member)
+      return slots[2].id + reader(member)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local order = {}
+      function BeforePublish(name)
+        order[#order + 1] = name
+      end
+      PublishTables()
+      PublishUpvalueTable()
+      PublishReader()
+      PublishUpvalueReader()
+      assert(Values[1].id == 7 and Values[2].id == 9)
+      assert(LoadCase({id = 5}) == 7)
+      assert(ReadLocals({id = 5}) == 21)
+      return table.concat(order, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_unused_locals_with_a_bytecode_slot() -> Result<()> {
   let sample = r#"
     function ReadWithFlag(option)

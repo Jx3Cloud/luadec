@@ -22,7 +22,7 @@ impl Expr {
       Table { fields, .. } => fields.iter().fold(Live::EMPTY, |m, (k, v)| {
         m | k.as_ref().map_or(Live::EMPTY, Expr::reads) | v.reads()
       }),
-      Closure(_, u) => u.iter().fold(Live::EMPTY, |m, c| {
+      Closure { captures, .. } => captures.iter().fold(Live::EMPTY, |m, c| {
         if let Capture::Local(r) = c {
           m | bit(*r)
         } else {
@@ -40,7 +40,7 @@ impl Expr {
   }
   fn truth(&self, constants: &[Constant]) -> Option<bool> {
     match self {
-      Table { .. } | Closure(..) | LegacyArgs => Some(true),
+      Table { .. } | Closure { .. } | LegacyArgs => Some(true),
       Nil => Some(false),
       Bool(b) => Some(*b),
       K(i) => Some(!matches!(
@@ -154,7 +154,7 @@ fn through(stmt: &Stmt, after: Live, on_break: Live) -> Live {
 }
 fn closure_destination(lhs: &[Expr], rhs: &[Expr]) -> Live {
   match (lhs, rhs) {
-    ([Reg(r)], [Closure(..)]) => bit(*r),
+    ([Reg(r)], [Closure { .. }]) => bit(*r),
     _ => Live::EMPTY,
   }
 }
@@ -279,7 +279,7 @@ impl UseSite {
     }
     if matches!(e, Up(_))
       || matches!(e, Reg(r) | RetainedLocal(r) if self.captured.contains(*r))
-      || (!e.inert() && !matches!(e, Spread(_) | Table { .. } | Closure(..) | Varargs))
+      || (!e.inert() && !matches!(e, Spread(_) | Table { .. } | Closure { .. } | Varargs))
     {
       self.earlier_effect = true
     }
@@ -602,7 +602,7 @@ fn new_captures(stmt: &Stmt) -> Live {
   match stmt {
     Stmt::Set(_, rhs) => rhs
       .iter()
-      .filter(|x| matches!(x, Closure(..)))
+      .filter(|x| matches!(x, Closure { .. }))
       .fold(Live::EMPTY, |m, x| m | x.reads()),
     Stmt::If(_, a, b) | Stmt::While(a, _, b) => captures(a) | captures(b),
     Stmt::ElseIf(arms, tail) => arms
@@ -675,7 +675,7 @@ fn fixed_call_setup(body: &[Stmt], base: usize) -> Option<(usize, Live)> {
       let arguments = crate::registers::range(base + 1, base + args.len() + 1);
       return Some((index + 1, arguments));
     }
-    if *dst < base || matches!(source, Method(..) | Closure(..) | Spread(_)) {
+    if *dst < base || matches!(source, Method(..) | Closure { .. } | Spread(_)) {
       return None;
     }
   }
@@ -1242,7 +1242,7 @@ fn final_closure_argument_start(body: &[Stmt], capture: usize, pins: Live) -> Op
   else {
     return None;
   };
-  let ([Reg(slot)], [closure @ Closure(..)], Reg(callable)) =
+  let ([Reg(slot)], [closure @ Closure { .. }], Reg(callable)) =
     (result.as_slice(), value.as_slice(), callee.as_ref())
   else {
     return None;
@@ -1285,7 +1285,7 @@ fn capture_setup_start(body: &[Stmt], capture: usize, pins: Live) -> usize {
   };
   if matches!(
     (target.as_slice(), input.as_slice(), result.as_slice(), value.as_slice(), field.as_slice(), source.as_slice()),
-    ([Reg(receiver)], [Global(_)], [Reg(closure)], [Closure(..)], [Field(base, key)], [Reg(stored)])
+    ([Reg(receiver)], [Global(_)], [Reg(closure)], [Closure { .. }], [Field(base, key)], [Reg(stored)])
       if !pins.contains(*receiver)
         && matches!(**base, Reg(slot) if slot == *receiver)
         && matches!(**key, K(_))
@@ -1492,7 +1492,7 @@ fn value_choice(
     return None;
   } else if let Some(value) = boolean_choice(test, yes, no) {
     value
-  } else if matches!(yes, Table { .. } | Closure(..)) {
+  } else if matches!(yes, Table { .. } | Closure { .. }) {
     if optimization == OptimizationLevel::Roundtrip
       && matches!((yes, no), (Table { base: left, .. }, Table { base: right, .. })
         if *left > dst && *right > dst)
@@ -1664,7 +1664,7 @@ fn store_field_function(stmt: &mut Stmt, temp: usize, value: &Expr, cells: Live)
     return false;
   };
   if *r != temp
-    || !matches!(value, Closure(..))
+    || !matches!(value, Closure { .. })
     || !matches!(key.as_ref(), K(_))
     || !matches!(table.as_ref(), Reg(owner) if *owner != temp && !cells.contains(*owner))
   {
@@ -2199,8 +2199,25 @@ fn simplify(
               // in the slot immediately above it.
               let adjacent_local = preserve_slot
                 && match following_assignment {
-                  Some(Stmt::Set(to, from)) => matches!((to.as_slice(), from.as_slice()),
-                    ([Reg(next)], [K(_) | Bool(_) | Nil | Table { .. } | Call(..) | Method(..) | Field(..) | Unary(..) | Binary(..)]) if *next == *r + 1),
+                  Some(Stmt::Set(to, from)) => match (to.as_slice(), from.as_slice()) {
+                    (
+                      [Reg(next)],
+                      [K(_)
+                      | Bool(_)
+                      | Nil
+                      | Table { .. }
+                      | Call(..)
+                      | Method(..)
+                      | Field(..)
+                      | Unary(..)
+                      | Binary(..)],
+                    ) => *next == *r + 1,
+                    // A folded assignment still records where its value was allocated.
+                    ([Global(_) | Up(_)], [Table { base, .. } | Closure { base, .. }]) => {
+                      *base == *r + 1
+                    }
+                    _ => false,
+                  },
                   Some(Stmt::Call { base, .. }) => {
                     keep_unused_initializers && !empty_table && *base == *r + 1
                   }

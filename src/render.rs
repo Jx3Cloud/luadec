@@ -378,7 +378,11 @@ impl Render {
           )
         }
       }
-      Closure(i, up) => self.closure(&n.children[*i], s, &id_for(id, *i), up, level, None)?,
+      Closure {
+        prototype: i,
+        captures: up,
+        ..
+      } => self.closure(&n.children[*i], s, &id_for(id, *i), up, level, None)?,
     })
   }
   fn values(
@@ -531,7 +535,12 @@ impl Render {
     let text = match stmt {
       Stmt::Set(lhs, rhs) => {
         let lhs_text = self.values(lhs, n, s, id, d, true)?.join(", ");
-        if let [Closure(i, up)] = &rhs[..] {
+        if let [Closure {
+          prototype: i,
+          captures: up,
+          ..
+        }] = &rhs[..]
+        {
           // Lua's function declaration grammar accepts only a name or a
           // dotted name. Dynamic keys and cell accesses stay assignments.
           if n.children[*i].can_declare(up, |r| s.cells.contains_key(&r))

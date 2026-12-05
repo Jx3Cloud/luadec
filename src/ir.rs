@@ -42,7 +42,12 @@ pub(crate) enum Expr {
     fields: Vec<(Option<Expr>, Expr)>,
     remaining_records: u64,
   },
-  Closure(usize, Vec<Capture>),
+  Closure {
+    // Retain the allocation slot when a store consumes this closure.
+    base: usize,
+    prototype: usize,
+    captures: Vec<Capture>,
+  },
 }
 
 #[derive(Debug)]
@@ -422,7 +427,7 @@ impl<'a> Node<'a> {
         .all(|v| matches!(v, Expr::Reg(r) if slots.contains(*r)))
       && (rhs.iter().all(|v| v.reads() & slots == Registers::EMPTY)
         // A local function can capture its own name from its declaration.
-        || matches!((&lhs[..], &rhs[..]), ([Expr::Reg(_)], [Expr::Closure(i, captures)])
+        || matches!((&lhs[..], &rhs[..]), ([Expr::Reg(_)], [Expr::Closure { prototype: i, captures, .. }])
           if self.children[*i].can_declare(captures, |r| self.cells.contains(r))))
   }
 
@@ -1536,7 +1541,11 @@ impl<'a> Lift<'a> {
             });
             next += 1;
           }
-          assign(Expr::Closure(bx, up))
+          assign(Expr::Closure {
+            base: a,
+            prototype: bx,
+            captures: up,
+          })
         }
         37 if b == 0 => {
           open = Some((a, Expr::Varargs));
