@@ -228,6 +228,18 @@ impl Lift<'_> {
     })
   }
 
+  pub(super) fn has_external_entry(&self, start: usize, end: usize) -> bool {
+    (0..start).chain(end..self.f.code.len()).any(|pc| {
+      self.instruction_flow(pc).is_some_and(|flow| {
+        flow
+          .successors
+          .into_iter()
+          .flatten()
+          .any(|(next, _)| (start + 1..end).contains(&next))
+      })
+    })
+  }
+
   pub(super) fn unconditional_back_edge(&self, pc: usize) -> Option<usize> {
     if self.ins(pc)?.0 != 22
       || pc

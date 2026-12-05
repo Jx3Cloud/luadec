@@ -1778,6 +1778,7 @@ impl<'a> Lift<'a> {
             }
             self.graph_budget = budget;
           }
+          let first_test = pc;
           let compound = if op == 27 {
             None
           } else {
@@ -1876,6 +1877,11 @@ impl<'a> Lift<'a> {
             continue;
           }
           if op != 27 {
+            if let Some(value) = self.guarded_update(first_test, pc, dest, depth, &cond) {
+              body.push(value);
+              pc = dest;
+              continue;
+            }
             if let Some((join, value)) =
               self.boolean_value(pc + 2, dest, end, &cond, single_test.then_some(pc))
             {

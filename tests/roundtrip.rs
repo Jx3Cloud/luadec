@@ -10740,6 +10740,80 @@ fn short_circuit_updates_keep_the_old_value_on_the_rejected_edge() -> Result<()>
 }
 
 #[test]
+fn recovers_guarded_updates_with_an_implicit_fallback() -> Result<()> {
+  let sample = r#"
+    function Normalize(value)
+      value = value == 0 and 1 or value
+      return value
+    end
+
+    function KeepUnlessRejected(value, enabled, probe)
+      value = (not enabled or probe(value)) and value
+      return value
+    end
+
+    function Update(enabled, ready, resolve)
+      local value = 'old'
+      local function change(replacement) value = replacement end
+      value = enabled and ready() and resolve(change) or value
+      return value
+    end
+
+    function Clamp(value, limits)
+      local bound = value - limits.offset
+      if bound < limits.min then bound = limits.min or bound end
+      if bound > limits.max then bound = limits.max or bound end
+      return bound
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      assert(Normalize(0) == 1 and Normalize(7) == 7)
+      assert(Normalize(false) == false and Normalize(nil) == nil)
+      local calls, checks = 0, 0
+      local function probe(result)
+        return function(value)
+          assert(value == 'old')
+          calls = calls + 1
+          return result, 'extra'
+        end
+      end
+      assert(KeepUnlessRejected('old', false, probe(nil)) == 'old' and calls == 0)
+      assert(KeepUnlessRejected('old', true, probe(false)) == false and calls == 1)
+      assert(KeepUnlessRejected('old', true, probe(nil)) == nil and calls == 2)
+      assert(KeepUnlessRejected('old', true, probe(0)) == 'old' and calls == 3)
+      local function ready(result)
+        return function()
+          checks = checks + 1
+          return result
+        end
+      end
+      local function resolve(change)
+        calls = calls + 1
+        change('changed during evaluation')
+        return false
+      end
+      assert(Update(false, ready(true), resolve) == 'old' and checks == 0 and calls == 3)
+      assert(Update(true, ready(false), resolve) == 'old' and checks == 1 and calls == 3)
+      assert(Update(true, ready(true), resolve) == 'changed during evaluation' and checks == 2 and calls == 4)
+      local reads = {}
+      local fields = {offset = 1, min = 3, max = 9}
+      local limits = setmetatable({}, {__index = function(_, name)
+        reads[#reads + 1] = name
+        return fields[name]
+      end})
+      assert(Clamp(3, limits) == 3 and table.concat(reads, ',') == 'offset,min,min,max')
+      reads = {}
+      assert(Clamp(11, limits) == 9 and table.concat(reads, ',') == 'offset,min,max,max')
+      return 'checked'
+    "#,
+    &[" and 1 or "],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn forward_edges_copy_testset_only_on_the_taken_path() -> Result<()> {
   // The package compiler forwards jumps through both arms of TESTSET.
   // Generate overlapping branch tails that the bundled compiler would

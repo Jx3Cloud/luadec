@@ -3380,14 +3380,20 @@ fn simplify(
                     ([Reg(dst)], [Binary("or" | "and", left, right, _)])
                       if dst == r && matches!(&**left, Call(..) | Method(..))
                         && matches!(&**right, Reg(fallback) if fallback == r)));
-              // Keep a separate result slot when the return reads a choice
-              // that was compiled above its prepared operand.
-              let before_choice_return = keep_unused_initializers
-                && matches!(value, Binary("and" | "or", ..))
-                && matches!(&*next, Stmt::Return { base: Some(base), values }
+              // A direct return can read a local updated by a choice, or a
+              // separate result compiled above its prepared operand.
+              let before_choice_return = matches!(&*next, Stmt::Return { base: Some(base), values }
                   if *base == *r && matches!(values.as_slice(), [Reg(dst)] if dst == r))
-                && matches!(remaining.last(), Some(Stmt::Set(to, _))
-                  if matches!(to.as_slice(), [Reg(prior)] if *prior + 1 == *r && value.reads().contains(*prior)));
+                && match value {
+                  Binary("and" | "or", _, fallback, _) if matches!(fallback.as_ref(), RetainedLocal(dst) if dst == r) => {
+                    true
+                  }
+                  Binary("and" | "or", ..) if keep_unused_initializers => {
+                    matches!(remaining.last(), Some(Stmt::Set(to, _))
+                      if matches!(to.as_slice(), [Reg(prior)] if *prior + 1 == *r && value.reads().contains(*prior)))
+                  }
+                  _ => false,
+                };
               if !returned_early
                 && !returns_reassigned_local
                 && !before_choice

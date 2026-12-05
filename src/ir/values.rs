@@ -284,6 +284,54 @@ impl Lift<'_> {
     Some((join, Stmt::Set(vec![Expr::Reg(dst)], vec![group.value])))
   }
 
+  // Both the guard's skip and TESTSET's rejected edge keep the old value.
+  // Lua can omit the fallback MOVE when the expression assigns to itself.
+  pub(super) fn guarded_update(
+    &mut self,
+    first: usize,
+    test: usize,
+    join: usize,
+    depth: usize,
+    guard: &Expr,
+  ) -> Option<Stmt> {
+    if join < test + 4 || join - test > 36 || self.target(test + 1)? != join {
+      return None;
+    }
+    let (27, dst, src, sense @ 0..=1, _) = self.ins(join - 2)? else {
+      return None;
+    };
+    let registers = usize::from(self.f.signature[3]);
+    if dst >= registers
+      || src >= registers
+      || self.ins(join - 1)?.0 != 22
+      || self.target(join - 1)? != join
+      || self.has_external_entry(first, join)
+      || !self.f.code[test + 2..join - 2]
+        .iter()
+        .copied()
+        .all(value_instruction)
+    {
+      return None;
+    }
+    let (value, written) = self.inline_operand(test + 2, join - 2, Expr::Reg(src), depth)?;
+    if written & (slot(dst) | self.captured_at(test)) != Registers::EMPTY
+      || !self.dead_from(vec![(join, written)])
+    {
+      return None;
+    }
+    let fallback = Expr::RetainedLocal(dst);
+    let expression = if sense == 1 {
+      binary("or", binary("and", guard.clone(), value), fallback)
+    } else {
+      binary(
+        "and",
+        binary("or", invert_guard(guard.clone()), value),
+        fallback,
+      )
+    };
+    Some(Stmt::Set(vec![Expr::Reg(dst)], vec![expression]))
+  }
+
   // In "guard and value or default", the failed guard jumps straight
   // to the default. The value's own test jumps past it, carrying the
   // selected value in the result register. The dual form ends in "and".
