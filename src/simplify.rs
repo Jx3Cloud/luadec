@@ -939,9 +939,16 @@ pub(super) fn scope_initializers(
       };
       let uses = stmt.free_registers();
       later |= uses;
-      // Include only slots whose next reference is an unconditional nil
-      // write. An intervening read or write blocks this reuse.
-      later_nil = (later_nil & !uses) | nil_slots;
+      // An intervening branch or loop can reuse a slot for its own locals.
+      // Keep the later nil initializer available if the block never reads
+      // the incoming value of that slot.
+      let prior_reads = match stmt {
+        Stmt::If(..) | Stmt::ElseIf(..) | Stmt::For(..) | Stmt::Each(..) => {
+          live_in(stmt, Live::EMPTY, Live::EMPTY)
+        }
+        _ => uses,
+      };
+      later_nil = (later_nil & !prior_reads) | nil_slots;
       // The old value cannot escape through a later assignment that
       // unconditionally overwrites the register before reading it.
       later_values = (later_values | uses) & !stmt.local_initializer().unwrap_or(Live::EMPTY);

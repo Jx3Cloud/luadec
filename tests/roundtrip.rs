@@ -3051,6 +3051,60 @@ fn while_setup_initializers_stay_with_their_iteration() -> Result<()> {
 }
 
 #[test]
+fn keeps_guard_temporaries_local_before_a_later_nil_declaration() -> Result<()> {
+  let sample = r#"
+    function BuildMessages()
+      local messages = {}
+      if HasWarning then
+        local message = MakeWarning()
+        table.insert(messages, message)
+      end
+      if HasActiveView() or HasProjectView() or HasFallbackView() then
+        local view = GetView()
+        local title = GetTitle(view.Map, view.Instance)
+        if title then
+          local message = FormatTitle(title)
+          table.insert(messages, message)
+        end
+      end
+      local result = nil
+      for _, text in ipairs(messages) do
+        if not result then
+          result = ""
+        end
+        result = result .. text
+      end
+      return result
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local visible, title = false, "South"
+      function MakeWarning() return "warning:" end
+      function HasActiveView() return false end
+      function HasProjectView() return visible end
+      function HasFallbackView() assert(not visible); return false end
+      function GetView() assert(visible); return {Map = 541, Instance = 9} end
+      function GetTitle(map, copy) assert(map == 541 and copy == 9); return title end
+      function FormatTitle(name) return "[" .. name .. "]" end
+      assert(BuildMessages() == nil)
+      HasWarning = true
+      assert(BuildMessages() == "warning:")
+      visible = true
+      assert(BuildMessages() == "warning:[South]")
+      HasWarning = false
+      assert(BuildMessages() == "[South]")
+      title = nil
+      assert(BuildMessages() == nil)
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_iterator_captures_lexical_after_a_preceding_branch_closes() -> Result<()> {
   let sample = r#"
     function BuildMenu(includeFirst, entries)
