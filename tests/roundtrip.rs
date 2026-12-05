@@ -351,6 +351,72 @@ fn recovers_parallel_field_pair_before_call_guard() -> Result<()> {
 }
 
 #[test]
+fn retains_captured_receiver_across_consecutive_field_stores() -> Result<()> {
+  let sample = r#"
+    local styleState = {}
+    local preview = {}
+    local last
+    function SetSelectionState(profile, data, selected)
+      styleState = profile
+      preview = data
+      last = selected
+    end
+    function LastSelection() return last end
+    function ClearSelection(sub, notify)
+      local index = GetFieldIndex(sub)
+      local item = {}
+      local wrapper = {}
+      item.index = 0
+      item.selectionIndex = 0
+      wrapper.entry = item
+      local receiver = styleState
+      receiver[sub] = 0
+      preview[index] = wrapper
+      if notify then
+        EmitEvent("OPTIONS_SELECTION_CHANGED")
+      end
+      if FindTableValue(GetTrackedSlots(), index) and last == index then
+        last = nil
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, profile, data = {}, {}, {}
+    local function observe(target, name)
+      return setmetatable({}, {__newindex = function(_, key, value)
+        trace[#trace + 1] = name
+        target[key] = value
+      end})
+    end
+    function GetFieldIndex(sub) return sub + 1 end
+    function GetTrackedSlots() return {8} end
+    function FindTableValue(values, index) return values[1] == index end
+    function EmitEvent(event)
+      assert(event == "OPTIONS_SELECTION_CHANGED")
+      assert(profile[7] == 0 and data[8].entry.selectionIndex == 0 and LastSelection() == 8)
+      trace[#trace + 1] = "notify"
+    end
+    local styleState, preview = observe(profile, "styleState"), observe(data, "preview")
+    SetSelectionState(styleState, preview, 8)
+    ClearSelection(7, true)
+    assert(LastSelection() == nil)
+    SetSelectionState(styleState, preview, 10)
+    ClearSelection(9, false)
+    assert(profile[9] == 0 and data[10].entry.index == 0 and LastSelection() == 10)
+    return table.concat(trace, ",")
+  "#;
+  let inline = sample.replace(
+    "local receiver = styleState\n      receiver[",
+    "styleState[",
+  );
+  for source in [sample, &inline] {
+    check_executable_roundtrip(source)?;
+    check(source, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn recovers_the_else_join_after_a_return_in_a_loop() -> Result<()> {
   let sample = r#"
     function ChooseUnit(bytes)

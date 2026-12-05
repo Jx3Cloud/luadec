@@ -2687,6 +2687,25 @@ fn following_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
   }
 }
 
+// A captured-table store can use the first temporary above a receiver
+// local. An adjacent, simple notification guard exposes that call base.
+fn field_store_before_guarded_call(following: &[(Stmt, Live)], slot: usize) -> bool {
+  let [.., (Stmt::If(test, yes, no), _), (Stmt::Set(to, from), _)] = following else {
+    return false;
+  };
+  let is_lower = |expr: &Expr| match expr {
+    Reg(r) | RetainedLocal(r) => *r < slot,
+    K(index) => *index < 256,
+    _ => false,
+  };
+  matches!((to.as_slice(), from.as_slice()), ([Field(table, key)], [value])
+    if matches!(table.as_ref(), Up(_)) && is_lower(key) && is_lower(value))
+    && matches!(test, Reg(r) | RetainedLocal(r) if *r < slot)
+    && [(yes, no), (no, yes)].into_iter().any(|(arm, other)| {
+      other.is_empty() && matches!(arm.as_slice(), [Stmt::Call { base, .. }] if *base == slot + 1)
+    })
+}
+
 // A call with an open last argument may still have its argument setup
 // between the callee lookup and the call in this simplification pass.
 fn following_open_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
@@ -3466,13 +3485,17 @@ fn simplify(
                   // A value read by the store can still reserve a local below
                   // the next call, even though the store is its last use.
                   (Stmt::Set(to, from), _) => {
+                    let receiver_used = matches!(to.as_slice(), [Field(receiver, _)]
+                      if matches!(receiver.as_ref(), Reg(src) if src == r));
                     (following_call_at(following, *r + 1)
                       || following_open_call_at(following, *r + 1))
                       && matches!(value, Call(..) | Method(..) | Field(..) | Global(_) | Up(_))
                       && (matches!((to.as_slice(), from.as_slice()),
                         ([Up(_) | Global(_) | Field(..)], [Reg(src)]) if src == r)
-                        || matches!(to.as_slice(), [Field(receiver, _)]
-                          if matches!(receiver.as_ref(), Reg(src) if src == r)))
+                        || receiver_used)
+                      || receiver_used
+                        && matches!(value, Up(_))
+                        && field_store_before_guarded_call(following, *r)
                   }
                   _ => false,
                 };
