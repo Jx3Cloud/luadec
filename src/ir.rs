@@ -872,16 +872,27 @@ impl<'a> Lift<'a> {
     {
       return false;
     }
-    let Some((5, argument_slot, _, _, argument)) = self.ins(pc - 2) else {
+    let reference = match self.ins(pc - 2) {
+      Some((5, argument_slot, _, _, argument)) if argument_slot == slot + 1 => {
+        Some((argument, pc - 2))
+      }
+      Some((0, argument_slot, _, _, _)) if argument_slot == slot + 1 && pc >= 3 => {
+        match self.ins(pc - 3) {
+          Some((5, callee_slot, _, _, callee)) if callee_slot == slot => Some((callee, pc - 3)),
+          _ => None,
+        }
+      }
+      _ => None,
+    };
+    let Some((constant, reference_pc)) = reference else {
       return false;
     };
-    if argument_slot != slot + 1 || argument >= target {
-      return false;
-    }
     // A direct assignment interns its global target before parsing the call.
     // Keep the result in a local when these first references show the reverse order.
     let first = self.first_constant_references();
-    first.get(argument) == Some(&(pc - 2)) && first.get(target) == Some(&pc)
+    constant < target
+      && first.get(constant) == Some(&reference_pc)
+      && first.get(target) == Some(&pc)
   }
   fn retains_assigned_field_receiver(&self, pc: usize, table: usize, result: usize) -> bool {
     // The first call assigns its result to an existing local. The next
@@ -1357,6 +1368,31 @@ impl<'a> Lift<'a> {
           } else {
             Reg(b)
           };
+          // A truthy literal after an equality test can be interned by the
+          // compiler even though both edges reach the same instruction.
+          if self.optimization == OptimizationLevel::Roundtrip
+            && op == 23
+            && a == 1
+            && single_test
+            && b.max(c) >= 256
+            && self.target(pc + 1) == Some(pc + 2)
+          {
+            let index = b.max(c) - 256;
+            let references = self.first_constant_references();
+            let unused = index + 1;
+            if references.get(index) == Some(&pc)
+              && references.get(unused) == Some(&usize::MAX)
+              && matches!(self.f.constants.get(unused), Some(Constant::String(_)))
+            {
+              body.push(Stmt::If(
+                binary("or", negate(cond), Expr::K(unused)),
+                vec![],
+                vec![],
+              ));
+              pc += 2;
+              continue;
+            }
+          }
           if op == 27 && dest == pc + 2 {
             // Both edges rejoin here. TESTSET copies the selected operand
             // only on its jump edge, and otherwise keeps the destination.

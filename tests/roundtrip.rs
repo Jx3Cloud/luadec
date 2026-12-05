@@ -188,6 +188,7 @@ fn keeps_nested_records_in_a_large_table_constructor() -> Result<()> {
   for sample in [
     format!("local target = _G\nlocal options = {constructor}\ntarget.generatedOptions = options"),
     format!("local target = _G\ntarget.generatedOptions = {constructor}"),
+    format!("generatedOptions = {constructor}"),
   ] {
     let mut original = Chunk::decode(&lua.load(&sample).into_function()?.dump(false))?;
     strip_debug(&mut original.main);
@@ -1080,6 +1081,51 @@ fn keeps_a_guard_local_when_the_next_guard_uses_a_higher_slot() -> Result<()> {
     assert!(before.constants == after.constants, "{source}");
   }
   Ok(())
+}
+
+#[test]
+fn preserves_constant_order_for_an_empty_branch_and_a_global_call_result() -> Result<()> {
+  let sample = r#"
+    function Mark(event)
+      if event == "ready" or "timeout" then Close() end
+    end
+    function Store()
+      local unused = InputA
+      local current = InputB
+      local result = Convert(current)
+      Saved = result
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function record(step) trace[#trace + 1] = step end
+      function Close() record("close") end
+      setmetatable(_G, {
+        __index = function(_, key)
+          record(key)
+          if key == "InputA" then return false end
+          if key == "InputB" then return 12 end
+          if key == "Convert" then
+            return function(value) record("convert"); return value + 5 end
+          end
+        end,
+        __newindex = function(env, key, value)
+          record(key)
+          rawset(env, key, value)
+        end,
+      })
+      Mark("ready")
+      Mark("other")
+      Store()
+      local steps = table.concat(trace, ",")
+      assert(Saved == 17 and steps == "close,close,InputA,InputB,Convert,convert,Saved")
+      return steps
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]

@@ -1197,6 +1197,28 @@ fn window_boundaries(body: &[Stmt]) -> Vec<usize> {
 }
 
 fn attach_exported_table(body: &mut Vec<Stmt>) {
+  // Rejoin a large literal with its global assignment when the constant
+  // order places the target before the first constructor key.
+  if let [Stmt::Set(destination, constructor), Stmt::Set(target, value), Stmt::Return { values, .. }] =
+    body.as_mut_slice()
+  {
+    if let ([Reg(destination)], [table @ Table { fields, .. }], [Global(0)], [Reg(source)]) = (
+      destination.as_slice(),
+      constructor.as_slice(),
+      target.as_slice(),
+      value.as_slice(),
+    ) {
+      if destination == source
+        && values.is_empty()
+        && matches!(fields.first(), Some((Some(K(1)), _)))
+        && table.reads() == Live::EMPTY
+      {
+        value[0] = std::mem::replace(&mut constructor[0], Nil);
+        body.remove(0);
+        return;
+      }
+    }
+  }
   let [Stmt::Set(receiver, input), Stmt::Set(destination, constructor), Stmt::Set(target, value), Stmt::Return { values, .. }] =
     body.as_mut_slice()
   else {
