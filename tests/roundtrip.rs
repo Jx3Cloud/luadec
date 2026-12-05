@@ -93,6 +93,57 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn retains_captured_table_receiver_below_later_calls() -> Result<()> {
+  let sample = r#"
+    local styleState = {}
+    function BindStyle(value)
+      styleState = value
+    end
+    function PreviewPattern(id, unused, color)
+      local receiver = styleState
+      receiver[STYLE_FIELDS.PATTERN] = id
+      ReadVisibility(id, STYLE_FIELDS.VISIBILITY_MASK)
+      ReadPalette(id, color)
+      StyleEditor.Close()
+    end
+  "#;
+  let exercise = r#"
+    local original, replacement = {}, {}
+    local trace = {}
+    BindStyle(original)
+    STYLE_FIELDS = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      if key == "PATTERN" then
+        BindStyle(replacement)
+        return 7
+      end
+      assert(original[7] == 21 and replacement[7] == nil)
+      return 9
+    end})
+    function ReadVisibility(id, mask)
+      assert(id == 21 and mask == 9)
+      trace[#trace + 1] = "hide"
+    end
+    function ReadPalette(id, color)
+      assert(id == 21 and color == 4)
+      trace[#trace + 1] = "dye"
+    end
+    StyleEditor = { Close = function() trace[#trace + 1] = "close" end }
+    PreviewPattern(21, nil, 4)
+    return table.concat(trace, ",")
+  "#;
+  let inline = sample.replace(
+    "local receiver = styleState\n      receiver[",
+    "styleState[",
+  );
+  for source in [sample, &inline] {
+    check_executable_roundtrip(source)?;
+    check(source, exercise, &["STYLE_FIELDS.PATTERN"])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn recovers_the_else_join_after_a_return_in_a_loop() -> Result<()> {
   let sample = r#"
     function ChooseUnit(bytes)

@@ -3408,7 +3408,7 @@ fn simplify(
                   (Stmt::Set(to, from), _) => {
                     (following_call_at(following, *r + 1)
                       || following_open_call_at(following, *r + 1))
-                      && matches!(value, Call(..) | Method(..) | Field(..) | Global(_))
+                      && matches!(value, Call(..) | Method(..) | Field(..) | Global(_) | Up(_))
                       && (matches!((to.as_slice(), from.as_slice()),
                         ([Up(_) | Global(_) | Field(..)], [Reg(src)]) if src == r)
                         || matches!(to.as_slice(), [Field(receiver, _)]
