@@ -10128,6 +10128,122 @@ fn preserves_field_locals_across_guard_exits_and_stores() -> Result<()> {
 }
 
 #[test]
+fn keeps_tested_locals_before_branch_constructors_and_stores() -> Result<()> {
+  let sample = r#"
+    function HandleClick()
+      local kind = Widget:GetName()
+      if kind == 'row' then
+        local path = Widget.path
+        local prompt = {
+          action = function() LoadFile(path) end,
+        }
+        ShowPrompt(prompt)
+      end
+    end
+
+    function Refresh(row)
+      local version = GetVersion(row)
+      if version == 12 then end
+      row.width = 1
+      row.height = 2
+      local score = row.Read('points', 12)
+      if score then row.score = score end
+    end
+
+    function Apply(id, target)
+      local member = GetMember(id)
+      local entry = GetEntry(id)
+      if not member and not entry then return end
+      local recipient = GetEntry(target)
+      if not recipient then return end
+      if member then
+        local source = member.id
+        local view = member.GetView()
+        if view then
+          local owner = view.GetOwner('list')
+          if owner then source = owner.id end
+        end
+        member.Update(source, member.count * 0.5)
+      elseif entry then
+        entry.count = entry.count - 2
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local kind, path, pending, trace = 'header', 'first.file', {}, {}
+      Widget = setmetatable({GetName = function(self)
+        assert(self == Widget)
+        trace[#trace + 1] = 'name/' .. kind
+        return kind
+      end}, {__index = function(_, key)
+        assert(key == 'path')
+        trace[#trace + 1] = 'path/' .. path
+        return path
+      end})
+      function ShowPrompt(prompt) pending[#pending + 1] = prompt.action end
+      function LoadFile(file) trace[#trace + 1] = 'load/' .. file end
+      HandleClick()
+      assert(#pending == 0)
+      kind = 'row'
+      HandleClick()
+      path = 'second.file'
+      HandleClick()
+      path = 'unselected.file'
+      pending[2]()
+      pending[1]()
+      assert(table.concat(trace, ',') == 'name/header,name/row,path/first.file,name/row,path/second.file,load/second.file,load/first.file')
+
+      trace = {}
+      local writes = {}
+      local row = setmetatable({Read = function(unit, scale)
+        assert(unit == 'points' and scale == 12)
+        trace[#trace + 1] = 'read'
+        return 0
+      end}, {__newindex = function(_, name, value)
+        writes[name] = value
+        trace[#trace + 1] = name
+      end})
+      function GetVersion(input)
+        assert(input == row)
+        trace[#trace + 1] = 'version'
+        return 12
+      end
+      Refresh(row)
+      assert(writes.width == 1 and writes.height == 2 and writes.score == 0)
+      assert(table.concat(trace, ',') == 'version,width,height,read,score')
+
+      trace = {}
+      local owner
+      local member = {id = 10, count = 8}
+      function member.GetView()
+        trace[#trace + 1] = 'view'
+        return {GetOwner = function(group) assert(group == 'list'); return owner end}
+      end
+      function member.Update(id, amount)
+        assert(amount == 4)
+        trace[#trace + 1] = 'update/' .. id
+      end
+      local entries = {saved = {count = 6}, recipient = {}}
+      function GetMember(id) if id == 'member' then return member end end
+      function GetEntry(id) return entries[id] end
+      Apply('missing', 'recipient')
+      Apply('member', 'missing')
+      Apply('member', 'recipient')
+      owner = {id = 20}
+      Apply('member', 'recipient')
+      Apply('saved', 'recipient')
+      assert(entries.saved.count == 4)
+      assert(table.concat(trace, ',') == 'view,update/10,view,update/20')
+      return 'checked'
+    "#,
+    &[" = Widget.path", " = GetVersion("],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_result_locals_before_branch_index_updates() -> Result<()> {
   let sample = r#"
     function Pick(model, slot, offset)

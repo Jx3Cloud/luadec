@@ -96,7 +96,9 @@ impl Lift<'_> {
       let jump = self.target(test + 1)?;
       // An empty arm leaves the next expression as evidence of the free slots.
       if jump == start && self.optimization == OptimizationLevel::Roundtrip {
-        return self.prepared_value_base(start, self.f.code.len());
+        return self
+          .prepared_value_base(start, self.f.code.len())
+          .or_else(|| self.continuing_base_after_stores(test, start));
       }
       // A comparison of existing operands leaves the tested call slot intact.
       if self.optimization == OptimizationLevel::Roundtrip
@@ -121,6 +123,7 @@ impl Lift<'_> {
           .or_else(|| self.comparison_base_after_reset(test, start, jump))
           .or_else(|| self.branch_base_after_writes(test, start, jump))
           .or_else(|| self.branch_base_after_nested_tests(test, start, jump))
+          .or_else(|| self.branch_base_before_field_local(start, jump))
           .or_else(|| self.boolean_choice_base(test, start, jump));
       }
 
@@ -143,6 +146,26 @@ impl Lift<'_> {
       }
     }
     None
+  }
+
+  fn branch_base_before_field_local(&self, start: usize, end: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    // A separate allocation above a field local reveals the slots
+    // occupied when entering the arm.
+    match self.ins(start)? {
+      (6, base, receiver, key, _) if receiver < base && key >= 256 && start + 1 < end => {
+        (self.prepared_value_base(start + 1, end) == Some(base + 1)).then_some(base)
+      }
+      (4 | 5, base, ..) if start + 2 < end => {
+        (matches!(self.ins(start + 1), Some((6, dst, receiver, key, _))
+          if dst == base && receiver == base && key >= 256)
+          && matches!(self.ins(start + 2), Some((10, table, ..)) if table == base + 1))
+        .then_some(base)
+      }
+      _ => None,
+    }
   }
 
   fn field_local_before_call(&self, start: usize) -> Option<usize> {
@@ -312,10 +335,15 @@ impl Lift<'_> {
     if self.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
-    let (26, tested, ..) = self.ins(test)? else {
+    let (28, tested, _, 2, _) = self.ins(test.checked_sub(1)?)? else {
       return None;
     };
-    if !matches!(self.ins(test.checked_sub(1)?), Some((28, result, _, 2, _)) if tested == result) {
+    let uses_result = match self.ins(test)? {
+      (26, input, ..) => input == tested,
+      (23..=25, _, left, right, _) => left == tested || right == tested,
+      _ => false,
+    };
+    if !uses_result {
       return None;
     }
 
