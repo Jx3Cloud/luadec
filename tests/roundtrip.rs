@@ -9925,6 +9925,66 @@ fn preserves_entry_initializers_and_reassigned_results() -> Result<()> {
 }
 
 #[test]
+fn keeps_first_use_member_keys_before_the_field_store() -> Result<()> {
+  let sample = r#"
+    function Snapshot(key, entry)
+      local saved = {}
+      saved.title = entry.title
+      local index = Config.GroupIndex(key)
+      saved.index = index
+      saved.flags = entry.flags
+      return saved
+    end
+
+    local config = Config
+    function CapturedSnapshot(key, entry)
+      local saved = {}
+      saved.title = entry.title
+      local index = config.GroupIndex(key)
+      saved.index = index
+      saved.flags = entry.flags
+      return saved
+    end
+
+    function InlineSnapshot(key, entry)
+      local saved = {}
+      saved.title = entry.title
+      saved.index = Config.GroupIndex(key)
+      saved.flags = entry.flags
+      return saved
+    end
+  "#;
+  let sample = format!(
+    r#"
+    Trace = {{}}
+    Config = setmetatable({{}}, {{__index = function(_, member)
+      assert(member == 'GroupIndex')
+      Trace[#Trace + 1] = member
+      return function(key) Trace[#Trace + 1] = key; return key * 10 end
+    end}})
+    {sample}
+    "#
+  );
+  check(
+    &sample,
+    r#"
+      local entry = setmetatable({}, {__index = function(_, field)
+        Trace[#Trace + 1] = field
+        return field
+      end})
+      for key, snapshot in ipairs({Snapshot, CapturedSnapshot, InlineSnapshot}) do
+        local saved = snapshot(key, entry)
+        assert(saved.title == 'title' and saved.flags == 'flags' and saved.index == key * 10)
+      end
+      assert(table.concat(Trace, ',') == 'title,GroupIndex,1,flags,title,GroupIndex,2,flags,title,GroupIndex,3,flags')
+      return 'checked'
+    "#,
+    &[" = Config.GroupIndex(", ".index = "],
+  )?;
+  check_executable_roundtrip(&sample)
+}
+
+#[test]
 fn preserves_slots_around_guarded_assignments() -> Result<()> {
   let sample = r#"
     function Open(id)

@@ -1230,6 +1230,20 @@ impl<'a> Lift<'a> {
       {
         earlier_argument || before_target(member - 256, setup)
       }
+      (0, Some((6, function, receiver, member, _)))
+        if function == result && receiver == result && member >= 256 =>
+      {
+        // A global or captured table can be loaded into the callee's own slot.
+        let Some(load) = setup.checked_sub(1) else {
+          return false;
+        };
+        let earlier_receiver = match self.ins(load) {
+          Some((5, dst, _, _, global)) if dst == result => before_target(global, load),
+          Some((4, dst, ..)) if dst == result => false,
+          _ => return false,
+        };
+        earlier_receiver || before_target(member - 256, setup) || earlier_argument
+      }
       _ => false,
     }
   }
