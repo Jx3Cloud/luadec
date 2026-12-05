@@ -1083,6 +1083,81 @@ fn keeps_a_guard_local_when_the_next_guard_uses_a_higher_slot() -> Result<()> {
 }
 
 #[test]
+fn keeps_consecutive_locals_before_publishing_a_capturing_function() -> Result<()> {
+  let sample = r#"
+    local reader = false
+    function PublishReader(owner)
+      BeforePublish("global")
+      local heading = "reader"
+      local version = 2
+      function LoadCase(member)
+        return owner.id + member.id
+      end
+    end
+    function PublishUpvalueReader(owner)
+      BeforePublish("upvalue")
+      local heading = "upvalue reader"
+      local entered = false
+      reader = function(member)
+        return owner.id + member.id
+      end
+    end
+    function ReadLocals(member)
+      return reader(member)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local order = {}
+      function BeforePublish(name) order[#order + 1] = name end
+      local first, second = {id = 10}, {id = 20}
+      PublishReader(first)
+      local saved = LoadCase
+      PublishReader(second)
+      assert(saved({id = 1}) == 11 and LoadCase({id = 1}) == 21)
+      PublishUpvalueReader(second)
+      second.id = 30
+      assert(saved({id = 1}) == 11 and ReadLocals({id = 2}) == 32)
+      return table.concat(order, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_nil_group_below_an_adjacent_scalar() -> Result<()> {
+  let sample = r#"
+    local layout = "progress.ini"
+    local kind = 1
+    local value, spare1, spare2 = nil
+    local cap = 4
+    function Configure(amount)
+      value = math.min(amount, cap)
+      return layout, kind
+    end
+    function Amount()
+      return value, cap
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local value, cap = Amount()
+      assert(value == nil and cap == 4)
+      local layout, kind = Configure(7)
+      assert(layout == "progress.ini" and kind == 1 and Amount() == 4)
+      Configure(2)
+      assert(Amount() == 2)
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_locals_below_published_tables_and_functions() -> Result<()> {
   let sample = r#"
     local slots, reader = {}, false

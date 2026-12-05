@@ -1271,7 +1271,12 @@ fn final_closure_argument_start(body: &[Stmt], capture: usize, pins: Live) -> Op
     .then_some(start)
 }
 
-fn capture_setup_start(body: &[Stmt], capture: usize, pins: Live) -> usize {
+fn capture_setup_start(
+  body: &[Stmt],
+  capture: usize,
+  pins: Live,
+  optimization: OptimizationLevel,
+) -> usize {
   if let Some(start) = final_closure_argument_start(body, capture, pins) {
     return start;
   }
@@ -1283,6 +1288,36 @@ fn capture_setup_start(body: &[Stmt], capture: usize, pins: Live) -> usize {
   else {
     return capture;
   };
+  if let (
+    [Reg(local)],
+    [K(_) | Bool(_) | Nil],
+    [Reg(closure)],
+    [Closure { base, .. }],
+    [Global(_) | Up(_)],
+    [Reg(stored)],
+  ) = (
+    target.as_slice(),
+    input.as_slice(),
+    result.as_slice(),
+    value.as_slice(),
+    field.as_slice(),
+    source.as_slice(),
+  ) {
+    if optimization == OptimizationLevel::Roundtrip
+      && !pins.contains(*local)
+      && *base == *local + 1
+      && closure == base
+      && closure == stored
+    {
+      // Adjacent scalar declarations reserve the slots below the allocation.
+      // Keep the entire consecutive group with the closure store.
+      let adjacent = body[..start].iter().rev().zip((0..*local).rev())
+        .take_while(|(stmt, slot)| !pins.contains(*slot) && matches!(stmt, Stmt::Set(to, from)
+          if matches!((to.as_slice(), from.as_slice()), ([Reg(r)], [K(_) | Bool(_) | Nil]) if r == slot)))
+        .count();
+      return start - adjacent;
+    }
+  }
   if matches!(
     (target.as_slice(), input.as_slice(), result.as_slice(), value.as_slice(), field.as_slice(), source.as_slice()),
     ([Reg(receiver)], [Global(_)], [Reg(closure)], [Closure { .. }], [Field(base, key)], [Reg(stored)])
@@ -1335,7 +1370,7 @@ pub fn block(
     let captures_changed = previous != Some(pins);
     if captures_changed || periodic {
       let start = if captures_changed {
-        let setup = capture_setup_start(body, i, pins);
+        let setup = capture_setup_start(body, i, pins, optimization);
         if segments
           .last()
           .is_some_and(|(previous, ..)| setup < *previous)
@@ -2128,7 +2163,7 @@ fn simplify(
             Stmt::Set(to, from) => {
               let used = next.free_registers();
               matches!((slots.last(), to.as_slice(), from.as_slice()),
-                (Some(Reg(last)), [Reg(dst)], [Field(..) | Call(..) | Method(..)]) if *dst == *last + 1)
+                (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1)
                 && slots
                   .iter()
                   .all(|slot| matches!(slot, Reg(r) if !used.contains(*r)))
