@@ -2279,6 +2279,25 @@ fn branch_updates_outer_local_before_call_results(arm: &[Stmt], guard: usize) ->
       .all(|(offset, target)| matches!(target, Reg(result) if *result == guard + 1 + offset))
 }
 
+// An outer-local update can leave the comparison operand reserved below
+// the temporaries for a second test in the loop body.
+fn loop_branch_reserves_guard(arm: &[Stmt], guard: usize, outer: Live, cells: Live) -> bool {
+  let [update @ Stmt::Set(targets, _), setup @ .., Stmt::Set(result, call), Stmt::If(test, ..)] =
+    arm
+  else {
+    return false;
+  };
+  matches!(targets.as_slice(), [Reg(slot)] if outer.contains(*slot))
+    && uses_only_lower_registers(update, guard, cells)
+    && setup.iter().all(|stmt| {
+      matches!(stmt, Stmt::Set(to, _)
+      if matches!(to.as_slice(), [Reg(slot)] if *slot > guard))
+    })
+    && matches!((result.as_slice(), call.as_slice()),
+      ([Reg(slot)], [Call(..) | Method(..)]) if *slot == guard + 1)
+    && choice_tests_register(test, guard + 1)
+}
+
 // Method preparation can still contain the receiver copy before SELF is folded.
 fn following_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
   match following {
@@ -2291,8 +2310,14 @@ fn following_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
     {
       true
     }
-    [.., (Stmt::Set(to, from), _)] => matches!((to.as_slice(), from.as_slice()),
-      ([Reg(base)], [Call(..) | Method(..)]) if *base == slot),
+    [.., (Stmt::Set(to, from), _)] => {
+      matches!(from.as_slice(), [Call(..) | Method(..)])
+        && !to.is_empty()
+        && to
+          .iter()
+          .enumerate()
+          .all(|(offset, target)| matches!(target, Reg(dst) if *dst == slot + offset))
+    }
     [.., (Stmt::Call { base, .. }, _)] => *base == slot,
     _ => false,
   }
@@ -2388,6 +2413,20 @@ fn simplify(
     };
     match s {
       Stmt::If(test, a, b) => {
+        if keep_unused_initializers && loop_outer_slots != Live::EMPTY {
+          if let Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right) = test {
+            for operand in [left, right] {
+              if let Reg(slot) = operand.as_ref() {
+                if [&*a, &*b]
+                  .iter()
+                  .any(|arm| loop_branch_reserves_guard(arm, *slot, loop_outer_slots, cells))
+                {
+                  **operand = RetainedLocal(*slot);
+                }
+              }
+            }
+          }
+        }
         simplify_arm(a, Some(test));
         simplify_arm(b, Some(test));
       }
@@ -2621,7 +2660,7 @@ fn simplify(
                   || (loop_outer_slots | branch_inputs).contains(*r)
                     && matches!(value, K(_) | Bool(_) | Nil)
                   || loop_outer_slots.contains(*r)
-                    && matches!(value, Reg(source) if iterator_values.contains(*source)));
+                    && matches!(value, Reg(source) if (iterator_values | branch_inputs).contains(*source)));
               // The receiver copy from SELF remains until the method call is folded.
               let following_assignment = match rev.as_slice() {
                 [.., (call @ Stmt::Set(to, from), _), (Stmt::Set(receiver, _), _)]

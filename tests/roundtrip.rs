@@ -3105,6 +3105,130 @@ fn retains_a_scalar_write_to_a_local_read_in_the_other_branch() -> Result<()> {
 }
 
 #[test]
+fn retains_a_copy_from_a_loop_branch_input_to_an_outer_local() -> Result<()> {
+  let sample = r#"
+    function HighestScore(rows)
+      local best, selected = 0, nil
+      for _, row in ipairs(rows) do
+        local candidate = ReadEntry(row)
+        local score = ScoreEntry(candidate)
+        if score > best then
+          best = score
+          selected = candidate
+        end
+      end
+      return best
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      function ReadEntry(score)
+        trace[#trace + 1] = "entry:" .. score
+        return {score = score}
+      end
+      function ScoreEntry(entry)
+        trace[#trace + 1] = "score:" .. entry.score
+        return entry.score
+      end
+      assert(HighestScore({}) == 0)
+      assert(HighestScore({4, 2, 7}) == 7)
+      local result = table.concat(trace, ",")
+      assert(result == "entry:4,score:4,entry:2,score:2,entry:7,score:7")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_field_receiver_slot_before_multiple_call_results() -> Result<()> {
+  let sample = r#"
+    function DrawPreview(panel, score)
+      local image = panel:Lookup("Image")
+      image.description = FormatScore(score)
+      local path, frame = PreviewTexture(score)
+      panel:Draw(path, frame)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, image = {}, {}
+      local panel = {}
+      function panel:Lookup(name)
+        assert(self == panel and name == "Image")
+        trace[#trace + 1] = "lookup"
+        return image
+      end
+      function FormatScore(score)
+        trace[#trace + 1] = "format:" .. score
+        return "score=" .. score
+      end
+      function PreviewTexture(score)
+        assert(image.description == "score=" .. score)
+        trace[#trace + 1] = "texture:" .. score
+        return "image", score + 2
+      end
+      function panel:Draw(path, frame)
+        assert(self == panel and path == "image")
+        trace[#trace + 1] = "draw:" .. frame
+      end
+      DrawPreview(panel, 7)
+      local result = table.concat(trace, ",")
+      assert(result == "lookup,format:7,texture:7,draw:9")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_loop_comparison_local_below_a_nested_call() -> Result<()> {
+  let sample = r#"
+    local categories = {EXPLORE = 7}
+    function Explore(rows)
+      local total, acquired = 0, 0
+      for _, sample in pairs(rows) do
+        for _, source in pairs(sample.sources) do
+          local kind = tonumber(source)
+          if kind == categories.EXPLORE then
+            total = total + 1
+            if Acquired(sample.id) then acquired = acquired + 1 end
+          end
+        end
+      end
+      return total, acquired
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local checks = {}
+      function Acquired(id)
+        checks[id] = (checks[id] or 0) + 1
+        return id == 184
+      end
+      local total, acquired = Explore({})
+      assert(total == 0 and acquired == 0 and next(checks) == nil)
+      total, acquired = Explore({
+        {id = 184, sources = {"7", "5", "7"}},
+        {id = 213, sources = {"7", "6"}},
+        {id = 251, sources = {"5"}},
+      })
+      assert(total == 3 and acquired == 2)
+      assert(checks[184] == 2 and checks[213] == 1 and checks[251] == nil)
+      return total .. "/" .. acquired
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_scalar_initializer_before_a_copy_into_the_same_local() -> Result<()> {
   let sample = r#"
     function Choose(panel, input)
