@@ -2292,6 +2292,32 @@ fn following_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
   }
 }
 
+// A call with an open last argument may still have its argument setup
+// between the callee lookup and the call in this simplification pass.
+fn following_open_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
+  let mut statements = following.iter().rev();
+  if !matches!(statements.next(), Some((Stmt::Set(to, from), _))
+    if matches!((to.as_slice(), from.as_slice()), ([Reg(base)], [Global(_) | Up(_)]) if *base == slot))
+  {
+    return false;
+  }
+  for (stmt, _) in statements {
+    match stmt {
+      Stmt::Set(to, _) if matches!(to.as_slice(), [Reg(temp)] if *temp > slot) => continue,
+      Stmt::Call {
+        base,
+        expression: Call(callee, args),
+      } => {
+        return *base == slot
+          && matches!(&**callee, Reg(callee) if *callee == slot)
+          && matches!(args.last(), Some(Spread(_)));
+      }
+      _ => break,
+    }
+  }
+  false
+}
+
 fn simplify(
   body: &mut Vec<Stmt>,
   exit: Live,
@@ -2477,6 +2503,8 @@ fn simplify(
               let used = next.free_registers();
               let reserves_next_slot = matches!((slots.last(), to.as_slice(), from.as_slice()),
                 (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1);
+              let before_table = matches!((slots.last(), to.as_slice(), from.as_slice()),
+                (Some(Reg(last)), [Reg(dst)], [Table { base, .. }]) if *dst == *last + 1 && base == dst);
               // Copies directly above the nil group can mark where the
               // branch allocated locals that receive their values later.
               let before_copies = matches!(slots.last(), Some(Reg(last)) if
@@ -2489,7 +2517,7 @@ fn simplify(
                 && slots
                   .iter()
                   .all(|slot| matches!(slot, Reg(r) if !live.contains(*r)));
-              (reserves_next_slot || before_copies)
+              (reserves_next_slot || before_table || before_copies)
                 && slots
                   .iter()
                   .all(|slot| matches!(slot, Reg(r) if !used.contains(*r)))
@@ -2872,7 +2900,8 @@ fn simplify(
                   // A value read by the store can still reserve a local below
                   // the next call, even though the store is its last use.
                   (Stmt::Set(to, from), _) => {
-                    following_call_at(following, *r + 1)
+                    (following_call_at(following, *r + 1)
+                      || following_open_call_at(following, *r + 1))
                       && matches!(value, Call(..) | Method(..) | Field(..) | Global(_))
                       && (matches!((to.as_slice(), from.as_slice()),
                         ([Up(_) | Global(_) | Field(..)], [Reg(src)]) if src == r)

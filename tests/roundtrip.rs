@@ -1807,6 +1807,43 @@ fn retains_a_nil_group_below_an_adjacent_scalar() -> Result<()> {
 }
 
 #[test]
+fn retains_a_nil_group_before_an_adjacent_table() -> Result<()> {
+  let sample = r#"
+    module("TaskRegistry", package.seeall)
+    local spare, active
+    local sizes = {}
+
+    function Store(member, value)
+      active = member
+      sizes[member] = value
+    end
+
+    function Current()
+      return active, sizes[active]
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local member, value = TaskRegistry.Current()
+      assert(member == nil and value == nil)
+      TaskRegistry.Store("Ari", 7)
+      member, value = TaskRegistry.Current()
+      assert(member == "Ari" and value == 7)
+      TaskRegistry.Store("Bo", 9)
+      member, value = TaskRegistry.Current()
+      assert(member == "Bo" and value == 9)
+      TaskRegistry.Store("Ari", nil)
+      member, value = TaskRegistry.Current()
+      assert(member == "Ari" and value == nil)
+      return member
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_locals_below_published_tables_and_functions() -> Result<()> {
   let sample = r#"
     local slots, reader = {}, false
@@ -9626,6 +9663,55 @@ fn preserves_a_global_read_below_the_call_after_an_upvalue_store() -> Result<()>
     return actual
   "#;
   check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_a_stored_local_below_the_call_with_expanded_arguments() -> Result<()> {
+  let sample = r#"
+    local search
+    function Refresh()
+      local query = widget.search:GetText()
+      search = query
+      Render(widget.search:GetParent())
+    end
+
+    function SearchText()
+      return search
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local parent = {}
+      local text
+      widget = {search = {}}
+      function widget.search:GetText()
+        trace[#trace + 1] = "text"
+        return text
+      end
+      function widget.search:GetParent()
+        assert(SearchText() == text)
+        trace[#trace + 1] = "parent"
+        return parent, nil, text
+      end
+      function Render(...)
+        assert(select('#', ...) == 3)
+        local container, missing, result = ...
+        assert(container == parent and missing == nil and result == text)
+        trace[#trace + 1] = result
+      end
+      text = "Ari"
+      Refresh()
+      text = "Bo"
+      Refresh()
+      local actual = table.concat(trace, ",")
+      assert(actual == "text,parent,Ari,text,parent,Bo")
+      return actual
+    "#,
+    &[],
+  )?;
   check_executable_roundtrip(sample)
 }
 
