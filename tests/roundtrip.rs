@@ -4941,6 +4941,80 @@ fn keeps_an_assigned_call_result_as_the_following_field_receiver() -> Result<()>
 }
 
 #[test]
+fn solves_materialized_lookups_and_explicit_value_branches() -> Result<()> {
+  let sample = r#"
+    function Lookup(obj, key, probe, seed)
+      local selected = seed
+      if probe("enabled") then
+        selected = obj[obj.lookup]
+        selected = selected or obj.other
+      end
+      return selected
+    end
+
+    function ChooseClosure(obj, key, probe, seed)
+      local selected = seed
+      if probe("enabled") then
+        selected = function() return probe("value") end
+      else
+        selected = obj[key]
+      end
+      return selected
+    end
+
+    function CanProceed(obj, key, probe, seed)
+      local selected = seed
+      if probe("enabled") then
+        selected = probe("fallback") or probe("last")
+      else
+        selected = true
+      end
+      return selected
+    end
+  "#;
+  let exercise = r#"
+    local trace, enabled, result = {}, true, false
+    local obj = setmetatable({}, { __index = function(_, key)
+      trace[#trace + 1] = "get:" .. key
+      if key == "lookup" then return "key" end
+      if key == "key" then return result end
+      return "other"
+    end })
+    local function probe(label)
+      trace[#trace + 1] = label
+      if label == "enabled" then return enabled end
+      if label == "value" then return 2, 3 end
+      if label == "last" then return "ready" end
+    end
+    assert(Lookup(obj, "key", probe, "seed") == "other")
+    result = 0
+    assert(Lookup(obj, "key", probe, "seed") == 0)
+    local read = ChooseClosure(obj, "key", probe, nil)
+    local first, second = read()
+    assert(first == 2 and second == 3)
+    assert(CanProceed(obj, "key", probe, nil) == "ready")
+    enabled = false
+    assert(ChooseClosure(obj, "key", probe, nil) == 0)
+    assert(CanProceed(obj, "key", probe, nil) == true)
+    local order = table.concat(trace, ",")
+    assert(order == "enabled,get:lookup,get:key,get:other,enabled,get:lookup,get:key,enabled,value,enabled,fallback,last,enabled,get:key,enabled")
+    return order
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn solves_separate_logical_assignments_and_guards_before_else() -> Result<()> {
   let sample = r#"
     function Initialize(mode, obj)

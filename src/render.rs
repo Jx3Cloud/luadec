@@ -1,6 +1,6 @@
 //! Render structured IR in lexical scopes. A prototype with unstructured
 //! edges shares upvalue cells with its surrounding lexical functions.
-use crate::func::{Chunk, Constant, Layout};
+use crate::func::{Chunk, Constant, Function, Layout};
 use crate::ir::{binary, global_name, invert_guard, negate, Capture, Expr, Node, Stmt, UnaryOp};
 use crate::registers::Registers;
 use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
@@ -35,7 +35,9 @@ pub(crate) struct RenderSite(*const Stmt, LayoutChoice);
 enum LayoutChoice {
   BranchLocals,
   GuardedAssignment,
-  LogicalInitializer(usize),
+  LogicalAssignmentSplit(usize),
+  LogicalValueBranches,
+  LogicalValueBranchesSwapped,
   Receiver,
   ReturningLoop,
   ReuseLocals,
@@ -328,6 +330,86 @@ fn has_logical_initializer_boundary(code: &[u32], dst: usize, op: &str) -> bool 
           && code.get(next).copied().is_some_and(test)
           && code.get(next + 1).is_some_and(|word| word & 63 == 22)
       })
+  })
+}
+
+fn has_field_assignment_boundary(code: &[u32], dst: usize, op: &str) -> bool {
+  use crate::source::fields;
+  // The lookup already writes the destination before Lua tests it.
+  code.windows(3).any(|words| {
+    matches!(fields(words[0]), (6, slot, ..) if slot == dst)
+      && matches!(fields(words[1]), (26, slot, _, sense, _) if slot == dst && (sense != 0) == (op == "or"))
+      && words[2] & 63 == 22
+  })
+}
+
+fn logical_value_branches(value: &Expr, f: &Function, dst: usize) -> Option<(Expr, Expr, Expr)> {
+  use crate::source::fields;
+  use Expr::{Binary, Bool, Closure, Table};
+  let Binary(op @ ("and" | "or"), left, right, _) = value else {
+    return None;
+  };
+  if *op == "or" {
+    if let Binary("and", test, yes, _) = left.as_ref() {
+      // A constructor or closure is always truthy, so the other arm
+      // cannot run after evaluating it.
+      let copied = || {
+        f.code.windows(2).any(|words| {
+          matches!(fields(words[0]), (0, to, from, ..) if to == dst && from > dst)
+            && words[1] & 63 == 22
+        })
+      };
+      let stored = match yes.as_ref() {
+        Table { .. } => copied(),
+        Closure {
+          prototype,
+          captures,
+          ..
+        } => {
+          // CLOSURE can write the destination directly. Its upvalue
+          // binding words precede the jump over the fallback.
+          f.code.iter().enumerate().any(|(pc, &word)| {
+            matches!(fields(word), (36, slot, _, _, child) if slot == dst && child == *prototype)
+              && f
+                .code
+                .get(pc + 1 + captures.len())
+                .is_some_and(|word| word & 63 == 22)
+          }) || copied()
+        }
+        _ => false,
+      };
+      if stored {
+        return Some((
+          test.as_ref().clone(),
+          yes.as_ref().clone(),
+          right.as_ref().clone(),
+        ));
+      }
+    }
+  }
+  let truth = *op == "or";
+  if !f.code.iter().any(|&word| {
+    matches!(fields(word), (2, slot, literal, 0, _) if slot == dst && literal == usize::from(truth))
+  }) {
+    return None;
+  }
+  // A Boolean operand can short circuit the expression with a known
+  // value. Keep the rest of the chain lazy in the other arm.
+  let mut terms = Vec::new();
+  logical_terms(value, op, &mut terms);
+  let [head, rest, tail @ ..] = terms.as_slice() else {
+    return None;
+  };
+  if !head.is_boolean() {
+    return None;
+  }
+  let fallback = tail.iter().fold((*rest).clone(), |left, right| {
+    binary(op, left, (*right).clone())
+  });
+  Some(if truth {
+    ((*head).clone(), Bool(true), fallback)
+  } else {
+    ((*head).clone(), fallback, Bool(false))
   })
 }
 
@@ -797,6 +879,26 @@ impl Render<'_> {
     declare(self, n.entry_locals);
     declared |= n.entry_locals;
     for (index, stmt) in body.iter().enumerate() {
+      if let Stmt::Return {
+        base: Some(dst),
+        values,
+      } = stmt
+      {
+        if let [value @ Expr::Binary("and" | "or", ..)] = values.as_slice() {
+          if declared.contains(*dst)
+            && !n.captured.contains(*dst)
+            && stmt.free_registers() & !declared == Registers::EMPTY
+            && self.render_logical_value_branches(stmt, *dst, value, n, s, id, level)?
+          {
+            let ret = Stmt::Return {
+              base: Some(*dst),
+              values: vec![Expr::Reg(*dst)],
+            };
+            self.statement_in_block(&ret, n, s, id, level, false, index + 1 < body.len())?;
+            continue;
+          }
+        }
+      }
       if let [Stmt::Repeat(_, _, None, _), exit @ Stmt::Return { .. }] = &body[index..] {
         let locals = (stmt.free_registers() | exit.free_registers()) & !declared;
         if self.returning_loop(&body[index..], locals, n, s, id, level)? {
@@ -1219,6 +1321,48 @@ impl Render<'_> {
     };
     Ok(parts.join(&separator))
   }
+  fn render_logical_value_branches(
+    &mut self,
+    stmt: &Stmt,
+    dst: usize,
+    value: &Expr,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    if self.choices.is_none() || s.cells.contains_key(&dst) {
+      return Ok(false);
+    }
+    let Some((test, yes, no)) = logical_value_branches(value, n.f, dst) else {
+      return Ok(false);
+    };
+    let forward = self
+      .choose(stmt, LayoutChoice::LogicalValueBranches, id)
+      .is_some();
+    let swapped = self
+      .choose(stmt, LayoutChoice::LogicalValueBranchesSwapped, id)
+      .is_some();
+    if !forward && !swapped {
+      return Ok(false);
+    }
+    let (test, yes, no) = if swapped {
+      (invert_guard(test), no, yes)
+    } else {
+      (test, yes, no)
+    };
+    let name = s.register(dst)?.read();
+    let test = self.condition(&test, n, s, id, level)?;
+    self.line(level, &format!("if {test} then"));
+    let yes = self.expr(&yes, n, s, id, level + 1)?;
+    self.line(level + 1, &format!("{name} = {yes}"));
+    self.line(level, "else");
+    let no = self.expr(&no, n, s, id, level + 1)?;
+    self.line(level + 1, &format!("{name} = {no}"));
+    self.line(level, "end");
+    Ok(true)
+  }
+
   fn statement(
     &mut self,
     stmt: &Stmt,
@@ -1232,38 +1376,56 @@ impl Render<'_> {
     let text = match stmt {
       Stmt::Set(lhs, rhs) => {
         let local = local || self.scoped_initializers.contains(&std::ptr::from_ref(stmt));
-        if local && self.choices.is_some() {
+        if self.choices.is_some() {
           if let ([Reg(dst)], [value @ Binary(op @ ("or" | "and"), ..)]) =
             (lhs.as_slice(), rhs.as_slice())
           {
             let mut terms = Vec::new();
             logical_terms(value, op, &mut terms);
-            if terms.len() > 2 && has_logical_initializer_boundary(&n.f.code, *dst, op) {
-              let cuts: Vec<_> = (2..terms.len())
-                .filter(|&cut| {
-                  self
-                    .choose(stmt, LayoutChoice::LogicalInitializer(cut), id)
-                    .is_some()
-                })
-                .collect();
-              if !cuts.is_empty() {
-                let name = s.register(*dst)?.read();
-                let mut first = 0;
-                for end in cuts.into_iter().chain([terms.len()]) {
-                  let (initial, rest, declaration) = if first == 0 {
-                    (terms[0].clone(), &terms[1..end], "local ")
-                  } else {
-                    (Reg(*dst), &terms[first..end], "")
-                  };
-                  let value = rest
-                    .iter()
-                    .fold(initial, |left, right| binary(op, left, (*right).clone()));
-                  let value = self.expr(&value, n, s, id, d)?;
-                  self.line(d, &format!("{declaration}{name} = {value}"));
-                  first = end;
-                }
-                return Ok(());
+            let cuts = if local
+              && terms.len() > 2
+              && has_logical_initializer_boundary(&n.f.code, *dst, op)
+            {
+              2..terms.len()
+            } else if !local
+              && matches!(terms.first(), Some(Field(..)))
+              && !n.captured.contains(*dst)
+              && !s.cells.contains_key(dst)
+              && terms[1..].iter().all(|term| !term.reads().contains(*dst))
+              && has_field_assignment_boundary(&n.f.code, *dst, op)
+            {
+              1..2
+            } else {
+              0..0
+            };
+            let cuts: Vec<_> = cuts
+              .filter(|&cut| {
+                self
+                  .choose(stmt, LayoutChoice::LogicalAssignmentSplit(cut), id)
+                  .is_some()
+              })
+              .collect();
+            if !cuts.is_empty() {
+              let name = s.register(*dst)?.read();
+              let mut first = 0;
+              for end in cuts.into_iter().chain([terms.len()]) {
+                let (initial, rest) = if first == 0 {
+                  (terms[0].clone(), &terms[1..end])
+                } else {
+                  (Reg(*dst), &terms[first..end])
+                };
+                let value = rest
+                  .iter()
+                  .fold(initial, |left, right| binary(op, left, (*right).clone()));
+                let value = self.expr(&value, n, s, id, d)?;
+                let declaration = if first == 0 && local { "local " } else { "" };
+                self.line(d, &format!("{declaration}{name} = {value}"));
+                first = end;
               }
+              return Ok(());
+            }
+            if !local && self.render_logical_value_branches(stmt, *dst, value, n, s, id, d)? {
+              return Ok(());
             }
           }
         }
