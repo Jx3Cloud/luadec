@@ -1620,6 +1620,15 @@ impl<'a> Lift<'a> {
     }
     (next, reads, constant_stores)
   }
+  fn nil_store_reuses_top_slot(&self, pc: usize, end: usize, last: usize) -> bool {
+    let following = pc + 2;
+    (following < end)
+      && matches!(self.ins(pc + 1), Some((7 | 8, source, ..)) if source == last)
+      && self.assignment_reuse_base(following, end, false) == Some(last)
+      && !self.captured_at(pc).contains(last)
+      && !self.live_at(following).contains(last)
+      && !self.has_external_entry(pc, following + 1)
+  }
   fn terminal_assignment_base(&self, pc: usize, next: usize, end: usize) -> Option<usize> {
     let base = match self.ins(pc)? {
       (9, _, _, source, _) if source < 256 => source,
@@ -1642,15 +1651,17 @@ impl<'a> Lift<'a> {
       _ => None,
     }
   }
-  fn reversed_assignment_keys(&self, start: usize, end: usize, references: &[usize]) -> bool {
-    // Lua interns the indexed targets from left to right and writes them
-    // from right to left. Fresh keys record that order even at a return.
+  fn reversed_assignment_names(&self, start: usize, end: usize, references: &[usize]) -> bool {
+    // Lua interns global names and field keys from left to right and
+    // writes their targets from right to left. Fresh names preserve this
+    // evidence even without a following operand allocation.
     let mut previous = None;
     for pc in start..end {
-      let Some((9, _, key @ 256.., _, _)) = self.ins(pc) else {
-        continue;
+      let index = match self.ins(pc) {
+        Some((7, _, _, _, name)) => name,
+        Some((9, _, key @ 256.., _, _)) => key - 256,
+        _ => continue,
       };
-      let index = key - 256;
       if references.get(index) == Some(&pc) {
         if previous.is_some_and(|higher| higher > index) {
           return true;
@@ -2576,6 +2587,7 @@ impl<'a> Lift<'a> {
         Some(args)
       };
       let mut next = pc + 1;
+      let mut completed_constructor = false;
       let assign = |e| Stmt::Set(vec![Reg(a)], vec![e]);
       let stmt = match op {
         0 => {
@@ -2599,7 +2611,25 @@ impl<'a> Lift<'a> {
           next += usize::from(c != 0);
           assign(Expr::Bool(b != 0))
         }
-        3 => Stmt::Set(regs(a, b.checked_sub(a)? + 1), vec![Expr::Nil]),
+        3 => {
+          let count = b.checked_sub(a)? + 1;
+          if count > 1
+            && self.optimization == OptimizationLevel::Roundtrip
+            && self.nil_store_reuses_top_slot(pc, end, b)
+          {
+            // Lua can merge the local initialization and the nil temporary
+            // used by the next store into one LOADNIL range.
+            body.push(Stmt::Set(
+              regs(a, count - 1),
+              vec![Expr::RetainedLiteral(Box::new(Expr::Nil))],
+            ));
+            assignment_origins.clear();
+            assignment_origins.push((body.len(), pc));
+            Stmt::Set(vec![Reg(b)], vec![Expr::Nil])
+          } else {
+            Stmt::Set(regs(a, count), vec![Expr::Nil])
+          }
+        }
         4 => assign(Expr::Up(b)),
         5 => assign(Expr::Global(bx)),
         6 => {
@@ -2708,7 +2738,9 @@ impl<'a> Lift<'a> {
             0 => c as u64,
             exponent => (1u64 << (exponent - 1)).saturating_mul((8 + (c & 7)) as u64),
           };
-          if self.all_captures & !Registers::below(a) != Registers::EMPTY {
+          let follows_nil_operands = self.optimization == OptimizationLevel::Roundtrip
+            && matches!(body.last(), Some(Stmt::Set(_, values)) if matches!(values.as_slice(), [Expr::Nil]));
+          if follows_nil_operands || self.all_captures & !Registers::below(a) != Registers::EMPTY {
             table_origins.insert(a, (statement_start, pc));
           }
           assign(Expr::Table {
@@ -3169,9 +3201,11 @@ impl<'a> Lift<'a> {
             (!self.has_external_entry(first, next)).then_some((index, first, constructor))
           });
           candidate.map_or(list, |(index, first, constructor)| {
+            completed_constructor = true;
             body.truncate(index);
             offsets.retain(|&head, _| head <= first);
             table_origins.retain(|_, (at, _)| *at <= index);
+            assignment_origins.retain(|&(at, _)| at <= index);
             constructor
           })
         }
@@ -3248,7 +3282,10 @@ impl<'a> Lift<'a> {
         if single_literal && self.releases_literal_slot(pc, end, a) {
           Stmt::Locals(slot(a), vec![stmt], LocalScopeEnd::BeforeReuse)
         } else if single_literal && self.guard_reserves_literal_slot(pc, end, a)
-          || op == 3 && a < b && self.call_reassigns_nil_group(pc, end, a, b)
+          || op == 3
+            && a < b
+            && (self.call_reassigns_nil_group(pc, end, a, b)
+              || self.field_store_reuses_slot_above_nil_group(pc, end, a, b))
         {
           let Stmt::Set(to, mut values) = stmt else {
             unreachable!();
@@ -3274,7 +3311,7 @@ impl<'a> Lift<'a> {
       }
       let returns = matches!(stmt, Stmt::Return { .. });
       let terminates = returns || matches!(stmt, Stmt::Break);
-      let raw_setup = operand_setup && matches!(stmt, Stmt::Set(..));
+      let raw_setup = (operand_setup || completed_constructor) && matches!(stmt, Stmt::Set(..));
       let raw_assignment = self.optimization == OptimizationLevel::Roundtrip && raw_setup;
       self.push_statement(&mut body, stmt, next, end);
       if raw_assignment
@@ -3351,7 +3388,7 @@ impl<'a> Lift<'a> {
                 && match &assignment {
                   Stmt::Set(targets, values) => {
                     let references = self.first_constant_references();
-                    (reused.is_some() || self.reversed_assignment_keys(first, next, references))
+                    (reused.is_some() || self.reversed_assignment_names(first, next, references))
                       && crate::simplify::assignment_constants_in_order(
                         &body[..start],
                         targets,

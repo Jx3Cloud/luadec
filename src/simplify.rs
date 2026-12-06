@@ -4620,6 +4620,11 @@ fn simplify_with_prepared_suffix(
                 (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | RetainedLiteral(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1);
               let before_table = matches!((slots.last(), to.as_slice(), from.as_slice()),
                 (Some(Reg(last)), [Reg(dst)], [Table { base, .. }]) if *dst == *last + 1 && base == dst);
+              let before_stored_value = matches!(
+                (slots.last(), to.as_slice(), from.as_slice()),
+                (Some(Reg(last)), [Global(_) | Up(_) | Field(..)],
+                  [Table { base, .. } | Closure { base, .. }]) if *base == *last + 1
+              );
               // Copies directly above the nil group can mark where the
               // branch allocated locals that receive their values later.
               let before_copies = matches!(slots.last(), Some(Reg(last)) if
@@ -4643,7 +4648,7 @@ fn simplify_with_prepared_suffix(
               fills_first
                 || returned_from_group
                 || before_branch_results
-                || (reserves_next_slot || before_table || before_copies)
+                || (reserves_next_slot || before_table || before_stored_value || before_copies)
                   && slots
                     .iter()
                     .all(|slot| matches!(slot, Reg(r) if !used.contains(*r)))
@@ -4740,8 +4745,11 @@ fn simplify_with_prepared_suffix(
                 && match following_assignment {
                   Some(Stmt::Set(to, from)) => match (to.as_slice(), from.as_slice()) {
                     // LOADNIL can initialize several locals in one instruction.
-                    ([Reg(next), _, ..], [Nil])
-                      if keep_unused_initializers && matches!(value, K(_) | Bool(_) | Nil) =>
+                    ([Reg(next), _, ..], [initial])
+                      if keep_unused_initializers
+                        && matches!(value, K(_) | Bool(_) | Nil)
+                        && (matches!(initial, Nil)
+                          || matches!(initial, RetainedLiteral(value) if matches!(value.as_ref(), Nil))) =>
                     {
                       *next == *r + 1
                         && to.iter().enumerate().all(

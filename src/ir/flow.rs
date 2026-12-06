@@ -553,6 +553,57 @@ impl Lift<'_> {
     false
   }
 
+  pub(super) fn field_store_reuses_slot_above_nil_group(
+    &self,
+    pc: usize,
+    end: usize,
+    first: usize,
+    last: usize,
+  ) -> bool {
+    let start = pc + 1;
+    let base = last + 1;
+    if !matches!(self.ins(start), Some((4..=6, dst, ..)) if dst == base) {
+      return false;
+    }
+    // The receiver is borrowed, so SETTABLE ends a statement even if the
+    // value is a constructor. The next expression can reuse its slot while
+    // the nil locals remain below it.
+    let locals = range(first, base);
+    let mut at = start;
+    while at < end {
+      let Some(flow) = self.instruction_flow(at) else {
+        return false;
+      };
+      let [Some((next, writes)), None] = flow.successors else {
+        return false;
+      };
+      if next <= at
+        || flow.reads & locals != Registers::EMPTY
+        || at == start && flow.reads.contains(base)
+      {
+        return false;
+      }
+      let (op, dst, source, ..) = fields(self.f.code[at]);
+      if op == 9 && dst == base {
+        return next < end
+          && self.f.initial_write_base(next) == Some(base)
+          && self
+            .instruction_flow(next)
+            .is_some_and(|flow| !flow.reads.contains(base))
+          && !self.has_external_entry(pc, next);
+      }
+      if dst < base
+        || at != start && writes.contains(base) && !(op == 6 && source == base)
+        || writes & Registers::below(base) != Registers::EMPTY
+        || !(super::values::value_instruction(self.f.code[at]) || matches!(op, 9 | 34 | 36))
+      {
+        return false;
+      }
+      at = next;
+    }
+    false
+  }
+
   // Solve liveness once per prototype. A later read can reach its producer
   // through arbitrarily many branches or loop visits. Only overwrites on the
   // traversed edge stop propagation.

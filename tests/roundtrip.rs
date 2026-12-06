@@ -14278,6 +14278,68 @@ fn keeps_nil_locals_when_a_call_assigns_only_the_first_one() -> Result<()> {
 }
 
 #[test]
+fn keeps_unused_nil_bindings_below_table_stores() -> Result<()> {
+  let sample = r#"
+    function Install()
+      Begin()
+      local mode = 7
+      local result, unused
+      Registry.entries = {ready = true}
+      Finish()
+      function Registry.Write(value) result = value end
+      function Registry.Read() return result end
+    end
+    function Reset()
+      Begin()
+      local previous, unused
+      Entries = nil
+      Entries = {reset = true}
+      function Entries.Read() return previous end
+    end
+    function Build()
+      Begin()
+      local previous, unused
+      Entries = {}
+      function Entries.Read() return previous end
+    end
+    function Replace()
+      Begin()
+      First, Second, Published = nil, nil, {7}
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      function Begin() trace[#trace + 1] = "begin" end
+      function Finish() trace[#trace + 1] = "finish" end
+      Registry = {}
+      Install()
+      assert(Registry.entries.ready and Registry.Read() == nil)
+      Registry.Write("saved")
+      assert(Registry.Read() == "saved")
+      local stores = {}
+      setmetatable(_G, {__newindex = function(env, key, value)
+        stores[#stores + 1] = key .. "=" .. type(value)
+        rawset(env, key, value)
+      end})
+      Reset()
+      assert(Entries.reset and Entries.Read() == nil)
+      Entries = nil
+      Build()
+      assert(Entries.reset == nil and Entries.Read() == nil)
+      Replace()
+      assert(Published[1] == 7 and First == nil and Second == nil)
+      assert(table.concat(stores, ",") == "Entries=nil,Entries=table,Entries=table,Published=table,Second=nil,First=nil")
+      assert(table.concat(trace, ",") == "begin,finish,begin,begin,begin")
+      return table.concat(trace, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_nil_locals_outside_a_repeated_call_inside_an_iterator() -> Result<()> {
   let sample = r#"
     function Collect(count, choose, accept)
