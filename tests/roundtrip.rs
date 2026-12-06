@@ -6400,6 +6400,63 @@ fn generated_nested_loop_back_edges_preserve_their_register_boundaries() -> Resu
 }
 
 #[test]
+fn generated_captured_calls_distinguish_local_slots_from_surplus_initializers() -> Result<()> {
+  let exercise = r#"
+    local saved, trace = nil, {}
+    function Record(fn)
+      saved = fn
+      trace[#trace + 1] = fn()
+    end
+    Recorder = {Take = function(self, guard, fn)
+      assert(self == Recorder)
+      Record(fn)
+    end}
+    function Choose() error("evaluated an unreachable repeat condition") end
+    function Done() return true end
+    for _, enabled in ipairs({true, false}) do
+      local result = Probe(enabled, not enabled)
+      trace[#trace + 1] = tostring(result.flag) .. saved()
+    end
+    return table.concat(trace, ",")
+  "#;
+  for (open, close) in [
+    ("", "return {flag = guard}"),
+    ("repeat", "until Done()\nreturn {flag = guard}"),
+    (
+      "repeat\nrepeat",
+      "do return {flag = guard} end\nuntil Choose(count)\nuntil Choose(enabled)",
+    ),
+  ] {
+    for call in [
+      "Record(function() return count end)",
+      "Recorder:Take(guard, function() return count end)",
+    ] {
+      for (slots, values) in [
+        (", spare", "false"),
+        (", spare, other, hidden", "'unused', 42, nil"),
+      ] {
+        for names in ["", slots] {
+          let sample = format!(
+            r#"
+            function Probe(enabled, guard)
+              {open}
+              local count{names} = "value", {values}
+              {call}
+              {close}
+            end
+            "#,
+          );
+          check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+          check(&sample, exercise, &["function Probe(", "function()"])
+            .with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn retains_the_source_local_of_a_single_testset_before_return() -> Result<()> {
   let sample = r#"
     function Convert(value)

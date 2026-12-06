@@ -2110,6 +2110,11 @@ fn capture_setup_start(
   pins: Live,
   optimization: OptimizationLevel,
 ) -> usize {
+  // A folded call already contains its capture and the allocation that
+  // separates its arguments from the locals below them.
+  if staged_call(&body[capture]).is_some_and(|(call, _)| matches!(call, Call(..) | Method(..))) {
+    return capture + 1;
+  }
   if let Some(start) = global_field_closure_start(body, capture, pins) {
     return start;
   }
@@ -2268,6 +2273,49 @@ fn fold_captured_calls(body: &mut Vec<Stmt>, constants: &[Constant], cells: Live
   }
 }
 
+fn retain_surplus_initializers(body: &mut Vec<Stmt>, locals: Live, after: Live, on_break: Live) {
+  let Some((Stmt::Set(targets, values), following)) = body.split_first_mut() else {
+    return;
+  };
+  let Some(Reg(first)) = targets.first() else {
+    return;
+  };
+  let base = first + targets.len();
+  if locals != range(*first, base)
+    || !targets
+      .iter()
+      .zip(*first..base)
+      .all(|(target, slot)| matches!(target, Reg(dst) if *dst == slot))
+    || targets.len() != values.len()
+    || !values
+      .iter()
+      .all(|value| matches!(value, K(_) | Bool(_) | Nil))
+  {
+    return;
+  }
+  let surplus = following
+    .iter()
+    .zip(base..)
+    .map_while(|(stmt, slot)| match single_store(stmt) {
+      Some((Reg(dst), value @ (K(_) | Bool(_) | Nil))) if *dst == slot => Some(value.clone()),
+      _ => None,
+    })
+    .collect::<Vec<_>>();
+  let count = surplus.len();
+  let rest = &following[count..];
+  let call = rest.first().and_then(staged_call).map(|(call, _)| call);
+  if count == 0
+    || !matches!(call, Some(Call(_, _, slot) | Method(_, _, _, slot)) if *slot == base)
+    || before(rest, after, on_break) & range(base, base + count) != Live::EMPTY
+  {
+    return;
+  }
+  // The following call reuses these slots, so the extra expressions
+  // belonged to the initializer list without introducing more locals.
+  values.extend(surplus);
+  body.drain(1..1 + count);
+}
+
 pub fn block(
   body: &mut Vec<Stmt>,
   constants: &[Constant],
@@ -2277,6 +2325,15 @@ pub fn block(
 ) {
   let settings = Simplification::new(constants, cells, parameters, optimization);
   fold_captured_calls(body, constants, cells);
+  if optimization == OptimizationLevel::Roundtrip {
+    if let Some(init @ Stmt::Set(targets, _)) = body.first() {
+      if matches!(targets.first(), Some(Reg(first)) if parameters == Live::below(*first)) {
+        if let Some(locals) = init.local_initializer() {
+          retain_surplus_initializers(body, locals, Live::EMPTY, Live::EMPTY);
+        }
+      }
+    }
+  }
   let mut segments = vec![(0, Live::EMPTY, Live::EMPTY)];
   let boundaries = window_boundaries(body);
   let split_long_block = !boundaries.is_empty();
@@ -2297,11 +2354,6 @@ pub fn block(
           Stmt::For(_, bounds, ..) | Stmt::Each(_, _, bounds, ..)
             if operand_captures(bounds) & !prior_pins == Live::EMPTY =>
           {
-            i + 1
-          }
-          // The call already contains the closures that create these
-          // upvalues. Preserve its allocation base in the preceding window.
-          _ if staged_call(stmt).is_some_and(|(call, _)| matches!(call, Call(..) | Method(..))) => {
             i + 1
           }
           _ => capture_setup_start(body, i, pins, optimization),
@@ -3805,12 +3857,18 @@ fn simplify_capture_scope(
   on_break: Live,
   pins: Live,
   fresh_captures: Live,
+  declared: Live,
   settings: &Simplification<'_>,
 ) {
   if fresh_captures != Live::EMPTY {
+    fold_captured_calls(body, settings.constants, settings.cells);
+    if settings.optimization == OptimizationLevel::Roundtrip && declared != Live::EMPTY {
+      retain_surplus_initializers(body, declared, exit, on_break);
+    }
     if let Some(first) = body
       .iter()
       .position(|stmt| new_captures(stmt) & fresh_captures != Live::EMPTY)
+      .map(|index| capture_setup_start(body, index, pins, settings.optimization))
       .filter(|&index| index > 0)
     {
       // Finish initializers while fresh bindings are still private, then
@@ -3933,6 +3991,7 @@ fn simplify(
           on_break,
           pins | captured,
           captured & *slots & !pins,
+          *slots,
           settings,
         );
       }
@@ -3946,7 +4005,15 @@ fn simplify(
         };
         // Captures created by the body can already be open on a back edge.
         let body_pins = pins | captures(b) | local.lexical;
-        simplify_capture_scope(b, across, live, body_pins, local.lexical & !pins, &inner);
+        simplify_capture_scope(
+          b,
+          across,
+          live,
+          body_pins,
+          local.lexical & !pins,
+          Live::EMPTY,
+          &inner,
+        );
       }
       Stmt::Repeat(b, c, _, base) => {
         // A terminal body cannot reach the test at runtime, but its
