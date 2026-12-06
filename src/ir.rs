@@ -1579,7 +1579,13 @@ impl<'a> Lift<'a> {
           match self.ins(at)? {
             (28 | 29, callee, ..) if callee == base => return Some(base),
             (30, returned, count, ..) if returned == base && count > 2 => return Some(base),
-            (9, receiver, ..) if include_field_receiver && receiver == base => return Some(base),
+            (9, receiver, ..) if receiver == base => {
+              // The receiver's slot is temporary if the expression after
+              // this store starts its own operand frame at the same base.
+              return (include_field_receiver
+                || self.prepared_value_base(at + 1, end) == Some(base))
+              .then_some(base);
+            }
             (6, dst, receiver, ..) if dst == base && receiver == base => {}
             (0 | 1 | 3..=6 | 10..=21 | 28, dst, ..) if dst > base => {}
             (2, dst, _, 0, _) if dst > base => {}

@@ -1,6 +1,6 @@
 //! Plan lexical scope exits where the bytecode reuses the released slots.
 
-use super::{guard, loop_scopes, register_or_constant};
+use super::{branch_arms, guard, loop_scopes, register_or_constant};
 use crate::ir::{Expr, Node, Stmt};
 use crate::registers::{slot, Registers};
 use crate::source::fields;
@@ -156,6 +156,98 @@ fn allocations(stmt: &Stmt, n: &Node) -> Registers {
     },
     _ => Registers::EMPTY,
   }
+}
+
+pub(super) fn deferred_initializer(body: &[Stmt], bindings: Registers, n: &Node) -> Option<usize> {
+  let first_use = body
+    .iter()
+    .position(|stmt| stmt.free_registers() & bindings != Registers::EMPTY)?;
+  if body[first_use].local_initializer() != Some(bindings) {
+    return None;
+  }
+  // At least one earlier expression actually uses a slot this declaration
+  // would reserve. Its original allocation is evidence of a later binding.
+  body[..first_use]
+    .iter()
+    .any(|stmt| allocations(stmt, n) & bindings != Registers::EMPTY)
+    .then_some(first_use)
+}
+
+pub(super) struct BranchRebinding {
+  pub index: usize,
+  pub slots: Registers,
+  pub initializers: Vec<*const Stmt>,
+}
+
+fn branch_initializer_sites(stmt: &Stmt, binding: Registers, sites: &mut Vec<*const Stmt>) -> bool {
+  let (arms, tail) = branch_arms(stmt);
+  !arms.is_empty()
+    && arms
+      .iter()
+      .all(|(test, _)| test.reads() & binding == Registers::EMPTY)
+    && arms
+      .into_iter()
+      .map(|(_, arm)| arm)
+      .chain([tail])
+      .all(|arm| lexical_initializer_sites(arm, binding, sites))
+}
+
+fn lexical_initializer_sites(
+  body: &[Stmt],
+  binding: Registers,
+  sites: &mut Vec<*const Stmt>,
+) -> bool {
+  for stmt in body {
+    if stmt.free_registers() & binding == Registers::EMPTY {
+      continue;
+    }
+    if stmt.local_initializer() == Some(binding) {
+      sites.push(std::ptr::from_ref(stmt));
+      return true;
+    }
+    // A conditional can use its own local. Another use after that
+    // conditional must initialize a new binding before reading it.
+    let initialized = match stmt {
+      Stmt::Locals(_, body, _) => lexical_initializer_sites(body, binding, sites),
+      _ => branch_initializer_sites(stmt, binding, sites),
+    };
+    if !initialized {
+      return false;
+    }
+  }
+  true
+}
+
+pub(super) fn branch_rebindings(
+  stmt: &Stmt,
+  following: &[Stmt],
+  binding: Registers,
+) -> Option<(Vec<*const Stmt>, Vec<BranchRebinding>)> {
+  let mut initializers = Vec::new();
+  if !branch_initializer_sites(stmt, binding, &mut initializers) {
+    return None;
+  }
+  let mut later = Vec::new();
+  for (index, branch) in following.iter().enumerate() {
+    if branch.free_registers() & binding == Registers::EMPTY {
+      continue;
+    }
+    // A direct initializer introduces a local for the rest of the
+    // enclosing block through the renderer's ordinary declaration path.
+    if branch.local_initializer() == Some(binding) {
+      break;
+    }
+    let mut sites = Vec::new();
+    if !branch_initializer_sites(branch, binding, &mut sites) {
+      return None;
+    }
+    later.push(BranchRebinding {
+      index,
+      slots: binding,
+      initializers: sites,
+    });
+  }
+  (!later.is_empty()).then_some((initializers, later))
 }
 
 fn rebound_before_read(body: &[Step<'_>], mut released: Registers) -> bool {

@@ -52,7 +52,10 @@ enum LayoutChoice {
   ReturningLoop,
   RetainGuardOperand(usize, usize, bool, usize),
   ContinueGuard(bool, usize),
+  DeferLocals,
   GuardFallback(usize, usize),
+  InitializeGuardResult(bool, usize),
+  RebindBranchLocal(usize),
   RetainOperand(usize),
   RetainStoredOperand(usize),
   ReuseLocals,
@@ -986,6 +989,7 @@ impl Render<'_> {
     }
     self.declare_locals(s, n.entry_locals, level);
     scope.locals |= n.entry_locals;
+    let mut rebindings = Vec::<lifetime::BranchRebinding>::new();
     let mut statements = body.iter().enumerate();
     while let Some((index, stmt)) = statements.next() {
       if self.choices.is_some()
@@ -1037,6 +1041,14 @@ impl Render<'_> {
       let mut needed = stmt.free_registers() & !declared;
       let checkpoint = self.scoped_initializers.len();
       if self.choices.is_some() {
+        rebindings.retain(|binding| {
+          if binding.index != index {
+            return true;
+          }
+          needed &= !binding.slots;
+          self.scoped_initializers.extend(&binding.initializers);
+          false
+        });
         if let Some((slots, initializers)) = reused_locals(stmt, &body[index + 1..], needed) {
           if self.choose(stmt, LayoutChoice::ReuseLocals, id).is_some() {
             needed &= !slots;
@@ -1047,6 +1059,28 @@ impl Render<'_> {
           if self.choose(stmt, LayoutChoice::BranchLocals, id).is_some() {
             needed &= !slots;
             self.scoped_initializers.extend(initializers);
+          }
+        }
+        for dst in 0..scope.regs.len() {
+          let binding = slot(dst);
+          if needed & binding == Registers::EMPTY {
+            continue;
+          }
+          if let Some((initializers, mut later)) =
+            lifetime::branch_rebindings(stmt, &body[index + 1..], binding)
+          {
+            if self
+              .choose(stmt, LayoutChoice::RebindBranchLocal(dst), id)
+              .is_none()
+            {
+              continue;
+            }
+            needed &= !binding;
+            self.scoped_initializers.extend(initializers);
+            for binding in &mut later {
+              binding.index += index + 1;
+            }
+            rebindings.extend(later);
           }
         }
       }
@@ -1229,12 +1263,30 @@ impl Render<'_> {
   fn block(&mut self, b: &[Stmt], n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
     if let [Stmt::Locals(slots, body, end)] = b {
       if self.choices.is_some() {
+        if let Some((first, rest)) = body.split_first() {
+          let mut inner = s.clone();
+          if self.render_initialized_guard(first, *slots, n, &mut inner, id, level)? {
+            return self.branch(rest, n, &inner, id, level);
+          }
+        }
         let steps = lifetime::block_steps(b, s.locals | n.cells | n.captured);
         if self.render_scope_exits(&steps, n, s, id, level)? {
           return Ok(());
         }
       }
-      let (inner, rest) = self.local_bindings(*slots, body, n, s, id, level)?;
+      let deferred;
+      let mut scope = s;
+      let mut body = body.as_slice();
+      if self.choices.is_some() {
+        if let Some(index) = lifetime::deferred_initializer(body, *slots, n) {
+          if self.choose(&b[0], LayoutChoice::DeferLocals, id).is_some() {
+            deferred = self.block_statements(&body[..index], n, s, id, level, true)?;
+            scope = &deferred;
+            body = &body[index..];
+          }
+        }
+      }
+      let (inner, rest) = self.local_bindings(*slots, body, n, scope, id, level)?;
       if rest.len() != body.len() {
         // Suffix locals share the same end unless the original compiler
         // emitted distinct closes for nested captures.
@@ -1335,6 +1387,12 @@ impl Render<'_> {
         | step
           .statement
           .map_or(Registers::EMPTY, |stmt| stmt.free_registers() & *retired);
+      if let Some(stmt) = step.statement {
+        if self.render_initialized_guard(stmt, bindings, n, s, id, level)? {
+          *retired &= !bindings;
+          continue;
+        }
+      }
       let inline = step
         .statement
         .is_some_and(|stmt| n.can_initialize(stmt, bindings));
@@ -1911,7 +1969,11 @@ impl Render<'_> {
       return Ok(false);
     };
     let declared = s.locals | n.cells;
-    if following.is_empty() || stmt.free_registers() & !declared != Registers::EMPTY {
+    let pending = stmt.free_registers() & !declared;
+    if pending != Registers::EMPTY {
+      return self.render_initialized_guard(stmt, pending, n, s, id, level);
+    }
+    if following.is_empty() {
       return Ok(false);
     }
     let excluded = declared | n.captured;
@@ -1943,6 +2005,58 @@ impl Render<'_> {
         )?;
         return Ok(true);
       }
+    }
+    Ok(false)
+  }
+
+  fn render_initialized_guard(
+    &mut self,
+    stmt: &Stmt,
+    bindings: Registers,
+    n: &Node,
+    s: &mut Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let Stmt::If(test, yes, no) = stmt else {
+      return Ok(false);
+    };
+    let declared = s.locals | n.cells;
+    if bindings.count() != 1
+      || bindings & (declared | test.reads()) != Registers::EMPTY
+      || stmt.free_registers() & !(declared | bindings) != Registers::EMPTY
+      || [yes, no]
+        .into_iter()
+        .any(|arm| arm.first().and_then(Stmt::local_initializer) != Some(bindings))
+    {
+      return Ok(false);
+    }
+    let Some(dst) = (0..s.regs.len()).find(|&dst| bindings.contains(dst)) else {
+      return Ok(false);
+    };
+    // Both arms overwrite the slot before reading it. It can already hold
+    // the operand tested by the original instructions at the branch entry.
+    for right in [false, true] {
+      let Some(prepared) = guard::materialize(test, right, dst, n, true) else {
+        continue;
+      };
+      if self
+        .choose(stmt, LayoutChoice::InitializeGuardResult(right, dst), id)
+        .is_none()
+      {
+        continue;
+      }
+      self.write_materialized_value(&prepared, n, s, id, level)?;
+      s.locals |= bindings;
+      self.write_if(
+        std::iter::once((&prepared.result, yes.as_slice())),
+        no,
+        n,
+        s,
+        id,
+        level,
+      )?;
+      return Ok(true);
     }
     Ok(false)
   }

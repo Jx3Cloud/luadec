@@ -5270,6 +5270,124 @@ fn solves_locals_that_end_before_register_reuse() -> Result<()> {
 }
 
 #[test]
+fn solves_branch_initializers_without_reserving_slots_early() -> Result<()> {
+  let sample = r#"
+    function Rank(provider, id)
+      local input = provider.open(id)
+      if not input then return end
+      local result = input.level()
+      if result <= 1 then result = 10 else result = 20 end
+      provider.report(result)
+      return result
+    end
+
+    function Toggle(view)
+      local name = view:GetName()
+      if name == "expand" then
+        view:Expand()
+      elseif name == "update" then
+        if view.disabled then return end
+        local node = view.node
+        local client = GetClient()
+        local level = client.GetLevel(node)
+        local detail = GetNode(node, level)
+        local title = ""
+        if detail.title then title = detail.title end
+        local function refresh() Update(node, level + 1) end
+        local root = view:GetRoot()
+        local width, height = root:GetSize()
+        local x, y = root:GetPos()
+        Popup({
+          x = x + width / 2,
+          y = y + height / 2,
+          title = Describe(title, level + 1),
+          update = refresh,
+          hide = function() return not Visible() end,
+        })
+      end
+    end
+
+    function Configure(provider, item)
+      if not item then return end
+      if provider.peek() == 1 then
+        local offset = 5
+        local count = 1
+        if provider.extra() == 1 then count = 2 end
+        provider.record("begin", offset, count)
+      end
+      local size = provider.size()
+      if provider.ready() then
+        local count
+        if provider.extra() == 1 then count = 2 else count = 1 end
+        provider.record("first", size, count)
+      end
+      if provider.is_valid() then
+        local count = provider.count()
+        provider.record("second", size, count)
+      end
+      return size
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function add(...) trace[#trace + 1] = table.concat({...}, ":") end
+    local provider = {
+      open = function(id)
+        if not id then return end
+        return {level = function() add("level", id); return id end}
+      end,
+      report = function(result) add("rank", result) end,
+      peek = function() return 1 end,
+      extra = function() return 1 end,
+      size = function() return 8 end,
+      ready = function() return true end,
+      is_valid = function() return true end,
+      count = function() return 3 end,
+      record = add,
+    }
+    assert(Rank(provider, false) == nil)
+    assert(Rank(provider, 1) == 10 and Rank(provider, 2) == 20)
+    local name = "expand"
+    local view = {node = 14, disabled = true}
+    function view:GetName() return name end
+    function view:Expand() add("expand") end
+    function view:GetRoot() return self end
+    function view:GetSize() return 4, 8 end
+    function view:GetPos() return 16, 32 end
+    function GetClient() return {GetLevel = function(id) assert(id == 14); return 2 end} end
+    function GetNode(id, level) assert(id == 14 and level == 2); return {title = "node"} end
+    function Describe(title, level) return title .. ":" .. level end
+    function Update(id, level) add("update", id, level) end
+    function Visible() return false end
+    function Popup(info)
+      assert(info.x == 18 and info.y == 36 and info.title == "node:3" and info.hide())
+      info.update()
+    end
+    Toggle(view)
+    name = "update"
+    Toggle(view)
+    view.disabled = false
+    Toggle(view)
+    assert(Configure(provider, false) == nil and Configure(provider, true) == 8)
+    local result = table.concat(trace, ",")
+    assert(result == "level:1,rank:10,level:2,rank:20,expand,update:14:3,begin:5:2,first:8:2,second:8:3")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let result = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(result.source)?;
+  assert!(result.solved, "{source}");
+  compare_executable(&chunk.main, &result.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn solves_setters_with_locals_live_after_the_store() -> Result<()> {
   let sample = r#"
     local stored
@@ -8103,6 +8221,45 @@ fn preserves_a_loop_entry_break_before_the_body() -> Result<()> {
   "#;
   check_executable_roundtrip(sample)?;
   check(sample, exercise, &["while true do", "break"])
+}
+
+#[test]
+fn reuses_the_operand_slots_of_adjacent_indexed_assignments() -> Result<()> {
+  let sample = r#"
+    function Swap(heap, left, right, notify)
+      local beforeLeft, beforeRight = heap.values[left], heap.values[right]
+      heap.reverse[beforeLeft], heap.reverse[beforeRight] = right, left
+      heap.values[left], heap.values[right] = beforeRight, beforeLeft
+      notify(heap, left, right)
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function add(...) trace[#trace + 1] = table.concat({...}, ":") end
+    local function tracked(label, entries)
+      return setmetatable({}, {
+        __index = function(_, key) add("read", label, key); return entries[key] end,
+        __newindex = function(_, key, value)
+          add("store", label, key, value)
+          entries[key] = value
+        end,
+      })
+    end
+    local values, reverse = {"first", "second"}, {first = 1, second = 2}
+    local heap = {values = tracked("values", values), reverse = tracked("reverse", reverse)}
+    Swap(heap, 1, 2, function(result, left, right)
+      assert(result == heap and left == 1 and right == 2)
+      assert(values[1] == "second" and values[2] == "first")
+      assert(reverse.first == 2 and reverse.second == 1)
+      add("notify")
+    end)
+    local result = table.concat(trace, ",")
+    assert(result == "read:values:1,read:values:2,store:reverse:second:1,store:reverse:first:2,"
+      .. "store:values:2:first,store:values:1:second,notify")
+    return result
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
 }
 
 #[test]
