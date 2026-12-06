@@ -265,6 +265,156 @@ fn solver_recovers_boolean_conversion_after_short_circuiting() -> Result<()> {
 }
 
 #[test]
+fn solver_keeps_field_receivers_reserved_before_calls_and_iterators() -> Result<()> {
+  let sample = r#"
+    function Apply(row, destination, callback)
+      local receiver = destination[row.group] or {}
+      receiver[row.slot] = row.value
+      callback(row, row.slot)
+    end
+
+    function Import(entries, group, key, records)
+      local receiver = entries[group]
+      receiver[key] = {first = records[1], count = #records}
+      for i, entry in ipairs(records) do
+        Visit(i, entry)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, results = {}, {}
+    local function record(event) trace[#trace + 1] = event end
+    local target = setmetatable({}, {__newindex = function(_, key, value)
+      record('store:' .. key)
+      results[key] = value
+    end})
+    local entries = setmetatable({}, {__index = function(_, key)
+      record('get:' .. key)
+      if key == 'known' then return target end
+    end})
+    local function use(group)
+      local row = {group = group, slot = 'slot', value = 7}
+      Apply(row, entries, function(value, slot)
+        assert(value == row and slot == 'slot')
+        record('callback')
+      end)
+    end
+    use('known')
+    use('missing')
+    assert(results.slot == 7)
+    function Visit(index, entry) record(index .. ':' .. entry) end
+    Import(entries, 'known', 'batch', {'a', 'b'})
+    assert(results.batch.first == 'a' and results.batch.count == 2)
+    local actual = table.concat(trace, ',')
+    assert(actual == 'get:known,store:slot,callback,get:missing,callback,get:known,store:batch,1:a,2:b')
+    return actual
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
+fn solver_keeps_guard_locals_before_calls_in_nested_branches() -> Result<()> {
+  let sample = r#"
+    function Dispatch(entries, notifications, emit)
+      local count = 0
+      for i = 1, #entries do
+        local entry = entries[i]
+        local enabled = entry.enabled or 0
+        if enabled == 0 then
+          if i == 1 then
+            emit(entry, notifications[1])
+          else
+            emit(entry, notifications[2])
+          end
+        end
+        local ready = Check(entry)
+        if ready and count < 3 then
+          count = count + 1
+          emit(entry, count)
+        end
+      end
+      return count
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function record(event) trace[#trace + 1] = event end
+    local function entry(name, enabled, ready)
+      return setmetatable({name = name, ready = ready}, {__index = function(_, key)
+        assert(key == 'enabled')
+        record('read:' .. name)
+        return enabled
+      end})
+    end
+    local entries = {entry('first', false, true), entry('second', 0, false), entry('third', 9, true)}
+    function Check(row) record('check:' .. row.name); return row.ready end
+    local count = Dispatch(entries, {'one', 'other'}, function(row, value)
+      record(row.name .. ':' .. value)
+    end)
+    assert(count == 2)
+    local actual = table.concat(trace, ',')
+    assert(actual == 'read:first,first:one,check:first,first:1,read:second,second:other,check:second,read:third,check:third,third:2')
+    return actual
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
+fn solver_keeps_arithmetic_operands_reserved_before_later_calls() -> Result<()> {
+  let sample = r#"
+    function Update(values, notify)
+      local total = 0
+      for _, row in ipairs(values) do
+        local price = Lookup(row.item) * row.count
+        total = total + price
+        notify(row)
+      end
+      return total
+    end
+
+    function Count(left, right)
+      local count, step = 0, 1
+      while left > 0 or right > 0 do
+        local last_left, last_right = left % 2, right % 2
+        if last_left ~= last_right then
+          count = count + step
+        end
+        step = step * 2
+        left = math.floor(left / 2)
+        right = math.floor(right / 2)
+      end
+      return count
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function record(event) trace[#trace + 1] = event end
+    local function entry(name, count)
+      return setmetatable({}, {__index = function(_, key)
+        record(name .. ':' .. key)
+        if key == 'item' then return name end
+        assert(key == 'count')
+        return count
+      end})
+    end
+    local first, second = entry('one', 3), entry('two', 4)
+    function Lookup(name)
+      record('lookup:' .. name)
+      return name == 'one' and 2 or 5
+    end
+    local total = Update({first, second}, function(row)
+      assert(row == first or row == second)
+      record('notify')
+    end)
+    assert(total == 26 and Count(12, 10) == 6 and Count(13, 7) == 10 and Count(0, 0) == 0)
+    local actual = table.concat(trace, ',')
+    assert(actual == 'one:item,lookup:one,one:count,notify,two:item,lookup:two,two:count,notify')
+    return actual
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
 fn solver_groups_boolean_guards_that_store_the_same_value() -> Result<()> {
   let sample = r#"
     function Select(source, text)

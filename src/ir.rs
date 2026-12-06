@@ -237,6 +237,7 @@ pub(crate) struct Node<'a> {
 pub(crate) struct LiftAlternatives<'a> {
   pub terminal_assignments: &'a HashSet<String>,
   pub capture_scopes: &'a HashSet<String>,
+  pub register_lifetimes: &'a HashSet<String>,
 }
 
 impl<'a> Node<'a> {
@@ -387,6 +388,7 @@ impl<'a> Node<'a> {
           Registers::below(incoming),
           optimization,
           false,
+          false,
         );
         body.splice(..0, setup);
       }
@@ -408,6 +410,7 @@ impl<'a> Node<'a> {
         Registers::below(f.signature[1] as usize) | returned_local,
         optimization,
         choices.is_some_and(|(enabled, path)| enabled.terminal_assignments.contains(path)),
+        choices.is_some_and(|(enabled, path)| enabled.register_lifetimes.contains(path)),
       );
       body.splice(..0, initial);
       crate::simplify::restore_literal_initializers(body);

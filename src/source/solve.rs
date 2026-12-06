@@ -125,6 +125,7 @@ pub fn solve_roundtrip(
       &LiftAlternatives {
         terminal_assignments: &differences,
         capture_scopes: &none,
+        register_lifetimes: &none,
       },
       "0",
     )),
@@ -208,6 +209,7 @@ pub fn solve_roundtrip(
   // A captured call can admit a different lexical start for the block
   // that releases its bindings. Check it after ordinary renderer choices
   // so it cannot displace an existing match within the search budget.
+  let mut capture_scopes = HashSet::new();
   if result.attempts < COMPILATION_BUDGET && has_capture_scope(&original.main, "0", &differences) {
     let alternate = Node::lift_with_alternatives(
       &original.main,
@@ -216,6 +218,31 @@ pub fn solve_roundtrip(
         &LiftAlternatives {
           terminal_assignments: &terminal_assignments,
           capture_scopes: &differences,
+          register_lifetimes: &none,
+        },
+        "0",
+      )),
+    );
+    let mut source = Vec::new();
+    write_node(original.layout, &alternate, &mut source, Some(&[]))?;
+    if source != unselected_source {
+      if let Some(next) = try_alternative(original, &mut compile, &mut result, &differences, source)
+      {
+        capture_scopes = std::mem::replace(&mut differences, next);
+      }
+    }
+  }
+  // A following allocation can show that an otherwise dead local is
+  // still in scope. Check that layout only in unresolved prototypes.
+  if !differences.is_empty() && result.attempts < COMPILATION_BUDGET {
+    let alternate = Node::lift_with_alternatives(
+      &original.main,
+      OptimizationLevel::Roundtrip,
+      Some((
+        &LiftAlternatives {
+          terminal_assignments: &terminal_assignments,
+          capture_scopes: &capture_scopes,
+          register_lifetimes: &differences,
         },
         "0",
       )),

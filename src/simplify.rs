@@ -949,6 +949,7 @@ pub(super) fn scope_terminal_captures(
           used,
           optimization,
           false,
+          false,
         );
         arm.splice(index..index, setup);
       }
@@ -2318,6 +2319,7 @@ struct Simplification<'a> {
   branch_inputs: Live,
   try_terminal_assignments: bool,
   try_capture_scopes: bool,
+  try_register_lifetimes: bool,
   optimization: OptimizationLevel,
 }
 
@@ -2338,6 +2340,7 @@ impl<'a> Simplification<'a> {
       branch_inputs: Live::EMPTY,
       try_terminal_assignments: false,
       try_capture_scopes: false,
+      try_register_lifetimes: false,
       optimization,
     }
   }
@@ -2769,9 +2772,11 @@ pub fn block(
   parameters: Live,
   optimization: OptimizationLevel,
   try_terminal_assignments: bool,
+  try_register_lifetimes: bool,
 ) {
   let settings = Simplification {
     try_terminal_assignments,
+    try_register_lifetimes,
     ..Simplification::new(constants, cells, parameters, optimization)
   };
   fold_captured_calls(body, constants, cells);
@@ -3267,13 +3272,24 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
 
 // These statements can use Lua's existing registers and RK operands.
 // A cell access or an expression that needs a temporary ends the scan.
-fn uses_only_lower_registers(stmt: &Stmt, limit: usize, cells: Live) -> bool {
-  let local = |register| register < limit && !cells.contains(register);
-  let rk = |operand: &Expr| match operand {
-    Reg(r) | RetainedLocal(r) => local(*r),
+fn lower_rk(operand: &Expr, limit: usize, cells: Live) -> bool {
+  match operand {
+    Reg(r) | RetainedLocal(r) => *r < limit && !cells.contains(*r),
     K(index) => *index < 256,
     _ => false,
-  };
+  }
+}
+
+fn lower_test(condition: &Expr, limit: usize, cells: Live) -> bool {
+  let rk = |operand: &Expr| lower_rk(operand, limit, cells);
+  rk(condition)
+    || matches!(condition, Binary("==" | "~=" | "<" | "<=" | ">" | ">=", a, b, _)
+      if rk(a) && rk(b))
+}
+
+fn uses_only_lower_registers(stmt: &Stmt, limit: usize, cells: Live) -> bool {
+  let local = |register| register < limit && !cells.contains(register);
+  let rk = |operand: &Expr| lower_rk(operand, limit, cells);
   let binary_rk = |expr: &Expr, operators: &[&str]| matches!(expr, Binary(op, a, b, _) if operators.contains(op) && rk(a) && rk(b));
   match stmt {
     Stmt::Set(targets, values) => match (targets.as_slice(), values.as_slice()) {
@@ -3288,13 +3304,32 @@ fn uses_only_lower_registers(stmt: &Stmt, limit: usize, cells: Live) -> bool {
       _ => false,
     },
     Stmt::If(condition, yes, no) => {
-      (rk(condition) || binary_rk(condition, &["==", "~=", "<", "<=", ">", ">="]))
+      lower_test(condition, limit, cells)
         && yes
           .iter()
           .chain(no)
           .all(|stmt| uses_only_lower_registers(stmt, limit, cells))
     }
     Stmt::Empty => true,
+    _ => false,
+  }
+}
+
+// A simple condition can share the frame of its first allocating branch.
+fn branch_allocates_at(body: &[Stmt], base: usize, cells: Live) -> bool {
+  let Some(first) = body
+    .iter()
+    .find(|stmt| !uses_only_lower_registers(stmt, base, cells))
+  else {
+    return false;
+  };
+  match first {
+    Stmt::Call { base: call, .. } => *call == base,
+    Stmt::Set(to, from) => matches!((to.first(), from.as_slice()),
+      (Some(Reg(dst)), [Call(_, _, call) | Method(_, _, _, call)]) if *dst == base && *call == base),
+    Stmt::If(test, yes, no) if lower_test(test, base, cells) => {
+      branch_allocates_at(yes, base, cells) || branch_allocates_at(no, base, cells)
+    }
     _ => false,
   }
 }
@@ -4486,6 +4521,7 @@ fn simplify_with_prepared_suffix(
     iterator_values,
     guard_slot,
     branch_inputs,
+    try_register_lifetimes,
     optimization,
     ..
   } = *settings;
@@ -5373,6 +5409,11 @@ fn simplify_with_prepared_suffix(
                   (Stmt::Set(to, from), following_stmt) => {
                     let receiver_used = matches!(to.as_slice(), [Field(receiver, _)]
                       if matches!(receiver.as_ref(), Reg(src) if src == r));
+                    let receiver_before_loop = try_register_lifetimes
+                      && receiver_used
+                      && following_stmt.is_some_and(|(stmt, _)| {
+                        matches!(stmt, Stmt::For(..) | Stmt::Each(..)) && uses_next_slot(stmt)
+                      });
                     // The next statement can allocate above the table
                     // even when the field store is the table's last read.
                     let table_still_allocated = matches!(value, Table { base, .. } if base == r)
@@ -5384,8 +5425,10 @@ fn simplify_with_prepared_suffix(
                           })
                       });
                     (following_call_at(following, *r + 1)
-                      || following_open_call_at(following, *r + 1))
-                      && matches!(value, Call(..) | Method(..) | Field(..) | Global(_) | Up(_))
+                      || following_open_call_at(following, *r + 1)
+                      || receiver_before_loop)
+                      && (matches!(value, Call(..) | Method(..) | Field(..) | Global(_) | Up(_))
+                        || try_register_lifetimes && matches!(value, Binary("and" | "or", ..)))
                       && (matches!((to.as_slice(), from.as_slice()),
                         ([Up(_) | Global(_) | Field(..)], [Reg(src)]) if src == r)
                         || receiver_used)
@@ -5407,6 +5450,34 @@ fn simplify_with_prepared_suffix(
                       && !stmt.free_registers().contains(*r)));
                   matches!(first, Some(Stmt::Call { base, .. }) if *base == *r + 1)
                 }));
+              let before_branch_allocation = try_register_lifetimes
+                && (guard_local || matches!(value, Binary("and" | "or", ..)))
+                && matches!(&*next, Stmt::If(test, yes, no) if choice_tests_register(test, *r)
+                && [yes, no].into_iter().any(|arm| {
+                  branch_allocates_at(arm, *r + 1, cells)
+                }));
+              // A comparison or scalar update can be the last use of a
+              // calculated local. Its slot is still occupied when a later
+              // call starts immediately above it.
+              let before_arithmetic_use = try_register_lifetimes
+                && matches!(value, Binary("+" | "-" | "*" | "/" | "%" | "^", ..))
+                && match &*next {
+                  Stmt::If(test, ..) => choice_tests_register(test, *r),
+                  Stmt::Set(to, from) => matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(dst)], [value]) if *dst < *r && value.reads().contains(*r)),
+                  _ => false,
+                }
+                && uses_only_lower_registers(next, *r + 1, cells)
+                && following
+                  .iter()
+                  .rposition(|(stmt, _)| !uses_only_lower_registers(stmt, *r + 1, cells))
+                  .is_some_and(|index| {
+                    following_call_at(&following[..=index], *r + 1)
+                      || matches!(&following[index].0, Stmt::Set(to, from)
+                        if matches!((to.as_slice(), from.as_slice()),
+                          ([Reg(dst)], [Call(_, _, base) | Method(_, _, _, base)])
+                            if *dst < *r && *base == *r + 1))
+                  });
               // A callback receiver can still reserve a local below the
               // next call, even when the callback store is its last use.
               let before_callback_setup = keep_unused_initializers
@@ -5476,6 +5547,8 @@ fn simplify_with_prepared_suffix(
                 && !before_branch_slot
                 && !before_following_slot
                 && !before_branch_call
+                && !before_branch_allocation
+                && !before_arithmetic_use
                 && !before_callback_setup
                 && through(next, *after, on_break) & bit(*r) == Live::EMPTY
                 && (store_field_function(next, *r, value, cells)
