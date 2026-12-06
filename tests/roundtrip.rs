@@ -3356,6 +3356,108 @@ fn folds_the_field_receiver_before_a_later_capture_of_its_slot() -> Result<()> {
 }
 
 #[test]
+fn releases_the_field_guard_before_capturing_a_branch_local() -> Result<()> {
+  let sample = r#"
+    local state, callbacks
+    function Configure(storage, handlers)
+      state, callbacks = storage, handlers
+    end
+
+    function SelectCell(cell)
+      if not cell then return end
+      local row, column = cell.row, cell.column
+      if not state.selected then
+        state.selected = {row = row, column = column}
+        callbacks.Refresh()
+      else
+        local oldRow = state.selected.row
+        local oldColumn = state.selected.column
+        callbacks.Delay(row, column, function() return oldRow, oldColumn end)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local current, pending, trace = nil, {}, {}
+    local function mark(action) trace[#trace + 1] = action end
+    local storage = setmetatable({}, {
+      __index = function(_, key)
+        assert(key == "selected")
+        mark("get")
+        return current
+      end,
+      __newindex = function(_, key, value)
+        assert(key == "selected")
+        mark("set")
+        current = value
+      end,
+    })
+    Configure(storage, {
+      Refresh = function() mark("refresh") end,
+      Delay = function(row, column, callback)
+        mark("delay:" .. row .. ":" .. column)
+        pending[#pending + 1] = callback
+      end,
+    })
+    SelectCell(nil)
+    SelectCell({row = 2, column = 3})
+    SelectCell({row = 4, column = 5})
+    current = {row = 6, column = 7}
+    SelectCell({row = 8, column = 9})
+    current.row = 10
+    local a, b = pending[1]()
+    local c, d = pending[2]()
+    assert(a == 2 and b == 3 and c == 6 and d == 7)
+    local result = table.concat(trace, ",")
+    assert(result == "get,set,refresh,get,get,get,delay:4:5,get,get,get,delay:8:9")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_terminal_store_separate_from_a_later_capture() -> Result<()> {
+  let sample = r#"
+    function Handle(first)
+      if first then
+        if View.ignore then
+          View.ignore = nil
+          return
+        end
+        if not View:Enabled() then return end
+        local receiver = View
+        Queue(function() return receiver end)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local callbacks, enabled, checks = {}, false, 0
+    local original = {ignore = true}
+    function original:Enabled()
+      assert(self == original)
+      checks = checks + 1
+      return enabled
+    end
+    function Queue(callback) callbacks[#callbacks + 1] = callback end
+    View = original
+    Handle(false)
+    assert(original.ignore and checks == 0 and #callbacks == 0)
+    Handle(true)
+    assert(original.ignore == nil and checks == 0 and #callbacks == 0)
+    Handle(true)
+    assert(checks == 1 and #callbacks == 0)
+    enabled = true
+    Handle(true)
+    assert(checks == 2 and #callbacks == 1)
+    View = {}
+    assert(callbacks[1]() == original)
+    return checks
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
   let sample = r#"
     function Arrive(world, guest)

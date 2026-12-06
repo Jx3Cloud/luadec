@@ -264,7 +264,8 @@ impl Lift<'_> {
     let prev = test.checked_sub(1)?;
     let (op, result, input, count, _) = self.ins(prev)?;
     let first = test + 2;
-    let (allocation, reads, _) = self.assignment_successor(first, self.target(test + 1)?);
+    let jump = self.target(test + 1)?;
+    let (allocation, reads, _) = self.assignment_successor(first, jump);
     let prepares_closure = self.optimization == OptimizationLevel::Roundtrip
       && op == 28
       && count == 2
@@ -278,7 +279,17 @@ impl Lift<'_> {
       }
       _ => prepares_closure,
     };
-    if !reuses_slot || !self.all_captures.contains(result) || !condition.reads().contains(result) {
+    if !self.all_captures.contains(result) || !condition.reads().contains(result) {
+      return None;
+    }
+    // A field test can also give up its slot to a table receiver or a
+    // call in the next arm. Reuse the same operand frame check as for
+    // assignments, then prove the old value is dead on both edges.
+    if !reuses_slot
+      && !(op == 6
+        && self.optimization == OptimizationLevel::Roundtrip
+        && self.assignment_reuse_base(first, jump, false) == Some(result))
+    {
       return None;
     }
     let Some(Stmt::Set(to, values)) = body.last() else {
