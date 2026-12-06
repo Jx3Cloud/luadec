@@ -3364,13 +3364,11 @@ impl<'a> Lift<'a> {
         let eligible = |base: &usize| reads & !Registers::below(*base) == Registers::EMPTY;
         let reused = (following < end)
           .then(|| {
+            // The next assignment can prepare a field operand in the
+            // same frame even when no stores separate the assignments.
             self
               .assignment_reuse_base(following, end, false)
-              .or_else(|| {
-                (following != next)
-                  .then(|| self.prepared_assignment_base(following, end))
-                  .flatten()
-              })
+              .or_else(|| self.prepared_assignment_base(following, end))
           })
           .flatten()
           .filter(eligible);

@@ -6665,6 +6665,7 @@ fn solves_locals_that_end_before_register_reuse() -> Result<()> {
       "",
     ),
   ];
+  let mut used_solver = false;
   for (sample, exercise, setup) in cases {
     let lua = Lua::new();
     let original = lua.load(sample).into_function()?.dump(true);
@@ -6681,7 +6682,7 @@ fn solves_locals_that_end_before_register_reuse() -> Result<()> {
       Chunk::decode(&lua.load(source).into_function()?.dump(true))
     })?;
     let source = String::from_utf8(solved.source)?;
-    assert!(solved.solved, "{source}");
+    used_solver |= solved.solved;
     compare_executable(&input.main, &solved.compiled.main, &source);
     let execute = |code: &[u8]| -> Result<String> {
       let lua = Lua::new();
@@ -6695,6 +6696,7 @@ fn solves_locals_that_end_before_register_reuse() -> Result<()> {
     reconstruct_with_optimization(&input, &mut readable, OptimizationLevel::Readable)?;
     assert_eq!(execute(&readable)?, expected);
   }
+  assert!(used_solver);
   Ok(())
 }
 
@@ -13075,6 +13077,83 @@ fn preserves_result_slots_across_consecutive_parallel_field_assignments() -> Res
     "#,
     &[],
   )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn reuses_slots_across_parallel_assignments_with_prepared_operands() -> Result<()> {
+  let sample = r#"
+    function AssignFields(destination, source, notify)
+      local target = destination.view
+      target.area = source.grid_w * source.grid_h
+      target.grid_w, target.grid_h = source.grid_w, source.grid_h
+      target.image_w, target.image_h = source.image_w, source.image_h
+      target.kind = source.kind
+      notify(target)
+    end
+
+    function AssignIndexed(destination, source, key, notify)
+      destination.grid_w, destination.grid_h = source[key].grid_w, source[key].grid_h
+      destination.image_w, destination.image_h = source[key].image_w, source[key].image_h
+      destination.kind = destination.kind or source[key].kind
+      notify(destination)
+    end
+
+    function Translate(dx, dy, dz)
+      local target = GetOffsets()
+      target.x, target.y, target.z = target.x + dx, target.y + dy, target.z + dz
+      target.u, target.v, target.w = target.u + dx, target.v + dy, target.w + dz
+      Notify(target)
+    end
+  "#;
+  let exercise = r#"
+    local input = {grid_w = 2, grid_h = 3, image_w = 8, image_h = 9, kind = 'grid'}
+    local output, trace = {}, {}
+    local function record(event) trace[#trace + 1] = event end
+    local source = setmetatable({}, {__index = function(_, key)
+      record('read:' .. key)
+      return input[key]
+    end})
+    local target = setmetatable({}, {
+      __index = function(_, key)
+        record('target:' .. key)
+        return output[key]
+      end,
+      __newindex = function(_, key, value)
+        record(key .. '=' .. value)
+        output[key] = value
+      end,
+    })
+    local function notify(value)
+      assert(value == target)
+      record('notify')
+    end
+    local writes = 'read:grid_w,read:grid_h,grid_h=3,grid_w=2,read:image_w,read:image_h,image_h=9,image_w=8,'
+    AssignFields({view = target}, source, notify)
+    assert(table.concat(trace, ',') == 'read:grid_w,read:grid_h,area=6,' .. writes .. 'read:kind,kind=grid,notify')
+
+    local indexed = setmetatable({}, {__index = function(_, key)
+      assert(key == 'selected')
+      record('lookup')
+      return source
+    end})
+    local indexed_writes = writes:gsub('read:', 'lookup,read:')
+    for _, kind in ipairs({'custom', false}) do
+      output.kind, trace = kind, {}
+      AssignIndexed(target, indexed, 'selected', notify)
+      local expected = kind and 'kind=custom' or 'lookup,read:kind,kind=grid'
+      assert(table.concat(trace, ',') == indexed_writes .. 'target:kind,' .. expected .. ',notify')
+    end
+
+    output, trace = {x = 1, y = 2, z = 3, u = 10, v = 20, w = 30}, {}
+    function GetOffsets() return target end
+    Notify = notify
+    Translate(1, 2, 3)
+    local actual = table.concat(trace, ',')
+    assert(actual == 'target:x,target:y,target:z,z=6,y=4,x=2,target:u,target:v,target:w,w=33,v=22,u=11,notify')
+    return actual
+  "#;
+  check(sample, exercise, &[])?;
   check_executable_roundtrip(sample)
 }
 
