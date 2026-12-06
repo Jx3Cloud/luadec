@@ -6310,6 +6310,102 @@ fn generated_terminal_loop_bodies_keep_compiler_emitted_code() -> Result<()> {
 }
 
 #[test]
+fn generated_shared_captures_keep_separate_declaration_frames() -> Result<()> {
+  let exercise = r#"
+    local trace, saved = {}, {}
+    function Record(...)
+      for i = 1, select('#', ...) do
+        trace[#trace + 1] = tostring(select(i, ...))
+      end
+    end
+    function Values(value) Record("values", value); return value, value + 1 end
+    function Choose(flag) Record("guard", flag); return flag end
+    function Finish() return true end
+    function Receive(value)
+      if type(value) == "table" then
+        Record("receive", value.name)
+        value = value.callback
+      end
+      saved[#saved + 1] = value
+    end
+    for _, enabled in ipairs({true, false}) do
+      for _, guard in ipairs({true, false}) do
+        Record(Probe(enabled, guard).flag)
+      end
+    end
+    for _, callback in ipairs(saved) do
+      Record("captured", callback())
+    end
+    return table.concat(trace, ",")
+  "#;
+  for (open, close, nested_exit) in [
+    ("if enabled then", "else Record('alternate') end", ""),
+    ("do", "end", ""),
+    ("for i = 1, 2 do", "end", "if guard then break end"),
+    ("repeat", "until Finish()", "if guard then break end"),
+  ] {
+    for first in [
+      "local left = Values(11)",
+      "local spare, left = 9, Values(11)",
+      "local left, spare = Values(11)",
+    ] {
+      for middle in [
+        "if enabled then Record('between', left) end".to_string(),
+        format!("do local scratch = Values(13); Receive(function() return scratch end); {nested_exit} end"),
+      ] {
+        for consumer in [
+          "Receive(function() return left, right, tail end)",
+          "Receive({name = left, callback = function() return right, tail, left end})",
+        ] {
+          let sample = format!(
+            r#"
+            function Probe(enabled, guard)
+              {open}
+                {first}
+                {middle}
+                local right = Values(19)
+                Record("before tail", right)
+                local tail = Values(23)
+                {consumer}
+              {close}
+              return {{flag = enabled}}
+            end
+            "#,
+          );
+          check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+          check(&sample, exercise, &["function Probe(", "Receive("])
+            .with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  let names: Vec<_> = (1..=48).map(|index| format!("value{index}")).collect();
+  let declarations: Vec<_> = names
+    .iter()
+    .enumerate()
+    .map(|(index, name)| {
+      let value = index + 1;
+      format!("local {name} = Values({value})\nRecord({name})")
+    })
+    .collect();
+  let results: Vec<_> = names.iter().rev().map(String::as_str).collect();
+  let wide = format!(
+    "function Probe(enabled, guard)
+       if enabled then
+         {}
+         Receive(function() return {} end)
+       end
+       return {{flag = enabled}}
+     end",
+    declarations.join("\n"),
+    results.join(", "),
+  );
+  check_executable_roundtrip(&wide)?;
+  check(&wide, exercise, &["function Probe(", "Receive("])?;
+  Ok(())
+}
+
+#[test]
 fn generated_capture_scopes_keep_initializers_before_intervening_effects() -> Result<()> {
   let exercise = r#"
     local trace, callbacks = {}, {}

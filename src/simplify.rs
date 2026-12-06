@@ -1184,21 +1184,27 @@ fn preserves_declaration_frame(stmt: &Stmt, locals: Live, end: usize) -> bool {
     }
     Stmt::While(setup, test, body, _) => block(setup) && above(test) && block(body),
     Stmt::Repeat(body, test, ..) => above(test) && block(body),
-    Stmt::Close { base, slots, .. } => *base >= end && *slots & locals == Live::EMPTY,
+    Stmt::Close {
+      base, slots, kind, ..
+    } => {
+      // A break's close can use the loop base even when it only closes
+      // a nested capture. That edge never reaches the later declaration.
+      *slots & locals == Live::EMPTY && (*base >= end || matches!(kind, CloseKind::Break(_)))
+    }
     Stmt::Break | Stmt::Empty => true,
   }
 }
 
 fn prepare_adjacent_locals(
   prefix: &[Stmt],
-  base: usize,
-  slots: Live,
+  frame: std::ops::Range<usize>,
+  complete: bool,
   outside: Live,
   live_at: impl Fn(usize) -> Live,
   open: Live,
   settings: &Simplification<'_>,
 ) -> Option<PreparedDeclarations> {
-  let end = (base..256).rfind(|&reg| slots.contains(reg))? + 1;
+  let (base, end) = (frame.start, frame.end);
   let locals = range(base, end);
   if locals & outside != Live::EMPTY {
     return None;
@@ -1242,7 +1248,8 @@ fn prepare_adjacent_locals(
       setup,
     })
   };
-  prepare(prefix.len()).or_else(|| {
+  let adjacent = complete.then(|| prepare(prefix.len())).flatten();
+  adjacent.or_else(|| {
     if settings.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
@@ -1270,27 +1277,39 @@ fn prepare_close_declarations(
   let mut previous = 0;
   for (index, stmt) in prefix.iter().enumerate() {
     let captured = new_captures(stmt) & slots & !Live::below(next_slot);
-    if captured == Live::EMPTY {
+    let Some(end) = (next_slot..256).rfind(|&slot| captured.contains(slot)) else {
       continue;
+    };
+    let end = end + 1;
+    while next_slot < end {
+      let pinned = open | (slots & Live::below(next_slot));
+      let prepare = |limit| {
+        prepare_adjacent_locals(
+          &prefix[previous..index],
+          next_slot..limit,
+          limit == end,
+          outside,
+          |end| before(&prefix[previous + end..], Live::EMPTY, on_break),
+          pinned,
+          settings,
+        )
+      };
+      // One closure can first capture several locals with the same close,
+      // even when earlier effects separate their declarations.
+      let first_limit = if settings.optimization == OptimizationLevel::Roundtrip {
+        next_slot + 1
+      } else {
+        end
+      };
+      let (limit, mut group) = (first_limit..=end)
+        .rev()
+        .find_map(|limit| prepare(limit).map(|group| (limit, group)))?;
+      next_slot = limit;
+      group.start += previous;
+      group.end += previous;
+      previous = group.end;
+      groups.push(group);
     }
-    let pinned = open | (slots & Live::below(next_slot));
-    let mut group = prepare_adjacent_locals(
-      &prefix[previous..index],
-      next_slot,
-      captured,
-      outside,
-      |end| before(&prefix[previous + end..], Live::EMPTY, on_break),
-      pinned,
-      settings,
-    )?;
-    next_slot += group
-      .bindings
-      .iter()
-      .map(|binding| binding.count())
-      .sum::<usize>();
-    group.start += previous;
-    group.end += previous;
-    groups.push(group);
     previous = index + 1;
     if slots & !Live::below(next_slot) == Live::EMPTY {
       return Some(groups);
@@ -1301,9 +1320,16 @@ fn prepare_close_declarations(
 
 // Lua decides whether a break closes a local in source order, once parsing
 // a closure has marked the enclosing block as having upvalues.
-fn iteration_breaks_match(body: &[Stmt], slots: Live, captured: &mut Live) -> bool {
+fn iteration_breaks_match(
+  body: &[Stmt],
+  slots: Live,
+  captured: &mut Live,
+  occupied_at: &dyn Fn(usize) -> Live,
+) -> bool {
   let mut preceding_close = (Live::EMPTY, Live::EMPTY);
-  for stmt in body {
+  for (index, stmt) in body.iter().enumerate() {
+    let occupied = occupied_at(index);
+    let nested_occupied = |_| occupied;
     match stmt {
       Stmt::Break => {
         let (lexical, physical) = preceding_close;
@@ -1314,8 +1340,8 @@ fn iteration_breaks_match(body: &[Stmt], slots: Live, captured: &mut Live) -> bo
       }
       Stmt::If(test, yes, no) => {
         *captured |= expression_captures(test) & slots;
-        if !iteration_breaks_match(yes, slots, captured)
-          || !iteration_breaks_match(no, slots, captured)
+        if !iteration_breaks_match(yes, slots, captured, &nested_occupied)
+          || !iteration_breaks_match(no, slots, captured, &nested_occupied)
         {
           return false;
         }
@@ -1323,16 +1349,20 @@ fn iteration_breaks_match(body: &[Stmt], slots: Live, captured: &mut Live) -> bo
       Stmt::ElseIf(arms, tail) => {
         for (test, arm) in arms {
           *captured |= expression_captures(test) & slots;
-          if !iteration_breaks_match(arm, slots, captured) {
+          if !iteration_breaks_match(arm, slots, captured, &nested_occupied) {
             return false;
           }
         }
-        if !iteration_breaks_match(tail, slots, captured) {
+        if !iteration_breaks_match(tail, slots, captured, &nested_occupied) {
           return false;
         }
       }
       Stmt::Locals(locals, body, ..) => {
-        if *locals & slots != Live::EMPTY || !iteration_breaks_match(body, slots, captured) {
+        // An earlier nested scope can use a slot before the enclosing
+        // declaration for that slot begins.
+        if *locals & (occupied | *captured) != Live::EMPTY
+          || !iteration_breaks_match(body, slots & !*locals, captured, &nested_occupied)
+        {
           return false;
         }
       }
@@ -1497,7 +1527,19 @@ fn scope_closes(
     };
     let leaves_scope = if in_iteration {
       let mut captured = Live::EMPTY;
-      iteration_breaks_match(&prefix[start..], slots, &mut captured)
+      let occupied_at = |index| {
+        prepared
+          .as_ref()
+          .filter(|groups| groups.len() > 1)
+          .map_or(slots, |groups| {
+            groups
+              .iter()
+              .take_while(|group| group.start <= start + index)
+              .flat_map(|group| group.bindings.iter())
+              .fold(Live::EMPTY, |active, bindings| active | *bindings)
+          })
+      };
+      iteration_breaks_match(&prefix[start..], slots, &mut captured, &occupied_at)
     } else {
       !crate::ir::has_free_break(&prefix[start..])
     };
@@ -1532,12 +1574,24 @@ fn scope_closes(
       remove_implicit_break_closes(&mut local, slots);
     }
     for (index, &(offset, bindings)) in declarations.iter().enumerate().rev() {
-      let suffix = local.split_off(offset);
+      let mut suffix = local.split_off(offset);
       let end = if shares_close && index + 1 < declarations.len() {
         LocalScopeEnd::Shared
       } else {
         LocalScopeEnd::Inferred
       };
+      if settings.optimization == OptimizationLevel::Roundtrip
+        && end == LocalScopeEnd::Shared
+        && suffix.first().and_then(Stmt::local_initializer) == Some(bindings)
+      {
+        // An uncaptured binding can still occupy a slot below another
+        // declaration sharing the same close.
+        if let Some(Stmt::Set(_, values)) = suffix.first_mut() {
+          if let [value @ (K(_) | Bool(_) | Nil)] = values.as_mut_slice() {
+            *value = RetainedLiteral(Box::new(std::mem::replace(value, Nil)));
+          }
+        }
+      }
       local.push(Stmt::Locals(bindings, suffix, end));
     }
     body[start] = local.pop().unwrap();
@@ -3970,7 +4024,10 @@ fn simplify_capture_scope(
       simplify(&mut tail, exit, on_break, pins, settings);
       let required = before(&tail, exit, on_break);
       simplify(body, required, on_break, pins & !fresh_captures, settings);
+      let suffix = body.len();
       body.append(&mut tail);
+      simplify_with_prepared_suffix(body, exit, on_break, pins, settings, suffix);
+      return;
     }
   }
   simplify(body, exit, on_break, pins, settings);
@@ -3982,6 +4039,17 @@ fn simplify(
   on_break: Live,
   pins: Live,
   settings: &Simplification<'_>,
+) {
+  simplify_with_prepared_suffix(body, exit, on_break, pins, settings, body.len());
+}
+
+fn simplify_with_prepared_suffix(
+  body: &mut Vec<Stmt>,
+  exit: Live,
+  on_break: Live,
+  pins: Live,
+  settings: &Simplification<'_>,
+  suffix: usize,
 ) {
   let Simplification {
     cells,
@@ -3998,6 +4066,12 @@ fn simplify(
   for index in (0..body.len()).rev() {
     let (preceding, remaining) = body.split_at_mut(index);
     let s = &mut remaining[0];
+    // These children already saw the same live-out values and captures.
+    // A guard at the splice can now see its preceding operand setup.
+    if index >= suffix && (index != suffix || !matches!(s, Stmt::If(..))) {
+      live = live_in(s, live, on_break) | pins;
+      continue;
+    }
     let across = through(s, live, on_break);
     let preceding = match s {
       Stmt::If(..) => preceding.last(),
