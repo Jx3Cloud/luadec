@@ -341,6 +341,28 @@ fn roundtrip_explains_boolean_conversion_bytecode() -> Result<()> {
 }
 
 #[test]
+fn roundtrip_checks_the_selected_compiler_before_creating_an_export() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let input = dir.path().join("sample.luac");
+  let exported = dir.path().join("exported");
+  let missing = dir.path().join("missing-luac");
+  let lua = Lua::new();
+  let chunk = lua.load("return 17").into_function()?.dump(true);
+  fs::write(&input, chunk)?;
+  let output = Command::new(env!("CARGO_BIN_EXE_luadec"))
+    .args(["--roundtrip", "--luac"])
+    .arg(&missing)
+    .arg("--recompiled-dir")
+    .arg(&exported)
+    .arg(&input)
+    .output()?;
+  assert!(!output.status.success());
+  assert!(String::from_utf8_lossy(&output.stderr).contains("check Lua 5.1 compiler"));
+  assert!(!exported.exists());
+  Ok(())
+}
+
+#[test]
 fn roundtrip_exports_in_the_original_layout_and_preserves_the_tree() -> Result<()> {
   let dir = tempfile::tempdir()?;
   let input = dir.path().join("original");

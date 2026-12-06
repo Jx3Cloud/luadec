@@ -9,7 +9,76 @@ use std::{
   fs::{self, File},
   io::{self, BufWriter, Read, Write},
   path::Path,
+  process::{Command, Stdio},
 };
+
+enum Compiler<'a> {
+  Bundled(Lua),
+  External {
+    program: &'a Path,
+    source_dir: tempfile::TempDir,
+  },
+}
+
+impl<'a> Compiler<'a> {
+  fn select(program: Option<&'a Path>) -> Result<Self> {
+    let Some(program) = program else {
+      return Ok(Self::Bundled(Lua::new()));
+    };
+    let compiler = Self::External {
+      program,
+      source_dir: tempfile::tempdir()?,
+    };
+    compiler
+      .compile(b"return", Path::new("check.lua"))
+      .with_context(|| format!("check Lua 5.1 compiler at {}", program.display()))?;
+    Ok(compiler)
+  }
+
+  fn compile(&self, source: &[u8], name: &Path) -> Result<Chunk> {
+    let bytecode = match self {
+      Self::Bundled(lua) => lua
+        .load(source)
+        .set_name(name.to_string_lossy())
+        .into_function()?
+        .dump(true),
+      Self::External {
+        program,
+        source_dir,
+      } => {
+        // Pass a file to luac so the child can read arbitrarily large source
+        // while its output and diagnostics are captured.
+        let input = source_dir.path().join("source.lua");
+        fs::write(&input, source)?;
+        // Luac opens its output file in binary mode on every host.
+        let compiled = tempfile::NamedTempFile::new_in(source_dir.path())?.into_temp_path();
+        let output = Command::new(program)
+          .arg("-o")
+          .arg(compiled.as_os_str())
+          .arg(&input)
+          .stdin(Stdio::null())
+          .output()
+          .with_context(|| format!("run {}", program.display()))?;
+        ensure!(
+          output.status.success(),
+          "{} exited with {}: {}",
+          program.display(),
+          output.status,
+          String::from_utf8_lossy(&output.stderr).trim()
+        );
+        fs::read(&compiled).context("read luac output")?
+      }
+    };
+    let mut chunk = Chunk::decode(&bytecode).context("decode recompiled chunk")?;
+    if matches!(self, Self::External { .. }) {
+      // Replace the compiler's temporary filename with the input chunk's
+      // relative name, just as the bundled compiler uses it for debug info.
+      chunk.main.source = name.to_string_lossy().as_bytes().to_vec();
+      chunk.main.source.push(0);
+    }
+    Ok(chunk)
+  }
+}
 
 #[derive(Default)]
 struct Differences {
@@ -95,7 +164,7 @@ fn prototype_shape(f: &Function) -> Value {
 }
 
 fn compare(
-  lua: &Lua,
+  compiler: &Compiler<'_>,
   path: &Path,
   bytes: &[u8],
   details: bool,
@@ -107,13 +176,9 @@ fn compare(
   let mut source = Vec::new();
   reconstruct_with_optimization(&original, &mut source, optimization)
     .context("reconstruct Lua source")?;
-  let recompiled = lua
-    .load(&source)
-    .set_name(path.to_string_lossy())
-    .into_function()
-    .context("compile reconstructed Lua source")?
-    .dump(true);
-  let recompiled = Chunk::decode(&recompiled).context("decode recompiled chunk")?;
+  let recompiled = compiler
+    .compile(&source, path)
+    .context("compile reconstructed Lua source")?;
   let same_number_model = (original.layout.number, original.layout.integral)
     == (recompiled.layout.number, recompiled.layout.integral);
   if let Some(target) = export {
@@ -175,7 +240,9 @@ pub fn run(
   require_identical: bool,
   details: bool,
   optimization: OptimizationLevel,
+  luac: Option<&Path>,
 ) -> Result<()> {
+  let compiler = Compiler::select(luac)?;
   let metadata = fs::symlink_metadata(input).with_context(|| input.display().to_string())?;
   let root = if metadata.is_dir() {
     input
@@ -189,7 +256,6 @@ pub fn run(
     None
   };
   let mut paths = vec![(input.to_owned(), metadata.file_type())];
-  let lua = Lua::new();
   let mut out = BufWriter::new(io::stdout().lock());
   let mut counts = Counts::default();
   while let Some((path, kind)) = paths.pop() {
@@ -225,7 +291,15 @@ pub fn run(
         return Ok(None);
       }
       file.read_to_end(&mut bytes)?;
-      compare(&lua, name, &bytes, details, target.as_deref(), optimization).map(Some)
+      compare(
+        &compiler,
+        name,
+        &bytes,
+        details,
+        target.as_deref(),
+        optimization,
+      )
+      .map(Some)
     })();
     let mut row = match result {
       Ok(Some(row)) => {

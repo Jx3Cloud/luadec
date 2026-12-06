@@ -4,6 +4,7 @@ use super::{
   binary, boolean, entry_method_setup, negate, regs, retain_local_operand, Expr, Lift,
   OptimizationLevel, Stmt,
 };
+use crate::func::boolean::literal_boolean_tail;
 use crate::registers::{range, slot, Registers};
 use crate::source::fields;
 
@@ -148,6 +149,11 @@ impl Lift<'_> {
     end: usize,
     cond: &Expr,
   ) -> Option<(usize, Stmt)> {
+    if first + 2 < fall {
+      if let Some(value) = self.literal_boolean_value(first, fall - 2, end, Some(cond)) {
+        return Some(value);
+      }
+    }
     if let Some(value) = self.boolean_with_local_fallback(first, fall, jump, end, cond) {
       return Some(value);
     }
@@ -183,6 +189,46 @@ impl Lift<'_> {
     }
     let value = if on_fall { cond } else { negate(cond) };
     Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![boolean(value)])))
+  }
+
+  pub(super) fn literal_boolean_value(
+    &self,
+    first: usize,
+    test: usize,
+    end: usize,
+    grouped: Option<&Expr>,
+  ) -> Option<(usize, Stmt)> {
+    let (result, join) = literal_boolean_tail(&self.f.code, test)?;
+    if join > end || result >= self.f.signature[3] as usize || self.has_external_entry(first, join)
+    {
+      return None;
+    }
+    let predicate = if let Some(grouped) = grouped {
+      grouped.clone()
+    } else {
+      match self.ins(test)? {
+        (26, input, 0, sense @ 0..=1, _) if input < self.f.signature[3] as usize => {
+          let input = retain_local_operand(input, result);
+          if sense == 0 {
+            input
+          } else {
+            negate(input)
+          }
+        }
+        (23..=25, ..) => self.predicate_with_base(test, result)?,
+        _ => return None,
+      }
+    };
+    let value = if self.optimization == OptimizationLevel::Roundtrip {
+      binary(
+        "or",
+        binary("and", predicate, Expr::Bool(true)),
+        Expr::Bool(false),
+      )
+    } else {
+      boolean(predicate)
+    };
+    Some((join, Stmt::Set(vec![Expr::Reg(result)], vec![value])))
   }
 
   fn boolean_with_local_fallback(

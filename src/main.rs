@@ -35,6 +35,9 @@ struct Args {
   /// Include the path and first mismatch for each differing prototype.
   #[arg(long, requires = "roundtrip")]
   roundtrip_details: bool,
+  /// Use this Lua 5.1 compiler for roundtrip verification.
+  #[arg(long, requires = "roundtrip", value_name = "PROGRAM")]
+  luac: Option<PathBuf>,
   /// Source optimization level. 0 favors roundtrips. 3 also folds return branches and removes unused scalar initializers.
   #[arg(short = 'O', long, value_parser = ["0", "3"], requires = "reconstruction")]
   opt_level: Option<String>,
@@ -54,6 +57,7 @@ fn main() -> Result<()> {
       args.require_identical,
       args.roundtrip_details,
       optimization,
+      args.luac.as_deref(),
     );
   }
   if let Some(dest) = args.output_dir {

@@ -2563,6 +2563,11 @@ impl<'a> Lift<'a> {
           if pc + 1 >= end || self.ins(pc + 1)?.0 != 22 {
             return None;
           }
+          if let Some((join, value)) = self.literal_boolean_value(pc, pc, end, None) {
+            body.push(value);
+            pc = join;
+            continue;
+          }
           if self.graph_budget.is_some() && op != 27 {
             if let Some((join, chain)) = self.elseif_chain(pc, end, depth, loop_exit) {
               body.push(chain);

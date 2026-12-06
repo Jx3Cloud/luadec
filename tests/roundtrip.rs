@@ -14384,8 +14384,8 @@ fn boolean_literals_reached_through_jumps_return_a_strict_boolean() -> Result<()
   let mut chunk = Chunk::decode(&original)?;
   let f = &mut chunk.main.children[0];
   strip_debug(f);
-  // Match the branch layout in the package's SetSkipSaveTip. One edge
-  // forwards to the true literal. The other jumps past it after loading false.
+  // Lua 5.1.4 forwards one edge to the true literal. The other jumps
+  // past it after loading false.
   let jump = |delta: u32| 22 | ((131071 + delta) << 14);
   let load = |value, skip| 2 | (1u32 << 6) | (value << 23) | (skip << 14);
   f.code = vec![
@@ -14400,13 +14400,60 @@ fn boolean_literals_reached_through_jumps_return_a_strict_boolean() -> Result<()
     30 | (1 << 23),
   ];
   let exercise = "local t = {}; local v = {nil, false, 0, '', true}; for i=1,5 do t[i]=tostring(coerce(v[i])) end; return table.concat(t, ',')";
-  let mut source = Vec::new();
-  reconstruct(&chunk, &mut source)?;
-  let source = String::from_utf8(source)?;
-  assert!(source.contains("return not not "), "{source}");
   let expected = run(&chunk.encode(chunk.layout)?, exercise)?;
   assert_eq!(expected, "false,false,true,true,true");
-  assert_eq!(run(source.as_bytes(), exercise)?, expected);
+  for (level, spelling) in [
+    (OptimizationLevel::Roundtrip, " and true or false"),
+    (OptimizationLevel::Readable, "return not not "),
+  ] {
+    let mut source = Vec::new();
+    reconstruct_with_optimization(&chunk, &mut source, level)?;
+    let source = String::from_utf8(source)?;
+    assert!(source.contains(spelling), "{source}");
+    assert_eq!(run(source.as_bytes(), exercise)?, expected);
+  }
+  Ok(())
+}
+
+#[test]
+fn generated_literal_booleans_keep_their_values_and_registers() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    function Check(value)
+      trace[#trace + 1] = "check:" .. tostring(value)
+      return value
+    end
+    function Record(value)
+      trace[#trace + 1] = type(value) .. ":" .. tostring(value)
+      return value
+    end
+    for _, value in ipairs({false, true, 0, ""}) do
+      local result = Probe(value)
+      if type(result) == "table" then result = result.flag end
+      Record(result)
+    end
+    return table.concat(trace, ",")
+  "#;
+  for input in [
+    "a",
+    "not a",
+    "Check(a)",
+    "not Check(a)",
+    "Check(a) == true",
+    "a and Check(a)",
+  ] {
+    let value = format!("{input} and true or false");
+    for body in [
+      format!("return {value}"),
+      format!("return Record({value})"),
+      format!("return {{flag = {value}}}"),
+      format!("local result = {value}\nif result then Record(a) end\nreturn result"),
+    ] {
+      let sample = format!("function Probe(a)\n{body}\nend");
+      check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+      check(&sample, exercise, &[]).with_context(|| sample.clone())?;
+    }
+  }
   Ok(())
 }
 

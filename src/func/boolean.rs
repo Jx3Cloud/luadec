@@ -11,11 +11,12 @@ enum Instruction<'a> {
   Boolean {
     input: usize,
     result: usize,
+    inverted: bool,
   },
 }
 
 impl Function {
-  /// Check the instructions of this prototype after collapsing two equivalent
+  /// Check the instructions of this prototype after collapsing equivalent
   /// Lua 5.1 boolean conversions. The caller compares number models and children.
   pub fn instructions_differ_only_in_boolean_coercion(&self, other: &Self) -> bool {
     self.code != other.code
@@ -30,33 +31,64 @@ fn jump_target(code: &[u32], pc: usize) -> Option<usize> {
   (pc + 1).checked_add_signed(bx as isize - 131_071)
 }
 
-fn coercion(code: &[u32], pc: usize, stack: usize) -> Option<(Instruction<'_>, usize)> {
-  let (op, a, b, c, _) = fields(code[pc]);
-  let (input, result, len) = match op {
-    19 if c == 0
-      && matches!(fields(*code.get(pc + 1)?), (19, dst, src, 0, _) if dst == a && src == a) =>
+// The parser lowers `value and true or false` through conditional lists.
+// Lua 5.1.4 can jump unconditionally from the literal true. Lua 5.1.5
+// writes true and tests it before joining the false edge.
+pub(crate) fn literal_boolean_tail(code: &[u32], pc: usize) -> Option<(usize, usize)> {
+  let word = |offset| code.get(pc + offset).copied().map(fields);
+  let jump = |from, to| {
+    matches!(word(from), Some((22, 0, ..))) && jump_target(code, pc + from) == Some(pc + to)
+  };
+  let (result, len) = if jump(1, 3) {
+    let (2, result, 0, 0, _) = word(3)? else {
+      return None;
+    };
+    if !jump(2, 6)
+      || !jump(4, 7)
+      || !matches!(word(5), Some((2, r, 0, 1, _)) if r == result)
+      || !matches!(word(6), Some((2, r, 1, 0, _)) if r == result)
     {
-      (b, a, 2)
+      return None;
     }
-    26 if b == 0 && c == 0 => {
-      let load = |offset| fields(code[pc + offset]);
-      code.get(pc + 6)?;
-      let (2, dst, 0, 0, _) = load(3) else {
-        return None;
-      };
-      if !matches!(load(5), (2, r, 0, 1, _) if r == dst)
-        || !matches!(load(6), (2, r, 1, 0, _) if r == dst)
-        || ![(1, 3), (2, 6), (4, 7)].into_iter().all(|(from, to)| {
-          matches!(load(from), (22, 0, ..)) && jump_target(code, pc + from) == Some(pc + to)
-        })
-      {
-        return None;
-      }
-      (a, dst, 7)
+    (result, 7)
+  } else {
+    let (2, result, 1, 0, _) = word(2)? else {
+      return None;
+    };
+    if !jump(1, 5)
+      || !matches!(word(3), Some((26, r, 0, 1, _)) if r == result)
+      || !jump(4, 6)
+      || !matches!(word(5), Some((2, r, 0, 0, _)) if r == result)
+    {
+      return None;
+    }
+    (result, 6)
+  };
+  Some((result, pc + len))
+}
+
+fn coercion(code: &[u32], pc: usize, stack: usize) -> Option<(Instruction<'_>, usize)> {
+  let (input, result, inverted, len) = match fields(code[pc]) {
+    (19, dst, src, 0, _) => {
+      let doubled = code
+        .get(pc + 1)
+        .is_some_and(|word| matches!(fields(*word), (19, a, b, 0, _) if a == dst && b == dst));
+      (src, dst, !doubled, 1 + usize::from(doubled))
+    }
+    (26, input, 0, sense @ 0..=1, _) => {
+      let (result, end) = literal_boolean_tail(code, pc)?;
+      (input, result, sense != 0, end - pc)
     }
     _ => return None,
   };
-  (input < stack && result < stack).then_some((Instruction::Boolean { input, result }, len))
+  (input < stack && result < stack).then_some((
+    Instruction::Boolean {
+      input,
+      result,
+      inverted,
+    },
+    len,
+  ))
 }
 
 fn normalized(f: &Function) -> Option<Vec<Instruction<'_>>> {

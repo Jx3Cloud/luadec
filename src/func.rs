@@ -1,6 +1,6 @@
 use anyhow::{bail, ensure, Context, Result};
 
-mod boolean;
+pub(crate) mod boolean;
 
 pub const LUA: &[u8; 4] = b"\x1bLua";
 
