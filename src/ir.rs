@@ -1284,19 +1284,21 @@ impl<'a> Lift<'a> {
       && first.get(constant) == Some(&reference_pc)
       && first.get(target) == Some(&pc)
   }
-  fn retains_assigned_field_receiver(&self, pc: usize, table: usize, result: usize) -> bool {
+  fn assigned_call_result_before_store(&self, pc: usize) -> Option<usize> {
     // The call fills a temporary, then a MOVE updates the binding that
-    // the store reads as its receiver.
-    if self.optimization == OptimizationLevel::Roundtrip
-      && pc >= 2
-      && matches!(
-        (self.ins(pc - 2), self.ins(pc - 1)),
-        (Some((28, base, _, 2, _)), Some((0, dst, src, ..)))
-          if dst == table && table < src && base == src
-      )
-    {
-      return true;
+    // supplies an operand to the store.
+    if self.optimization != OptimizationLevel::Roundtrip || pc < 2 {
+      return None;
     }
+    let (28, base, _, 2, _) = self.ins(pc - 2)? else {
+      return None;
+    };
+    let (0, dst, src, ..) = self.ins(pc - 1)? else {
+      return None;
+    };
+    (base == src && dst < src).then_some(dst)
+  }
+  fn retains_assigned_field_receiver(&self, pc: usize, table: usize, result: usize) -> bool {
     // The first call assigns its result to an existing local. The next
     // call reuses the temporary for the field value.
     table < result
@@ -2545,15 +2547,25 @@ impl<'a> Lift<'a> {
           assign(field(table, retain_local_operand(c, a)))
         }
         7 => {
-          let value = if self.retain_call_before_global_store(pc, a, bx) {
+          let value = if self.assigned_call_result_before_store(pc) == Some(a)
+            || self.retain_call_before_global_store(pc, a, bx)
+          {
             Expr::RetainedLocal(a)
           } else {
             Reg(a)
           };
           Stmt::Set(vec![Expr::Global(bx)], vec![value])
         }
-        8 => Stmt::Set(vec![Expr::Up(b)], vec![Reg(a)]),
+        8 => {
+          let value = if self.assigned_call_result_before_store(pc) == Some(a) {
+            Expr::RetainedLocal(a)
+          } else {
+            Reg(a)
+          };
+          Stmt::Set(vec![Expr::Up(b)], vec![value])
+        }
         9 => {
+          let assigned_call = self.assigned_call_result_before_store(pc);
           let before_method = self.optimization == OptimizationLevel::Roundtrip
             && pc
               .checked_sub(1)
@@ -2573,6 +2585,7 @@ impl<'a> Lift<'a> {
             && self.branch_value_base(pc + 1) == Some(a + 1);
           let receiver = if before_method
             || before_guard
+            || assigned_call == Some(a)
             || self.retains_assigned_field_receiver(pc, a, c)
             || self.retains_constructor_receiver(&body, a, pc, end)
           {
@@ -2580,7 +2593,7 @@ impl<'a> Lift<'a> {
           } else {
             Reg(a)
           };
-          let key = if self.retains_key_before_next_store(pc, a, b, c) {
+          let key = if assigned_call == Some(b) || self.retains_key_before_next_store(pc, a, b, c) {
             Expr::RetainedLocal(b)
           } else {
             retain_local_operand(b, a)
@@ -2598,6 +2611,7 @@ impl<'a> Lift<'a> {
             && matches!(self.ins(pc + 2), Some((22, ..)))
             && self.branch_value_base(pc + 1) == Some(c + 1);
           let value = if table_after_close
+            || assigned_call == Some(c)
             || self.retain_call_before_direct_field_store(pc, a, b, c)
             || self.retain_field_read_before_next_store(pc, a, c)
             || pc.checked_sub(1).is_some_and(|arithmetic| {

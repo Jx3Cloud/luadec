@@ -807,21 +807,25 @@ impl Lift<'_> {
         if r >= self.f.signature[3] as usize {
           return None;
         }
-        // Lua folds a truthy literal out of a false-exit test. The
-        // observed TEST therefore needs to keep reading the register.
-        let tested_literal = self.optimization == OptimizationLevel::Roundtrip
+        // Keep copies used by terminal guards and literals whose truth
+        // would otherwise be folded before the observed TEST.
+        let retained_operand = self.optimization == OptimizationLevel::Roundtrip
           && op == 26
-          && c == 0
           && pc.checked_sub(1).is_some_and(|prev| {
             match self.ins(prev) {
-              Some((1, dst, _, _, k)) => {
+              Some((0, dst, src, ..)) if dst == r && src < dst => {
+                // The guard's operand is a copy held in its own local.
+                self.ins(pc + 1).is_some_and(|i| i.0 == 22)
+                  && self.ins(pc + 2).is_some_and(|i| i.0 == 30)
+              }
+              Some((1, dst, _, _, k)) if c == 0 => {
                 dst == r
                   && matches!(
                     self.f.constants.get(k),
                     Some(Constant::Number(_) | Constant::String(_))
                   )
               }
-              Some((2, dst, 1, 0, _)) if dst == r => {
+              Some((2, dst, 1, 0, _)) if c == 0 && dst == r => {
                 let materialized = matches!(prev.checked_sub(1).and_then(|i| self.ins(i)),
                   Some((2, other, 0, 1, _)) if other == r);
                 // If the test continues a compound guard, its
@@ -832,7 +836,7 @@ impl Lift<'_> {
             }
           });
         (
-          if tested_literal {
+          if retained_operand {
             Expr::RetainedLocal(r)
           } else {
             operand_expr(r)

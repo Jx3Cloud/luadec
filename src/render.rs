@@ -39,8 +39,9 @@ enum LayoutChoice {
   Receiver,
   ReturningLoop,
   ReuseLocals,
+  SharedGuard,
+  SharedGuardSwapped,
   SharedTerminalElse,
-  SharedTerminalGuard,
   ShortcutAssignment,
   ShortcutReturn,
 }
@@ -330,42 +331,47 @@ fn has_logical_initializer_boundary(code: &[u32], dst: usize, op: &str) -> bool 
   })
 }
 
-fn shared_terminal_guard(stmt: &Stmt) -> Option<(Expr, &[Stmt], &[Stmt])> {
+fn shared_guard(stmt: &Stmt) -> Option<(Expr, &[Stmt], &[Stmt])> {
   let Stmt::If(test, yes, no) = stmt else {
     return None;
   };
-  let terminal = |body: &[Stmt]| matches!(body, [Stmt::Return { .. } | Stmt::Break]);
-  let (mut test, mut next, exit) = if terminal(no) {
-    (test.clone(), yes.as_slice(), no.as_slice())
-  } else if terminal(yes) {
-    (invert_guard(test.clone()), no.as_slice(), yes.as_slice())
-  } else {
-    return None;
-  };
-  // Follow the path that bypasses the shared exit. A short-circuit
-  // condition evaluates those tests in the same order as the nested arms.
-  let mut merged = false;
-  while let [Stmt::If(condition, yes, no)] = next {
-    let condition = if no == exit {
-      next = yes;
-      condition.clone()
-    } else if yes == exit {
-      next = no;
-      invert_guard(condition.clone())
+  // Follow the path that bypasses the repeated block. Combining the
+  // tests preserves their order and evaluates each test at most once.
+  for (positive, mut next, shared) in [
+    (true, yes.as_slice(), no.as_slice()),
+    (false, no.as_slice(), yes.as_slice()),
+  ] {
+    if !matches!(next, [Stmt::If(..)]) {
+      continue;
+    }
+    let mut merged = false;
+    let mut condition = if positive {
+      test.clone()
     } else {
-      break;
+      invert_guard(test.clone())
     };
-    test = binary("and", test, condition);
-    merged = true;
+    while let [Stmt::If(test, yes, no)] = next {
+      let test = if no == shared {
+        next = yes;
+        test.clone()
+      } else if yes == shared {
+        next = no;
+        invert_guard(test.clone())
+      } else {
+        break;
+      };
+      condition = binary("and", condition, test);
+      merged = true;
+    }
+    if merged {
+      return Some(if next.is_empty() {
+        (invert_guard(condition), shared, next)
+      } else {
+        (condition, next, shared)
+      });
+    }
   }
-  if !merged {
-    return None;
-  }
-  Some(if next.is_empty() {
-    (invert_guard(test), exit, next)
-  } else {
-    (test, next, exit)
-  })
+  None
 }
 
 fn shared_branch_value(stmt: &Stmt) -> Option<(usize, Expr)> {
@@ -878,7 +884,7 @@ impl Render<'_> {
     {
       return Ok(false);
     }
-    let Some((test, yes, [])) = shared_terminal_guard(guard) else {
+    let Some((test, yes @ [Stmt::Return { .. }], [])) = shared_guard(guard) else {
       return Ok(false);
     };
     if self
@@ -1378,12 +1384,19 @@ impl Render<'_> {
         let shared = self
           .choices
           .is_some()
-          .then(|| shared_terminal_guard(stmt))
+          .then(|| shared_guard(stmt))
           .flatten()
-          .filter(|_| {
-            self
-              .choose(stmt, LayoutChoice::SharedTerminalGuard, id)
-              .is_some()
+          .and_then(|(test, yes, no)| {
+            let forward = self.choose(stmt, LayoutChoice::SharedGuard, id).is_some();
+            if !no.is_empty()
+              && self
+                .choose(stmt, LayoutChoice::SharedGuardSwapped, id)
+                .is_some()
+            {
+              Some((invert_guard(test), no, yes))
+            } else {
+              forward.then_some((test, yes, no))
+            }
           });
         let (arms, tail) = match &shared {
           Some((test, yes, no)) => (vec![(test, *yes)], *no),

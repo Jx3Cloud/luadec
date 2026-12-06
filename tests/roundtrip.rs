@@ -4799,6 +4799,114 @@ fn solves_shared_short_circuit_fallbacks_and_retains_concat_operands() -> Result
 }
 
 #[test]
+fn solves_guards_that_share_several_statements() -> Result<()> {
+  let sample = r#"
+    function AppendEntry(active, previous, probe, record)
+      if not active or previous >= (probe("current") or 0) then
+        if not probe("ready") then
+          record("rejected")
+          return false
+        end
+        record("accepted")
+      end
+      return true
+    end
+
+    function Report(active, previous, probe, record)
+      if not active or previous >= (probe("current") or 0) then
+        record("ready")
+      else
+        record("waiting")
+        record("later")
+      end
+      return true
+    end
+  "#;
+  let exercise = r#"
+    local log = {}
+    local function check(active, previous, current, ready)
+      local function probe(label)
+        log[#log + 1] = label
+        if label == "current" then return current end
+        assert(label == "ready")
+        return ready
+      end
+      local function record(action) log[#log + 1] = action end
+      return AppendEntry(active, previous, probe, record)
+    end
+    assert(check(false, 0, 2, false) == false)
+    assert(check(true, 1, 2, false) == true)
+    assert(check(true, 2, 2, true) == true)
+    assert(check(true, 0, nil, false) == false)
+    local function probe(label) log[#log + 1] = label; return 2 end
+    local function record(label) log[#log + 1] = label end
+    assert(Report(false, 0, probe, record))
+    assert(Report(true, 1, probe, record))
+    local observed = table.concat(log, ",")
+    assert(observed == "ready,rejected,current,current,ready,accepted,current,ready,rejected,ready,current,waiting,later")
+    return observed
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
+fn preserves_copied_operands_in_terminal_guards_and_stores() -> Result<()> {
+  let sample = r#"
+    function Guard(original, lookup)
+      local check = lookup()
+      if not check then return end
+      local selected = original
+      if not selected then return end
+    end
+
+    function StoreKey(target, key, value, read)
+      key = read()
+      target[key] = value
+    end
+
+    function StoreValue(target, key, value, read)
+      value = read()
+      target[key] = value
+    end
+
+    local shared
+    function StoreShared(value, read)
+      value = read()
+      shared = value
+    end
+    function ReadShared() return shared end
+  "#;
+  let exercise = r#"
+    local log = {}
+    local target = setmetatable({}, {__newindex = function(t, key, value)
+      log[#log + 1] = key .. "=" .. value
+      rawset(t, key, value)
+    end})
+    Guard(false, function() log[#log + 1] = "lookup"; return true end)
+    StoreKey(target, "old", 9, function() return "new", "unused" end)
+    StoreValue(target, "old", 0, function() return 7, "unused" end)
+    StoreShared(false, function() return 12, 18 end)
+    assert(target.new == 9 and target.old == 7 and ReadShared() == 12)
+    local observed = table.concat(log, ",")
+    assert(observed == "lookup,new=9,old=7")
+    return observed
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_an_assigned_call_result_as_the_following_field_receiver() -> Result<()> {
   let sample = r#"
     function Update(enabled, receiver, build, key, value)
