@@ -15694,6 +15694,87 @@ fn recovers_breaks_forwarded_past_an_outer_else() -> Result<()> {
 }
 
 #[test]
+fn generated_loop_guards_recover_forwarded_break_arms() -> Result<()> {
+  let exercise = r#"
+    local trace, saved = {}, {}
+    local function record(event, value)
+      trace[#trace + 1] = event .. ":" .. tostring(value)
+    end
+    function Read(mode, i)
+      record("read", mode .. "/" .. i)
+      if (mode + i) % 4 == 0 then return false end
+      local flags = {ready = (mode + i) % 3 ~= 0, rank = mode + i}
+      return setmetatable({id = i}, {__index = function(self, key)
+        record("lookup", self.id .. "/" .. key)
+        return flags[key]
+      end})
+    end
+    function Rows(mode)
+      return {Read(mode, 1), Read(mode, 2), Read(mode, 3)}
+    end
+    function Outer(mode, i)
+      record("outer", mode .. "/" .. i)
+      return (mode + i) % 2 == 0
+    end
+    function Gate(row, i)
+      record("gate", type(row) == "table" and row.id or row)
+      return i % 2 == 0
+    end
+    function Mark(row, i) record("mark", i) end
+    function Next(i) record("next", i) end
+    function Done(i)
+      record("done", i)
+      return i >= 3
+    end
+    function Keep(fn)
+      record("keep", fn())
+      saved[#saved + 1] = fn
+    end
+    for mode = 0, 5 do Probe(mode) end
+    for _, fn in ipairs(saved) do record("saved", fn()) end
+    return table.concat(trace, ",")
+  "#;
+  for (header, close) in [
+    ("for i = 1, 3 do\nlocal row = Read(mode, i)", "end"),
+    ("for i, row in ipairs(Rows(mode)) do", "end"),
+    (
+      "local i = 0\nwhile i < 3 do\ni = i + 1\nlocal row = Read(mode, i)",
+      "end",
+    ),
+    (
+      "local i = 0\nrepeat\ni = i + 1\nlocal row = Read(mode, i)",
+      "until Done(i)",
+    ),
+  ] {
+    for test in [
+      "row",
+      "row and row.ready",
+      "row and row.rank > 2",
+      "row and (row.ready or Gate(row, i))",
+    ] {
+      for arm in [
+        format!("if {test} then Mark(row, i) else break end\nNext(i)"),
+        format!(
+          "if Outer(mode, i) then\nif {test} then Mark(row, i) else break end\nelse Next(i) end"
+        ),
+        format!(
+          "if Outer(mode, i) then\nif {test} then Mark(row, i) end\nbreak\nend\nNext(i)"
+        ),
+        format!(
+          "if {test} then\nlocal retained = i\nKeep(function() return retained end)\nelse break end\nNext(i)"
+        ),
+        format!("if not ({test}) then break end\nMark(row, i)"),
+      ] {
+        let sample = format!("function Probe(mode)\n{header}\n{arm}\n{close}\nend");
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &[]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn breaks_exit_their_own_loops_with_live_values() -> Result<()> {
   check(
     include_str!("fixtures/break.lua"),

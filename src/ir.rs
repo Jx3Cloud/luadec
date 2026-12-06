@@ -2580,7 +2580,17 @@ impl<'a> Lift<'a> {
             pc = join;
             continue;
           }
-          if let Some(exit) = loop_exit.filter(|_| op != 27) {
+          // At a while head the first break guard synthesized by the
+          // lifter will become the loop condition. Preserve its boundary
+          // with a later break in the body.
+          let probing_while_head = self
+            .loop_headers()
+            .get(&start)
+            .is_some_and(|&latch| self.unconditional_back_edge(latch) == Some(start))
+            && body
+              .iter()
+              .all(|stmt| matches!(stmt, Stmt::Set(..) | Stmt::Call { .. }));
+          if let Some(exit) = loop_exit.filter(|_| op != 27 && !probing_while_head) {
             let budget = self.graph_budget;
             if let Some((after, test)) = self.compound_break(pc, end, exit, depth, local_target) {
               body.push(Stmt::If(test, vec![Stmt::Break], vec![]));
@@ -2605,16 +2615,22 @@ impl<'a> Lift<'a> {
           let dest = local_target(self.target(pc + 1)?);
           if dest > end {
             if op != 27 && Some(dest) == loop_exit {
-              if let Some(yes) =
+              if let Some((after, yes)) =
                 self.terminal_else_break(pc + 2, end, dest, depth + 1, local_target)
               {
+                if single_test {
+                  cond = self.branch_predicate(pc)?;
+                }
                 body.push(Stmt::If(cond, yes, vec![Stmt::Break]));
-                pc = end;
+                pc = after;
                 continue;
               }
               if let Some(yes) =
                 self.terminal_shared_break(pc + 2, end, dest, depth + 1, local_target)
               {
+                if single_test {
+                  cond = self.branch_predicate(pc)?;
+                }
                 body.push(Stmt::If(cond, yes, vec![]));
                 body.push(Stmt::Break);
                 pc = end;

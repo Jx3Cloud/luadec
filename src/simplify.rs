@@ -4204,6 +4204,17 @@ fn simplify_with_prepared_suffix(
         let Some(Stmt::If(value, _, _)) = b.pop() else {
           unreachable!()
         };
+        if keep_unused_initializers && base.is_none() {
+          let mut operand = &value;
+          while let Unary("not", inner) = operand {
+            operand = inner;
+          }
+          if let Call(_, _, call_base) | Method(_, _, _, call_base) = operand {
+            // The until call is prepared while the iteration's local
+            // declarations are still in scope.
+            *base = Some(*call_base);
+          }
+        }
         *c = value;
       }
       Stmt::While(setup, c, b, ..) => {

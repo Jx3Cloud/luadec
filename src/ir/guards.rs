@@ -625,6 +625,14 @@ impl Lift<'_> {
       if roundtrip && op == 28 && self.parallel_field_stores_use_base(pc, end, base, prepared) {
         return Some(base);
       }
+      if roundtrip
+        && op == 36
+        && dest > base
+        && super::flow::captures_in(self.f, pc..pc + 1).contains(base)
+      {
+        // The prefix reserved a local below the closure's temporary slot.
+        return Some(base);
+      }
       // Stores into fresh table arguments are still part of the setup.
       if constructor_slots.contains(dest) && (op == 9 || op == 34 && count != 0 && other != 0) {
         continue;
@@ -783,15 +791,16 @@ impl Lift<'_> {
     local_target: impl Fn(usize) -> usize,
     loop_exit: Option<usize>,
   ) -> Option<(usize, Expr)> {
-    // The body region stops before the back jump. Terms of a while
-    // condition can share the exit immediately after that jump.
-    let last_target = if self.optimization == OptimizationLevel::Roundtrip
-      && loop_exit == Some(end + 1)
-      && self.unconditional_back_edge(end).is_some()
-    {
-      end + 1
-    } else {
-      end
+    // Tests inside a loop arm can share the enclosing loop's exit even
+    // when the arm ends at an iterator or an alternate branch.
+    let last_target = loop_exit.unwrap_or(end).max(end);
+    let local_target = |target| {
+      let target = local_target(target);
+      if target <= end || Some(target) == loop_exit {
+        target
+      } else {
+        usize::MAX
+      }
     };
     self.join_guard_terms(
       first,
@@ -919,47 +928,44 @@ impl Lift<'_> {
     depth: usize,
     local_target: impl Fn(usize) -> usize,
   ) -> Option<(usize, Expr)> {
-    // A while loop can also jump directly to its exit from its header.
-    // The iterator instructions identify a break inside a for loop.
-    if self.iterator_latch(exit).is_none() || local_target(self.target(first + 1)?) != exit {
+    if local_target(self.target(first + 1)?) != exit {
       return None;
     }
-    let mut condition = self.branch_predicate(first)?;
-    let mut start = first + 2;
+    let mut test = first;
     for _ in 1..24 {
-      let test = self.next_guard_test(start, end)?;
       let fallthrough = test + 2;
       let jump = local_target(self.target(test + 1)?);
       if self.crosses_loop_header(first, fallthrough) {
         return None;
       }
-      if jump == exit {
-        condition = binary("and", condition, self.guard_operand(start, test, depth)?);
-        start = fallthrough;
-      } else if jump == fallthrough + 1
+      if jump == fallthrough + 1
         && jump <= end
         && matches!(self.ins(fallthrough), Some((22, ..)))
         && local_target(self.target(fallthrough)?) == exit
       {
-        let last = negate(self.guard_operand(start, test, depth)?);
-        return Some((jump, negate(binary("and", condition, last))));
-      } else {
-        return None;
+        // Use the explicit break as the fallthrough destination when
+        // joining operands that can jump straight to the loop exit.
+        let (last, condition) = self.join_guard_terms(
+          first,
+          fallthrough,
+          self.branch_predicate(first)?,
+          |target| {
+            let target = local_target(target);
+            if target == exit {
+              fallthrough
+            } else {
+              target
+            }
+          },
+          jump,
+          |lift, start, test| lift.guard_operand(start, test, depth),
+        )?;
+        return (last == test && !self.has_external_entry(first, jump))
+          .then_some((jump, condition));
       }
+      test = self.next_guard_test(fallthrough, end)?;
     }
     None
-  }
-
-  fn iterator_latch(&self, exit: usize) -> Option<usize> {
-    let last = exit.checked_sub(1)?;
-    match self.ins(last)?.0 {
-      31 => Some(last),
-      22 => {
-        let iter = last.checked_sub(1)?;
-        matches!(self.ins(iter), Some((33, ..))).then_some(iter)
-      }
-      _ => None,
-    }
   }
 
   pub(super) fn terminal_else_break(
@@ -969,35 +975,39 @@ impl Lift<'_> {
     exit: usize,
     depth: usize,
     local_target: impl Fn(usize) -> usize,
-  ) -> Option<Vec<Stmt>> {
-    let then_end = end.checked_sub(2)?;
-    let jumps_to_exit = |pc| {
-      matches!(self.ins(pc), Some((22, ..))) && self.target(pc).map(&local_target) == Some(exit)
+  ) -> Option<(usize, Vec<Stmt>)> {
+    let jumps_to_exit = |lift: &Self, pc| {
+      matches!(lift.ins(pc), Some((22, ..))) && lift.target(pc).map(&local_target) == Some(exit)
     };
-    // Lua can send the test straight to the exit while leaving the
-    // skipped else-break and the jump over it before the iterator.
-    if self.iterator_latch(exit) != Some(end)
-      || start >= then_end
-      || !matches!(self.ins(then_end), Some((22, ..)))
-      || self.target(then_end) != Some(end)
-      || !jumps_to_exit(end - 1)
-      || (start..then_end)
-        .any(|pc| matches!(self.ins(pc), Some((23..=27, ..))) && jumps_to_exit(pc + 1))
-    {
-      return None;
-    }
-    // Leave a later guard that also jumps to the exit to claim the arm.
-    let budget = self.graph_budget;
-    let body = self.region(start, then_end, depth, Some(exit));
-    if body.is_none() {
+    // A break at the start of an else arm absorbs pending false jumps.
+    // The jump over that arm remains even when the else break is unreachable.
+    // That jump can itself be forwarded by a jump in the enclosing arm.
+    for then_end in start..end.saturating_sub(1) {
+      let after = then_end + 2;
+      if !matches!(self.ins(then_end), Some((22, ..)))
+        || !jumps_to_exit(self, then_end + 1)
+        || !self
+          .target(then_end)
+          .is_some_and(|target| self.exit_targets(after).contains(&target))
+        || self.cuts_loop(start, after)
+        || self.has_external_entry(start, after)
+        || self.has_edge(start..then_end, then_end + 1..after)
+        || (start..then_end)
+          .any(|pc| matches!(self.ins(pc), Some((23..=27, ..))) && jumps_to_exit(self, pc + 1))
+      {
+        continue;
+      }
+      let budget = self.graph_budget;
+      if let Some(body) = self.region(start, then_end, depth, Some(exit)) {
+        return Some((after, body));
+      }
       self.graph_budget = budget;
     }
-    body
+    None
   }
 
-  // A failed guard can jump directly to the iterator exit when the
-  // guarded code and the skipped arm share the same final break. Lua can
-  // forward either edge past the jump that follows the iterator.
+  // A break immediately after an if can absorb its failed test. The
+  // break can end an enclosing arm without ending the whole loop body.
   pub(super) fn terminal_shared_break(
     &mut self,
     start: usize,
@@ -1007,10 +1017,10 @@ impl Lift<'_> {
     local_target: impl Fn(usize) -> usize,
   ) -> Option<Vec<Stmt>> {
     let last = end.checked_sub(1)?;
-    if self.iterator_latch(exit) != Some(end)
-      || start >= last
+    if start >= last
       || !matches!(self.ins(last), Some((22, ..)))
       || self.target(last).map(local_target) != Some(exit)
+      || self.has_external_entry(start, end)
     {
       return None;
     }
