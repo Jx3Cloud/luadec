@@ -22,7 +22,7 @@ impl Expr {
       Reg(r) | RetainedLocal(r) => bit(*r),
       Field(a, b) | Binary(_, a, b, _) => a.reads() | b.reads(),
       Call(f, args, _) | Method(f, _, args, _) => f.reads() | reads(args),
-      Unary(_, a) | Spread(a) => a.reads(),
+      Unary(_, a) | Spread(a) | SingleResult(a) => a.reads(),
       Table { fields, .. } => fields.iter().fold(Live::EMPTY, |m, (k, v)| {
         m | k.as_ref().map_or(Live::EMPTY, Expr::reads) | v.reads()
       }),
@@ -76,7 +76,7 @@ pub(super) fn initial_nil(body: &mut [Stmt], mut fresh: Live) {
     match stmt {
       Stmt::Set(to, _) => {
         for dst in to {
-          if let Reg(r) = dst {
+          if let Reg(r) | RetainedLocal(r) = dst {
             fresh &= !bit(*r);
           }
         }
@@ -105,9 +105,10 @@ fn loop_live(body: &[Stmt], exit: Live, defs: Live) -> Live {
 // Values that must still exist after evaluating a statement's operands.
 fn through(stmt: &Stmt, after: Live, on_break: Live) -> Live {
   match stmt {
-    Stmt::Set(lhs, _) => lhs
-      .iter()
-      .fold(after, |m, v| if let Reg(r) = v { m & !bit(*r) } else { m }),
+    Stmt::Set(lhs, _) => lhs.iter().fold(after, |m, v| match v {
+      Reg(r) | RetainedLocal(r) => m & !bit(*r),
+      _ => m,
+    }),
     Stmt::Return { .. } => Live::EMPTY,
     Stmt::Break => on_break,
     Stmt::If(_, yes, no) => before(yes, after, on_break) | before(no, after, on_break),
@@ -173,7 +174,7 @@ fn live_in(stmt: &Stmt, after: Live, on_break: Live) -> Live {
         (reads(v) & !closure_destination(lhs, v))
           | lhs
             .iter()
-            .filter(|v| matches!(v, Field(..)))
+            .filter(|v| matches!(v, Field(..) | RetainedLocal(_)))
             .fold(Live::EMPTY, |m, x| m | x.reads())
       }
       Stmt::Return { values: v, .. } | Stmt::Each(_, _, v, ..) | Stmt::For(_, v, ..) => reads(v),
@@ -292,7 +293,7 @@ impl UseSite {
         self.visit(a, level + 1);
         self.visit(b, level + 1)
       }
-      Unary(_, a) | Spread(a) => self.visit(a, level + 1),
+      Unary(_, a) | Spread(a) | SingleResult(a) => self.visit(a, level + 1),
       Method(f, _, args, _) => {
         self.visit(f, level + 1);
         self.earlier_effect = true; // method lookup precedes argument evaluation
@@ -363,7 +364,7 @@ fn substitute_with_cells(
   fn depth(e: &Expr) -> usize {
     match e {
       Field(a, b) | Binary(_, a, b, _) => 1 + depth(a).max(depth(b)),
-      Unary(_, x) | Spread(x) => 1 + depth(x),
+      Unary(_, x) | Spread(x) | SingleResult(x) => 1 + depth(x),
       Call(f, v, _) | Method(f, _, v, _) => {
         1 + depth(f).max(v.iter().map(depth).max().unwrap_or(0))
       }
@@ -391,7 +392,7 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
       changed |= simplify_expr(a, pins, constants);
       changed |= simplify_expr(b, pins, constants)
     }
-    Unary(_, a) | Spread(a) => changed |= simplify_expr(a, pins, constants),
+    Unary(_, a) | Spread(a) | SingleResult(a) => changed |= simplify_expr(a, pins, constants),
     Call(f, args, _) | Method(f, _, args, _) => {
       changed |= simplify_expr(f, pins, constants);
       for v in args.iter_mut() {
@@ -698,7 +699,7 @@ fn expression_captures(value: &Expr) -> Live {
     Call(callee, args, _) | Method(callee, _, args, _) => {
       expression_captures(callee) | operand_captures(args)
     }
-    Unary(_, value) | Spread(value) => expression_captures(value),
+    Unary(_, value) | Spread(value) | SingleResult(value) => expression_captures(value),
     Table { fields, .. } => fields.iter().fold(Live::EMPTY, |slots, (key, value)| {
       slots | key.as_ref().map_or(Live::EMPTY, expression_captures) | expression_captures(value)
     }),
@@ -3035,7 +3036,9 @@ fn assignment_constants_in_order(
             .is_some_and(&mut *check)
           && args.iter().all(|arg| visit(arg, constants, check))
       }
-      Unary(_, operand) | Spread(operand) => visit(operand, constants, check),
+      Unary(_, operand) | Spread(operand) | SingleResult(operand) => {
+        visit(operand, constants, check)
+      }
       Table { fields, .. } => fields.iter().all(|(key, value)| {
         key.as_ref().is_none_or(|key| visit(key, constants, check))
           && visit(value, constants, check)
@@ -3067,12 +3070,17 @@ fn assignment_constants_in_order(
   })
 }
 
-// Decode the whole run of staged values before LOADNIL is split between
-// its consumers. An arity adjustment can write several missing values.
-fn staged_values_with_nil(body: &[Stmt], base: usize, count: usize) -> Option<(usize, Vec<Expr>)> {
+// Decode the result slots before their stores are simplified separately.
+// Each expression can supply one value, a final call's results, or nil padding.
+fn staged_assignment_values(
+  body: &[Stmt],
+  base: usize,
+  count: usize,
+  at_entry: bool,
+) -> Option<(usize, Vec<Expr>)> {
   let mut remaining = count;
   let mut values = Vec::with_capacity(count);
-  let mut saw_nil = false;
+  let mut has_arity_adjustment = false;
   for (index, stmt) in body.iter().enumerate().rev() {
     let Stmt::Set(to, from) = stmt else {
       return None;
@@ -3085,30 +3093,91 @@ fn staged_values_with_nil(body: &[Stmt], base: usize, count: usize) -> Option<(u
     } else {
       value
     };
-    let start = base + remaining.checked_sub(to.len())?;
+    let unfilled = remaining.checked_sub(to.len())?;
+    let start = base + unfilled;
     if to.is_empty()
       || !to
         .iter()
         .enumerate()
         .all(|(i, dest)| matches!(dest, Reg(r) if *r == start + i))
-      || !matches!(value, Nil) && (to.len() != 1 || matches!(value, Spread(..)))
     {
       return None;
     }
-    saw_nil |= matches!(value, Nil);
-    values.extend(std::iter::repeat_n(value.clone(), to.len()));
-    remaining -= to.len();
+    match value {
+      Nil => {
+        has_arity_adjustment = true;
+        values.extend(std::iter::repeat_n(Nil, to.len()));
+      }
+      Call(..) | Method(..) | Varargs => {
+        has_arity_adjustment = true;
+        if to.len() == 1 {
+          values.push(value.clone());
+        } else if remaining == count {
+          values.push(Spread(Box::new(value.clone())));
+        } else {
+          return None;
+        }
+      }
+      Spread(_) => return None,
+      _ if to.len() == 1 => values.push(value.clone()),
+      _ => return None,
+    }
+    remaining = unfilled;
     if remaining == 0 {
       values.reverse();
-      return saw_nil.then_some((index, values));
+      return has_arity_adjustment.then_some((index, values));
     }
   }
-  None
+  // The compiler omits nil initialization at instruction zero when
+  // the destination is a fresh stack slot.
+  if !at_entry {
+    return None;
+  }
+  values.extend(std::iter::repeat_n(Nil, remaining));
+  values.reverse();
+  Some((0, values))
 }
 
-pub(super) fn parallel_nil_assignment(
+fn assignment_setup_start(body: &[Stmt], base: usize) -> usize {
+  body
+    .iter()
+    .rposition(|stmt| {
+      !matches!(stmt, Stmt::Set(to, _) if to.iter().all(|target|
+        matches!(target, Reg(reg) if *reg >= base)))
+    })
+    .map_or(0, |index| index + 1)
+}
+
+fn simplify_assignment_setup(
+  body: &[Stmt],
+  base: usize,
+  outputs: Live,
+  captured: Live,
+  constants: &[Constant],
+) -> Vec<Stmt> {
+  let mut setup = body
+    .iter()
+    .map(|stmt| match stmt {
+      Stmt::Set(to, from) => Stmt::Set(to.clone(), from.clone()),
+      _ => unreachable!(),
+    })
+    .collect();
+  if !body.is_empty() {
+    let settings = Simplification::new(
+      constants,
+      Live::EMPTY,
+      Live::below(base),
+      OptimizationLevel::Roundtrip,
+    );
+    simplify(&mut setup, outputs, Live::EMPTY, captured, &settings);
+  }
+  setup
+}
+
+pub(super) fn parallel_assignment(
   body: &[Stmt],
   first_temporary: usize,
+  at_entry: bool,
   registers_at_end: impl FnOnce() -> (Live, Live),
   constants: &[Constant],
 ) -> Option<(usize, Stmt)> {
@@ -3139,14 +3208,64 @@ pub(super) fn parallel_nil_assignment(
   if staged_count == 0 {
     return None;
   }
+  let scratch = range(first_temporary, base + staged_count);
+  let may_omit_initial_nil = at_entry && first_temporary == base;
+  let registers_at_end = std::cell::LazyCell::new(registers_at_end);
+  let operands = |body: &[Stmt]| {
+    if let Some((start, values)) =
+      staged_assignment_values(body, base, staged_count, may_omit_initial_nil)
+    {
+      if reads(&values) & scratch == Live::EMPTY {
+        return Some((start, values));
+      }
+    }
+    let start = assignment_setup_start(body, base);
+    let setup = &body[start..];
+    if !setup.iter().any(|stmt| {
+      matches!(stmt, Stmt::Set(_, values)
+      if matches!(values.as_slice(), [Call(..) | Method(..)]))
+    }) {
+      return None;
+    }
+    let written = setup.iter().fold(Live::EMPTY, |slots, stmt| {
+      let Stmt::Set(to, _) = stmt else {
+        unreachable!()
+      };
+      slots | reads(to)
+    });
+    let (live, captured) = *registers_at_end;
+    if written & (live | captured) != Live::EMPTY {
+      return None;
+    }
+    let normalized = simplify_assignment_setup(
+      setup,
+      base,
+      range(base, base + staged_count),
+      captured,
+      constants,
+    );
+    let (0, values) = staged_assignment_values(
+      &normalized,
+      base,
+      staged_count,
+      may_omit_initial_nil && start == 0,
+    )?
+    else {
+      return None;
+    };
+    (reads(&values) & scratch == Live::EMPTY).then_some((start, values))
+  };
   let before_stores = &body[..body.len() - staged_count];
-  let (producer, mut values) = if let Some((producer, mut values)) =
-    staged_values_with_nil(before_stores, base, staged_count)
-  {
+  let (producer, mut values) = if let Some((producer, mut values)) = operands(before_stores) {
     // The compiler stores the padded values from registers. Supplying
     // an explicit last nil could instead make the final SETTABLE use RK.
     while values.len() > 1 && matches!(values.last(), Some(Nil)) {
       values.pop();
+    }
+    if values.len() < staged_count {
+      if let Some(last @ (Call(..) | Method(..) | Varargs)) = values.last_mut() {
+        *last = SingleResult(Box::new(std::mem::replace(last, Nil)));
+      }
     }
     (producer, values)
   } else {
@@ -3155,47 +3274,34 @@ pub(super) fn parallel_nil_assignment(
     if !valid_target(target) || matches!(value, Varargs | Spread(_)) {
       return None;
     }
-    let (producer, mut values) = staged_values_with_nil(before_last, base, staged_count)?;
+    let (producer, mut values) = operands(before_last)?;
+    if matches!(values.last(), Some(Spread(_))) {
+      return None;
+    }
     targets.push(target);
     values.push(value.clone());
     (producer, values)
   };
-  let scratch = range(first_temporary, base + staged_count);
   if targets.len() < 2 || reads(&values) & scratch != Live::EMPTY {
     return None;
   }
-  let (live, captured) = registers_at_end();
+  let (live, captured) = *registers_at_end;
   if (live | captured) & scratch != Live::EMPTY {
     return None;
   }
   let setup_start = if first_temporary == base {
     producer
   } else {
-    body[..producer]
-      .iter()
-      .rposition(|stmt| {
-        !matches!(stmt, Stmt::Set(to, _) if to.iter().all(|target|
-          matches!(target, Reg(reg) if *reg >= first_temporary)))
-      })
-      .map_or(0, |index| index + 1)
+    assignment_setup_start(&body[..producer], first_temporary)
   };
-  let mut setup: Vec<_> = body[setup_start..producer]
-    .iter()
-    .map(|stmt| match stmt {
-      Stmt::Set(to, from) => Stmt::Set(to.clone(), from.clone()),
-      _ => unreachable!(),
-    })
-    .collect();
   let prepared_slots = range(first_temporary, base);
-  if !setup.is_empty() {
-    let settings = Simplification::new(
-      constants,
-      Live::EMPTY,
-      Live::below(first_temporary),
-      OptimizationLevel::Roundtrip,
-    );
-    simplify(&mut setup, prepared_slots, Live::EMPTY, captured, &settings);
-  }
+  let setup = simplify_assignment_setup(
+    &body[setup_start..producer],
+    first_temporary,
+    prepared_slots,
+    captured,
+    constants,
+  );
   if setup.len() != prepared_slots.count() {
     return None;
   }
@@ -3209,7 +3315,14 @@ pub(super) fn parallel_nil_assignment(
       (*register == first_temporary + index).then_some(value)
     })
     .collect::<Option<Vec<_>>>()?;
-  let targets = prepared_assignment_targets(&targets, &prepared, base, Live::EMPTY)?;
+  let mut targets = prepared_assignment_targets(&targets, &prepared, base, Live::EMPTY)?;
+  for target in &mut targets {
+    if let Reg(slot) = target {
+      // The original stores moved into existing bindings below the
+      // temporary range, even when their previous values were dead.
+      *target = RetainedLocal(*slot);
+    }
+  }
   if matches!(values.as_slice(), [Nil]) {
     values[0] = PaddedNil;
   }
@@ -3608,6 +3721,27 @@ fn following_call_at(following: &[(Stmt, Live)], slot: usize) -> bool {
       true
     }
     [.., (Stmt::Set(to, from), _)] => {
+      // A recovered assignment can expose the same allocation through
+      // its call, after the result slots have disappeared from the IR.
+      if let [Spread(call) | SingleResult(call)] = from.as_slice() {
+        let locals = to.iter().fold(Live::EMPTY, |locals, target| match target {
+          RetainedLocal(dst) => locals | bit(*dst),
+          _ => locals,
+        });
+        let local = |expr: &Expr| matches!(expr, Reg(r) | RetainedLocal(r) if *r < slot && !locals.contains(*r));
+        if matches!(call.as_ref(), Call(_, _, base) | Method(_, _, _, base) if *base == slot)
+          && to.iter().all(|target| match target {
+            Field(table, key) => {
+              local(table) && (local(key) || matches!(key.as_ref(), K(k) if *k < 256))
+            }
+            RetainedLocal(dst) => *dst < slot,
+            Up(_) | Global(_) => true,
+            _ => false,
+          })
+        {
+          return true;
+        }
+      }
       matches!(from.as_slice(), [Call(..) | Method(..)])
         && !to.is_empty()
         && to

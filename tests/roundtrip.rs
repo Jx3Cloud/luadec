@@ -6079,6 +6079,83 @@ fn generated_parallel_nil_assignments_preserve_staging_and_store_order() -> Resu
 }
 
 #[test]
+fn generated_parallel_assignments_preserve_call_and_vararg_arity() -> Result<()> {
+  let exercise = r##"
+    local trace = {}
+    local function record(value)
+      trace[#trace + 1] = type(value) == "table" and "table" or tostring(value)
+    end
+    function Check() record("check") end
+    function Next() record("next") end
+    function Key(index) record("key:" .. index); return index end
+    function Results(...)
+      record("results:" .. select("#", ...))
+      for i = 1, select("#", ...) do record(select(i, ...)) end
+      return "first", nil, "third", "extra"
+    end
+    local function target(label)
+      return setmetatable({}, {
+        __index = function(_, key)
+          record(label .. ".get." .. key)
+          return function(_, arg) record("method:" .. arg); return Results() end
+        end,
+        __newindex = function(_, key, value)
+          record(label .. "." .. key .. "=" .. tostring(value))
+        end,
+      })
+    end
+    local function observe(...)
+      record("returned:" .. select("#", ...))
+      for i = 1, select("#", ...) do record(select(i, ...)) end
+    end
+    observe(Probe(target("left"), target("right"), "argument", nil, "tail"))
+    return table.concat(trace, ",")
+  "##;
+  for targets in [
+    "left.one, right.two, left.one",
+    "left[Key(1)], right[Key(2)], left[Key(3)]",
+    "left.one, left, right.two",
+  ] {
+    for (parameters, rhs) in [
+      ("left, right", "Results()"),
+      ("left, right", "(Results())"),
+      ("left, right", "nil, Results()"),
+      ("left, right", "nil, (Results())"),
+      ("left, right", "Results(1), Results(2)"),
+      ("left, right", "nil, Results(Results(1))"),
+      ("left, right", "(left:Method(5))"),
+      ("left, right", "nil, left:Method(5)"),
+      ("left, right, ...", "..."),
+      ("left, right, ...", "(...)"),
+      ("left, right, ...", "nil, ..."),
+      ("left, right, ...", "..., Results()"),
+    ] {
+      for (before, after) in [("", "Next()"), ("Check(left, right)", "return right, left")] {
+        let sample =
+          format!("function Probe({parameters})\n  {before}\n  {targets} = {rhs}\n  {after}\nend");
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+  for rhs in ["Results()", "(Results())", "nil, Results()"] {
+    let sample = format!(
+      r#"
+      function Probe(left, right)
+        local first, second, third
+        Check(left, right)
+        first, second, third = {rhs}
+        return first, second, third
+      end
+      "#,
+    );
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+    check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())?;
+  }
+  Ok(())
+}
+
+#[test]
 fn retains_the_source_local_of_a_single_testset_before_return() -> Result<()> {
   let sample = r#"
     function Convert(value)

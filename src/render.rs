@@ -309,6 +309,7 @@ impl Render {
         "{ n = __lua_select('#', ...), ... }".into()
       }
       Spread(v) => sub(v)?,
+      SingleResult(v) => format!("({})", sub(v)?),
       Unary(op, v) => {
         let rhs = operand(v, sub(v)?, 7, false);
         let space = if *op == "not" || (*op == "-" && rhs.starts_with('-')) {

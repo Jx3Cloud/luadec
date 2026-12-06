@@ -22,7 +22,7 @@ pub(crate) enum Capture {
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
   Reg(usize),
-  // This operand occupies a local slot in the original register allocation.
+  // This operand requires an existing local binding.
   RetainedLocal(usize),
   Up(usize),
   Global(usize),
@@ -43,6 +43,8 @@ pub(crate) enum Expr {
   Varargs,
   LegacyArgs,
   Spread(Box<Expr>),
+  // Parentheses restrict a call or vararg expression to one result.
+  SingleResult(Box<Expr>),
   Table {
     base: usize,
     fields: Vec<(Option<Expr>, Expr)>,
@@ -357,7 +359,15 @@ impl<'a> Node<'a> {
       {
         prefix += 2;
       }
-      let entry_nil = range(incoming, f.initial_write_base(prefix).unwrap_or(incoming));
+      let entry_base = (prefix == 0)
+        .then_some(lift.entry_assignment_base)
+        .flatten();
+      let entry_nil = range(
+        incoming,
+        entry_base
+          .or_else(|| f.initial_write_base(prefix))
+          .unwrap_or(incoming),
+      );
       let missing_entry = if prefix == 0 {
         Registers::EMPTY
       } else {
@@ -474,7 +484,12 @@ impl<'a> Node<'a> {
       }
     }
     if let Some(body) = &node.body {
-      node.entry_locals = node.entry_nil_slots(body, returned_local, optimization);
+      node.entry_locals = node.entry_nil_slots(
+        body,
+        returned_local,
+        lift.entry_assignment_base,
+        optimization,
+      );
     }
     if let Some(body) = &mut node.body {
       if f.signature[3] > 100 && !fits_wide_frame(f, body, cells, node.entry_locals) {
@@ -529,9 +544,10 @@ impl<'a> Node<'a> {
     &self,
     body: &[Stmt],
     returned_local: Registers,
+    entry_assignment_base: Option<usize>,
     optimization: OptimizationLevel,
   ) -> Registers {
-    let first_write = self.f.initial_write_base(0);
+    let first_write = entry_assignment_base.or_else(|| self.f.initial_write_base(0));
     let entry = first_write.or_else(|| {
       if optimization == OptimizationLevel::Roundtrip {
         guarded_entry_write_base(self.f, body)
@@ -1120,6 +1136,7 @@ struct Lift<'a> {
   live_before: std::cell::OnceCell<Vec<Registers>>,
   first_constant_reference: std::cell::OnceCell<Vec<usize>>,
   assignment_nils: HashSet<usize>,
+  entry_assignment_base: Option<usize>,
   graph_budget: Option<usize>,
 }
 impl<'a> Lift<'a> {
@@ -1134,6 +1151,7 @@ impl<'a> Lift<'a> {
       live_before: std::cell::OnceCell::new(),
       first_constant_reference: std::cell::OnceCell::new(),
       assignment_nils: HashSet::new(),
+      entry_assignment_base: None,
       graph_budget: None,
     }
   }
@@ -1425,12 +1443,13 @@ impl<'a> Lift<'a> {
         // A following return can consume a single literal from this slot.
         matches!(self.ins(pc + 1), Some((30, returned, 2, ..)) if returned == base).then_some(base)
       }
-      4 | 5 => {
-        // A nonlocal read can also assign to a local directly. Look for
-        // use of this slot as the callee before another statement takes it.
+      0 | 4..=6 => {
+        // A load can also assign to a local directly. Look for its use
+        // as a callee, or a return that packs its values into temporaries.
         for at in pc + 1..end {
           match self.ins(at)? {
             (28 | 29, callee, ..) if callee == base => return Some(base),
+            (30, returned, count, ..) if returned == base && count > 2 => return Some(base),
             (6, dst, receiver, ..) if dst == base && receiver == base => {}
             (0 | 1 | 3..=6 | 10..=21 | 28, dst, ..) if dst > base => {}
             (2, dst, _, 0, _) if dst > base => {}
@@ -1853,8 +1872,10 @@ impl<'a> Lift<'a> {
     };
     // Identify the start of repeated condition evaluation, including its operands.
     let mut offsets = std::collections::BTreeMap::new();
-    // Consecutive raw assignments have one instruction per statement.
-    let mut assignment_start = (start, 0);
+    // Associate statement boundaries with their bytecode positions.
+    // SELF emits two statements, and an open call emits none yet.
+    let mut assignment_origins = Vec::new();
+    let mut assignment_end = (start, 0);
     while pc < end {
       if let Some(remaining) = &mut self.graph_budget {
         *remaining = remaining.checked_sub(1)?;
@@ -1920,6 +1941,19 @@ impl<'a> Lift<'a> {
       };
       if !valid {
         return None;
+      }
+      let statement_start = body.len();
+      if assignment_end != (pc, statement_start) {
+        assignment_origins.clear();
+      }
+      let assignment_instruction =
+        self.optimization == OptimizationLevel::Roundtrip && matches!(op, 0..=21 | 28 | 36 | 37);
+      if assignment_instruction
+        && assignment_origins
+          .last()
+          .is_none_or(|&(index, _)| index != statement_start)
+      {
+        assignment_origins.push((statement_start, pc));
       }
       if open.is_some() && !(matches!(op, 28..=30 | 34) && b == 0) {
         return None;
@@ -2400,6 +2434,7 @@ impl<'a> Lift<'a> {
             }
           } else if c == 0 {
             open = Some((a, call));
+            assignment_end = (next, body.len());
             pc = next;
             continue;
           } else if c == 1 {
@@ -2534,6 +2569,7 @@ impl<'a> Lift<'a> {
         }
         37 if b == 0 => {
           open = Some((a, Expr::Varargs));
+          assignment_end = (next, body.len());
           pc = next;
           continue;
         }
@@ -2568,28 +2604,31 @@ impl<'a> Lift<'a> {
         stmt
       };
       if self.optimization == OptimizationLevel::Roundtrip && matches!(op, 7..=9) {
-        self.retain_discarded_assignment_values(pc, end, &mut body, &mut stmt);
+        if self
+          .retain_discarded_assignment_values(pc, end, &mut body, &mut stmt)
+          .is_some()
+        {
+          assignment_origins.clear();
+        }
       }
       let terminates = matches!(stmt, Stmt::Return { .. } | Stmt::Break);
-      if body.len().checked_sub(assignment_start.1) != pc.checked_sub(assignment_start.0) {
-        assignment_start = (pc, body.len());
-      }
-      let raw_assignment = matches!(stmt, Stmt::Set(..)) && next == pc + 1;
+      let raw_assignment = assignment_instruction && matches!(stmt, Stmt::Set(..));
       body.push(stmt);
-      if raw_assignment
-        && self.optimization == OptimizationLevel::Roundtrip
-        && matches!(op, 0 | 7..=9)
-        && next < end
-      {
+      if raw_assignment && matches!(op, 0 | 7..=9) && next < end {
         if let Some(base) = self.assignment_reuse_base(next, end) {
-          if let Some((start, assignment)) = crate::simplify::parallel_nil_assignment(
+          let at_entry = assignment_origins.first() == Some(&(0, 0))
+            && base >= self.f.signature[1] as usize + usize::from(self.f.signature[2] & 4 != 0);
+          if let Some((start, assignment)) = crate::simplify::parallel_assignment(
             &body,
             base,
+            at_entry,
             || (self.live_at(next), self.captured_at(pc)),
             &self.f.constants,
           ) {
-            if let Some(first) = next.checked_sub(body.len() - start) {
-              if first >= assignment_start.0 && !self.has_external_entry(first, next) {
+            if let Ok(origin) = assignment_origins.binary_search_by_key(&start, |&(index, _)| index)
+            {
+              let first = assignment_origins[origin].1;
+              if !self.has_external_entry(first, next) {
                 // These LOADNIL writes supplied assignment operands.
                 // Their slots do not reserve locals in sibling regions.
                 self
@@ -2597,15 +2636,19 @@ impl<'a> Lift<'a> {
                   .extend((first..next).filter(|&at| self.f.code[at] & 63 == 3));
                 body.truncate(start);
                 body.push(assignment);
-                assignment_start = (next, body.len());
+                if first == 0 {
+                  self.entry_assignment_base = Some(base);
+                }
+                assignment_origins.clear();
               }
             }
           }
         }
       }
       if !raw_assignment {
-        assignment_start = (next, body.len());
+        assignment_origins.clear();
       }
+      assignment_end = (next, body.len());
       pc = next;
       if terminates {
         // The region has a single entry. Other branches entering later
