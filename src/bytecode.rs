@@ -4,6 +4,9 @@ use crate::registers::{range, slot, Registers};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+mod block;
+pub(crate) use block::{Arity, BlockInstruction, Capture, Exit, Operation, Values};
+
 #[cfg(test)]
 mod tests;
 
@@ -114,17 +117,11 @@ impl<'a> InstructionGraph<'a> {
   }
 
   pub fn open_input(&self, pc: usize) -> Option<usize> {
-    self.at(pc)?;
-    let (op, base, inputs, ..) = fields(self.code[pc]);
-    (matches!(op, 28..=30 | 34) && inputs == 0).then_some(base)
+    self.lift(pc).ok()?.operation.open_input()
   }
 
   pub fn open_result(&self, pc: usize) -> Option<usize> {
-    self.at(pc)?;
-    match fields(self.code[pc]) {
-      (28, base, _, 0, _) | (37, base, 0, _, _) => Some(base),
-      _ => None,
-    }
+    self.lift(pc).ok()?.operation.open_result()
   }
 
   /// Include every reachable instruction's payload in the prefix. A native

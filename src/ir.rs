@@ -9,11 +9,12 @@ mod prototype;
 mod region;
 mod values;
 
+pub(crate) use crate::bytecode::Capture;
 pub(crate) use guards::invert_guard;
 pub(super) use nodes::bindings_reach_repeat_test;
 use nodes::retained_repeat_test_base;
 pub(crate) use nodes::{
-  Capture, CloseKind, ConditionalScope, Expr, IterationCaptures, LocalScopeEnd, Node, Stmt, UnaryOp,
+  CloseKind, ConditionalScope, Expr, IterationCaptures, LocalScopeEnd, Node, Stmt, UnaryOp,
 };
 use prototype::entry_method_setup;
 pub(crate) use prototype::LiftAlternatives;

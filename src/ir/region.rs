@@ -5,7 +5,7 @@ use super::{
   binary, has_free_break, negate, regs, retain_local_operand, retained_repeat_test_base, rk,
   while_loop, Capture, CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp,
 };
-use crate::bytecode::fields;
+use crate::bytecode::{fields, Arity, Exit, Operation, Values};
 use crate::func::Constant;
 use crate::registers::{range, slot, Registers};
 use crate::source::OptimizationLevel;
@@ -176,8 +176,8 @@ impl Lift<'_> {
       if loop_latch.is_some() {
         offsets.insert(pc, body.len());
       }
-      let end_of_instruction = self.graph.at(pc)?.end;
-      let (op, a, b, c, bx) = self.ins(pc)?;
+      let instruction = self.graph.lift(pc).ok()?;
+      let (op, a, b, c, bx) = instruction.operands;
       // Check every register operand before using it as a lexical slot.
       let slots = self.f.signature[3] as usize;
       let r = |x: usize| x < slots;
@@ -223,7 +223,7 @@ impl Lift<'_> {
       {
         assignment_origins.push((statement_start, pc));
       }
-      if open.is_some() && !(matches!(op, 28..=30 | 34) && b == 0) {
+      if open.is_some() && instruction.operation.open_input().is_none() {
         return None;
       }
       if self.optimization == OptimizationLevel::Roundtrip && op == 3 && a < b {
@@ -315,16 +315,16 @@ impl Lift<'_> {
           self.graph_budget = budget;
         }
       }
-      let mut values = |first: usize, count: usize| -> Option<Vec<Expr>> {
-        if count != 0 {
-          return Some(regs(first, count - 1));
+      let mut values = |Values { first, count }: Values| -> Option<Vec<Expr>> {
+        if let Arity::Fixed(count) = count {
+          return Some(regs(first, count));
         }
         let (last, e) = open.take()?;
         let mut args = regs(first, last.checked_sub(first)?);
         args.push(Expr::Spread(Box::new(e)));
         Some(args)
       };
-      let mut next = end_of_instruction;
+      let mut next = instruction.end;
       let mut completed_constructor = false;
       let assign = |e| Stmt::Set(vec![Reg(a)], vec![e]);
       let stmt = match op {
@@ -564,11 +564,13 @@ impl Lift<'_> {
           }
           assign(e)
         }
-        22 if loop_exit.is_some_and(|exit| self.target(pc).map(local_target) == Some(exit)) => {
+        22 if loop_exit
+          .is_some_and(|exit| instruction.exit.jump().map(local_target) == Some(exit)) =>
+        {
           Stmt::Break
         }
         22 => {
-          let iter = local_target(self.target(pc)?);
+          let iter = local_target(instruction.exit.jump()?);
           if iter == end {
             break;
           }
@@ -868,23 +870,46 @@ impl Lift<'_> {
           }
         }
         28 | 29 => {
-          let mut call = Expr::Call(Box::new(Reg(a)), values(a + 1, b)?, a);
-          let frame = range(a, a + b);
+          let (callee, arguments, results) = match instruction.operation {
+            Operation::Call {
+              callee,
+              arguments,
+              results,
+            } => (callee, arguments, Some(results)),
+            Operation::TailCall { callee, arguments } => (callee, arguments, None),
+            _ => return None,
+          };
+          let mut call = Expr::Call(Box::new(Reg(callee)), values(arguments)?, callee);
+          let frame_width = match arguments.count {
+            Arity::Fixed(count) => count + 1,
+            Arity::Open => 0,
+          };
+          let fixed_results = match results {
+            Some(Arity::Fixed(count)) => count,
+            _ => 0,
+          };
+          let frame = range(callee, callee + frame_width);
           if self.optimization == OptimizationLevel::Roundtrip
-            && op == 28
-            && c > 2
-            && b > 1
+            && fixed_results > 1
+            && frame_width > 1
             && frame & self.all_captures != Registers::EMPTY
-            && self.live_at(next) & frame & !range(a, a + c - 1) == Registers::EMPTY
+            && self.live_at(next) & frame & !range(callee, callee + fixed_results)
+              == Registers::EMPTY
           {
-            if let (Some(first), Some(index)) = (pc.checked_sub(b), body.len().checked_sub(b)) {
+            if let (Some(first), Some(index)) = (
+              pc.checked_sub(frame_width),
+              body.len().checked_sub(frame_width),
+            ) {
               // Preserve the call frame before a following branch captures
               // its results or reuses one of its argument slots.
               let setup = &body[index..];
-              let staged = setup.iter().zip(a..a + b).all(|(stmt, slot)| {
-                matches!(stmt, Stmt::Set(to, from)
+              let staged = setup
+                .iter()
+                .zip(callee..callee + frame_width)
+                .all(|(stmt, slot)| {
+                  matches!(stmt, Stmt::Set(to, from)
                   if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [_]) if *dst == slot))
-              });
+                });
               if staged
                 && assignment_origins
                   .binary_search_by_key(&index, |&(at, _)| at)
@@ -905,37 +930,54 @@ impl Lift<'_> {
               }
             }
           }
-          if op == 29 {
-            if self.ins(next).is_some_and(|i| i.0 == 30 && i.2 == 0) && next < end {
-              next += 1
+          match results {
+            None => {
+              let Exit::TailCall { resume } = instruction.exit else {
+                return None;
+              };
+              if resume < end
+                && matches!(
+                  self.graph.lift(resume).ok().map(|i| i.operation),
+                  Some(Operation::Return(Values {
+                    count: Arity::Open,
+                    ..
+                  }))
+                )
+              {
+                next = resume + 1;
+              }
+              Stmt::Return {
+                base: Some(callee),
+                values: vec![Expr::Spread(Box::new(call))],
+              }
             }
-            Stmt::Return {
-              base: Some(a),
-              values: vec![Expr::Spread(Box::new(call))],
+            Some(Arity::Open) => {
+              open = Some((callee, call));
+              assignment_end = (next, body.len());
+              pc = next;
+              continue;
             }
-          } else if c == 0 {
-            open = Some((a, call));
-            assignment_end = (next, body.len());
-            pc = next;
-            continue;
-          } else if c == 1 {
-            Stmt::Call {
-              base: a,
+            Some(Arity::Fixed(0)) => Stmt::Call {
+              base: callee,
               expression: call,
-            }
-          } else {
-            Stmt::Set(regs(a, c - 1), vec![call])
+            },
+            Some(Arity::Fixed(count)) => Stmt::Set(regs(callee, count), vec![call]),
           }
         }
         30 => {
+          let Operation::Return(returned) = instruction.operation else {
+            return None;
+          };
+          let a = returned.first;
+          let single = returned.count == Arity::Fixed(1);
           // Keep an assignment that used higher operands before writing a
           // local. An inline return would release that local's slot.
           let updated_local = self.optimization == OptimizationLevel::Roundtrip
-            && b == 2
+            && single
             && pc
               .checked_sub(1)
               .is_some_and(|prev| self.write_inputs_above(prev, a) != Registers::EMPTY);
-          let entry_local = b == 2
+          let entry_local = single
             && entry_local_slots(self.f, self.optimization).contains(a)
             && match body.last() {
               Some(Stmt::Set(to, from)) => {
@@ -950,12 +992,12 @@ impl Lift<'_> {
             values: if updated_local || entry_local {
               vec![Expr::RetainedLocal(a)]
             } else {
-              values(a, b)?
+              values(returned)?
             },
           }
         }
         32 => {
-          let latch = self.target(pc)?;
+          let latch = instruction.exit.jump()?;
           let (op, reg, _, _, _) = self.ins(latch)?;
           if latch <= pc || latch >= end || op != 31 || reg != a || self.target(latch)? != pc + 1 {
             return None;
@@ -966,25 +1008,27 @@ impl Lift<'_> {
           Stmt::For(a + 3, regs(a, 3), loop_body, captures)
         }
         34 => {
-          let block = if c == 0 {
-            *self.f.code.get(pc + 1)? as usize
-          } else {
-            c
+          let Operation::List {
+            table,
+            block,
+            values: entries,
+          } = instruction.operation
+          else {
+            return None;
           };
           let list = Stmt::List(
-            a,
+            table,
             block.checked_sub(1)?.checked_mul(FIELDS_PER_SETLIST)?,
-            if b == 0 {
-              values(a + 1, 0)?
-            } else {
-              regs(a + 1, b)
-            },
+            values(entries)?,
           );
           // A sibling scope can capture these registers without exposing
           // their contents while this constructor is being evaluated.
           // Finish the frame before the enclosing scope combines its captures.
           let candidate = table_origins.get(&a).and_then(|&(index, first)| {
-            if next > end || b > FIELDS_PER_SETLIST || body.get(index)?.table_destination()? != a {
+            if next > end
+              || matches!(entries.count, Arity::Fixed(count) if count > FIELDS_PER_SETLIST)
+              || body.get(index)?.table_destination()? != a
+            {
               return None;
             }
             let constructor = crate::simplify::constructor_frame(
@@ -1007,6 +1051,9 @@ impl Lift<'_> {
           })
         }
         35 => {
+          let Operation::Close(a) = instruction.operation else {
+            return None;
+          };
           let closes = self.all_captures & !Registers::below(a);
           // Keep a branch-local constructor's explicit close at the join.
           // Its register may have held temporaries before the table existed.
@@ -1041,34 +1088,52 @@ impl Lift<'_> {
           }
         }
         36 => {
-          let bindings = self.graph.closure_bindings(pc)?;
-          let mut up = Vec::with_capacity(bindings.len());
-          for &word in bindings {
-            let (op, _, index, _, _) = fields(word);
-            up.push(match op {
-              0 if r(index) => Capture::Local(index),
-              4 if index < self.f.signature[0] as usize => Capture::Up(index),
-              _ => return None,
-            });
+          let Operation::Closure {
+            target,
+            prototype,
+            bindings,
+          } = instruction.operation
+          else {
+            return None;
+          };
+          let captures = bindings
+            .iter()
+            .map(|binding| match binding.ok()? {
+              Capture::Local(index) if r(index) => Some(Capture::Local(index)),
+              Capture::Up(index) if index < self.f.signature[0] as usize => {
+                Some(Capture::Up(index))
+              }
+              _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+          Stmt::Set(
+            vec![Reg(target)],
+            vec![Expr::Closure {
+              base: target,
+              prototype,
+              captures,
+              recursive_declaration: false,
+            }],
+          )
+        }
+        37 => {
+          let Operation::Vararg(results) = instruction.operation else {
+            return None;
+          };
+          match results.count {
+            Arity::Open => {
+              open = Some((results.first, Expr::Varargs));
+              assignment_end = (next, body.len());
+              pc = next;
+              continue;
+            }
+            Arity::Fixed(0) => {
+              pc = next;
+              continue;
+            }
+            Arity::Fixed(count) => Stmt::Set(regs(results.first, count), vec![Expr::Varargs]),
           }
-          assign(Expr::Closure {
-            base: a,
-            prototype: bx,
-            captures: up,
-            recursive_declaration: false,
-          })
         }
-        37 if b == 0 => {
-          open = Some((a, Expr::Varargs));
-          assignment_end = (next, body.len());
-          pc = next;
-          continue;
-        }
-        37 if b == 1 => {
-          pc = next;
-          continue;
-        }
-        37 => Stmt::Set(regs(a, b - 1), vec![Expr::Varargs]),
         _ => return None,
       };
       if next > end {

@@ -1,4 +1,4 @@
-use super::{fields, InstructionGraph};
+use super::{fields, Arity, Exit, InstructionGraph, Operation, Values};
 use crate::func::{Chunk, Function};
 use anyhow::Result;
 use mlua::Lua;
@@ -27,6 +27,18 @@ fn check_graph(function: &Function) {
   }
   assert_eq!(first_uncovered_word, function.code.len());
   assert!(graph.stays_in_prefix(function.code.len()));
+  let boundaries: Vec<_> = boundaries.into_iter().collect();
+  for bounds in boundaries.windows(2) {
+    let block = graph
+      .lift_block(bounds[0]..bounds[1])
+      .collect::<Result<Vec<_>, _>>()
+      .unwrap();
+    assert_eq!(block.first().unwrap().pc, bounds[0]);
+    assert_eq!(block.last().unwrap().end, bounds[1]);
+    assert!(block[..block.len() - 1]
+      .iter()
+      .all(|i| i.exit == Exit::Next));
+  }
   for child in &function.children {
     check_graph(child);
   }
@@ -122,7 +134,77 @@ fn records_conditional_writes_and_open_call_windows() -> Result<()> {
   let tail = calls.code.iter().position(|word| word & 63 == 29).unwrap();
   assert_eq!(graph.open_result(tail - 1), Some(3));
   assert_eq!(graph.open_input(tail), Some(2));
+  let call = graph.lift(tail - 1).unwrap();
+  assert!(matches!(
+    call.operation,
+    Operation::Call {
+      callee: 3,
+      arguments: Values {
+        count: Arity::Fixed(0),
+        ..
+      },
+      results: Arity::Open
+    }
+  ));
+  let lifted_tail = graph.lift(tail).unwrap();
+  assert!(matches!(
+    lifted_tail.operation,
+    Operation::TailCall {
+      callee: 2,
+      arguments: Values {
+        first: 3,
+        count: Arity::Open
+      }
+    }
+  ));
+  assert_eq!(lifted_tail.exit, Exit::TailCall { resume: tail + 1 });
   assert!(!graph.stays_in_prefix(tail + 1));
   assert!(graph.stays_in_prefix(tail + 2));
+  Ok(())
+}
+
+#[test]
+fn structured_and_fallback_sources_execute_the_same_block_operations() -> Result<()> {
+  use crate::ir::Node;
+  use crate::source::OptimizationLevel;
+
+  let sample = br#"
+    local function values(seed, ...)
+      return seed, ...
+    end
+    local function from_scope(seed)
+      local result
+      do
+        local snapshot = seed
+        result = function() return snapshot end
+      end
+      return result
+    end
+    local first, second = from_scope(4), from_scope(9)
+    local list = {first(), values(20, 30)}
+    if second() == 9 and #list == 3 then
+      return string.format("%d/%d/%d", list[1], list[2], list[3])
+    end
+    return "wrong"
+  "#;
+  let chunk = compile(sample)?;
+  let mut root = Node::lift(&chunk.main, OptimizationLevel::Roundtrip);
+  assert!(root.body.is_some());
+  let mut structured = Vec::new();
+  crate::render::write_node(chunk.layout, &root, &mut structured, None)?;
+
+  fn use_blocks(node: &mut Node<'_>) {
+    node.body = None;
+    node.children.iter_mut().for_each(use_blocks);
+  }
+  use_blocks(&mut root);
+  let mut fallback = Vec::new();
+  crate::render::write_node(chunk.layout, &root, &mut fallback, None)?;
+
+  for source in [sample.as_slice(), &structured, &fallback] {
+    let lua = Lua::new();
+    let result: String = lua.load(source).eval()?;
+    assert_eq!(result, "4/20/30", "{}", String::from_utf8_lossy(source));
+  }
   Ok(())
 }

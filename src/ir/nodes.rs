@@ -1,14 +1,9 @@
 //! Structured expressions, statements, and function prototypes.
 
+use crate::bytecode::Capture;
 use crate::func::Function;
 use crate::registers::{range, slot, Registers};
 use std::collections::HashSet;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Capture {
-  Local(usize),
-  Up(usize),
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UnaryOp {

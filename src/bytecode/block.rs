@@ -1,0 +1,260 @@
+//! Ordered operations and exits that can be read without recovering Lua regions.
+use super::{fields, InstructionGraph};
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Capture {
+  Local(usize),
+  Up(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arity {
+  Fixed(usize),
+  Open,
+}
+
+impl Arity {
+  fn biased(operand: usize) -> Self {
+    match operand.checked_sub(1) {
+      Some(count) => Self::Fixed(count),
+      None => Self::Open,
+    }
+  }
+
+  fn list(operand: usize) -> Self {
+    if operand == 0 {
+      Self::Open
+    } else {
+      Self::Fixed(operand)
+    }
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Values {
+  pub first: usize,
+  pub count: Arity,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Operation<'a> {
+  Instruction(usize),
+  Call {
+    callee: usize,
+    arguments: Values,
+    results: Arity,
+  },
+  TailCall {
+    callee: usize,
+    arguments: Values,
+  },
+  Return(Values),
+  List {
+    table: usize,
+    block: usize,
+    values: Values,
+  },
+  Close(usize),
+  Closure {
+    target: usize,
+    prototype: usize,
+    bindings: ClosureBindings<'a>,
+  },
+  Vararg(Values),
+}
+
+impl Operation<'_> {
+  // Calls and list stores also read their base register, before the open values.
+  pub fn open_input(self) -> Option<usize> {
+    match self {
+      Self::Call {
+        callee,
+        arguments: Values {
+          count: Arity::Open, ..
+        },
+        ..
+      }
+      | Self::TailCall {
+        callee,
+        arguments: Values {
+          count: Arity::Open, ..
+        },
+      } => Some(callee),
+      Self::List {
+        table,
+        values: Values {
+          count: Arity::Open, ..
+        },
+        ..
+      } => Some(table),
+      Self::Return(Values {
+        first,
+        count: Arity::Open,
+      }) => Some(first),
+      _ => None,
+    }
+  }
+
+  pub fn open_result(self) -> Option<usize> {
+    match self {
+      Self::Call {
+        callee,
+        results: Arity::Open,
+        ..
+      } => Some(callee),
+      Self::Vararg(Values {
+        first,
+        count: Arity::Open,
+      }) => Some(first),
+      _ => None,
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClosureBindings<'a>(&'a [u32]);
+
+impl ClosureBindings<'_> {
+  pub fn iter(&self) -> impl Iterator<Item = Result<Capture, &'static str>> + '_ {
+    self.0.iter().map(|&word| match fields(word) {
+      (0, _, index, ..) => Ok(Capture::Local(index)),
+      (4, _, index, ..) => Ok(Capture::Up(index)),
+      _ => Err("unexpected closure binding"),
+    })
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exit {
+  Next,
+  Jump(usize),
+  Branch { taken: usize, skipped: usize },
+  Return,
+  // Native callees can resume at the following RETURN.
+  TailCall { resume: usize },
+}
+
+impl Exit {
+  pub fn jump(self) -> Option<usize> {
+    match self {
+      Self::Jump(target) | Self::Branch { taken: target, .. } => Some(target),
+      _ => None,
+    }
+  }
+
+  pub fn branch(self) -> Option<(usize, usize)> {
+    match self {
+      Self::Branch { taken, skipped } => Some((taken, skipped)),
+      _ => None,
+    }
+  }
+}
+
+pub(crate) struct BlockInstruction<'a> {
+  pub pc: usize,
+  pub end: usize,
+  pub operands: (usize, usize, usize, usize, usize),
+  pub operation: Operation<'a>,
+  pub exit: Exit,
+}
+
+impl<'a> InstructionGraph<'a> {
+  pub fn lift(&self, pc: usize) -> Result<BlockInstruction<'a>, &'static str> {
+    let word = *self.code.get(pc).ok_or("instruction outside prototype")?;
+    let operands = fields(word);
+    let (op, a, b, c, bx) = operands;
+    let instruction = self.at(pc).ok_or(match op {
+      34 if c == 0 => "missing SETLIST data",
+      36 => "unknown child prototype or missing closure binding",
+      22 | 31 | 32 => "invalid jump",
+      _ => "unknown instruction or branch into instruction data",
+    })?;
+    let arguments = || Values {
+      first: a + 1,
+      count: Arity::biased(b),
+    };
+    let operation = match op {
+      28 => Operation::Call {
+        callee: a,
+        arguments: arguments(),
+        results: Arity::biased(c),
+      },
+      29 => Operation::TailCall {
+        callee: a,
+        arguments: arguments(),
+      },
+      30 => Operation::Return(Values {
+        first: a,
+        count: Arity::biased(b),
+      }),
+      34 => Operation::List {
+        table: a,
+        block: if c == 0 {
+          self.code[pc + 1] as usize
+        } else {
+          c
+        },
+        values: Values {
+          first: a + 1,
+          count: Arity::list(b),
+        },
+      },
+      35 => Operation::Close(a),
+      36 => Operation::Closure {
+        target: a,
+        prototype: bx,
+        bindings: ClosureBindings(self.closure_bindings(pc).ok_or("missing closure binding")?),
+      },
+      37 => Operation::Vararg(Values {
+        first: a,
+        count: Arity::biased(b),
+      }),
+      _ => Operation::Instruction(op),
+    };
+    let [first, second] = instruction.flow.successors;
+    let target =
+      |edge: Option<(usize, _)>| edge.map(|(pc, _)| pc).ok_or("missing control-flow edge");
+    let exit = match op {
+      2 if c != 0 => Exit::Jump(target(first)?),
+      22 | 32 => Exit::Jump(target(first)?),
+      23..=27 | 31 | 33 => Exit::Branch {
+        taken: target(first)?,
+        skipped: target(second)?,
+      },
+      29 => Exit::TailCall {
+        resume: instruction.end,
+      },
+      30 => Exit::Return,
+      _ => Exit::Next,
+    };
+    Ok(BlockInstruction {
+      pc,
+      end: instruction.end,
+      operands,
+      operation,
+      exit,
+    })
+  }
+
+  pub fn lift_block(
+    &self,
+    range: Range<usize>,
+  ) -> impl Iterator<Item = Result<BlockInstruction<'a>, &'static str>> + '_ {
+    let mut pc = range.start;
+    std::iter::from_fn(move || {
+      if pc >= range.end {
+        return None;
+      }
+      let instruction = self.lift(pc).and_then(|instruction| {
+        (instruction.end <= range.end)
+          .then_some(instruction)
+          .ok_or("branch into instruction data")
+      });
+      pc = instruction
+        .as_ref()
+        .map_or(range.end, |instruction| instruction.end);
+      Some(instruction)
+    })
+  }
+}
