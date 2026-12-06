@@ -4,6 +4,9 @@
 use super::{binary, negate, rk, Constant, Expr, Lift, OptimizationLevel, Stmt};
 use crate::registers::{slot, Registers};
 
+const MAX_GUARD_TERMS: usize = 64;
+const MAX_GUARD_SETUP: usize = 32;
+
 impl Lift<'_> {
   // An elseif ladder is a sequence of sibling arms. The compiler ends each
   // successful arm with a jump to one continuation. Lift them at a common
@@ -833,7 +836,7 @@ impl Lift<'_> {
     let mut best = None;
     // Long dispatch conditions can share one arm across dozens of tests.
     // Bound the resulting expression's nesting depth.
-    for _ in 1..64 {
+    for _ in 1..MAX_GUARD_TERMS {
       let Some(test) = self.next_guard_test(start, end) else {
         break;
       };
@@ -868,7 +871,7 @@ impl Lift<'_> {
   pub(super) fn repeat_condition(
     &mut self,
     start: usize,
-    head: usize,
+    restart: usize,
     latch: usize,
     depth: usize,
   ) -> Option<(Expr, Option<usize>)> {
@@ -877,18 +880,18 @@ impl Lift<'_> {
     let (first_condition, written) = self.inline_guard_operand(start, first, depth)?;
     let first_written = |written: Registers| (0..256).find(|&slot| written.contains(slot));
     let mut base = first_written(written);
-    let condition = if first + 1 == latch {
+    let mut condition = if first + 1 == latch {
       first_condition
     } else {
-      // Treat the back edge as the false exit when joining condition
-      // terms. The true exit is the fallthrough after the latch.
+      // False edges go to the header or to the CLOSE before reentry.
+      // During guard reduction they all share a virtual forward exit.
       let false_exit = exit + 1;
       let (last, condition) = self.join_guard_terms(
         first,
         exit,
         first_condition,
         |target| match target {
-          target if target == head => false_exit,
+          target if target == restart => false_exit,
           target if target <= exit => target,
           _ => usize::MAX,
         },
@@ -915,7 +918,40 @@ impl Lift<'_> {
       return None;
     }
     let base = base.or_else(|| super::retained_repeat_test_base(&condition));
+    if let Some(base) = base.filter(|_| self.optimization == OptimizationLevel::Roundtrip) {
+      reserve_condition_inputs(&mut condition, base);
+    }
     Some((condition, base))
+  }
+
+  // Walk back over operand preparation and test/JMP pairs ending at the
+  // latch. A false until edge can return to the same header from any term.
+  pub(super) fn compound_repeat_starts(
+    &self,
+    head: usize,
+    latch: usize,
+    restart: usize,
+  ) -> Option<std::ops::RangeInclusive<usize>> {
+    let exit = latch + 1;
+    let mut start = latch.checked_sub(1)?;
+    let mut last_start = None;
+    while start > head && latch - start <= MAX_GUARD_TERMS * (MAX_GUARD_SETUP + 2) {
+      let pc = start - 1;
+      match self.ins(pc)?.0 {
+        22 if pc > head && matches!(self.ins(pc - 1)?.0, 23..=26) => {
+          let target = self.target(pc)?;
+          if target != restart && !(start..=exit).contains(&target) {
+            break;
+          }
+          start = pc - 1;
+          last_start.get_or_insert(start);
+        }
+        36 => start = pc,
+        _ if super::values::value_instruction(self.f.code[pc]) => start = pc,
+        _ => break,
+      }
+    }
+    Some(start..=last_start?)
   }
 
   // Lua emits direct jumps to the loop exit for the early terms of a
@@ -1033,7 +1069,7 @@ impl Lift<'_> {
   }
 
   pub(super) fn next_guard_test(&self, start: usize, end: usize) -> Option<usize> {
-    let stop = end.saturating_sub(1).min(start + 32);
+    let stop = end.saturating_sub(1).min(start + MAX_GUARD_SETUP);
     let mut pc = start;
     while pc < stop {
       let (op, _, _, _, prototype) = self.ins(pc)?;
@@ -1128,6 +1164,36 @@ impl Lift<'_> {
 struct Guard {
   condition: Expr,
   jump: usize,
+}
+
+// Temps in each condition term start above the same locals. Folding a
+// producer of one of those locals into the test would shift that frame.
+fn reserve_condition_inputs(value: &mut Expr, base: usize) {
+  match value {
+    Expr::Reg(slot) if *slot < base => *value = Expr::RetainedLocal(*slot),
+    Expr::Field(left, right) | Expr::Binary(_, left, right, _) => {
+      reserve_condition_inputs(left, base);
+      reserve_condition_inputs(right, base);
+    }
+    Expr::Unary(_, inner) | Expr::Spread(inner) | Expr::SingleResult(inner) => {
+      reserve_condition_inputs(inner, base);
+    }
+    Expr::Call(callee, args, _) | Expr::Method(callee, _, args, _) => {
+      reserve_condition_inputs(callee, base);
+      for arg in args {
+        reserve_condition_inputs(arg, base);
+      }
+    }
+    Expr::Table { fields, .. } => {
+      for (key, field) in fields {
+        if let Some(key) = key {
+          reserve_condition_inputs(key, base);
+        }
+        reserve_condition_inputs(field, base);
+      }
+    }
+    _ => {}
+  }
 }
 
 // Only used in truth tests. Push the inversion down to the leaves so a

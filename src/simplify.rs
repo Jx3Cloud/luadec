@@ -1678,7 +1678,7 @@ pub(super) struct ScopeReservations {
   pub keep_nil_declarations: bool,
 }
 
-fn scope_discarded_choices(body: &mut Vec<Stmt>, occupied: Live) {
+fn scope_before_slot_reuse(body: &mut Vec<Stmt>, occupied: Live) {
   let mut earlier = occupied;
   let occupied_before: Vec<_> = body
     .iter()
@@ -1709,13 +1709,24 @@ fn scope_discarded_choices(body: &mut Vec<Stmt>, occupied: Live) {
               if matches!(values.as_slice(), [Call(..) | Method(..) | Field(..)]))
           })
         }
+        Stmt::Call {
+          base: call,
+          expression,
+        } if *call > base && expression.reads().contains(base) => {
+          index.checked_sub(1).filter(|&start| {
+            body[start].local_initializer() == Some(slot)
+              && matches!(&body[start], Stmt::Set(_, values)
+                if matches!(values.as_slice(), [Call(_, _, initial) | Method(_, _, _, initial)]
+                  if *initial == base))
+          })
+        }
         _ => None,
       };
       if let Some(start) =
         start.filter(|&start| (occupied_before[start] | live) & slot == Live::EMPTY)
       {
         // The following statement starts its temporaries in this slot.
-        // End the choice's lexical scope before that reuse.
+        // End the binding's lexical scope before that reuse.
         let scope = body.drain(start..=index).collect();
         body.insert(start, Stmt::locals(slot, scope));
         index = start;
@@ -2055,7 +2066,7 @@ pub(super) fn scope_initializers(
     earlier |= stmt.free_registers();
   }
   if reservations.keep_nil_declarations {
-    scope_discarded_choices(body, occupied);
+    scope_before_slot_reuse(body, occupied);
   }
   scope_reused_loop_slots(body, occupied);
 }

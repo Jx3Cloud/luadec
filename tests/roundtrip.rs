@@ -7762,6 +7762,61 @@ fn repeat_predicate_reads_the_current_iteration_value() -> Result<()> {
 }
 
 #[test]
+fn compound_repeat_conditions_keep_the_loop_scope() -> Result<()> {
+  let exercise = r#"
+    local trace, saved = {}, {}
+    function Tick(value) trace[#trace + 1] = "tick:" .. value end
+    function Read(step)
+      trace[#trace + 1] = "read:" .. step
+      return 10 * step, false
+    end
+    function Probe(tag, value)
+      trace[#trace + 1] = tag .. ":" .. value
+      return value >= 3 and 0 or nil
+    end
+    function Save(callback) saved[#saved + 1] = callback end
+    for _, limit in ipairs({1, 2, 5}) do
+      saved = {}
+      Visit(limit)
+      for i, callback in ipairs(saved) do
+        local value = callback()
+        assert(value == 10 * i)
+        trace[#trace + 1] = "captured:" .. value
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  for (body, condition) in [
+    (
+      "Tick(step); local value = Read(step)",
+      "value > limit and Probe(2, step)",
+    ),
+    (
+      "do local scratch = Read(step); Tick(scratch) end; local value = Read(step)",
+      "value > limit and (Probe(1, step) or Probe(2, step))",
+    ),
+    (
+      "Tick(step); if step == limit then break end; local value = Read(step)",
+      "(Probe(1, value) and Probe(2, step)) or Probe(3, step)",
+    ),
+    (
+      "local value = Read(step); Save(function() return value end)",
+      "Probe(1, value) and Probe(2, step) or Probe(3, 0) and Probe(4, step)",
+    ),
+  ] {
+    let sample = format!(
+      "function Visit(limit)\n\
+       local step = 0\n\
+       repeat\nstep = step + 1\n{body}\nuntil {condition}\n\
+       return step end"
+    );
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+    check(&sample, exercise, &["repeat", "until "]).with_context(|| sample.clone())?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_later_initializers_inside_their_loop() -> Result<()> {
   let sample = r#"
     function CopyLimits(entries, limits, result)

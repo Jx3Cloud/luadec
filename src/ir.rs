@@ -2118,6 +2118,43 @@ impl<'a> Lift<'a> {
     None
   }
 
+  fn compound_repeat(&mut self, head: usize, latch: usize, depth: usize) -> Option<Stmt> {
+    let exit = latch + 1;
+    let (test_jump, restart) = if self.closes_after_loop_test(latch, exit) {
+      (latch - 4, latch - 1)
+    } else {
+      (latch, head)
+    };
+    if test_jump <= head || !matches!(self.ins(test_jump - 1)?.0, 23..=26) {
+      return None;
+    }
+    for start in self.compound_repeat_starts(head, test_jump, restart)? {
+      let budget = self.graph_budget;
+      let recovered = self
+        .repeat_condition(start, restart, test_jump, depth)
+        .filter(|_| !self.has_external_entry(start, exit))
+        .and_then(|(condition, base)| {
+          let mut body = self.region(head, start, depth, Some(exit))?;
+          if test_jump == latch {
+            let scope = self.conditional_scope(&mut body, head, start, exit);
+            return Some(Stmt::Repeat(body, condition, scope, base));
+          }
+          // Keep both explicit closes for the existing iteration scope
+          // analysis. It can make the condition part of that lexical block.
+          let done = self.region(test_jump + 1, restart, depth, Some(exit))?;
+          body.push(Stmt::If(condition, done, Vec::new()));
+          body.extend(self.region(restart, latch, depth, Some(exit))?);
+          let scope = self.conditional_scope(&mut body, head, latch, exit);
+          Some(Stmt::While(Vec::new(), Expr::Bool(true), body, scope))
+        });
+      if recovered.is_some() {
+        return recovered;
+      }
+      self.graph_budget = budget;
+    }
+    None
+  }
+
   fn region_with_end(
     &mut self,
     start: usize,
@@ -2175,50 +2212,58 @@ impl<'a> Lift<'a> {
     while pc < end {
       if let Some(remaining) = &mut self.graph_budget {
         *remaining = remaining.checked_sub(1)?;
-        if let Some(&latch) = self.loop_headers().get(&pc) {
-          if open.is_none() && latch < end && self.ins(latch)?.0 == 22 {
-            let repeated = if self.unconditional_back_edge(latch) == Some(pc) {
-              let mut inner = self.region(pc, latch, depth + 1, Some(latch + 1))?;
-              let scope = self.conditional_scope(&mut inner, pc, latch, latch + 1);
-              let has_entry_break = scope.as_ref().is_some_and(|scope| scope.closes_after_test)
-                && self.next_guard_test(pc, latch).is_some_and(|test| {
-                  self.target(test + 1) == Some(test + 3)
-                    && self.ins(test + 2).is_some_and(|ins| ins.0 == 22)
-                    && self.target(test + 2) == Some(latch + 1)
-                });
-              Some(while_loop(inner, scope, has_entry_break))
-            } else if latch > pc && matches!(self.ins(latch - 1)?.0, 23..=26) {
-              let condition = self.predicate(latch - 1)?;
-              let (mut inner, after) =
-                self.region_with_end(pc, latch - 1, depth + 1, Some(latch + 1))?;
-              if self.optimization == OptimizationLevel::Roundtrip
-                && after < latch - 1
-                && matches!(inner.last(), Some(Stmt::Return { .. } | Stmt::Break))
+      }
+      let loop_latch = self.loop_headers().get(&pc).copied();
+      if let Some(latch) = loop_latch.filter(|&latch| {
+        open.is_none() && latch < end && self.ins(latch).is_some_and(|i| i.0 == 22)
+      }) {
+        if let Some(stmt) = self.compound_repeat(pc, latch, depth + 1) {
+          body.push(stmt);
+          pc = latch + 1;
+          continue;
+        }
+        if self.graph_budget.is_some() {
+          let repeated = if self.unconditional_back_edge(latch) == Some(pc) {
+            let mut inner = self.region(pc, latch, depth + 1, Some(latch + 1))?;
+            let scope = self.conditional_scope(&mut inner, pc, latch, latch + 1);
+            let has_entry_break = scope.as_ref().is_some_and(|scope| scope.closes_after_test)
+              && self.next_guard_test(pc, latch).is_some_and(|test| {
+                self.target(test + 1) == Some(test + 3)
+                  && self.ins(test + 2).is_some_and(|ins| ins.0 == 22)
+                  && self.target(test + 2) == Some(latch + 1)
+              });
+            Some(while_loop(inner, scope, has_entry_break))
+          } else if latch > pc && matches!(self.ins(latch - 1)?.0, 23..=26) {
+            let condition = self.predicate(latch - 1)?;
+            let (mut inner, after) =
+              self.region_with_end(pc, latch - 1, depth + 1, Some(latch + 1))?;
+            if self.optimization == OptimizationLevel::Roundtrip
+              && after < latch - 1
+              && matches!(inner.last(), Some(Stmt::Return { .. } | Stmt::Break))
+            {
+              if let Some(repeated) =
+                self.loop_after_terminal(&mut inner, 0, pc, after..after, latch, depth)
               {
-                if let Some(repeated) =
-                  self.loop_after_terminal(&mut inner, 0, pc, after..after, latch, depth)
-                {
-                  body.push(repeated);
-                  pc = latch + 1;
-                  continue;
-                }
+                body.push(repeated);
+                pc = latch + 1;
+                continue;
               }
-              self.append_dead_block(&mut inner, after, latch - 1, depth + 1, Some(latch + 1));
-              let scope = self.conditional_scope(&mut inner, pc, latch - 1, latch + 1);
-              let base = retained_repeat_test_base(&condition);
-              Some(Stmt::Repeat(inner, condition, scope, base))
-            } else {
-              None
-            };
-            if let Some(stmt) = repeated {
-              body.push(stmt);
-              pc = latch + 1;
-              continue;
             }
+            self.append_dead_block(&mut inner, after, latch - 1, depth + 1, Some(latch + 1));
+            let scope = self.conditional_scope(&mut inner, pc, latch - 1, latch + 1);
+            let base = retained_repeat_test_base(&condition);
+            Some(Stmt::Repeat(inner, condition, scope, base))
+          } else {
+            None
+          };
+          if let Some(stmt) = repeated {
+            body.push(stmt);
+            pc = latch + 1;
+            continue;
           }
         }
       }
-      if self.loop_headers().contains_key(&pc) {
+      if loop_latch.is_some() {
         offsets.insert(pc, body.len());
       }
       let (op, a, b, c, bx) = self.ins(pc)?;
