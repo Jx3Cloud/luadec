@@ -1483,6 +1483,77 @@ fn generated_record_literals_and_field_stores_roundtrip() -> Result<()> {
 }
 
 #[test]
+fn table_scopes_follow_the_next_register_allocation() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    function Record(event, value)
+      trace[#trace + 1] = event .. ':' .. tostring(value)
+      return value, nil, 'tail'
+    end
+    function Observe(value) Record('observe', value) end
+    function Audit(row)
+      Record('audit', row.before or row[1])
+      setmetatable(row, {__newindex = function(self, key, value)
+        Record(key, value)
+        rawset(self, key, value)
+      end})
+    end
+    for _, mode in ipairs({false, true, 0}) do
+      Other = false
+      local result = Run(mode, {}, 7, 'argument')
+      Record('result', result == Other)
+    end
+    return table.concat(trace, ',')
+  "#;
+  let rounded = (0..17)
+    .map(|i| format!("field{i} = {i}"))
+    .collect::<Vec<_>>()
+    .join(", ");
+  for initializer in [
+    "".to_owned(),
+    "step('first', id), before = step('record', id), step('last', mode)".to_owned(),
+    rounded,
+  ] {
+    for stores in [
+      "row.next = not mode",
+      "row.next = id; row.other = step('other', mode)",
+      "Audit(row); row.next = id",
+    ] {
+      let setup = format!("local row = {{{initializer}}}; {stores}");
+      for scoped in [false, true] {
+        let setup = if scoped {
+          format!("do {setup} end")
+        } else {
+          setup.clone()
+        };
+        for continuation in ["Observe(id)", "return Other", "return step('finish', id)"] {
+          let sample = format!(
+            "local function step(event, value) return Record(event, value) end\n\
+             function Run(mode, source, id, ...)\n{setup}\n{continuation}\nend"
+          );
+          check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+          check(&sample, exercise, &[]).with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  for setup in [
+    "local row = {}; row.ready = { id = id, visible = not mode }",
+    "do local row = {}; row.ready = { id = id, visible = not mode } end",
+    "local row = { step('first', id), ready = step('record', id), step('last', mode) }",
+  ] {
+    let sample = format!(
+      "local function step(event, value) return Record(event, value) end\n\
+       function Run(mode, source, id, ...)\n{setup}\n\
+       if not Other then Other = {{}} end\nObserve(id)\nend"
+    );
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+    check(&sample, exercise, &[]).with_context(|| sample.clone())?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_nested_records_in_a_large_table_constructor() -> Result<()> {
   use std::fmt::Write;
 

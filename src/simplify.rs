@@ -1696,6 +1696,11 @@ fn scope_before_slot_reuse(body: &mut Vec<Stmt>, occupied: Live) {
     if let Some(base) = next_base {
       let slot = bit(base);
       let start = match &body[index] {
+        stmt
+          if stmt.table_destination() == Some(base) && stmt.local_initializer() == Some(slot) =>
+        {
+          Some(index)
+        }
         Stmt::Set(_, from)
           if body[index].local_initializer() == Some(slot)
             && matches!(from.as_slice(), [Binary("and" | "or", ..)]) =>
@@ -1719,6 +1724,27 @@ fn scope_before_slot_reuse(body: &mut Vec<Stmt>, occupied: Live) {
                 if matches!(values.as_slice(), [Call(_, _, initial) | Method(_, _, _, initial)]
                   if *initial == base))
           })
+        }
+        Stmt::Set(targets, _)
+          if live & !Live::below(base) == Live::EMPTY
+            && matches!(targets.as_slice(), [Field(receiver, _)]
+              if matches!(&**receiver, Reg(r) | RetainedLocal(r) if *r == base)) =>
+        {
+          // Constructor writes have already folded into the initializer.
+          // A separate store can be the final use of a block-local table.
+          body[..index]
+            .iter()
+            .rposition(|stmt| {
+              !matches!(stmt, Stmt::Set(..) | Stmt::Call { .. })
+                || !live_in(stmt, slot, Live::EMPTY).contains(base)
+            })
+            .filter(|&start| {
+              body[start].table_destination() == Some(base)
+                && body[start].local_initializer() == Some(slot)
+                && captures(&body[start..=index]) & !Live::below(base) == Live::EMPTY
+                && before(&body[start..=index], Live::EMPTY, Live::EMPTY) & !Live::below(base)
+                  == Live::EMPTY
+            })
         }
         _ => None,
       };
