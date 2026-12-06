@@ -571,6 +571,123 @@ fn solver_rebinds_a_register_after_its_closure_scope_ends() -> Result<()> {
 }
 
 #[test]
+fn reserves_nil_locals_below_a_series_of_closures() -> Result<()> {
+  let sample = r#"
+    function MakeReaders()
+      local base = Begin()
+      local unused, late
+      local function one(n) return base + n end
+      local function two(n) return one(n) * 2 end
+      late = function(n) return two(n) - 1 end
+      return one, late
+    end
+  "#;
+  let exercise = r#"
+    local calls = 0
+    function Begin()
+      calls = calls + 1
+      return calls * 10
+    end
+    local first, later = MakeReaders()
+    local other, another = MakeReaders()
+    assert(first(3) == 13 and later(3) == 25)
+    assert(other(3) == 23 and another(3) == 45 and calls == 2)
+    return tostring(first(7))
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_parallel_field_stores_before_a_method_reuses_the_frame() -> Result<()> {
+  let sample = r#"
+    local target
+    function Bind(value)
+      target = value
+    end
+    function Copy(source)
+      local width, height = Metrics()
+      Trace(target.right, target.left)
+      target.left, target.right = source.x, source.y
+      width, height = target:Measure()
+      return width, height
+    end
+  "#;
+  let exercise = r#"
+    local trace, writes = {}, {}
+    local original = setmetatable({id = "old"}, {__newindex = function(_, key, value)
+      trace[#trace + 1] = key
+      writes[key] = value
+    end})
+    local replacement = {id = "new", Measure = function(self)
+      trace[#trace + 1] = self.id
+      return 11, 23
+    end}
+    function Metrics()
+      trace[#trace + 1] = "metrics"
+      return 1, 2
+    end
+    function Trace(right, left)
+      assert(right == nil and left == nil)
+      trace[#trace + 1] = "trace"
+    end
+    local source = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      if key == "x" then
+        Bind(replacement)
+        return 3
+      end
+      return 4
+    end})
+    Bind(original)
+    local w, h = Copy(source)
+    assert(w == 11 and h == 23 and writes.left == 3 and writes.right == 4)
+    assert(replacement.left == nil and replacement.right == nil)
+    local result = table.concat(trace, ",")
+    assert(result == "metrics,trace,x,y,right,left,new")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_an_unread_scalar_write_after_copying_a_call_result() -> Result<()> {
+  let sample = r#"
+    function Adjust(n)
+      local value = Normalize(n)
+      local direction = 1
+      value = math.abs(value)
+      if value > math.abs(255 - value) then
+        value = math.abs(255 - value)
+        direction = -1
+      end
+      if value < 6 then
+        Record(value)
+        return true
+      end
+      return false
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Normalize(value)
+      trace[#trace + 1] = value
+      return value
+    end
+    function Record(value)
+      trace[#trace + 1] = value
+    end
+    assert(Adjust(252) == true and Adjust(2) == true and Adjust(30) == false)
+    local result = table.concat(trace, ",")
+    assert(result == "252,3,2,2,30")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_captured_table_receiver_below_later_calls() -> Result<()> {
   let sample = r#"
     local styleState = {}

@@ -1586,7 +1586,7 @@ impl<'a> Lift<'a> {
                 || self.prepared_value_base(at + 1, end) == Some(base))
               .then_some(base);
             }
-            (6, dst, receiver, ..) if dst == base && receiver == base => {}
+            (6 | 11, dst, receiver, ..) if dst == base && receiver == base => {}
             (0 | 1 | 3..=6 | 10..=21 | 28, dst, ..) if dst > base => {}
             (2, dst, _, 0, _) if dst > base => {}
             (9, table, ..) | (34, table, _, 1.., _) if table > base => {}
@@ -3288,14 +3288,16 @@ impl<'a> Lift<'a> {
         let single_literal = op == 1 || op == 2 && c == 0 || op == 3 && a == b;
         if single_literal && self.releases_literal_slot(pc, end, a) {
           Stmt::Locals(slot(a), vec![stmt], LocalScopeEnd::BeforeReuse)
-        } else if single_literal
+        } else if (single_literal
           && (self.guard_reserves_literal_slot(pc, end, a)
             || self.call_reassigns_below_literal(pc, end, a)
-            || self.arithmetic_reassigns_below_literal(pc, end, a))
-          || op == 3
-            && a < b
-            && (self.call_reassigns_nil_group(pc, end, a, b)
-              || self.field_store_reuses_slot_above_nil_group(pc, end, a, b))
+            || self.literal_after_call_copy(pc, a)
+            || self.arithmetic_reassigns_below_literal(pc, end, a)))
+          || (op == 3
+            && ((a < b
+              && (self.call_reassigns_nil_group(pc, end, a, b)
+                || self.field_store_reuses_slot_above_nil_group(pc, end, a, b)))
+              || self.closures_reserve_nil_group(pc, end, a, b)))
         {
           let Stmt::Set(to, mut values) = stmt else {
             unreachable!();

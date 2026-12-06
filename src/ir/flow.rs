@@ -553,6 +553,31 @@ impl Lift<'_> {
     false
   }
 
+  pub(super) fn closures_reserve_nil_group(
+    &self,
+    pc: usize,
+    end: usize,
+    first: usize,
+    last: usize,
+  ) -> bool {
+    let base = last + 1;
+    let next_closure = |pc, expected| match self.ins(pc)? {
+      (36, dst, _, _, child) if dst == expected => {
+        Some(pc + 1 + usize::from(self.f.children.get(child)?.signature[0]))
+      }
+      _ => None,
+    };
+    // Consecutive closure allocations reserve the frame above these
+    // declarations. Skip the closure capture words when locating them.
+    let after = next_closure(pc + 1, base).and_then(|next| next_closure(next, base + 1));
+    let slots = range(first, base);
+    after.is_some_and(|after| {
+      after <= end
+        && (self.live_at(pc + 1) | self.captured_at(pc)) & slots == Registers::EMPTY
+        && !self.has_external_entry(pc, after)
+    })
+  }
+
   pub(super) fn call_reassigns_below_literal(
     &self,
     pc: usize,
@@ -582,6 +607,20 @@ impl Lift<'_> {
           || self.prepared_assignment_base(following, end) == Some(base))
         && !self.has_external_entry(start, following)
     })
+  }
+
+  pub(super) fn literal_after_call_copy(&self, pc: usize, register: usize) -> bool {
+    let Some(call) = pc.checked_sub(2) else {
+      return false;
+    };
+    // The call's result is copied back below the literal's register. The
+    // literal is a separate local write, even if its value is never read.
+    let base = register + 1;
+    matches!(self.ins(call), Some((28, callee, _, 2, _)) if callee == base)
+      && matches!(self.ins(call + 1), Some((0, dst, src, ..)) if src == base && dst < register)
+      && !self.live_at(pc + 1).contains(register)
+      && !self.captured_at(pc).contains(register)
+      && !self.has_external_entry(call, pc + 1)
   }
 
   pub(super) fn arithmetic_reassigns_below_literal(
