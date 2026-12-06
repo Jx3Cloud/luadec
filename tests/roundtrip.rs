@@ -849,6 +849,210 @@ fn solver_combines_a_reused_loop_binding_with_a_terminal_break_arm() -> Result<(
 }
 
 #[test]
+fn solver_keeps_a_guard_local_and_a_staged_arithmetic_initializer() -> Result<()> {
+  let sample = r#"
+    function Apply(id, option, offset)
+      local index = FindIndex(id, option)
+      if index ~= 0 then
+        local entry = Settings.entries[index]
+        if not entry then return end
+        local start = Settings.start
+        local handler = FindHandler(id)
+        if not handler then return end
+        local value = offset
+        value = value + start
+        handler.apply(0, value)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    Settings = {entries = {[2] = true, [3] = true}, start = 30}
+    function FindIndex(id, option) assert(option == "walk"); return id end
+    function FindHandler(id)
+      trace[#trace + 1] = "find" .. id
+      if id == 2 then
+        return {apply = function(group, value)
+          assert(group == 0)
+          trace[#trace + 1] = "apply" .. value
+        end}
+      end
+    end
+    Apply(0, "walk", 11)
+    Apply(1, "walk", 11)
+    Apply(2, "walk", 11)
+    Apply(3, "walk", 11)
+    local result = table.concat(trace, ",")
+    assert(result == "find2,apply41,find3")
+    return result
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
+fn solver_materializes_a_comparison_before_a_field_value() -> Result<()> {
+  let sample = r#"
+    function SetStatus(out, expected)
+      local matches = ReadLeader() == expected
+      out.action = matches and Labels.confirm or Labels.cancel
+    end
+  "#;
+  let exercise = r#"
+    local trace, leader, confirm = {}, 4, "yes"
+    function ReadLeader() trace[#trace + 1] = "leader"; return leader end
+    Labels = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      if key == "confirm" then return confirm end
+      return "no"
+    end})
+    local result = {}
+    SetStatus(result, 4)
+    assert(result.action == "yes")
+    SetStatus(result, 3)
+    assert(result.action == "no")
+    confirm = false
+    SetStatus(result, 4)
+    assert(result.action == "no")
+    local reads = table.concat(trace, ",")
+    assert(reads == "leader,confirm,leader,cancel,leader,confirm,cancel")
+    return reads
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
+fn solver_keeps_the_receiver_and_table_locals_after_a_field_store() -> Result<()> {
+  let sample = r#"
+    function Install(widget, refresh)
+      local target = widget:GetBindings()
+      local options = {text = "", Modes.Consume}
+      target.accept = options
+      Reset()
+      if refresh then Update(widget) end
+    end
+  "#;
+  let exercise = r#"
+    local trace, binding = {}, {}
+    Modes = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      return 19
+    end})
+    function Reset() trace[#trace + 1] = "reset" end
+    local widget = {GetBindings = function()
+      trace[#trace + 1] = "bindings"
+      return binding
+    end}
+    function Update(arg)
+      assert(arg == widget and binding.accept[1] == 19 and binding.accept.text == "")
+      trace[#trace + 1] = "update"
+    end
+    Install(widget, true)
+    Install(widget, false)
+    local result = table.concat(trace, ",")
+    assert(result == "bindings,Consume,reset,update,bindings,Consume,reset")
+    return result
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
+fn solver_preserves_the_original_signed_zero_constant() -> Result<()> {
+  let sample = r#"
+    function ReadZero(negative)
+      if negative then return -0.0 end
+      return 0
+    end
+  "#;
+  let exercise = r#"
+    local first, second = 1 / ReadZero(true), 1 / ReadZero(false)
+    assert(first < 0 and first == second)
+    return tostring(first)
+  "#;
+  check_solved_roundtrip(sample, exercise)?;
+
+  // A chunk loaded from another producer can carry both zero constants.
+  let lua = Lua::new();
+  let original = lua.load("return 0, 1").into_function()?.dump(true);
+  let mut chunk = Chunk::decode(&original)?;
+  chunk.main.constants[1] = Constant::Number(1 << (chunk.layout.number * 8 - 1));
+  let selected = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let signs = lua
+    .load("local read = ...; local a, b = read(); return a == 0 and b == 0 and 1/a > 0 and 1/b < 0")
+    .into_function()?;
+  assert!(signs.call::<_, bool>(lua.load(&selected.source).into_function()?)?);
+  Ok(())
+}
+
+#[test]
+fn retains_the_first_assigned_call_result_for_a_following_guard() -> Result<()> {
+  let sample = r#"
+    function ChooseAllocator(factory)
+      local allocate
+      do
+        local loaded
+        loaded, allocate = pcall(factory)
+        if not loaded then
+          allocate = function() return {kind = "fallback"} end
+        end
+      end
+      local function decorate()
+        local obj = allocate()
+        obj.valid = true
+        return obj
+      end
+      return decorate()
+    end
+  "#;
+  let exercise = r#"
+    local loads = 0
+    local normal = ChooseAllocator(function()
+      loads = loads + 1
+      return function() return {kind = "loaded"} end
+    end)
+    local fallback = ChooseAllocator(function()
+      loads = loads + 1
+      error("unavailable")
+    end)
+    assert(loads == 2 and normal.valid and fallback.valid)
+    assert(normal.kind == "loaded" and fallback.kind == "fallback")
+    return normal.kind .. "," .. fallback.kind
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn solver_declares_a_fresh_local_for_alternative_closures() -> Result<()> {
+  let sample = r#"
+    function MakeFormatter(prefix, force)
+      local format
+      if force or UseModern() then
+        format = function(value) return prefix .. "[" .. value .. "]" end
+      else
+        format = function(value) return prefix .. ":" .. value end
+      end
+      local function apply(value)
+        return format(value)
+      end
+      return apply
+    end
+  "#;
+  let exercise = r#"
+    local calls = 0
+    function UseModern() calls = calls + 1; return calls == 2 end
+    local legacy = MakeFormatter("L", false)
+    local modern = MakeFormatter("M", false)
+    local forced = MakeFormatter("F", true)
+    assert(calls == 2 and legacy("one") == "L:one")
+    assert(modern("two") == "M[two]" and forced("three") == "F[three]")
+    return legacy("left") .. modern("right")
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
 fn scoped_field_assignments_release_receivers_and_keep_close_bases() -> Result<()> {
   let sample = r#"
     local backing = Fallback

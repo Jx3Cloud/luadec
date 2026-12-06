@@ -55,6 +55,7 @@ enum LayoutChoice {
   ReturnLocal,
   ReturnedArray,
   ReturningLoop,
+  SignedZeroLiteral,
   RetainGuardOperand(usize, usize, bool, usize),
   ContinueGuard(bool, usize),
   ContinueGuardThroughLoop(bool, usize),
@@ -66,6 +67,7 @@ enum LayoutChoice {
   RebindBranchLocal(usize),
   RetainOperand(usize),
   RetainStoredOperand(usize),
+  RetainTableStore,
   ReuseLocals,
   SharedContinuation(bool),
   SharedContinuationGuard,
@@ -77,6 +79,7 @@ enum LayoutChoice {
   ShortcutAssignment,
   ShortcutReturn,
   StagedArithmetic,
+  StageArithmeticLocal,
   StoreGuardField(usize, usize, bool, usize),
   ShortenScope(usize),
   TerminalBreakElse,
@@ -105,6 +108,7 @@ struct Scope {
   up: Vec<Binding>,
   locals: Registers,
   consecutive_closes: bool,
+  signed_zero_literal: bool,
 }
 #[derive(Clone)]
 enum Binding {
@@ -841,6 +845,7 @@ impl Render<'_> {
       up,
       locals: Registers::below(f.signature[1] as usize),
       consecutive_closes,
+      signed_zero_literal: false,
     }
   }
   fn line(&mut self, indent: usize, s: &str) {
@@ -947,11 +952,14 @@ impl Render<'_> {
       Reg(r) | RetainedLocal(r) => s.register(*r)?.read(),
       RetainedLiteral(value) => self.expr(value, n, s, id, level)?,
       Up(i) => s.up.get(*i).context("invalid IR upvalue")?.read(),
-      K(k) => lua_literal(
-        n.f.constants.get(*k).context("invalid constant")?,
-        self.layout,
-        self.encoding,
-      ),
+      K(k) => {
+        let value = n.f.constants.get(*k).context("invalid constant")?;
+        if s.signed_zero_literal && self.is_negative_zero(value) {
+          "(-0.0)".into()
+        } else {
+          lua_literal(value, self.layout, self.encoding)
+        }
+      }
       Global(k) => self.global(n, *k)?,
       Bool(v) => v.to_string(),
       Nil | PaddedNil => "nil".into(),
@@ -1084,9 +1092,35 @@ impl Render<'_> {
     self.line(level, &format!("local {}", vars.join(", ")));
   }
 
+  fn is_negative_zero(&self, value: &Constant) -> bool {
+    !self.layout.integral
+      && matches!(
+        (self.layout.number, value),
+        (4, Constant::Number(0x8000_0000)) | (8, Constant::Number(0x8000_0000_0000_0000))
+      )
+  }
+
   fn body(&mut self, n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
     let body = n.body.as_ref().context("missing structured body")?;
     let mut scope = s.clone();
+    if self.choices.is_some() {
+      if let Some(first) = body.first() {
+        // Stock Lua can encode a negative zero literal directly. A
+        // prototype with both signs needs the ordinary runtime expression
+        // because the compiler interns the two zeros as one constant.
+        if !n.f.constants.contains(&Constant::Number(0))
+          && n
+            .f
+            .constants
+            .iter()
+            .any(|value| self.is_negative_zero(value))
+        {
+          scope.signed_zero_literal = self
+            .choose(first, LayoutChoice::SignedZeroLiteral, id)
+            .is_some();
+        }
+      }
+    }
     for (i, name) in s.regs.iter().enumerate() {
       if let Some(cell) = s.cells.get(&i) {
         let initial = if i < n.f.signature[1] as usize {
@@ -1108,7 +1142,7 @@ impl Render<'_> {
         }
       }
       let steps = lifetime::prototype_steps(body, entry, s.locals | n.cells);
-      if self.render_scope_exits(&steps, n, s, id, level)? {
+      if self.render_scope_exits(&steps, n, &scope, id, level)? {
         return Ok(());
       }
     }
@@ -1145,7 +1179,7 @@ impl Render<'_> {
           if declared.contains(*dst)
             && !n.captured.contains(*dst)
             && stmt.free_registers() & !declared == Registers::EMPTY
-            && self.render_logical_value_branches(stmt, *dst, value, n, s, id, level)?
+            && self.render_logical_value_branches(stmt, *dst, value, n, s, id, level, false)?
           {
             let ret = Stmt::Return {
               base: Some(*dst),
@@ -1805,6 +1839,7 @@ impl Render<'_> {
     s: &Scope,
     id: &str,
     level: usize,
+    local: bool,
   ) -> Result<bool> {
     if self.choices.is_none() || s.cells.contains_key(&dst) {
       return Ok(false);
@@ -1831,6 +1866,11 @@ impl Render<'_> {
     let Some((test, yes, no)) = selected else {
       return Ok(false);
     };
+    if local {
+      // Branches that write a fresh local share a declaration outside
+      // the condition. Each arm still assigns the selected value once.
+      self.declare_locals(s, slot(dst), level);
+    }
     let name = s.register(dst)?.read();
     let test = self.condition(&test, n, s, id, level)?;
     self.line(level, &format!("if {test} then"));
@@ -1852,6 +1892,7 @@ impl Render<'_> {
     s: &Scope,
     id: &str,
     level: usize,
+    local: bool,
   ) -> Result<bool> {
     use Expr::*;
     let Binary(operator, left, right, _) = value else {
@@ -1861,6 +1902,34 @@ impl Render<'_> {
       return Ok(false);
     };
     let private_locals = s.locals & !n.captured & !n.cells;
+    if local {
+      let ([Reg(dst)], Some(input @ 0..=255), Some(other)) = (
+        targets,
+        register_or_constant(left),
+        register_or_constant(right),
+      ) else {
+        return Ok(false);
+      };
+      // Lua can snapshot a local before using it as the left arithmetic
+      // operand. With both inputs already available, this adds no reads
+      // between the snapshot and the original operation.
+      if !n.captured.contains(*dst)
+        && n.f.code.windows(2).any(|pair| {
+          matches!(fields(pair[0]), (0, a, b, ..) if a == *dst && b == input)
+            && matches!(fields(pair[1]), (op, a, b, c, _) if op == opcode && a == *dst && b == *dst && c == other)
+        })
+        && self.choose(stmt, LayoutChoice::StageArithmeticLocal, id).is_some()
+      {
+        let name = s.register(*dst)?.read();
+        let initial = self.expr(left, n, s, id, level)?;
+        let arithmetic = binary(operator, Reg(*dst), right.as_ref().clone());
+        let value = self.expr(&arithmetic, n, s, id, level)?;
+        self.line(level, &format!("local {name} = {initial}"));
+        self.line(level, &format!("{name} = {value}"));
+        return Ok(true);
+      }
+      return Ok(false);
+    }
     match targets {
       [Field(table, key)] => {
         let (Reg(receiver), Some(key)) = (table.as_ref(), register_or_constant(key)) else {
@@ -2425,6 +2494,27 @@ impl Render<'_> {
     if stmt.free_registers() & !declared != Registers::EMPTY {
       return Ok(false);
     }
+    if let Some((receiver, key, base)) = operand::stored_table_receiver(target, value, &n.f.code) {
+      let slots = range(base, base + 2);
+      if base + 1 < s.regs.len()
+        && slots & (declared | n.captured) == Registers::EMPTY
+        && self
+          .choose(stmt, LayoutChoice::RetainTableStore, id)
+          .is_some()
+      {
+        let receiver_name = s.register(base)?.read();
+        let value_name = s.register(base + 1)?.read();
+        let receiver = self.expr(receiver, n, s, id, level)?;
+        let value = self.expr(value, n, s, id, level)?;
+        let lhs = Expr::Field(Box::new(Expr::Reg(base)), Box::new(key.clone()));
+        let lhs = self.expr(&lhs, n, s, id, level)?;
+        self.line(level, &format!("local {receiver_name} = {receiver}"));
+        self.line(level, &format!("local {value_name} = {value}"));
+        self.line(level, &format!("{lhs} = {value_name}"));
+        s.locals |= slots;
+        return Ok(true);
+      }
+    }
     let Some(saved) = operand::stored_value_slot(target, value, &n.f.code) else {
       return Ok(false);
     };
@@ -2557,6 +2647,15 @@ impl Render<'_> {
   ) -> Result<bool> {
     let occupied = s.locals | n.cells | n.captured | stmt.free_registers();
     let private = s.locals & !(n.cells | n.captured);
+    if let Some(Expr::Field(receiver, key)) = target {
+      // Materialization precedes the store. Its receiver and key must
+      // still have the values that would have been read before the RHS.
+      if !matches!(receiver.as_ref(), Expr::Reg(r) | Expr::RetainedLocal(r) if private.contains(*r))
+        || !register_or_constant(key).is_some_and(|key| key >= 256 || private.contains(key))
+      {
+        return Ok(false);
+      }
+    }
     let Some(prepared) = fallback::materialize(value, &n.f.code, private, occupied) else {
       return Ok(false);
     };
@@ -2615,7 +2714,7 @@ impl Render<'_> {
       Stmt::Set(lhs, rhs) => {
         let local = local || self.scoped_initializers.contains(&std::ptr::from_ref(stmt));
         if self.choices.is_some() {
-          if let ([target @ (Reg(_) | Up(_) | Global(_))], [value]) =
+          if let ([target @ (Reg(_) | Up(_) | Global(_) | Field(..))], [value]) =
             (lhs.as_slice(), rhs.as_slice())
           {
             if !local && self.render_fallback_consumer(stmt, value, Some(target), n, s, id, d)? {
@@ -2623,7 +2722,7 @@ impl Render<'_> {
             }
           }
           if let [value] = rhs.as_slice() {
-            if !local && self.render_arithmetic_assignment(stmt, lhs, value, n, s, id, d)? {
+            if self.render_arithmetic_assignment(stmt, lhs, value, n, s, id, d, local)? {
               return Ok(());
             }
           }
@@ -2674,7 +2773,7 @@ impl Render<'_> {
               }
               return Ok(());
             }
-            if !local && self.render_logical_value_branches(stmt, *dst, value, n, s, id, d)? {
+            if self.render_logical_value_branches(stmt, *dst, value, n, s, id, d, local)? {
               return Ok(());
             }
           }

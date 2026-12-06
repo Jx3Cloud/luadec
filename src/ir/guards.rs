@@ -242,12 +242,13 @@ impl Lift<'_> {
     let (4 | 5, base, ..) = self.ins(start)? else {
       return None;
     };
-    // The continuing path loads a field and passes its separate local to
-    // a call prepared above it. Its slot identifies the active locals.
+    // The continuing path loads a field before making a call prepared
+    // above it. The field's slot identifies the active locals even when
+    // the call reads a different local below the field.
     (matches!(self.ins(start + 1), Some((6, dst, receiver, key, _))
       if dst == base && receiver == base && key >= 256)
       && matches!(self.ins(start + 2), Some((4 | 5, dst, ..)) if dst == base + 1)
-      && matches!(self.ins(start + 3), Some((0, dst, arg, ..)) if dst == base + 2 && arg == base)
+      && matches!(self.ins(start + 3), Some((0, dst, arg, ..)) if dst == base + 2 && arg <= base)
       && matches!(self.ins(start + 4), Some((28, dst, 2, 2, _)) if dst == base + 1))
     .then_some(base)
   }
@@ -795,22 +796,34 @@ impl Lift<'_> {
       })
   }
 
+  fn tested_call_result(&self, test: usize) -> Option<usize> {
+    let (0, local, base, ..) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    if local >= base {
+      return None;
+    }
+    // Lua writes expanded results into their targets from right to left.
+    // The final copy is the first result. Keep it as a local when the
+    // following ordinary predicate reads it, even if it has no later use.
+    for (offset, pc) in (0..test - 1).rev().enumerate() {
+      let (op, dst, source, count, _) = self.ins(pc)?;
+      if op == 28 {
+        return (dst == base && count == offset + 2).then_some(local);
+      }
+      if op != 0 || dst >= base || source != base + offset + 1 {
+        break;
+      }
+    }
+    None
+  }
+
   pub(super) fn predicate_with_base(&self, pc: usize, branch_base: usize) -> Option<Expr> {
     let (op, a, b, c, _) = self.ins(pc)?;
-    let assigned = if self.optimization == OptimizationLevel::Roundtrip && op != 27 && pc >= 2 {
-      match (self.ins(pc - 2), self.ins(pc - 1)) {
-        (Some((28, result, _, 2, _)), Some((0, local, source, _, _)))
-          if local < result && source == result =>
-        {
-          // An ordinary predicate can test a result assigned to an existing
-          // local. TESTSET already accounts for the short-circuit copy.
-          Some(local)
-        }
-        _ => None,
-      }
-    } else {
-      None
-    };
+    // TESTSET already accounts for the short-circuit copy.
+    let assigned = (self.optimization == OptimizationLevel::Roundtrip && op != 27)
+      .then(|| self.tested_call_result(pc))
+      .flatten();
     let operand_expr = |r: usize| {
       if Some(r) == assigned || (self.f.signature[1] as usize..branch_base).contains(&r) {
         Expr::RetainedLocal(r)

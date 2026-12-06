@@ -105,6 +105,36 @@ fn prepares_slot(code: &[u32], value: &Expr, slot: usize) -> bool {
     .is_some_and(|word| receiver_write(word, slot, value))
 }
 
+pub(super) fn stored_table_receiver<'a>(
+  target: &'a Expr,
+  value: &Expr,
+  code: &[u32],
+) -> Option<(&'a Expr, &'a Expr, usize)> {
+  let (Expr::Field(receiver, key), Expr::Table { base: table, .. }) = (target, value) else {
+    return None;
+  };
+  let Expr::K(index) = key.as_ref() else {
+    return None;
+  };
+  let base = expression_base(receiver)?;
+  if base + 1 != *table {
+    return None;
+  }
+  // Both the receiver and the constructor can be distinct locals. The
+  // first allocation after the store still starts above both slots.
+  code
+    .iter()
+    .copied()
+    .enumerate()
+    .any(|(pc, word)| {
+      matches!(fields(word), (9, a, b, c, _) if a == base && b == 256 + index && c == *table)
+        && keeps_slot(code, pc + 1, *table)
+        && prepares_slot(&code[..pc], receiver, base)
+        && prepares_slot(&code[..pc], value, *table)
+    })
+    .then_some((receiver, key, base))
+}
+
 pub(super) fn stored_value_slot(target: &Expr, value: &Expr, code: &[u32]) -> Option<usize> {
   if let Expr::Binary(op, left, right, _) = value {
     let (opcode, swapped) = comparison_opcode(op)?;

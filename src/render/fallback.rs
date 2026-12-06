@@ -1,6 +1,8 @@
 //! Reconstruct short-circuit values that occupy a named slot before use.
 
-use super::{arithmetic_opcode, comparison_opcode, guard, register_or_constant, Materialization};
+use super::{
+  arithmetic_opcode, comparison_opcode, guard, operand, register_or_constant, Materialization,
+};
 use crate::func::boolean::jump_target;
 use crate::ir::Expr;
 use crate::registers::Registers;
@@ -62,6 +64,37 @@ fn stable_read(expr: &Expr, private: Registers) -> bool {
   }
 }
 
+fn comparison_local(value: &Expr, logic: &str, code: &[u32], occupied: Registers) -> Option<usize> {
+  let Expr::Binary(comparison, left, right, _) = value else {
+    return None;
+  };
+  let (opcode, swapped) = comparison_opcode(comparison)?;
+  let (left, right) = if swapped {
+    (right, left)
+  } else {
+    (left, right)
+  };
+  let matches_operand = |value: &Expr, input| match value {
+    Expr::Call(_, _, base) | Expr::Method(_, _, _, base) => *base == input,
+    _ => register_or_constant(value) == Some(input),
+  };
+  code.windows(6).enumerate().find_map(|(pc, words)| {
+    let result = operand::boolean_result(words[2], words[3])?;
+    let sense = usize::from(*comparison != "~=");
+    // The comparison first produces a Boolean local. The following
+    // short-circuit value uses that local below its own operands.
+    (!occupied.contains(result)
+      && matches!(fields(words[0]), (op, a, b, c, _) if op == opcode && a == sense && matches_operand(left, b) && matches_operand(right, c))
+      && words[1] & 63 == 22
+      && jump_target(code, pc + 1) == Some(pc + 3)
+      && words[5] & 63 == 22
+      && (matches_test(words[4], 27, result, logic)
+        || matches_test(words[4], 26, result, logic)
+          && guard::reserves_tested_slot(code, pc + 4, result)))
+    .then_some(result)
+  })
+}
+
 pub(super) fn materialize<'a>(
   value: &'a Expr,
   code: &[u32],
@@ -74,6 +107,14 @@ pub(super) fn materialize<'a>(
   };
   let logic = matches!(*operator, "and" | "or");
   if logic {
+    if let Some(base) = comparison_local(left, operator, code, occupied) {
+      return Some(Materialization {
+        slot: base,
+        initializer: left,
+        result: Binary(operator, Box::new(Reg(base)), right.clone(), *allocation),
+        local: true,
+      });
+    }
     if let Call(_, _, base) | Method(_, _, _, base) = left.as_ref() {
       if !occupied.contains(*base)
         && code.windows(3).enumerate().any(|(pc, seq)| {
