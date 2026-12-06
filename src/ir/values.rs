@@ -4,9 +4,9 @@ use super::{
   binary, boolean, entry_method_setup, negate, regs, retain_local_operand, Expr, Lift,
   LocalScopeEnd, OptimizationLevel, Stmt,
 };
+use crate::bytecode::fields;
 use crate::func::boolean::literal_boolean_tail;
 use crate::registers::{range, slot, Registers};
-use crate::source::fields;
 
 pub(super) fn value_instruction(word: u32) -> bool {
   let (op, _, b, c, _) = fields(word);

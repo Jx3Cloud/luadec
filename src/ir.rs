@@ -18,9 +18,10 @@ pub(crate) use nodes::{
 use prototype::entry_method_setup;
 pub(crate) use prototype::LiftAlternatives;
 
+use crate::bytecode::{fields, jump_target, InstructionGraph};
 use crate::func::{Constant, Function};
 use crate::registers::{range, slot, Registers};
-use crate::source::{fields, OptimizationLevel};
+use crate::source::OptimizationLevel;
 use std::collections::HashSet;
 
 pub(super) fn closed_slots(stmt: &Stmt) -> Registers {
@@ -222,6 +223,7 @@ struct FirstReferences {
 
 struct Lift<'a> {
   f: &'a Function,
+  graph: InstructionGraph<'a>,
   optimization: OptimizationLevel,
   all_captures: Registers,
   open_at: std::cell::OnceCell<Vec<Registers>>,
@@ -235,10 +237,12 @@ struct Lift<'a> {
 }
 impl<'a> Lift<'a> {
   fn new(f: &'a Function, optimization: OptimizationLevel) -> Self {
+    let graph = InstructionGraph::new(f);
     Self {
       f,
+      all_captures: graph.captures_in(0..f.code.len()),
+      graph,
       optimization,
-      all_captures: flow::captures(f),
       open_at: std::cell::OnceCell::new(),
       loop_headers: std::cell::OnceCell::new(),
       next_control: std::cell::OnceCell::new(),
@@ -562,7 +566,7 @@ impl<'a> Lift<'a> {
       && matches!(self.ins(pc + 7), Some((9, a, b, c, _)) if a == table && b == value && c == result)
   }
   fn target(&self, pc: usize) -> Option<usize> {
-    (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)
+    jump_target(&self.f.code, pc)
   }
   fn assignment_reuse_base(
     &self,
@@ -1246,7 +1250,7 @@ impl<'a> Lift<'a> {
       || next >= implicit_return
       || !matches!(body.last(), Some(Stmt::Return { .. }))
       || !matches!(self.ins(implicit_return), Some((30, 0, 1, 0, _)))
-      || !flow::code_stays_in_prefix(self.f, next)
+      || !self.graph.stays_in_prefix(next)
     {
       return Some((body, false));
     }

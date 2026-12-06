@@ -1,5 +1,5 @@
 use super::Function;
-use crate::source::fields;
+use crate::bytecode::{fields, jump_target};
 
 #[derive(PartialEq, Eq)]
 enum Instruction<'a> {
@@ -24,11 +24,6 @@ impl Function {
       && self.constants == other.constants
       && matches!((normalized(self), normalized(other)), (Some(a), Some(b)) if a == b)
   }
-}
-
-pub(crate) fn jump_target(code: &[u32], pc: usize) -> Option<usize> {
-  let (_, _, _, _, bx) = fields(*code.get(pc)?);
-  (pc + 1).checked_add_signed(bx as isize - 131_071)
 }
 
 // The parser lowers `value and true or false` through conditional lists.

@@ -1,9 +1,9 @@
 //! Plan lexical scope exits where the bytecode reuses the released slots.
 
 use super::{branch_arms, guard, loop_scopes, register_or_constant};
+use crate::bytecode::fields;
 use crate::ir::{Expr, LocalScopeEnd, Node, Stmt};
 use crate::registers::{range, slot, Registers};
-use crate::source::fields;
 use std::ops::Range;
 
 pub(super) struct Step<'a> {

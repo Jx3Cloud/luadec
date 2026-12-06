@@ -3,10 +3,10 @@
 use super::{
   arithmetic_opcode, comparison_opcode, guard, operand, register_or_constant, Materialization,
 };
-use crate::func::boolean::jump_target;
+use crate::bytecode::fields;
+use crate::bytecode::jump_target;
 use crate::ir::Expr;
 use crate::registers::Registers;
-use crate::source::fields;
 
 fn matches_test(word: u32, opcode: usize, slot: usize, operator: &str) -> bool {
   let (op, a, b, sense, _) = fields(word);

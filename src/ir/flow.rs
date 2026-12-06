@@ -1,74 +1,8 @@
 //! Register capture and liveness along Lua 5.1 control-flow edges.
 use super::Lift;
+use crate::bytecode::{fields, InstructionFlow};
 use crate::registers::{range, slot, Registers};
-use crate::source::fields;
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Check that all executed instructions and their data words lie in the
-/// identical prefix of two instruction streams.
-pub(crate) fn code_stays_in_prefix(f: &crate::func::Function, length: usize) -> bool {
-  let lift = Lift::new(f, super::OptimizationLevel::default());
-  let mut seen = vec![false; length];
-  let mut pending = vec![0];
-  while let Some(pc) = pending.pop() {
-    let Some(visited) = seen.get_mut(pc) else {
-      return false;
-    };
-    if std::mem::replace(visited, true) {
-      continue;
-    }
-    let (op, _, _, c, bx) = fields(f.code[pc]);
-    let words = match op {
-      34 if c == 0 => 2,
-      36 => {
-        let Some(child) = f.children.get(bx) else {
-          return false;
-        };
-        1 + usize::from(child.signature[0])
-      }
-      _ => 1,
-    };
-    if pc + words > length {
-      return false;
-    }
-    // A tail call to a C function can continue to the following RETURN.
-    if op == 29 {
-      pending.push(pc + 1);
-      continue;
-    }
-    let Some(flow) = lift.instruction_flow(pc) else {
-      return false;
-    };
-    pending.extend(flow.successors.into_iter().flatten().map(|(next, _)| next));
-  }
-  true
-}
-pub(super) fn captures(f: &crate::func::Function) -> Registers {
-  captures_in(f, 0..f.code.len())
-}
-pub(super) fn captures_in(f: &crate::func::Function, pcs: std::ops::Range<usize>) -> Registers {
-  let mut captures = Registers::EMPTY;
-  for pc in pcs {
-    let (op, _, _, _, child) = fields(f.code[pc]);
-    if op == 36 {
-      if let Some(child) = f.children.get(child) {
-        for w in f.code.iter().skip(pc + 1).take(child.signature[0] as usize) {
-          let (op, _, b, _, _) = fields(*w);
-          if op == 0 {
-            captures |= slot(b);
-          }
-        }
-      }
-    }
-  }
-  captures
-}
-
-struct InstructionFlow {
-  reads: Registers,
-  // Each successor carries the registers overwritten specifically on its edge.
-  successors: [Option<(usize, Registers)>; 2],
-}
 
 impl Lift<'_> {
   pub(super) fn staged_store_operand(&self, pc: usize, start: usize, base: usize) -> bool {
@@ -236,18 +170,14 @@ impl Lift<'_> {
   pub(super) fn loop_headers(&self) -> &BTreeMap<usize, usize> {
     self.loop_headers.get_or_init(|| {
       self
-        .f
-        .code
+        .graph
         .iter()
-        .enumerate()
-        .filter_map(|(pc, w)| {
-          if !matches!(w & 63, 22 | 31 | 32) {
+        .filter_map(|(pc, instruction)| {
+          if !matches!(self.f.code[pc] & 63, 22 | 31 | 32) {
             return None;
           }
-          self
-            .target(pc)
-            .filter(|&to| to <= pc)
-            .map(|head| (head, pc))
+          let (head, _) = instruction.flow.successors[0]?;
+          (head <= pc).then_some((head, pc))
         })
         .collect()
     })
@@ -323,15 +253,9 @@ impl Lift<'_> {
     let open = self.open_at.get_or_init(|| {
       let mut open = vec![Registers::EMPTY; self.f.code.len()];
       let mut work = Vec::new();
-      for (pc, word) in self.f.code.iter().enumerate() {
-        let (op, _, _, _, child) = fields(*word);
-        if op == 36 {
-          if let Some(child) = self.f.children.get(child) {
-            work.push((
-              pc + 1 + usize::from(child.signature[0]),
-              captures_in(self.f, pc..pc + 1),
-            ));
-          }
+      for (pc, instruction) in self.graph.iter() {
+        if self.f.code[pc] & 63 == 36 {
+          work.push((instruction.end, instruction.flow.reads));
         }
       }
       while let Some((pc, bits)) = work.pop() {
@@ -343,28 +267,23 @@ impl Lift<'_> {
           continue;
         }
         *seen |= bits;
-        let (op, a, _, c, bx) = fields(self.f.code[pc]);
-        match op {
-          29 | 30 => {}
-          22 | 31 | 32 => {
-            if let Some(target) = self.target(pc) {
-              work.push((target, bits));
-            }
-            if op == 31 {
-              work.push((pc + 1, bits));
-            }
-          }
-          23..=27 | 33 => work.extend([(pc + 1, bits), (pc + 2, bits)]),
-          2 if c != 0 => work.push((pc + 2, bits)),
-          34 if c == 0 => work.push((pc + 2, bits)),
-          35 => work.push((pc + 1, bits & Registers::below(a))),
-          36 => {
-            if let Some(child) = self.f.children.get(bx) {
-              work.push((pc + 1 + usize::from(child.signature[0]), bits));
-            }
-          }
-          _ => work.push((pc + 1, bits)),
-        }
+        let Some(instruction) = self.graph.at(pc) else {
+          continue;
+        };
+        let (op, a, ..) = fields(self.f.code[pc]);
+        let bits = if op == 35 {
+          bits & Registers::below(a)
+        } else {
+          bits
+        };
+        work.extend(
+          instruction
+            .flow
+            .successors
+            .into_iter()
+            .flatten()
+            .map(|(next, _)| (next, bits)),
+        );
       }
       open
     });
@@ -898,10 +817,10 @@ impl Lift<'_> {
         if *previous + 1 != pc {
           continue;
         }
-        let Some((28 | 29 | 30 | 34, consumer, 0, _, _)) = self.ins(pc) else {
+        let Some(consumer) = self.graph.open_input(pc) else {
           continue;
         };
-        let Some((28, producer, _, 0, _) | (37, producer, 0, _, _)) = self.ins(*previous) else {
+        let Some(producer) = self.graph.open_result(*previous) else {
           continue;
         };
         if producer >= consumer {
@@ -928,98 +847,11 @@ impl Lift<'_> {
   }
 
   fn instruction_flow(&self, pc: usize) -> Option<InstructionFlow> {
-    let (op, a, b, c, bx) = self.ins(pc)?;
-    let mut next = pc + 1;
-    let mut other = None;
-    let (reads, writes) = match op {
-      0 | 18..=20 => (slot(b), slot(a)),
-      1 | 4 | 5 | 10 => (Registers::EMPTY, slot(a)),
-      2 => {
-        if c != 0 {
-          next += 1;
-        }
-        (Registers::EMPTY, slot(a))
-      }
-      3 => (Registers::EMPTY, range(a, b + 1)),
-      6 => (slot(b) | slot(c), slot(a)),
-      7 | 8 => (slot(a), Registers::EMPTY),
-      9 => (slot(a) | slot(b) | slot(c), Registers::EMPTY),
-      11 => (slot(b) | slot(c), slot(a) | slot(a + 1)),
-      12..=17 => (slot(b) | slot(c), slot(a)),
-      21 => (range(b, c + 1), slot(a)),
-      22 => {
-        let target = self.target(pc)?;
-        next = target;
-        (Registers::EMPTY, Registers::EMPTY)
-      }
-      23..=27 => {
-        // TESTSET only copies its operand on the edge that takes the JMP.
-        other = Some((pc + 2, Registers::EMPTY));
-        (
-          match op {
-            26 => slot(a),
-            27 => slot(b),
-            _ => slot(b) | slot(c),
-          },
-          if op == 27 { slot(a) } else { Registers::EMPTY },
-        )
-      }
-      28 => (
-        range(a, if b == 0 { 256 } else { a + b }),
-        range(a, a + c.saturating_sub(1)),
-      ),
-      29 | 30 => {
-        let end = if b == 0 {
-          256
-        } else if op == 29 {
-          a + b
-        } else {
-          a + b - 1
-        };
-        return Some(InstructionFlow {
-          reads: range(a, end),
-          successors: [None, None],
-        });
-      }
-      31 | 32 => {
-        let target = self.target(pc)?;
-        if op == 31 {
-          other = Some((pc + 1, Registers::EMPTY));
-        }
-        next = target;
-        (
-          range(a, a + 3),
-          if op == 31 {
-            slot(a) | slot(a + 3)
-          } else {
-            range(a, a + 3)
-          },
-        )
-      }
-      33 => {
-        let results = range(a + 3, a + 3 + c);
-        other = Some((pc + 2, results));
-        (range(a, a + 3), results | slot(a + 2))
-      }
-      34 => {
-        next += usize::from(c == 0);
-        (
-          range(a, if b == 0 { 256 } else { a + b + 1 }),
-          Registers::EMPTY,
-        )
-      }
-      35 => (self.captured_at(pc) & range(a, 256), Registers::EMPTY),
-      36 => {
-        let child = self.f.children.get(bx)?;
-        next += child.signature[0] as usize;
-        (captures_in(self.f, pc..pc + 1), slot(a))
-      }
-      37 => (Registers::EMPTY, range(a, a + b.saturating_sub(1))),
-      _ => return None,
-    };
-    Some(InstructionFlow {
-      reads,
-      successors: [Some((next, writes)), other],
-    })
+    let mut flow = self.graph.at(pc)?.flow;
+    let (op, base, ..) = self.ins(pc)?;
+    if op == 35 {
+      flow.reads |= self.captured_at(pc) & range(base, 256);
+    }
+    Some(flow)
   }
 }

@@ -1,10 +1,10 @@
 //! Match original guard operands to the instructions that allocate them.
 
 use super::{comparison_opcode, fits_expression, register_or_constant, Materialization};
-use crate::func::boolean::jump_target;
+use crate::bytecode::fields;
+use crate::bytecode::jump_target;
 use crate::ir::{binary, invert_guard, Expr, Node, Stmt, UnaryOp};
 use crate::registers::{slot, Registers};
-use crate::source::fields;
 
 pub(super) struct GuardedNegation<'a> {
   pub negation: &'a Expr,

@@ -98,7 +98,7 @@ impl Lift<'_> {
     // the result back into that slot while the old value is still a local.
     let mut prepared = Registers::EMPTY;
     for &word in self.f.code.get(start..last)? {
-      let (_, result, ..) = crate::source::fields(word);
+      let (_, result, ..) = crate::bytecode::fields(word);
       if result <= dest || !super::values::value_instruction(word) {
         return None;
       }
@@ -740,11 +740,7 @@ impl Lift<'_> {
       if roundtrip && op == 28 && self.parallel_field_stores_use_base(pc, end, base, prepared) {
         return Some(base);
       }
-      if roundtrip
-        && op == 36
-        && dest > base
-        && super::flow::captures_in(self.f, pc..pc + 1).contains(base)
-      {
+      if roundtrip && op == 36 && dest > base && self.graph.captures_in(pc..pc + 1).contains(base) {
         // The prefix reserved a local below the closure's temporary slot.
         return Some(base);
       }

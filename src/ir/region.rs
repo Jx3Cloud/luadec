@@ -5,9 +5,10 @@ use super::{
   binary, has_free_break, negate, regs, retain_local_operand, retained_repeat_test_base, rk,
   while_loop, Capture, CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp,
 };
+use crate::bytecode::fields;
 use crate::func::Constant;
 use crate::registers::{range, slot, Registers};
-use crate::source::{fields, OptimizationLevel};
+use crate::source::OptimizationLevel;
 use Expr::{Reg, K};
 
 const FIELDS_PER_SETLIST: usize = 50;
@@ -175,6 +176,7 @@ impl Lift<'_> {
       if loop_latch.is_some() {
         offsets.insert(pc, body.len());
       }
+      let end_of_instruction = self.graph.at(pc)?.end;
       let (op, a, b, c, bx) = self.ins(pc)?;
       // Check every register operand before using it as a lexical slot.
       let slots = self.f.signature[3] as usize;
@@ -322,7 +324,7 @@ impl Lift<'_> {
         args.push(Expr::Spread(Box::new(e)));
         Some(args)
       };
-      let mut next = pc + 1;
+      let mut next = end_of_instruction;
       let mut completed_constructor = false;
       let assign = |e| Stmt::Set(vec![Reg(a)], vec![e]);
       let stmt = match op {
@@ -965,7 +967,6 @@ impl Lift<'_> {
         }
         34 => {
           let block = if c == 0 {
-            next += 1;
             *self.f.code.get(pc + 1)? as usize
           } else {
             c
@@ -1040,16 +1041,15 @@ impl Lift<'_> {
           }
         }
         36 => {
-          let child = self.f.children.get(bx)?;
-          let mut up = Vec::new();
-          for _ in 0..child.signature[0] {
-            let (op, _, index, _, _) = self.ins(next)?;
+          let bindings = self.graph.closure_bindings(pc)?;
+          let mut up = Vec::with_capacity(bindings.len());
+          for &word in bindings {
+            let (op, _, index, _, _) = fields(word);
             up.push(match op {
               0 if r(index) => Capture::Local(index),
               4 if index < self.f.signature[0] as usize => Capture::Up(index),
               _ => return None,
             });
-            next += 1;
           }
           assign(Expr::Closure {
             base: a,

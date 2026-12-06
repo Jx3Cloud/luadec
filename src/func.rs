@@ -90,7 +90,7 @@ pub struct Function {
 
 impl Function {
   pub(super) fn initial_write_base(&self, pc: usize) -> Option<usize> {
-    let (op, a, ..) = crate::source::fields(*self.code.get(pc)?);
+    let (op, a, ..) = crate::bytecode::fields(*self.code.get(pc)?);
     // An eligible entry instruction writes at A or above. Earlier slots
     // can hold locals initialized to nil by the VM on function entry.
     (self.signature[2] & 4 == 0 && matches!(op, 0..=6 | 10..=21 | 37)).then_some(a)
@@ -103,8 +103,7 @@ impl Function {
       && self.constants == other.constants
       && self.children.len() == other.children.len()
       && (self.code == other.code
-        || crate::ir::flow::code_stays_in_prefix(
-          self,
+        || crate::bytecode::InstructionGraph::new(self).stays_in_prefix(
           self
             .code
             .iter()

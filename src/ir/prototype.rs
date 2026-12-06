@@ -1,9 +1,11 @@
 //! Lift a function and its children, then recover lexical scope and entry locals.
 
-use super::{closed_slots, flow, global_name, names, Expr, Lift, Node, Stmt};
+use super::{closed_slots, global_name, names, Expr, Lift, Node, Stmt};
+use crate::bytecode::fields;
+use crate::bytecode::InstructionGraph;
 use crate::func::Function;
 use crate::registers::{range, slot, Registers};
-use crate::source::{fields, OptimizationLevel};
+use crate::source::OptimizationLevel;
 use std::collections::HashSet;
 use Expr::Reg;
 
@@ -566,7 +568,7 @@ fn trim_implicit_return(f: &Function, body: &mut Vec<Stmt>, optimization: Optimi
   let explicit = optimization == OptimizationLevel::Roundtrip
     && matches!(f.code.as_slice(), [.., a, b] if is_bare_return(*a) && is_bare_return(*b))
     && !ends_with_return(preceding)
-    && flow::code_stays_in_prefix(f, f.code.len() - 1);
+    && InstructionGraph::new(f).stays_in_prefix(f.code.len() - 1);
   if !explicit {
     body.pop();
   }

@@ -6,11 +6,11 @@ mod solve;
 pub use crate::ir::compare::{compare_ir, IrComparison};
 pub use solve::{solve_roundtrip, SolvedSource};
 
+use crate::bytecode::{fields, jump_target, InstructionGraph};
 use crate::func::{Chunk, Constant, Function, Layout};
 use crate::listing::{literal, quoted, quoted_text};
 use anyhow::{bail, ensure, Context, Result};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::io::Write;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -47,16 +47,6 @@ pub(crate) fn valid_identifier(name: &str) -> bool {
       "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
     ]
     .contains(&name))
-}
-
-pub(super) fn fields(word: u32) -> (usize, usize, usize, usize, usize) {
-  (
-    (word & 63) as usize,
-    ((word >> 6) & 255) as usize,
-    (word >> 23) as usize,
-    ((word >> 14) & 511) as usize,
-    (word >> 14) as usize,
-  )
 }
 
 // Lua strings carry bytes, with no encoding tag. Only strings that are
@@ -236,52 +226,22 @@ pub(super) fn prototype(
     }
     Ok(format!("r[{base}][{}]", rk(key)?))
   };
-  let jump = |pc: usize, bx: usize| -> Result<usize> {
-    let dest = pc as i64 + 1 + bx as i64 - 131071;
-    ensure!(
-      (0..f.code.len() as i64).contains(&dest),
-      "invalid jump at {id}:{pc}"
-    );
-    Ok(dest as usize)
+  let jump = |pc: usize| -> Result<usize> {
+    jump_target(&f.code, pc)
+      .filter(|&dest| dest < f.code.len())
+      .with_context(|| format!("invalid jump at {id}:{pc}"))
   };
 
-  // Include a boundary on each arm of a conditional, after any terminator,
-  // and periodically on long straight-line runs (Lua compiler jump limits).
-  let mut starts = BTreeSet::from([0]);
-  let mut pc = 0;
+  let graph = InstructionGraph::new(f);
+  let mut starts = graph.block_boundaries();
+  // Keep long straight-line runs within Lua's compiler jump limits.
   let mut last_boundary = 0;
-  while pc < f.code.len() {
+  for (pc, _) in graph.iter() {
     if pc - last_boundary >= 128 {
       starts.insert(pc);
       last_boundary = pc;
     }
-    let (op, _, _, c, bx) = fields(f.code[pc]);
-    match op {
-      22 | 31 | 32 => {
-        starts.insert(jump(pc, bx)?);
-        starts.insert(pc + 1);
-      }
-      23..=27 | 33 => {
-        starts.insert(pc + 1);
-        starts.insert(pc + 2);
-      }
-      2 if c != 0 => {
-        starts.insert(pc + 2);
-        starts.insert(pc + 1);
-      }
-      29 | 30 => {
-        starts.insert(pc + 1);
-      }
-      34 if c == 0 => pc += 1,
-      36 => {
-        let child = f.children.get(bx).context("unknown child prototype")?;
-        pc += child.signature[0] as usize;
-      }
-      _ => {}
-    }
-    pc += 1;
   }
-  starts.insert(f.code.len());
   let boundaries: Vec<_> = starts.into_iter().collect();
   for range in boundaries.windows(2) {
     let (start, end) = (range[0], range[1]);
@@ -291,7 +251,7 @@ pub(super) fn prototype(
     let mut terminator = false;
     while pc < end {
       let (op, a, b, c, bx) = fields(f.code[pc]);
-      let dest = || jump(pc, bx);
+      let dest = || jump(pc);
       let choose = |pred: String, yes: usize, no: usize| {
         format!("if {pred} then return {yes} else return {no} end")
       };
@@ -421,8 +381,9 @@ pub(super) fn prototype(
         }
         35 => format!("H.close(s, {a})"),
         36 => {
+          let child = f.children.get(bx).context("unknown child prototype")?;
           let mut bindings = Vec::new();
-          for i in 0..f.children[bx].signature[0] {
+          for i in 0..child.signature[0] {
             pc += 1;
             let (op, _, b, _, _) = fields(*f.code.get(pc).context("missing closure binding")?);
             let cell = match op {

@@ -6,10 +6,11 @@ mod guard;
 mod lifetime;
 mod operand;
 
+use crate::bytecode::fields;
 use crate::func::{Chunk, Constant, Function, Layout};
 use crate::ir::{binary, global_name, invert_guard, negate, Capture, Expr, Node, Stmt, UnaryOp};
 use crate::registers::{range, slot, Registers};
-use crate::source::{fields, identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
+use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -447,8 +448,8 @@ fn guarded_assignment(stmt: &Stmt) -> Option<(usize, &'static str, &Expr, bool)>
 }
 
 fn has_logical_initializer_boundary(code: &[u32], dst: usize, op: &str) -> bool {
-  use crate::func::boolean::jump_target;
-  use crate::source::fields;
+  use crate::bytecode::fields;
+  use crate::bytecode::jump_target;
   // The first test's jump stops at another test of the same register.
   // An initialized local can hold the first value across that boundary.
   let test = |word| matches!(fields(word), (26, slot, _, sense, _) if slot == dst && (sense != 0) == (op == "or"));
@@ -464,7 +465,7 @@ fn has_logical_initializer_boundary(code: &[u32], dst: usize, op: &str) -> bool 
 }
 
 fn has_field_assignment_boundary(code: &[u32], dst: usize, op: &str) -> bool {
-  use crate::source::fields;
+  use crate::bytecode::fields;
   // The lookup already writes the destination before Lua tests it.
   code.windows(3).any(|words| {
     matches!(fields(words[0]), (6, slot, ..) if slot == dst)
@@ -560,7 +561,7 @@ fn first_call_slot(body: &[Stmt]) -> Option<usize> {
 }
 
 fn logical_value_branches(value: &Expr, f: &Function, dst: usize) -> Vec<(Expr, Expr, Expr)> {
-  use crate::source::fields;
+  use crate::bytecode::fields;
   use Expr::{Binary, Bool, Closure, Table};
   let Binary(op @ ("and" | "or"), left, right, _) = value else {
     return Vec::new();

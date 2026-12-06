@@ -1,9 +1,9 @@
 //! Recover local slots kept live across adjacent statements.
 
 use super::{comparison_opcode, register_or_constant, Materialization};
-use crate::func::boolean::jump_target;
+use crate::bytecode::fields;
+use crate::bytecode::jump_target;
 use crate::ir::{Expr, Stmt, UnaryOp};
-use crate::source::fields;
 
 fn following_allocation(stmt: &Stmt) -> Option<usize> {
   match stmt {
