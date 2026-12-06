@@ -7,7 +7,7 @@ use crate::ir::{
 };
 use crate::registers::{range, slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 use Expr::*;
 impl Expr {
   fn can_invert_without_not(&self) -> bool {
@@ -700,13 +700,13 @@ fn staged_constructor(
 pub(super) fn constructor_frame(
   owner: usize,
   setup: &[Stmt],
-  list: &Stmt,
+  last: Option<&Stmt>,
   live: Live,
   captured: Live,
   constants: &[Constant],
 ) -> Option<Stmt> {
   let mut frame = Vec::with_capacity(setup.len() + 1);
-  for (index, stmt) in setup.iter().chain(std::iter::once(list)).enumerate() {
+  for (index, stmt) in setup.iter().chain(last).enumerate() {
     frame.push(match stmt {
       Stmt::Set(to, from)
         if to.iter().all(|target| match target {
@@ -1023,8 +1023,15 @@ pub(super) fn recover_close_scopes(
   incoming: Live,
   constants: &[Constant],
   optimization: OptimizationLevel,
+  try_capture_scopes: bool,
 ) {
-  let settings = Simplification::new(constants, Live::EMPTY, Live::EMPTY, optimization);
+  let settings = Simplification {
+    try_capture_scopes,
+    ..Simplification::new(constants, Live::EMPTY, Live::EMPTY, optimization)
+  };
+  if try_capture_scopes {
+    fold_captured_calls(body, constants, Live::EMPTY);
+  }
   trim_closes(body, Live::EMPTY, Live::EMPTY, None, &settings);
   if optimization == OptimizationLevel::Roundtrip {
     scope_closes(
@@ -1214,19 +1221,35 @@ fn allocates_above(value: &Expr, end: usize) -> bool {
   }
 }
 
-fn preserves_declaration_frame(stmt: &Stmt, locals: Live, end: usize) -> bool {
+fn preserves_declaration_frame(
+  stmt: &Stmt,
+  locals: Live,
+  end: usize,
+  try_capture_scopes: bool,
+) -> bool {
   let above = |value: &Expr| allocates_above(value, end);
   let block = |body: &[Stmt]| {
     body
       .iter()
-      .all(|stmt| preserves_declaration_frame(stmt, locals, end))
+      .all(|stmt| preserves_declaration_frame(stmt, locals, end, try_capture_scopes))
   };
   match stmt {
     Stmt::Set(to, values) => {
       to.iter().enumerate().all(|(index, target)| match target {
         // A copy from above the frame assigns to an already active local.
         Reg(slot) | RetainedLocal(slot) if locals.contains(*slot) => {
-          to.len() == values.len() && matches!(values.get(index), Some(Reg(src)) if *src >= end)
+          to.len() == values.len()
+            && match values.get(index) {
+              Some(Reg(src)) => *src >= end,
+              // GETTABLE can update an active local directly when its
+              // operands already occupy registers or constant slots.
+              Some(Field(table, key)) if try_capture_scopes => {
+                to.len() == 1
+                  && matches!(table.as_ref(), Reg(_) | RetainedLocal(_))
+                  && matches!(key.as_ref(), Reg(_) | RetainedLocal(_) | K(_))
+              }
+              _ => false,
+            }
         }
         _ => above(target),
       }) && values.iter().all(above)
@@ -1288,7 +1311,8 @@ fn prepare_adjacent_locals(
           if to.iter().all(local_destination)
             && (operand_captures(values) == Live::EMPTY
               || settings.optimization == OptimizationLevel::Roundtrip
-                && matches!(values.as_slice(), [Closure { .. }])
+                && (matches!(values.as_slice(), [Closure { .. }])
+                  || settings.try_capture_scopes && matches!(values.as_slice(), [Call(..) | Method(..)]))
                 && operand_captures(values) & !(open | Live::below(base)) == Live::EMPTY))
       })
       .map_or(0, |last| last + 1);
@@ -1323,9 +1347,9 @@ fn prepare_adjacent_locals(
     if settings.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
-    let last = prefix
-      .iter()
-      .rposition(|stmt| !preserves_declaration_frame(stmt, locals, end))?
+    let last = prefix.iter().rposition(|stmt| {
+      !preserves_declaration_frame(stmt, locals, end, settings.try_capture_scopes)
+    })?
       + 1;
     // Uses before the first capture still read this binding. Fold only
     // its initializer, leaving intervening effects in their original order.
@@ -1616,7 +1640,12 @@ fn scope_closes(
         .rposition(|stmt| stmt.local_initializer() == Some(slots))
         .filter(|&start| {
           settings.optimization != OptimizationLevel::Roundtrip
-            || !preserves_declaration_frame(&prefix[start], slots, slots_end)
+            || !preserves_declaration_frame(
+              &prefix[start],
+              slots,
+              slots_end,
+              settings.try_capture_scopes,
+            )
         })
         .filter(|&start| {
           !branch_end
@@ -2288,6 +2317,7 @@ struct Simplification<'a> {
   guard_slot: Option<usize>,
   branch_inputs: Live,
   try_terminal_assignments: bool,
+  try_capture_scopes: bool,
   optimization: OptimizationLevel,
 }
 
@@ -2307,6 +2337,7 @@ impl<'a> Simplification<'a> {
       guard_slot: None,
       branch_inputs: Live::EMPTY,
       try_terminal_assignments: false,
+      try_capture_scopes: false,
       optimization,
     }
   }
@@ -2481,8 +2512,14 @@ fn capture_setup_start(
 ) -> usize {
   // A folded call already contains its capture and the allocation that
   // separates its arguments from the locals below them.
-  if staged_call(&body[capture]).is_some_and(|(call, _)| matches!(call, Call(..) | Method(..))) {
-    return capture + 1;
+  if let Some((Call(..) | Method(..), results)) = staged_call(&body[capture]) {
+    // A following store belongs to the same allocation frame. Let liveness
+    // decide whether it can consume the call directly before a later
+    // declaration captures the register that held the callable.
+    let store = body.get(capture + 1).and_then(single_store);
+    let stores_result = results.count() == 1
+      && matches!(store, Some((Global(_) | Up(_), Reg(slot))) if results.contains(*slot));
+    return capture + 1 + usize::from(stores_result);
   }
   if let Some(start) = global_field_closure_start(body, capture, pins) {
     return start;
@@ -2577,13 +2614,50 @@ fn assemble_captured_call(
     values: vec![call.clone()],
   };
   let mut captures_argument = false;
-  for (index, stmt) in body[..call_index].iter().enumerate().rev() {
-    let (Reg(slot), value) = single_store(stmt)? else {
-      return None;
+  let mut index = call_index;
+  while index > 0 {
+    index -= 1;
+    let (target, value) = single_store(&body[index])?;
+    let (slot, value) = match target {
+      Reg(slot) => (*slot, Cow::Borrowed(value)),
+      Field(table, _) => {
+        let Reg(owner) = table.as_ref() else {
+          return None;
+        };
+        if !remaining.contains(*owner) || blocked.contains(*owner) {
+          return None;
+        }
+        // A record constructor has no SETLIST to trigger frame recovery.
+        // Find its allocation without crossing a write to an older binding.
+        let start = body[..index]
+          .iter()
+          .rposition(|stmt| match single_store(stmt) {
+            Some((Reg(dst), _)) => dst <= owner,
+            Some((Field(base, _), _)) => !matches!(base.as_ref(), Reg(dst) if dst >= owner),
+            _ => true,
+          })?;
+        if body[start].table_destination() != Some(*owner) {
+          return None;
+        }
+        let Stmt::Set(_, mut values) = constructor_frame(
+          *owner,
+          &body[start..=index],
+          None,
+          remaining | (after & !results),
+          open[call_index] | cells,
+          constants,
+        )?
+        else {
+          return None;
+        };
+        index = start;
+        (*owner, Cow::Owned(values.pop()?))
+      }
+      _ => return None,
     };
-    if !remaining.contains(*slot)
-      || blocked.contains(*slot)
-      || !substitute_with_cells(&mut expression, *slot, value, open[call_index], cells)
+    if !remaining.contains(slot)
+      || blocked.contains(slot)
+      || !substitute_with_cells(&mut expression, slot, &value, open[call_index], cells)
     {
       return None;
     }
@@ -2591,10 +2665,10 @@ fn assemble_captured_call(
     let Stmt::Return { values, .. } = &mut expression else {
       unreachable!()
     };
-    if matches!(value, Field(..)) {
+    if matches!(value.as_ref(), Field(..)) {
       simplify_expr(&mut values[0], open[call_index], constants);
     }
-    captures_argument |= expression_captures(value) != Live::EMPTY;
+    captures_argument |= expression_captures(&value) != Live::EMPTY;
     remaining = values[0].reads() & temps;
     if remaining == Live::EMPTY {
       return captures_argument.then(|| (index, values.pop().unwrap()));

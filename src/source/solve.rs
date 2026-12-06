@@ -1,6 +1,6 @@
 use super::OptimizationLevel;
 use crate::func::{Chunk, Function};
-use crate::ir::Node;
+use crate::ir::{LiftAlternatives, Node};
 use crate::render::write_node;
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet};
@@ -38,6 +38,44 @@ fn differing_functions(original: &Function, compiled: &Function) -> HashSet<Stri
   differences
 }
 
+fn has_capture_scope(function: &Function, path: &str, differences: &HashSet<String>) -> bool {
+  (differences.contains(path) && function.code.iter().any(|word| word & 63 == 35))
+    || function
+      .children
+      .iter()
+      .enumerate()
+      .any(|(index, child)| has_capture_scope(child, &format!("{path}.{index}"), differences))
+}
+
+fn number_model(chunk: &Chunk) -> (u8, bool) {
+  (chunk.layout.number, chunk.layout.integral)
+}
+
+fn try_alternative(
+  original: &Chunk,
+  compile: &mut impl FnMut(&[u8]) -> Result<Chunk>,
+  result: &mut SolvedSource,
+  differences: &HashSet<String>,
+  source: Vec<u8>,
+) -> Option<HashSet<String>> {
+  if source == result.source {
+    return None;
+  }
+  result.attempts += 1;
+  let compiled = compile(&source).ok()?;
+  if number_model(original) != number_model(&compiled) {
+    return None;
+  }
+  let next = differing_functions(&original.main, &compiled.main);
+  if next.len() >= differences.len() || !next.is_subset(differences) {
+    return None;
+  }
+  result.source = source;
+  result.compiled = compiled;
+  result.solved = next.is_empty();
+  Some(next)
+}
+
 /// Enumerate assignments in order of increasing changes to the default layout.
 fn layouts(sites: usize) -> impl Iterator<Item = Vec<usize>> {
   (1..=sites).flat_map(move |count| {
@@ -69,7 +107,6 @@ pub fn solve_roundtrip(
     attempts: 0,
     solved: false,
   };
-  let number_model = |chunk: &Chunk| (chunk.layout.number, chunk.layout.integral);
   if number_model(original) != number_model(&result.compiled) {
     return Ok(result);
   }
@@ -80,36 +117,30 @@ pub fn solve_roundtrip(
   // A terminal assignment can leave the same stores with either staged
   // operands or existing locals. Recompile the alternate lowering before
   // using it, and leave already exact prototypes on the ordinary path.
-  let alternate = Node::lift_with_terminal_assignments(
+  let none = HashSet::new();
+  let alternate = Node::lift_with_alternatives(
     &original.main,
     OptimizationLevel::Roundtrip,
-    Some((&differences, "0")),
+    Some((
+      &LiftAlternatives {
+        terminal_assignments: &differences,
+        capture_scopes: &none,
+      },
+      "0",
+    )),
   );
   let mut source = Vec::new();
   let alternate_sites = write_node(original.layout, &alternate, &mut source, Some(&[]))?;
-  if source != result.source {
-    result.attempts += 1;
-    if let Ok(compiled) = compile(&source) {
-      if number_model(original) == number_model(&compiled) {
-        let next = differing_functions(&original.main, &compiled.main);
-        if next.is_empty() {
-          return Ok(SolvedSource {
-            source,
-            compiled,
-            attempts: result.attempts,
-            solved: true,
-          });
-        }
-        if next.len() < differences.len() && next.is_subset(&differences) {
-          root = alternate;
-          sites = alternate_sites;
-          differences = next;
-          result.source = source;
-          result.compiled = compiled;
-        }
-      }
+  let mut terminal_assignments = HashSet::new();
+  if let Some(next) = try_alternative(original, &mut compile, &mut result, &differences, source) {
+    if result.solved {
+      return Ok(result);
     }
+    root = alternate;
+    sites = alternate_sites;
+    terminal_assignments = std::mem::replace(&mut differences, next);
   }
+  let unselected_source = result.source.clone();
   // Combine choices within each prototype and keep them only while all
   // previously exact prototypes remain exact.
   let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -172,6 +203,27 @@ pub fn solve_roundtrip(
     if let Some((next_choices, next_differences)) = improved {
       selected = next_choices;
       differences = next_differences;
+    }
+  }
+  // A captured call can admit a different lexical start for the block
+  // that releases its bindings. Check it after ordinary renderer choices
+  // so it cannot displace an existing match within the search budget.
+  if result.attempts < COMPILATION_BUDGET && has_capture_scope(&original.main, "0", &differences) {
+    let alternate = Node::lift_with_alternatives(
+      &original.main,
+      OptimizationLevel::Roundtrip,
+      Some((
+        &LiftAlternatives {
+          terminal_assignments: &terminal_assignments,
+          capture_scopes: &differences,
+        },
+        "0",
+      )),
+    );
+    let mut source = Vec::new();
+    write_node(original.layout, &alternate, &mut source, Some(&[]))?;
+    if source != unselected_source {
+      let _ = try_alternative(original, &mut compile, &mut result, &differences, source);
     }
   }
   Ok(result)

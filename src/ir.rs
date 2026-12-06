@@ -233,22 +233,28 @@ pub(crate) struct Node<'a> {
   // its own body and in every closure it encloses.
   pub globals: HashSet<&'a str>,
 }
+
+pub(crate) struct LiftAlternatives<'a> {
+  pub terminal_assignments: &'a HashSet<String>,
+  pub capture_scopes: &'a HashSet<String>,
+}
+
 impl<'a> Node<'a> {
   pub fn lift(f: &'a Function, optimization: OptimizationLevel) -> Self {
-    Self::lift_with_terminal_assignments(f, optimization, None)
+    Self::lift_with_alternatives(f, optimization, None)
   }
 
-  pub(crate) fn lift_with_terminal_assignments(
+  pub(crate) fn lift_with_alternatives(
     f: &'a Function,
     optimization: OptimizationLevel,
-    choices: Option<(&HashSet<String>, &str)>,
+    choices: Option<(&LiftAlternatives<'_>, &str)>,
   ) -> Self {
     let children: Vec<_> = f
       .children
       .iter()
       .enumerate()
       .map(|(index, child)| match choices {
-        Some((enabled, path)) => Self::lift_with_terminal_assignments(
+        Some((enabled, path)) => Self::lift_with_alternatives(
           child,
           optimization,
           Some((enabled, &format!("{path}.{index}"))),
@@ -323,6 +329,7 @@ impl<'a> Node<'a> {
           Registers::below(incoming),
           &f.constants,
           optimization,
+          choices.is_some_and(|(enabled, path)| enabled.capture_scopes.contains(path)),
         );
       }
       let mut shadows = 0;
@@ -400,7 +407,7 @@ impl<'a> Node<'a> {
         cells,
         Registers::below(f.signature[1] as usize) | returned_local,
         optimization,
-        choices.is_some_and(|(enabled, path)| enabled.contains(path)),
+        choices.is_some_and(|(enabled, path)| enabled.terminal_assignments.contains(path)),
       );
       body.splice(..0, initial);
       crate::simplify::restore_literal_initializers(body);
@@ -3200,7 +3207,7 @@ impl<'a> Lift<'a> {
             let constructor = crate::simplify::constructor_frame(
               a,
               &body[index..],
-              &list,
+              Some(&list),
               self.live_at(next),
               self.captured_at(first) | self.captured_at(pc),
               &self.f.constants,

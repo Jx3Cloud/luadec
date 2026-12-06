@@ -2309,6 +2309,82 @@ fn folds_a_call_with_a_final_closure_before_its_slots_are_captured_later() -> Re
 }
 
 #[test]
+fn releases_table_arguments_before_declaring_captured_call_results() -> Result<()> {
+  let sample = r#"
+    function Install(fetch)
+      local lookup = fetch("first")
+      Cache = setmetatable({}, {
+        __index = function(_, key) return lookup[key] end
+      })
+      local later = fetch("second")
+      function ReadLater(key) return later[key] end
+      function Replace(value) lookup = value end
+    end
+  "#;
+  let exercise = r#"
+    local calls = {}
+    local function fetch(name)
+      calls[#calls + 1] = name
+      return { key = name }, "discarded"
+    end
+    Install(fetch)
+    assert(Cache.key == "first" and ReadLater("key") == "second")
+    Replace({key = "updated"})
+    assert(Cache.key == "updated" and ReadLater("key") == "second")
+    return table.concat(calls, ",")
+  "#;
+  check(sample, exercise, &["Cache = setmetatable("])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn closes_a_call_result_and_preceding_locals_after_their_first_capture() -> Result<()> {
+  let sample = r#"
+    function Install(provider, load, fallback)
+      do
+        local current = provider.initial
+        local ok, overrides = load()
+        if ok then current = overrides.read end
+        local options = setmetatable({}, {
+          __index = function(_, key) return fallback(key) end
+        })
+        function Read(key) return current(), options[key] end
+      end
+      local function decorate(value) return value .. "!" end
+      function ReadAgain(key)
+        local latest, option = Read(key)
+        return decorate(latest) .. option
+      end
+    end
+  "#;
+  let exercise = r#"
+    local log = {}
+    local function call(name, result)
+      return function() log[#log + 1] = name; return result end
+    end
+    local provider = {initial = call("initial", "init")}
+    local fallback = function(key) log[#log + 1] = key; return key end
+    Install(provider, function() return true, {read = call("override", "value")} end, fallback)
+    assert(ReadAgain("one") == "value!one")
+    Install(provider, function() return false, {read = false} end, fallback)
+    assert(ReadAgain("two") == "init!two")
+    return table.concat(log, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let result = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(result.source)?;
+  assert!(result.solved, "{source}");
+  compare_executable(&chunk.main, &result.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn generated_callback_factories_keep_inline_and_saved_callables() -> Result<()> {
   let exercise = r#"
     local trace, readers = {}, {}
