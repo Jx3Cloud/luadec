@@ -44,6 +44,7 @@ enum LayoutChoice {
   BooleanReturn,
   BranchLocals,
   EntryReturnLocals,
+  FalseFallback(usize),
   FieldResult(usize),
   GuardedAssignment,
   LogicalAssignmentSplit(usize),
@@ -2532,6 +2533,22 @@ impl Render<'_> {
     Ok(true)
   }
 
+  fn false_fallback_values(&mut self, stmt: &Stmt, values: &[Expr], id: &str) -> Option<Vec<Expr>> {
+    self.choices.as_ref()?;
+    let mut alternatives = None;
+    for (index, value) in values.iter().enumerate() {
+      if let Some(value) = guard::false_fallback(value) {
+        if self
+          .choose(stmt, LayoutChoice::FalseFallback(index), id)
+          .is_some()
+        {
+          alternatives.get_or_insert_with(|| values.to_vec())[index] = value;
+        }
+      }
+    }
+    alternatives
+  }
+
   fn statement(
     &mut self,
     stmt: &Stmt,
@@ -2668,7 +2685,9 @@ impl Render<'_> {
             return Ok(());
           }
         }
-        let rhs_text = self.values(rhs, n, s, id, d, true)?.join(", ");
+        let alternatives = self.false_fallback_values(stmt, rhs, id);
+        let values = alternatives.as_deref().unwrap_or(rhs);
+        let rhs_text = self.values(values, n, s, id, d, true)?.join(", ");
         format!(
           "{}{lhs_text} = {rhs_text}",
           if local { "local " } else { "" }
@@ -2754,7 +2773,12 @@ impl Render<'_> {
         if v.is_empty() {
           "return".into()
         } else {
-          format!("return {}", self.values(v, n, s, id, d, false)?.join(", "))
+          let alternatives = self.false_fallback_values(stmt, v, id);
+          let values = alternatives.as_deref().unwrap_or(v);
+          format!(
+            "return {}",
+            self.values(values, n, s, id, d, false)?.join(", ")
+          )
         }
       }
       Stmt::List(r, offset, v) => {

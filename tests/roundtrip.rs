@@ -4743,6 +4743,108 @@ fn recovers_boolean_returns_with_a_false_fallback() -> Result<()> {
 }
 
 #[test]
+fn solver_shares_a_false_fallback_without_coercing_truthy_results() -> Result<()> {
+  let sample = r#"
+    function Matches(fetch, expected)
+      if expected == nil then return true end
+      local config = fetch()
+      local result = (config and (config.kind or 0) == expected) or false
+      return result
+    end
+
+    function Store(target, config, lookup)
+      target.value = (config and (not config.remote and 0 or lookup())) or false
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function mark(event) trace[#trace + 1] = event end
+    local config = setmetatable({}, { __index = function(_, key)
+      mark(key)
+      if key == "remote" then return true end
+      return 3
+    end })
+    local function fetch() mark("fetch"); return config, 99 end
+    assert(Matches(fetch, nil) == true)
+    assert(Matches(fetch, 3) == true and Matches(fetch, 8) == false)
+    assert(Matches(function() return nil end, 3) == false)
+    local result, sentinel = {}, {}
+    local function lookup() mark("lookup"); return sentinel, 99 end
+    Store(result, nil, lookup)
+    assert(result.value == false)
+    Store(result, {remote = false}, lookup)
+    assert(result.value == 0)
+    Store(result, config, lookup)
+    assert(rawequal(result.value, sentinel))
+    Store(result, config, function() mark("empty"); return nil, 99 end)
+    assert(result.value == false)
+    local events = table.concat(trace, ",")
+    assert(events == "fetch,kind,fetch,kind,remote,lookup,remote,empty")
+    return events
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let result = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(result.source)?;
+  assert!(result.solved, "{source}");
+  compare_executable(&chunk.main, &result.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
+fn recovers_parallel_stores_that_stage_a_comparison_result() -> Result<()> {
+  let sample = r#"
+    local active
+    function Switch(target) active = target end
+    function SetState(target, code, useDefaults)
+      active = target
+      if useDefaults then
+        active.ready = true
+        active.count = 0
+        Observe(active)
+      else
+        active.items, active.ready, active.count = {}, code == Codes.CLOSED, 0
+        Observe(active)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function mark(event) trace[#trace + 1] = event end
+    local replacement = {}
+    Codes = setmetatable({}, { __index = function(_, key)
+      mark("lookup:" .. key)
+      return 13
+    end })
+    local target = setmetatable({}, { __newindex = function(self, key, value)
+      mark("store:" .. key)
+      rawset(self, key, value)
+      if key == "count" then Switch(replacement) end
+    end })
+    local expected = replacement
+    function Observe(receiver)
+      mark("observe")
+      assert(receiver == expected and next(replacement) == nil)
+    end
+    SetState(target, 13)
+    assert(type(target.items) == "table" and target.ready and target.count == 0)
+    local events = table.concat(trace, ",")
+    assert(events == "lookup:CLOSED,store:count,store:ready,store:items,observe")
+    expected = {}
+    SetState(expected, 13, true)
+    assert(expected.ready and expected.count == 0 and expected.items == nil)
+    return events
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_assignments_to_outer_locals_before_returning_from_loops() -> Result<()> {
   let sample = r#"
     function ReadSlot(remote, kind)

@@ -2859,8 +2859,18 @@ impl<'a> Lift<'a> {
           if pc + 1 >= end || self.ins(pc + 1)?.0 != 22 {
             return None;
           }
-          if let Some((join, value)) = self.literal_boolean_value(pc, pc, end, None) {
+          let roundtrip = self.optimization == OptimizationLevel::Roundtrip;
+          let mut emit_boolean_value = |body: &mut Vec<Stmt>, first, join, value| {
+            if roundtrip && matches!(&value, Stmt::Set(..)) {
+              // A materialized result can belong to the same operand
+              // frame as the statements before and after its test.
+              assignment_origins.push((body.len(), first));
+              assignment_end = (join, body.len() + 1);
+            }
             body.push(value);
+          };
+          if let Some((join, value)) = self.literal_boolean_value(pc, pc, end, None) {
+            emit_boolean_value(&mut body, pc, join, value);
             pc = join;
             continue;
           }
@@ -3007,7 +3017,7 @@ impl<'a> Lift<'a> {
               continue;
             }
             if let Some((join, value)) = self.boolean_value(first_test, pc + 2, dest, end, &cond) {
-              body.push(value);
+              emit_boolean_value(&mut body, first_test, join, value);
               pc = join;
               continue;
             }

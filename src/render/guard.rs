@@ -6,6 +6,40 @@ use crate::ir::{binary, invert_guard, Expr, Node, Stmt, UnaryOp};
 use crate::registers::{slot, Registers};
 use crate::source::fields;
 
+pub(super) fn false_fallback(value: &Expr) -> Option<Expr> {
+  fn without_fallback(value: &Expr) -> Option<Expr> {
+    let Expr::Binary("or", first, rest, _) = value else {
+      return None;
+    };
+    if matches!(rest.as_ref(), Expr::Bool(false)) {
+      Some(first.as_ref().clone())
+    } else {
+      Some(binary(
+        "or",
+        first.as_ref().clone(),
+        without_fallback(rest)?,
+      ))
+    }
+  }
+
+  let Expr::Binary("and", test, tail, _) = value else {
+    return None;
+  };
+  let Expr::Unary(UnaryOp::Not | UnaryOp::MaterializedNot, inner) = test.as_ref() else {
+    return None;
+  };
+  let Expr::Unary(UnaryOp::Not | UnaryOp::MaterializedNot, test) = inner.as_ref() else {
+    return None;
+  };
+  // A falsy test already reaches the false fallback. The successful path
+  // evaluates the same single-result value and returns it when truthy.
+  Some(binary(
+    "or",
+    binary("and", test.as_ref().clone(), without_fallback(tail)?),
+    Expr::Bool(false),
+  ))
+}
+
 pub(super) fn shared_return(stmt: &Stmt) -> Option<(Expr, &[Stmt])> {
   // Every branch either returns the same values, falls through, or tests
   // another condition. Rebuild only paths that can test each operand once.
