@@ -6156,6 +6156,84 @@ fn generated_parallel_assignments_preserve_call_and_vararg_arity() -> Result<()>
 }
 
 #[test]
+fn generated_guard_bindings_preserve_slots_without_live_values() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(value)
+      trace[#trace + 1] = tostring(value)
+    end
+    function Values(n) record("values:" .. n); return n, false end
+    function Choose(guard) record("choose:" .. tostring(guard)); return guard end
+    local steps
+    function Step() steps = steps + 1; return steps <= 2 end
+    Record = record
+    for _, enabled in ipairs({true, false}) do
+      for _, guard in ipairs({true, false}) do
+        steps = 0
+        local result = Probe(enabled, guard)
+        if result then record("returned:" .. tostring(result.flag)) end
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  for initial in ["nil", "0, 0", "'', false", "13, nil", "Values(0)"] {
+    for update in [
+      "if guard then first, second = 0, 2 else first, second = 4, 6 end",
+      "if guard then first = 5 else first = 6 end",
+      "if guard then first = 0; second = 2 else first = 4; second = 6 end",
+      "if Choose(guard) then first, second = 0, 2 else first, second = 4, 6 end",
+      "if guard then Record('true') else Record('false') end",
+    ] {
+      for tail in ["Record(guard)", "return {flag = guard}"] {
+        let sample = format!(
+          r#"
+          function Probe(enabled, guard)
+            if enabled then
+              local first, second = {initial}
+              {update}
+              {tail}
+            else
+              Record(false)
+            end
+          end
+          "#,
+        );
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+  let choice = r#"
+    function Probe(enabled, guard)
+      local active = enabled and Choose(guard)
+      if active then Record(active) end
+      local result = active or {flag = false}
+      return result and {flag = guard}
+    end
+  "#;
+  check_executable_roundtrip(choice)?;
+  check(choice, exercise, &[" and Choose(", " or {"])?;
+  let loop_body = r#"
+    function Probe(enabled, guard)
+      while Step() do
+        local first, second = Values(0)
+        if guard then
+          first = 0
+          second = 2
+        else
+          first = 4
+          second = 6
+        end
+        if enabled then Record(guard) end
+      end
+    end
+  "#;
+  check_executable_roundtrip(loop_body)?;
+  check(loop_body, exercise, &["while Step() do"])?;
+  Ok(())
+}
+
+#[test]
 fn retains_the_source_local_of_a_single_testset_before_return() -> Result<()> {
   let sample = r#"
     function Convert(value)

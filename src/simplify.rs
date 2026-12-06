@@ -2691,16 +2691,13 @@ fn is_staged_result(body: &[Stmt], result: usize, roundtrip: bool) -> bool {
 // them to their destinations from right to left. Recover that assignment
 // once each temporary is independent of the other values and dead afterward.
 fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
-  fn assignment(stmt: &Stmt) -> Option<(usize, &Expr)> {
-    let Stmt::Set(to, from) = stmt else {
+  fn assignment(stmt: &Stmt) -> Option<(usize, &Expr, &Expr)> {
+    let (target @ (Reg(dst) | RetainedLocal(dst)), value) = single_store(stmt)? else {
       return None;
     };
-    let ([Reg(dst)], [value]) = (to.as_slice(), from.as_slice()) else {
-      return None;
-    };
-    Some((*dst, value))
+    Some((*dst, target, value))
   }
-  let (first_dst, Reg(base)) = assignment(body.last()?)? else {
+  let (first_dst, _, Reg(base)) = assignment(body.last()?)? else {
     return None;
   };
   if first_dst >= *base || live.contains(*base) {
@@ -2709,14 +2706,14 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   let mut targets = Vec::new();
   let mut assigned = Live::EMPTY;
   for stmt in body.iter().rev() {
-    let Some((dst, Reg(src))) = assignment(stmt) else {
+    let Some((dst, target, Reg(src))) = assignment(stmt) else {
       break;
     };
     if dst >= *base || assigned.contains(dst) || *src != *base + targets.len() {
       break;
     }
     assigned |= bit(dst);
-    targets.push(Reg(dst));
+    targets.push(target.clone());
   }
   let copied = targets.len();
   let temps = crate::registers::range(*base, *base + copied);
@@ -2738,7 +2735,7 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
       .iter()
       .enumerate()
       .map(|(i, stmt)| {
-        let (dst, value) = assignment(stmt)?;
+        let (dst, _, value) = assignment(stmt)?;
         (dst == *base + i && value.reads() & temps == Live::EMPTY).then(|| value.clone())
       })
       .collect::<Option<Vec<Expr>>>()
@@ -2752,13 +2749,13 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   // The preceding pass may already have inlined the last value into its
   // destination, leaving only the copies of the earlier staged results.
   let (last, earlier) = before_copies.split_last()?;
-  let (dst, value) = assignment(last)?;
+  let (dst, target, value) = assignment(last)?;
   if dst >= *base || assigned.contains(dst) || value.reads() & temps != Live::EMPTY {
     return None;
   }
   let start = start.checked_sub(1)?;
   let mut values = staged_values(&earlier[start..])?;
-  targets.push(Reg(dst));
+  targets.push(target.clone());
   values.push(value.clone());
   Some((start, Stmt::Set(targets, values)))
 }
