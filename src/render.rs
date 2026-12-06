@@ -21,8 +21,18 @@ struct Render<'a> {
 }
 
 struct RenderChoices<'a> {
-  selected: &'a [usize],
-  prototypes: Vec<String>,
+  selected: &'a [RenderSite],
+  sites: Vec<RenderChoice>,
+}
+
+// The statement stays in the same lifted tree for all trials. Changing an
+// enclosing layout can change which other choices the renderer encounters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RenderSite(*const Stmt);
+
+pub(crate) struct RenderChoice {
+  pub site: RenderSite,
+  pub prototype: String,
 }
 #[derive(Clone)]
 struct Scope {
@@ -97,6 +107,21 @@ impl Scope {
   }
 }
 
+fn loop_scopes(mut body: &[Stmt], outer: Registers) -> Vec<(Registers, &[Stmt])> {
+  let mut scopes = Vec::new();
+  let mut locals = Registers::EMPTY;
+  while let Some((Stmt::Locals(slots, inner, end), prefix)) = body.split_last() {
+    if *slots & outer != Registers::EMPTY || *end == crate::ir::LocalScopeEnd::BeforeReuse {
+      break;
+    }
+    scopes.push((locals, prefix));
+    locals = *slots;
+    body = inner;
+  }
+  scopes.push((locals, body));
+  scopes
+}
+
 fn iterator_roles(n: &Node, iter: &[Expr]) -> &'static [&'static str] {
   let [Expr::Spread(call)] = iter else {
     return &[];
@@ -129,6 +154,17 @@ fn id_for(parent: &str, i: usize) -> String {
   format!("{parent}.{i}")
 }
 impl Render<'_> {
+  fn choose(&mut self, stmt: &Stmt, id: &str) -> Option<(usize, bool)> {
+    let choices = self.choices.as_mut()?;
+    let site = RenderSite(stmt);
+    let index = choices.sites.len();
+    choices.sites.push(RenderChoice {
+      site,
+      prototype: id.to_owned(),
+    });
+    Some((index, choices.selected.contains(&site)))
+  }
+
   fn scope(&self, node: &Node, up: Vec<Binding>) -> Scope {
     let mut used = reserved_names(node);
     used.extend(up.iter().map(|u| u.name().to_owned()));
@@ -457,6 +493,12 @@ impl Render<'_> {
     declare(self, n.entry_locals);
     declared |= n.entry_locals;
     for (index, stmt) in body.iter().enumerate() {
+      if let [Stmt::Repeat(_, _, None, _), exit @ Stmt::Return { .. }] = &body[index..] {
+        let locals = (stmt.free_registers() | exit.free_registers()) & !declared;
+        if self.returning_loop(&body[index..], locals, n, s, id, level)? {
+          break;
+        }
+      }
       let needed = stmt.free_registers() & !declared;
       declared |= needed;
       let inline = n.can_initialize(stmt, needed);
@@ -466,6 +508,74 @@ impl Render<'_> {
       self.statement_in_block(stmt, n, s, id, level, inline, index + 1 < body.len())?;
     }
     Ok(())
+  }
+  fn returning_loop(
+    &mut self,
+    tail: &[Stmt],
+    locals: Registers,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let [repeat @ Stmt::Repeat(body, test, None, _), exit @ Stmt::Return { .. }] = tail else {
+      return Ok(false);
+    };
+    if self.choices.is_none()
+      || locals & n.captured != Registers::EMPTY
+      || crate::ir::has_free_break(body)
+    {
+      return Ok(false);
+    }
+    let scopes = loop_scopes(
+      body,
+      locals | n.captured | test.reads() | exit.free_registers(),
+    );
+    // Every moved binding starts with its own initializer on each visit.
+    // A read or a conditional write before that point needs an outer slot.
+    let mut pending = locals;
+    for (_, block) in &scopes {
+      for stmt in *block {
+        let slots = stmt.free_registers() & pending;
+        if slots != Registers::EMPTY && stmt.local_initializer() != Some(slots) {
+          return Ok(false);
+        }
+        pending &= !slots;
+      }
+    }
+    if pending != Registers::EMPTY
+      || !self
+        .choose(repeat, id)
+        .is_some_and(|(_, selected)| selected)
+    {
+      return Ok(false);
+    }
+    self.line(level, "while true do");
+    let mut scope = s.clone();
+    pending = locals;
+    for (bindings, block) in scopes {
+      let rest;
+      (scope, rest) = self.local_bindings(bindings, block, n, &scope, id, level + 1)?;
+      for stmt in rest {
+        let fresh = stmt.free_registers() & pending;
+        self.statement_in_block(
+          stmt,
+          n,
+          &scope,
+          id,
+          level + 1,
+          fresh != Registers::EMPTY,
+          true,
+        )?;
+        pending &= !fresh;
+      }
+    }
+    let test = self.condition(test, n, &scope, id, level + 1)?;
+    self.line(level + 1, &format!("if {test} then"));
+    self.statement(exit, n, &scope, id, level + 2, false)?;
+    self.line(level + 1, "end");
+    self.line(level, "end");
+    Ok(true)
   }
   fn local_bindings<'a>(
     &mut self,
@@ -525,6 +635,9 @@ impl Render<'_> {
     following: bool,
   ) -> Result<()> {
     for (index, stmt) in body.iter().enumerate() {
+      if self.returning_loop(&body[index..], Registers::EMPTY, n, s, id, level)? {
+        break;
+      }
       self.statement_in_block(
         stmt,
         n,
@@ -697,13 +810,9 @@ impl Render<'_> {
     use Expr::*;
     let text = match stmt {
       Stmt::Set(lhs, rhs) => {
-        if let ([Field(receiver, key)], [_], Some(choices)) =
-          (lhs.as_slice(), rhs.as_slice(), &mut self.choices)
-        {
+        if let ([Field(receiver, key)], [_]) = (lhs.as_slice(), rhs.as_slice()) {
           if matches!(receiver.as_ref(), Call(..) | Method(..) | Table { .. }) {
-            let index = choices.prototypes.len();
-            choices.prototypes.push(id.to_owned());
-            if choices.selected.contains(&index) {
+            if let Some((index, true)) = self.choose(stmt, id) {
               let mut used = reserved_names(n);
               used.extend(s.regs.iter().chain(s.cells.values()).cloned());
               used.extend(s.up.iter().map(|b| b.name().to_owned()));
@@ -1110,8 +1219,8 @@ pub(super) fn write_node(
   layout: Layout,
   root: &Node,
   out: &mut impl Write,
-  selected: Option<&[usize]>,
-) -> Result<Vec<String>> {
+  selected: Option<&[RenderSite]>,
+) -> Result<Vec<RenderChoice>> {
   let mut r = Render {
     layout,
     encoding: TextEncoding::infer(root.f),
@@ -1122,7 +1231,7 @@ pub(super) fn write_node(
     legacy_args: false,
     choices: selected.map(|selected| RenderChoices {
       selected,
-      prototypes: Vec::new(),
+      sites: Vec::new(),
     }),
   };
   r.factories(root, "0", false)?;
@@ -1193,8 +1302,5 @@ end
     writeln!(out, "end\n")?;
   }
   out.write_all(r.out.as_bytes())?;
-  Ok(
-    r.choices
-      .map_or_else(Vec::new, |choices| choices.prototypes),
-  )
+  Ok(r.choices.map_or_else(Vec::new, |choices| choices.sites))
 }

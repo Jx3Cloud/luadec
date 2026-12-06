@@ -4688,6 +4688,92 @@ fn retains_nil_groups_before_guards_and_mixed_call_results_in_loops() -> Result<
 }
 
 #[test]
+fn solves_a_terminal_loop_return_with_iteration_locals() -> Result<()> {
+  let sample = r#"
+    function Search(position, subject, probe)
+      local selected = subject:Lookup("first")
+      selected.value = position
+      while true do
+        local token
+        position, token = subject.scan(position)
+        if token == "stop" then return position end
+        local left, right
+        position, left, right = probe(position)
+        if position then return left, right, position end
+      end
+    end
+
+    function Optional(enabled, fetch, limit)
+      if enabled then
+        while true do
+          if fetch() then return limit end
+        end
+      else
+        return 0
+      end
+    end
+
+    function WithBreak(check)
+      local total = 0
+      repeat
+        total = total + 1
+        if total == 3 then break end
+      until check(total)
+      return total
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    local function search(stop)
+      local iterations = 0
+      local slot = {}
+      local subject = {
+        Lookup = function(_, label)
+          assert(label == "first")
+          return slot
+        end,
+        scan = function(position)
+          assert(slot.value == 0)
+          iterations = iterations + 1
+          events[#events + 1] = tostring(position)
+          return iterations, stop and iterations == 2 and "stop" or "read"
+        end,
+      }
+      return Search(0, subject, function(position)
+        if position == 1 then return false, "previous", "unused" end
+        return position, nil, "right"
+      end)
+    end
+    local left, right, position = search(false)
+    assert(left == nil and right == "right" and position == 2)
+    assert(select('#', search(true)) == 1 and search(true) == 2)
+    local checks = 0
+    local function ready()
+      checks = checks + 1
+      return checks == 2
+    end
+    assert(Optional(false, ready, 9) == 0 and checks == 0)
+    assert(Optional(true, ready, 9) == 9 and checks == 2)
+    assert(WithBreak(function(value) return value == 2 end) == 2)
+    assert(WithBreak(function() return false end) == 3)
+    return table.concat(events, ",")
+  "#;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let input = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&input, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  assert_eq!(source.matches("while true do").count(), 2, "{source}");
+  assert!(source.contains("local receiver"), "{source}");
+  compare_executable(&input.main, &solved.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn retains_a_nil_slot_below_guarded_loop_controls() -> Result<()> {
   let sample = r#"
     function Collect(items, emit, forward, total)

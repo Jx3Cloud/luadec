@@ -52,7 +52,7 @@ fn layouts(sites: usize) -> impl Iterator<Item = Vec<usize>> {
   })
 }
 
-/// Search the renderer's declaration choices against an executable roundtrip.
+/// Search the renderer's layout choices against an executable roundtrip.
 /// Candidate compilations may fail, for example when a block exhausts its locals.
 pub fn solve_roundtrip(
   original: &Chunk,
@@ -60,7 +60,7 @@ pub fn solve_roundtrip(
 ) -> Result<SolvedSource> {
   let mut root = Node::lift(&original.main, OptimizationLevel::Roundtrip);
   let mut source = Vec::new();
-  let mut prototypes = write_node(original.layout, &root, &mut source, Some(&[]))?;
+  let mut sites = write_node(original.layout, &root, &mut source, Some(&[]))?;
   let compiled = compile(&source)?;
   let mut result = SolvedSource {
     source,
@@ -85,7 +85,7 @@ pub fn solve_roundtrip(
     Some((&differences, "0")),
   );
   let mut source = Vec::new();
-  let alternate_prototypes = write_node(original.layout, &alternate, &mut source, Some(&[]))?;
+  let alternate_sites = write_node(original.layout, &alternate, &mut source, Some(&[]))?;
   if source != result.source {
     result.attempts += 1;
     if let Ok(compiled) = compile(&source) {
@@ -101,19 +101,21 @@ pub fn solve_roundtrip(
         }
         if next.len() < differences.len() && next.is_subset(&differences) {
           root = alternate;
-          prototypes = alternate_prototypes;
+          sites = alternate_sites;
           differences = next;
         }
       }
     }
   }
-  // A receiver declaration changes register allocation in its enclosing
-  // prototype. Combine the declarations within that prototype and retain
-  // choices only while all previously exact prototypes remain exact.
+  // Combine choices within each prototype and keep them only while all
+  // previously exact prototypes remain exact.
   let mut groups = BTreeMap::<_, Vec<_>>::new();
-  for (index, prototype) in prototypes.iter().enumerate() {
-    if differences.contains(prototype) {
-      groups.entry(prototype).or_default().push(index);
+  for choice in &sites {
+    if differences.contains(&choice.prototype) {
+      groups
+        .entry(&choice.prototype)
+        .or_default()
+        .push(choice.site);
     }
   }
   let mut selected = Vec::new();

@@ -40,7 +40,7 @@ struct Args {
   /// Include a structured IR comparison in the roundtrip report.
   #[arg(long, requires = "roundtrip")]
   compare_ir: bool,
-  /// Search declaration choices and emit a candidate verified by the compiler.
+  /// Search source layout choices and emit a candidate verified by the compiler.
   #[arg(long, requires = "reconstruction")]
   solve: bool,
   /// Use this Lua 5.1 compiler for roundtrip verification or source solving.
