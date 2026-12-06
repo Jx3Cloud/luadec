@@ -2,8 +2,8 @@
 //! edges shares upvalue cells with its surrounding lexical functions.
 use crate::func::{Chunk, Constant, Function, Layout};
 use crate::ir::{binary, global_name, invert_guard, negate, Capture, Expr, Node, Stmt, UnaryOp};
-use crate::registers::Registers;
-use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
+use crate::registers::{range, slot, Registers};
+use crate::source::{fields, identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -33,12 +33,15 @@ pub(crate) struct RenderSite(*const Stmt, LayoutChoice);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayoutChoice {
+  ArithmeticPrefix(usize),
   BranchLocals,
+  FieldResult(usize),
   GuardedAssignment,
   LogicalAssignmentSplit(usize),
   LogicalValueBranches,
   LogicalValueBranchesSwapped,
   Receiver,
+  ReturnLocal,
   ReturningLoop,
   ReuseLocals,
   SharedGuard,
@@ -46,6 +49,7 @@ enum LayoutChoice {
   SharedTerminalElse,
   ShortcutAssignment,
   ShortcutReturn,
+  StagedArithmetic,
 }
 
 pub(crate) struct RenderChoice {
@@ -57,6 +61,7 @@ struct Scope {
   regs: Vec<String>,
   cells: HashMap<usize, String>,
   up: Vec<Binding>,
+  locals: Registers,
   consecutive_closes: bool,
 }
 #[derive(Clone)]
@@ -101,6 +106,7 @@ impl Scope {
       .context("invalid iterator registers")?
       .to_vec();
     let mut inner = self.clone();
+    inner.locals |= range(slots.start, slots.end);
     if n.f.locals.is_empty() {
       let mut taken = reserved_names(n);
       taken.extend(self.regs.iter().chain(self.cells.values()).cloned());
@@ -115,6 +121,7 @@ impl Scope {
           // Only the loop header discards this value. A nested local can
           // reuse the same register and still needs its own binding.
           *name = "_".into();
+          inner.locals &= !crate::registers::slot(slot);
         } else if let Some(role) = roles.get(i) {
           *name = allocate((*role).to_owned(), &mut taken);
           inner.regs[slot] = name.clone();
@@ -341,6 +348,38 @@ fn has_field_assignment_boundary(code: &[u32], dst: usize, op: &str) -> bool {
       && matches!(fields(words[1]), (26, slot, _, sense, _) if slot == dst && (sense != 0) == (op == "or"))
       && words[2] & 63 == 22
   })
+}
+
+fn scalar_return_write(code: &[u32], dst: usize, value: &Expr) -> bool {
+  code.windows(2).any(|words| {
+    if !matches!(fields(words[1]), (30, slot, 2, _, _) if slot == dst) {
+      return false;
+    }
+    match (fields(words[0]), value) {
+      ((0, to, from, _, _), Expr::Reg(r) | Expr::RetainedLocal(r)) => {
+        to == dst && from == *r && to != from
+      }
+      ((1, to, _, _, k), Expr::K(index)) => to == dst && k == *index,
+      ((2, to, bit, 0, _), Expr::Bool(value)) => to == dst && bit == usize::from(*value),
+      ((3, to, end, _, _), Expr::Nil | Expr::PaddedNil) => to == dst && end == dst,
+      _ => false,
+    }
+  })
+}
+
+fn arithmetic_opcode(op: &str) -> Option<usize> {
+  ["+", "-", "*", "/", "%", "^"]
+    .iter()
+    .position(|&name| name == op)
+    .map(|i| i + 12)
+}
+
+fn register_or_constant(value: &Expr) -> Option<usize> {
+  match value {
+    Expr::Reg(slot) | Expr::RetainedLocal(slot) => Some(*slot),
+    Expr::K(index) => Some(256 + *index),
+    _ => None,
+  }
 }
 
 fn logical_value_branches(value: &Expr, f: &Function, dst: usize) -> Option<(Expr, Expr, Expr)> {
@@ -616,6 +655,7 @@ impl Render<'_> {
       regs,
       cells,
       up,
+      locals: Registers::below(f.signature[1] as usize),
       consecutive_closes,
     }
   }
@@ -853,7 +893,7 @@ impl Render<'_> {
   }
   fn body(&mut self, n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
     let body = n.body.as_ref().context("missing structured body")?;
-    let mut declared = Registers::below(n.f.signature[1] as usize) | n.cells;
+    let mut scope = s.clone();
     for (i, name) in s.regs.iter().enumerate() {
       if let Some(cell) = s.cells.get(&i) {
         let initial = if i < n.f.signature[1] as usize {
@@ -877,8 +917,10 @@ impl Render<'_> {
       }
     };
     declare(self, n.entry_locals);
-    declared |= n.entry_locals;
+    scope.locals |= n.entry_locals;
     for (index, stmt) in body.iter().enumerate() {
+      let s = &scope;
+      let declared = s.locals | n.cells;
       if let Stmt::Return {
         base: Some(dst),
         values,
@@ -927,12 +969,13 @@ impl Render<'_> {
           }
         }
       }
-      declared |= needed;
       let inline = n.can_initialize(stmt, needed);
       if !inline {
         declare(self, needed);
+        scope.locals |= needed;
       }
-      self.statement_in_block(stmt, n, s, id, level, inline, index + 1 < body.len())?;
+      self.statement_in_block(stmt, n, &scope, id, level, inline, index + 1 < body.len())?;
+      scope.locals |= needed;
       self.scoped_initializers.truncate(checkpoint);
     }
     Ok(())
@@ -1063,6 +1106,7 @@ impl Render<'_> {
           true,
         )?;
         pending &= !fresh;
+        scope.locals |= fresh;
       }
     }
     let test = self.condition(test, n, &scope, id, level + 1)?;
@@ -1082,6 +1126,7 @@ impl Render<'_> {
     level: usize,
   ) -> Result<(Scope, &'a [Stmt])> {
     let mut inner = s.clone();
+    inner.locals |= slots;
     let mut names = Vec::new();
     for (r, name) in s.regs.iter().enumerate() {
       if slots.contains(r) {
@@ -1118,7 +1163,8 @@ impl Render<'_> {
       }
       return self.block(rest, n, &inner, id, level);
     }
-    self.block_statements(b, n, s, id, level, false)
+    self.block_statements(b, n, s, id, level, false)?;
+    Ok(())
   }
   fn block_statements(
     &mut self,
@@ -1128,22 +1174,26 @@ impl Render<'_> {
     id: &str,
     level: usize,
     following: bool,
-  ) -> Result<()> {
+  ) -> Result<Scope> {
+    let mut scope = s.clone();
     for (index, stmt) in body.iter().enumerate() {
-      if self.returning_loop(&body[index..], Registers::EMPTY, n, s, id, level)? {
+      if self.returning_loop(&body[index..], Registers::EMPTY, n, &scope, id, level)? {
         break;
       }
       self.statement_in_block(
         stmt,
         n,
-        s,
+        &scope,
         id,
         level,
         false,
         following || index + 1 < body.len(),
       )?;
+      if self.scoped_initializers.contains(&std::ptr::from_ref(stmt)) {
+        scope.locals |= stmt.local_initializer().unwrap_or_default();
+      }
     }
-    Ok(())
+    Ok(scope)
   }
   fn statement_in_block(
     &mut self,
@@ -1171,8 +1221,8 @@ impl Render<'_> {
     let Some((scope @ Stmt::Locals(..), prefix)) = b.split_last() else {
       return self.block(b, n, s, id, level);
     };
-    self.block_statements(prefix, n, s, id, level, true)?;
-    self.block(std::slice::from_ref(scope), n, s, id, level)
+    let outer = self.block_statements(prefix, n, s, id, level, true)?;
+    self.block(std::slice::from_ref(scope), n, &outer, id, level)
   }
 
   fn branch_before_else(
@@ -1226,13 +1276,13 @@ impl Render<'_> {
       if crate::ir::bindings_reach_repeat_test(*slots, end, test_base) {
         // The test allocates above these bindings, so their source
         // scope includes the until condition.
-        self.block_statements(prefix, n, s, id, level, true)?;
-        let (scope, rest) = self.local_bindings(*slots, inner, n, s, id, level)?;
+        let scope = self.block_statements(prefix, n, s, id, level, true)?;
+        let (scope, rest) = self.local_bindings(*slots, inner, n, &scope, id, level)?;
         return self.repeat_body(rest, cond, test_base, n, &scope, id, level);
       }
     }
-    self.block_statements(body, n, s, id, level, false)?;
-    self.condition(cond, n, s, id, level - 1)
+    let scope = self.block_statements(body, n, s, id, level, false)?;
+    self.condition(cond, n, &scope, id, level - 1)
   }
   fn captured_repeat_condition(body: &[Stmt], base: usize, has_locals: bool) -> bool {
     match body.last() {
@@ -1255,13 +1305,13 @@ impl Render<'_> {
     level: usize,
   ) -> Result<String> {
     let (last, prefix) = body.split_last().unwrap();
-    self.block_statements(prefix, n, s, id, level, matches!(last, Stmt::Locals(..)))?;
+    let scope = self.block_statements(prefix, n, s, id, level, matches!(last, Stmt::Locals(..)))?;
     match last {
       Stmt::Locals(slots, body, ..) => {
-        let (inner, rest) = self.local_bindings(*slots, body, n, s, id, level)?;
+        let (inner, rest) = self.local_bindings(*slots, body, n, &scope, id, level)?;
         self.captured_repeat(rest, n, &inner, id, level)
       }
-      Stmt::If(test, ..) => self.condition(test, n, s, id, level - 1),
+      Stmt::If(test, ..) => self.condition(test, n, &scope, id, level - 1),
       _ => unreachable!(),
     }
   }
@@ -1363,6 +1413,133 @@ impl Render<'_> {
     Ok(true)
   }
 
+  fn render_arithmetic_assignment(
+    &mut self,
+    stmt: &Stmt,
+    targets: &[Expr],
+    value: &Expr,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    use Expr::*;
+    let Binary(operator, left, right, _) = value else {
+      return Ok(false);
+    };
+    let Some(opcode) = arithmetic_opcode(operator) else {
+      return Ok(false);
+    };
+    let private_locals = s.locals & !n.captured & !n.cells;
+    match targets {
+      [Field(table, key)] => {
+        let (Reg(receiver), Some(key)) = (table.as_ref(), register_or_constant(key)) else {
+          return Ok(false);
+        };
+        if !private_locals.contains(*receiver) || (key < 256 && !private_locals.contains(key)) {
+          return Ok(false);
+        }
+        let mut seen = Registers::EMPTY;
+        // The final arithmetic instruction can write the local that SETTABLE reads.
+        for words in n.f.code.windows(2) {
+          let (op, dst, ..) = fields(words[0]);
+          if op != opcode
+            || !private_locals.contains(dst)
+            || dst == *receiver
+            || dst == key
+            || seen.contains(dst)
+            || !matches!(fields(words[1]), (9, a, b, c, _) if a == *receiver && b == key && c == dst)
+          {
+            continue;
+          }
+          seen |= slot(dst);
+          if self
+            .choose(stmt, LayoutChoice::FieldResult(dst), id)
+            .is_none()
+          {
+            continue;
+          }
+          let name = s.register(dst)?.read();
+          let rhs = self.expr(value, n, s, id, level)?;
+          let lhs = self.expr(&targets[0], n, s, id, level)?;
+          self.line(level, &format!("{name} = {rhs}"));
+          self.line(level, &format!("{lhs} = {name}"));
+          return Ok(true);
+        }
+      }
+      [Reg(target)] if private_locals.contains(*target) => {
+        // A block-local result releases its slot before the following statement.
+        if let Some(temporary) = n.f.code.windows(2).find_map(|words| {
+          let (op, temporary, ..) = fields(words[0]);
+          (op == opcode
+            && temporary > *target
+            && temporary < s.regs.len()
+            && !s.locals.contains(temporary)
+            && matches!(fields(words[1]), (0, dst, src, ..) if dst == *target && src == temporary))
+          .then_some(temporary)
+        }) {
+          if self
+            .choose(stmt, LayoutChoice::StagedArithmetic, id)
+            .is_some()
+          {
+            let rhs = self.expr(value, n, s, id, level + 1)?;
+            let name = &s.regs[temporary];
+            let target = s.register(*target)?.read();
+            self.line(level, "do");
+            self.line(level + 1, &format!("local {name} = {rhs}"));
+            self.line(level + 1, &format!("{target} = {name}"));
+            self.line(level, "end");
+            return Ok(true);
+          }
+        }
+        if let Binary(prefix, ..) = left.as_ref() {
+          if let Some(prefix) = arithmetic_opcode(prefix) {
+            let mut seen = Registers::EMPTY;
+            // A left subexpression may write its result into an existing local
+            // before the right operand allocates any temporaries.
+            for (pc, word) in n.f.code.iter().copied().enumerate() {
+              let (op, dst, intermediate, operand, _) = fields(word);
+              if op != opcode
+                || dst != *target
+                || !private_locals.contains(intermediate)
+                || seen.contains(intermediate)
+                || right.reads().contains(intermediate)
+                || register_or_constant(right).is_some_and(|rk| rk != operand)
+                || !n.f.code[..pc]
+                  .iter()
+                  .rev()
+                  .copied()
+                  .map(fields)
+                  .take_while(|(op, ..)| (12..=17).contains(op))
+                  .find(|(_, a, ..)| *a == intermediate)
+                  .is_some_and(|(op, ..)| op == prefix)
+              {
+                continue;
+              }
+              seen |= slot(intermediate);
+              if self
+                .choose(stmt, LayoutChoice::ArithmeticPrefix(intermediate), id)
+                .is_none()
+              {
+                continue;
+              }
+              let name = s.register(intermediate)?.read();
+              let initial = self.expr(left, n, s, id, level)?;
+              let remaining = binary(operator, Reg(intermediate), right.as_ref().clone());
+              let final_value = self.expr(&remaining, n, s, id, level)?;
+              let target = s.register(*target)?.read();
+              self.line(level, &format!("{name} = {initial}"));
+              self.line(level, &format!("{target} = {final_value}"));
+              return Ok(true);
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+    Ok(false)
+  }
+
   fn statement(
     &mut self,
     stmt: &Stmt,
@@ -1377,6 +1554,11 @@ impl Render<'_> {
       Stmt::Set(lhs, rhs) => {
         let local = local || self.scoped_initializers.contains(&std::ptr::from_ref(stmt));
         if self.choices.is_some() {
+          if let [value] = rhs.as_slice() {
+            if !local && self.render_arithmetic_assignment(stmt, lhs, value, n, s, id, d)? {
+              return Ok(());
+            }
+          }
           if let ([Reg(dst)], [value @ Binary(op @ ("or" | "and"), ..)]) =
             (lhs.as_slice(), rhs.as_slice())
           {
@@ -1514,7 +1696,28 @@ impl Render<'_> {
         }
         return Ok(());
       }
-      Stmt::Return { values: v, .. } => {
+      Stmt::Return { base, values: v } => {
+        if let (Some(dst), [value]) = (base, v.as_slice()) {
+          let bound = s.locals.contains(*dst);
+          if self.choices.is_some()
+            && matches!(
+              value,
+              Reg(_) | RetainedLocal(_) | K(_) | Bool(_) | Nil | PaddedNil
+            )
+            && (bound || matches!(value, Reg(_) | RetainedLocal(_)))
+            && !n.captured.contains(*dst)
+            && !s.cells.contains_key(dst)
+            && scalar_return_write(&n.f.code, *dst, value)
+            && self.choose(stmt, LayoutChoice::ReturnLocal, id).is_some()
+          {
+            let declaration = if bound { "" } else { "local " };
+            let name = s.register(*dst)?.read();
+            let value = self.expr(value, n, s, id, d)?;
+            self.line(d, &format!("{declaration}{name} = {value}"));
+            self.line(d, &format!("return {name}"));
+            return Ok(());
+          }
+        }
         if v.is_empty() {
           "return".into()
         } else {
@@ -1588,6 +1791,7 @@ impl Render<'_> {
         }
         self.line(d, &format!("for {} = {} do", s.regs[*r], vals.join(", ")));
         let mut inner = s.clone();
+        inner.locals |= slot(*r);
         inner.cells.retain(|r, _| !captures.lexical.contains(*r));
         if let Some(cell) = inner.cells.get(r) {
           self.line(d + 1, &format!("{cell}[1] = {}", s.regs[*r]));

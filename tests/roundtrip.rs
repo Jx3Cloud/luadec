@@ -5015,6 +5015,130 @@ fn solves_materialized_lookups_and_explicit_value_branches() -> Result<()> {
 }
 
 #[test]
+fn solves_register_placement_of_returned_and_assigned_values() -> Result<()> {
+  let sample = r#"
+    function ReturnBool(arg, probe)
+      local result = false
+      local config = probe(arg)
+      if not config then
+        result = true
+        return result
+      end
+      if config.enabled then
+        result = config.enabled
+      end
+      return result
+    end
+
+    function ReturnConst(arg, probe)
+      local result = 1
+      if probe(arg) then
+        result = -3
+        return result
+      end
+      return result
+    end
+
+    function ReturnCopy(a, b, defer)
+      local result = false
+      if not defer() then
+        return result
+      end
+      if b then
+        defer("yes")
+      else
+        defer("no")
+      end
+      result = a
+      return result
+    end
+
+    function StoreResult(t, obj, read)
+      if read then
+        local x = t.x or 7
+        obj:SetX(x)
+        x = x - obj:GetWidth() - 10
+        t.x = x
+      end
+    end
+
+    function AssignPrefix(arg)
+      local result, prefix, tail = 0, 0, 0
+      local x = arg[1]
+      local y = arg[2]
+      local z = arg[3]
+      tail = y * 3 + z * 4
+      prefix = x * 5 + y * 6 + z * 7
+      result = prefix + tail * 0.5
+      return result
+    end
+
+    function StagedArithmetic(obj, offset, use)
+      local x, y = obj:GetPos()
+      local w, h = obj:GetSize()
+      do
+        local shifted = x + w / 2
+        x = shifted
+      end
+      use(x, y, offset, h)
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function add(value) trace[#trace + 1] = value end
+    local function defer(label) add(label or "ready"); return true end
+    local lookup = { enabled = "enabled" }
+    local function probe(key) if key then return lookup end end
+    assert(ReturnBool(false, probe) == true)
+    assert(ReturnBool(true, probe) == "enabled")
+    assert(ReturnConst(false, probe) == 1 and ReturnConst(true, probe) == -3)
+    assert(ReturnCopy(lookup, true, defer) == lookup)
+    assert(ReturnCopy(nil, false, defer) == nil)
+    assert(ReturnCopy(lookup, false, function() end) == false)
+    local obj = {
+      SetX = function(_, x) add("set:" .. x) end,
+      GetWidth = function() add("width"); return 3 end,
+      GetPos = function() add("pos"); return 17, 23 end,
+      GetSize = function() add("size"); return 6, 43 end,
+    }
+    local t = setmetatable({}, {
+      __index = function(_, k) add("read:" .. k); return 34 end,
+      __newindex = function(_, k, v) add(k .. ":" .. v) end,
+    })
+    StoreResult(t, obj, false)
+    StoreResult(t, obj, true)
+    assert(AssignPrefix({2, 3, 4}) == 68.5)
+    StagedArithmetic(obj, 31, function(...) add(table.concat({...}, ":")) end)
+    local result = table.concat(trace, ",")
+    assert(result == "ready,yes,ready,no,read:x,set:34,width,x:21,pos,size,20:23:31:43")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let foreign = Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..chunk.layout
+  };
+  let expected = run(&original, exercise)?;
+  for layout in [chunk.layout, foreign] {
+    let input = Chunk::decode(&chunk.encode(layout)?)?;
+    let solved = solve_roundtrip(&input, |source| {
+      Chunk::decode(&lua.load(source).into_function()?.dump(true))
+    })?;
+    let source = String::from_utf8(solved.source)?;
+    assert!(solved.solved, "{source}");
+    compare_executable(&input.main, &solved.compiled.main, &source);
+    assert_eq!(run(source.as_bytes(), exercise)?, expected);
+  }
+  Ok(())
+}
+
+#[test]
 fn solves_separate_logical_assignments_and_guards_before_else() -> Result<()> {
   let sample = r#"
     function Initialize(mode, obj)
