@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 
 const COMPILATION_BUDGET: usize = 32;
 const RENDER_BUDGET: usize = 4 * COMPILATION_BUDGET;
+const COMPOSED_RENDER_TRIALS: usize = 2;
 
 pub struct SolvedSource {
   pub source: Vec<u8>,
@@ -51,12 +52,35 @@ fn number_model(chunk: &Chunk) -> (u8, bool) {
   (chunk.layout.number, chunk.layout.integral)
 }
 
+fn swap_lifted_prototypes<'a>(
+  current: &mut Node<'a>,
+  alternate: &mut Node<'a>,
+  path: &str,
+  changed: &HashSet<String>,
+) {
+  if changed.contains(path) {
+    // Render choices identify statements by address. Leave each child in
+    // place unless that child's own prototype needs to be searched.
+    std::mem::swap(&mut current.children, &mut alternate.children);
+    std::mem::swap(current, alternate);
+  }
+  for (index, (current, alternate)) in current
+    .children
+    .iter_mut()
+    .zip(&mut alternate.children)
+    .enumerate()
+  {
+    swap_lifted_prototypes(current, alternate, &format!("{path}.{index}"), changed);
+  }
+}
+
 fn try_alternative(
   original: &Chunk,
   compile: &mut impl FnMut(&[u8]) -> Result<Chunk>,
   result: &mut SolvedSource,
   differences: &HashSet<String>,
   source: Vec<u8>,
+  required: Option<&str>,
 ) -> Option<HashSet<String>> {
   if source == result.source {
     return None;
@@ -67,7 +91,10 @@ fn try_alternative(
     return None;
   }
   let next = differing_functions(&original.main, &compiled.main);
-  if next.len() >= differences.len() || !next.is_subset(differences) {
+  if next.len() >= differences.len()
+    || !next.is_subset(differences)
+    || required.is_some_and(|prototype| next.contains(prototype))
+  {
     return None;
   }
   result.source = source;
@@ -133,7 +160,15 @@ pub fn solve_roundtrip(
   let mut source = Vec::new();
   let alternate_sites = write_node(original.layout, &alternate, &mut source, Some(&[]))?;
   let mut terminal_assignments = HashSet::new();
-  if let Some(next) = try_alternative(original, &mut compile, &mut result, &differences, source) {
+  let mut lift_sources = HashSet::from([source.clone()]);
+  if let Some(next) = try_alternative(
+    original,
+    &mut compile,
+    &mut result,
+    &differences,
+    source,
+    None,
+  ) {
     if result.solved {
       return Ok(result);
     }
@@ -175,31 +210,23 @@ pub fn solve_roundtrip(
       trial.extend(choices.into_iter().map(|position| sites[position]));
       let mut source = Vec::new();
       write_node(original.layout, &root, &mut source, Some(&trial))?;
-      if source == result.source || seen.contains(&source) {
+      if source == result.source || !seen.insert(source.clone()) {
         continue;
       }
-      result.attempts += 1;
-      if let Some(compiled) = compile(&source)
-        .ok()
-        .filter(|chunk| number_model(original) == number_model(chunk))
-      {
-        let next = differing_functions(&original.main, &compiled.main);
-        if next.is_empty() {
-          return Ok(SolvedSource {
-            source,
-            compiled,
-            attempts: result.attempts,
-            solved: true,
-          });
+      if let Some(next) = try_alternative(
+        original,
+        &mut compile,
+        &mut result,
+        &differences,
+        source,
+        Some(prototype),
+      ) {
+        if result.solved {
+          return Ok(result);
         }
-        if !next.contains(prototype) && next.is_subset(&differences) {
-          result.source = source;
-          result.compiled = compiled;
-          improved = Some((trial, next));
-          break;
-        }
+        improved = Some((trial, next));
+        break;
       }
-      seen.insert(source);
     }
     if let Some((next_choices, next_differences)) = improved {
       selected = next_choices;
@@ -225,10 +252,18 @@ pub fn solve_roundtrip(
     );
     let mut source = Vec::new();
     write_node(original.layout, &alternate, &mut source, Some(&[]))?;
-    if source != unselected_source {
-      if let Some(next) = try_alternative(original, &mut compile, &mut result, &differences, source)
-      {
+    if source != unselected_source && lift_sources.insert(source.clone()) {
+      if let Some(next) = try_alternative(
+        original,
+        &mut compile,
+        &mut result,
+        &differences,
+        source,
+        None,
+      ) {
         capture_scopes = std::mem::replace(&mut differences, next);
+        root = alternate;
+        selected.clear();
       }
     }
   }
@@ -249,8 +284,96 @@ pub fn solve_roundtrip(
     );
     let mut source = Vec::new();
     write_node(original.layout, &alternate, &mut source, Some(&[]))?;
-    if source != unselected_source {
-      let _ = try_alternative(original, &mut compile, &mut result, &differences, source);
+    if source != unselected_source && lift_sources.insert(source.clone()) {
+      if let Some(next) = try_alternative(
+        original,
+        &mut compile,
+        &mut result,
+        &differences,
+        source,
+        None,
+      ) {
+        differences = next;
+        root = alternate;
+        selected.clear();
+      }
+    }
+  }
+
+  // Two lowering changes can be necessary in the same prototype. An
+  // individually unsuccessful alternative can also expose a renderer site
+  // that was absent from the default lift.
+  for (terminal, capture, lifetime) in [
+    (true, false, true),
+    (false, true, true),
+    (true, true, false),
+    (true, true, true),
+  ] {
+    if differences.is_empty() {
+      break;
+    }
+    if capture && !has_capture_scope(&original.main, "0", &differences) {
+      continue;
+    }
+    let paths = |enabled| if enabled { &differences } else { &none };
+    let mut alternate = Node::lift_with_alternatives(
+      &original.main,
+      OptimizationLevel::Roundtrip,
+      Some((
+        &LiftAlternatives {
+          terminal_assignments: paths(terminal),
+          capture_scopes: paths(capture),
+          register_lifetimes: paths(lifetime),
+        },
+        "0",
+      )),
+    );
+    swap_lifted_prototypes(&mut root, &mut alternate, "0", &differences);
+    let mut source = Vec::new();
+    let sites = write_node(original.layout, &root, &mut source, Some(&selected))?;
+    let changed_source = source != result.source;
+    let mut next = (changed_source && lift_sources.insert(source.clone()))
+      .then(|| {
+        try_alternative(
+          original,
+          &mut compile,
+          &mut result,
+          &differences,
+          source,
+          None,
+        )
+      })
+      .flatten();
+    if changed_source && next.is_none() {
+      for choice in sites
+        .into_iter()
+        .filter(|choice| differences.contains(&choice.prototype))
+        .take(COMPOSED_RENDER_TRIALS)
+      {
+        let mut trial = selected.clone();
+        trial.push(choice.site);
+        let mut source = Vec::new();
+        write_node(original.layout, &root, &mut source, Some(&trial))?;
+        if source != result.source && lift_sources.insert(source.clone()) {
+          next = try_alternative(
+            original,
+            &mut compile,
+            &mut result,
+            &differences,
+            source,
+            Some(&choice.prototype),
+          );
+          if next.is_some() {
+            selected = trial;
+            break;
+          }
+        }
+      }
+    }
+    if let Some(next) = next {
+      differences = next;
+    } else {
+      swap_lifted_prototypes(&mut root, &mut alternate, "0", &differences);
     }
   }
   Ok(result)

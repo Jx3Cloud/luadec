@@ -3712,6 +3712,79 @@ fn solver_keeps_field_allocation_above_a_lower_store() -> Result<()> {
 }
 
 #[test]
+fn solver_combines_register_lifetimes_with_capture_scopes() -> Result<()> {
+  let sample = r#"
+    local style = "row"
+    function Populate(panel, list)
+      local controller = panel:Lookup("items")
+      local unused = false
+      panel.selection = {}
+      panel.flags = {}
+      controller:Clear()
+      for group = 1, 2 do
+        local rows = list[group]
+        if rows then
+          local title = controller:Add(style, "title")
+          panel.flags[group] = true
+          for _, row in ipairs(rows) do
+            if row.valid then
+              local line = controller:Add(style, "entry")
+              function line.report()
+                local target = line:Lookup(1)
+                if target then return target.count end
+              end
+              local content = line:Lookup("content")
+              content.count = row.count
+              content:Show()
+              line.group = group
+            end
+          end
+        end
+      end
+      controller:Finish()
+    end
+  "#;
+  let exercise = r#"
+    local controller, events, entries = {}, {}, {}
+    local panel = {}
+    function panel:Lookup(name)
+      assert(self == panel and name == "items")
+      return controller
+    end
+    function controller:Clear()
+      assert(self == controller and next(panel.selection) == nil and next(panel.flags) == nil)
+      events[#events + 1] = "clear"
+    end
+    function controller:Add(style, kind)
+      assert(self == controller and style == "row")
+      events[#events + 1] = kind
+      local line, content = {}, {}
+      function line:Lookup(key)
+        assert(self == line and (key == 1 or key == "content"))
+        return content
+      end
+      function content:Show()
+        assert(self == content)
+        events[#events + 1] = tostring(self.count)
+      end
+      if kind == "entry" then entries[#entries + 1] = line end
+      return line
+    end
+    function controller:Finish()
+      assert(self == controller)
+      events[#events + 1] = "finish"
+    end
+    Populate(panel, {{{valid = true, count = 6}, {valid = false, count = 9}},
+                     {{valid = true, count = 11}}})
+    assert(#entries == 2 and panel.flags[1] and panel.flags[2])
+    assert(entries[1].report() == 6 and entries[1].group == 1)
+    assert(entries[2].report() == 11 and entries[2].group == 2)
+    return table.concat(events, ",")
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
 fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
   let sample = r#"
     function Arrive(world, guest)
