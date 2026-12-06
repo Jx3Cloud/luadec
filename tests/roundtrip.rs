@@ -14532,6 +14532,37 @@ fn recovers_parallel_assignments_to_upvalues_and_globals_in_store_order() -> Res
 }
 
 #[test]
+fn retains_the_old_upvalue_in_a_parallel_assignment() -> Result<()> {
+  let sample = r#"
+    function Pair(iter)
+      local current, previous = iter(), nil
+      return function()
+        current, previous = iter(), current
+        if current == nil then return nil end
+        return current, previous
+      end
+    end
+  "#;
+  let exercise = r#"
+    local values = {10, false, 30}
+    local position = 0
+    local advance = Pair(function()
+      position = position + 1
+      return values[position]
+    end)
+    local current, previous = advance()
+    assert(current == false and previous == 10)
+    current, previous = advance()
+    assert(current == 30 and previous == false)
+    assert(select('#', advance()) == 1)
+    assert(position == 4)
+    return tostring(position)
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_the_first_upvalue_references_across_parallel_stores() -> Result<()> {
   let sample = r#"
     local left, right, upper, lower, scale, result = false, false, false, false, 4, nil

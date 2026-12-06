@@ -3804,13 +3804,23 @@ fn valid_staged_target(target: &Expr, base: usize, first_temporary: usize) -> bo
   }
 }
 
-fn staged_store_targets(body: &[Stmt], base: usize, first_temporary: usize) -> Vec<&Expr> {
+fn staged_store_targets(
+  body: &[Stmt],
+  base: usize,
+  first_temporary: usize,
+  include_retained: bool,
+) -> Vec<&Expr> {
   let mut targets = Vec::new();
   for stmt in body.iter().rev() {
-    let Some((target, Reg(source))) = single_store(stmt) else {
+    let Some((target, value)) = single_store(stmt) else {
       break;
     };
-    if *source != base + targets.len() || !valid_staged_target(target, base, first_temporary) {
+    let source = match value {
+      Reg(slot) => *slot,
+      RetainedLocal(slot) if include_retained => *slot,
+      _ => break,
+    };
+    if source != base + targets.len() || !valid_staged_target(target, base, first_temporary) {
       break;
     }
     targets.push(target);
@@ -3829,7 +3839,7 @@ pub(super) fn retained_staged_stores(
   if following_base <= base {
     return None;
   }
-  let count = staged_store_targets(body, base, base).len();
+  let count = staged_store_targets(body, base, base, false).len();
   if count < 2 || following_base != base + count {
     return None;
   }
@@ -3854,7 +3864,7 @@ pub(super) fn parallel_assignment(
   if first_temporary > base {
     return None;
   }
-  let mut targets = staged_store_targets(body, base, first_temporary);
+  let mut targets = staged_store_targets(body, base, first_temporary, true);
   let staged_count = targets.len();
   if staged_count == 0 {
     return None;
@@ -3885,7 +3895,7 @@ pub(super) fn parallel_assignment(
   }
   let scratch = range(first_temporary, base + staged_count);
   let may_omit_initial_nil = at_entry && first_temporary == base;
-  let operands = |body: &[Stmt], last_staged_target: Option<&Expr>| {
+  let operands = |body: &[Stmt], last_staged_target: Option<&Expr>, last_value_reads: Live| {
     if let Some((start, values)) = staged_assignment_values(
       body,
       base,
@@ -3915,7 +3925,9 @@ pub(super) fn parallel_assignment(
       slots | reads(to)
     });
     let (live, captured) = *registers_at_end;
-    if written & (live | captured) != Live::EMPTY {
+    // Normalizing these operands must not remove a producer still read by
+    // the final value stored directly to its destination.
+    if written & (live | captured | last_value_reads) != Live::EMPTY {
       return None;
     }
     let normalized = simplify_assignment_setup(
@@ -3938,7 +3950,7 @@ pub(super) fn parallel_assignment(
     (reads(&values) & scratch == Live::EMPTY).then_some((start, values))
   };
   let before_stores = &body[..body.len() - staged_count];
-  let staged = operands(before_stores, targets.last().copied());
+  let staged = operands(before_stores, targets.last().copied(), Live::EMPTY);
   let (producer, mut values) = if let Some((producer, mut values)) = staged {
     // The compiler stores the padded values from registers. Supplying
     // an explicit last nil could instead make the final SETTABLE use RK.
@@ -3957,7 +3969,7 @@ pub(super) fn parallel_assignment(
     if !valid_staged_target(target, base, first_temporary) || matches!(value, Varargs | Spread(_)) {
       return None;
     }
-    let (producer, mut values) = operands(before_last, None)?;
+    let (producer, mut values) = operands(before_last, None, value.reads())?;
     if matches!(values.last(), Some(Spread(_))) {
       return None;
     }
