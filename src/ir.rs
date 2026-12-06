@@ -200,6 +200,14 @@ pub(super) fn bindings_reach_repeat_test(
   *end != LocalScopeEnd::BeforeReuse && slots & !Registers::below(base) == Registers::EMPTY
 }
 
+fn retained_repeat_test_base(test: &Expr) -> Option<usize> {
+  match test {
+    Expr::RetainedLocal(slot) => Some(slot + 1),
+    Expr::Unary("not", operand) => retained_repeat_test_base(operand),
+    _ => None,
+  }
+}
+
 pub(crate) struct Node<'a> {
   pub f: &'a Function,
   pub body: Option<Vec<Stmt>>,
@@ -1992,21 +2000,38 @@ impl<'a> Lift<'a> {
     body: &mut Vec<Stmt>,
     index: usize,
     head: usize,
-    after: usize,
+    continuation: std::ops::Range<usize>,
     latch: usize,
     depth: usize,
   ) -> Option<Stmt> {
     let exit = latch + 1;
-    if self.has_external_entry(head, exit) || self.has_edge(head..after, after..exit) {
+    let after = continuation.end;
+    if self.has_external_entry(head, exit)
+      || self.has_edge(head..continuation.start, continuation.start..exit)
+    {
       return None;
     }
     // Find the earliest suffix entirely consumed by the until test.
     // Any preceding instructions remain in the repeat's lexical body.
+    let scope = |lift: &Self, body: &mut Vec<Stmt>| {
+      lift.conditional_scope(body, head, latch, exit).or_else(|| {
+        // A nested loop can close its own captures before this loop's
+        // latch. Preserve the bindings open at this entry independently.
+        (lift.all_captures != Registers::EMPTY).then(|| ConditionalScope {
+          first_local: lift.f.signature[1] as usize + usize::from(lift.f.signature[2] & 4 != 0),
+          captures: IterationCaptures {
+            lexical: Registers::EMPTY,
+            carried: lift.captured_at(head),
+          },
+          closes_after_test: false,
+        })
+      })
+    };
     if self.unconditional_back_edge(latch) == Some(head) {
       let suffix = self.sequential_regions(after, latch, depth + 1, Some(exit))?;
       let mut repeated = body.split_off(index);
       repeated.extend(suffix);
-      let scope = self.conditional_scope(&mut repeated, head, latch, exit);
+      let scope = scope(self, &mut repeated);
       return Some(Stmt::While(Vec::new(), Expr::Bool(true), repeated, scope));
     }
     for start in after..latch {
@@ -2017,7 +2042,7 @@ impl<'a> Lift<'a> {
           let suffix = self.sequential_regions(after, start, depth + 1, Some(exit))?;
           let mut repeated = body.split_off(index);
           repeated.extend(suffix);
-          let scope = self.conditional_scope(&mut repeated, head, latch, exit);
+          let scope = scope(self, &mut repeated);
           Some(Stmt::Repeat(repeated, condition, scope, base))
         });
       if recovered.is_some() {
@@ -2105,7 +2130,7 @@ impl<'a> Lift<'a> {
                 && matches!(inner.last(), Some(Stmt::Return { .. } | Stmt::Break))
               {
                 if let Some(repeated) =
-                  self.loop_after_terminal(&mut inner, 0, pc, after, latch, depth)
+                  self.loop_after_terminal(&mut inner, 0, pc, after..after, latch, depth)
                 {
                   body.push(repeated);
                   pc = latch + 1;
@@ -2114,7 +2139,8 @@ impl<'a> Lift<'a> {
               }
               self.append_dead_block(&mut inner, after, latch - 1, depth + 1, Some(latch + 1));
               let scope = self.conditional_scope(&mut inner, pc, latch - 1, latch + 1);
-              Some(Stmt::Repeat(inner, condition, scope, None))
+              let base = retained_repeat_test_base(&condition);
+              Some(Stmt::Repeat(inner, condition, scope, base))
             } else {
               None
             };
@@ -2468,7 +2494,8 @@ impl<'a> Lift<'a> {
               return None;
             }
             let scope = self.conditional_scope(&mut repeated, dest, pc, pc + 2);
-            body.push(Stmt::Repeat(repeated, cond, scope, None));
+            let base = retained_repeat_test_base(&cond);
+            body.push(Stmt::Repeat(repeated, cond, scope, base));
             pc += 2;
             continue;
           }
@@ -2871,28 +2898,44 @@ impl<'a> Lift<'a> {
       assignment_end = (next, body.len());
       pc = next;
       if returns && self.optimization == OptimizationLevel::Roundtrip {
-        // A repeat and its enclosing for can share an entry. Use the
-        // back edge within this region, even if a later latch shares it.
-        let repeat = (!offsets.is_empty())
-          .then(|| {
-            (pc..end).rev().find_map(|latch| {
-              let (22, ..) = self.ins(latch)? else {
-                return None;
-              };
-              let head = self.target(latch)?;
-              let &index = offsets.get(&head)?;
-              Some((head, index, latch))
-            })
-          })
-          .flatten();
-        if let Some((head, index, latch)) = repeat {
-          if let Some(repeated) = self.loop_after_terminal(&mut body, index, head, pc, latch, depth)
-          {
-            body.push(repeated);
-            offsets.retain(|&offset, _| offset < head);
-            pc = latch + 1;
-            continue;
+        let terminal_end = pc;
+        let mut recovered = false;
+        while !offsets.is_empty() {
+          // An outer loop may share the inner loop's entry. Try each
+          // latch within this region until its condition fits the frame.
+          // When a while encloses a repeat with the same entry, first
+          // recover the until test so its locals can leave scope there.
+          let conditional = |latch: usize| {
+            latch > 0
+              && self
+                .ins(latch - 1)
+                .is_some_and(|ins| matches!(ins.0, 23..=26))
+          };
+          let (tests, jumps): (Vec<_>, Vec<_>) = (pc..end)
+            .rev()
+            .filter(|&latch| self.ins(latch).is_some_and(|ins| ins.0 == 22))
+            .partition(|&latch| conditional(latch));
+          let repeated = tests.into_iter().chain(jumps).find_map(|latch| {
+            let head = self.target(latch)?;
+            let &index = offsets.get(&head)?;
+            let repeated =
+              self.loop_after_terminal(&mut body, index, head, terminal_end..pc, latch, depth)?;
+            Some((head, latch + 1, repeated))
+          });
+          let Some((head, exit, repeated)) = repeated else {
+            break;
+          };
+          body.push(repeated);
+          offsets.retain(|&offset, _| offset <= head);
+          recovered = true;
+          let can_exit = self.has_edge(head..terminal_end, exit..self.f.code.len());
+          pc = exit;
+          if can_exit {
+            break;
           }
+        }
+        if recovered {
+          continue;
         }
       }
       if terminates {

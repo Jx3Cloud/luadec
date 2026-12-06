@@ -1,7 +1,7 @@
 //! Recognize a sequence of predicates with common true and false successors.
 //! Operand preparation can move into a short-circuit expression only if its
 //! temporary writes cannot be observed after either edge.
-use super::{binary, negate, rk, Expr, Lift, OptimizationLevel, Stmt};
+use super::{binary, negate, rk, Constant, Expr, Lift, OptimizationLevel, Stmt};
 use crate::registers::{slot, Registers};
 
 impl Lift<'_> {
@@ -733,7 +733,38 @@ impl Lift<'_> {
         if r >= self.f.signature[3] as usize {
           return None;
         }
-        (operand_expr(r), c != 0)
+        // Lua folds a truthy literal out of a false-exit test. The
+        // observed TEST therefore needs to keep reading the register.
+        let tested_literal = self.optimization == OptimizationLevel::Roundtrip
+          && op == 26
+          && c == 0
+          && pc.checked_sub(1).is_some_and(|prev| {
+            match self.ins(prev) {
+              Some((1, dst, _, _, k)) => {
+                dst == r
+                  && matches!(
+                    self.f.constants.get(k),
+                    Some(Constant::Number(_) | Constant::String(_))
+                  )
+              }
+              Some((2, dst, 1, 0, _)) if dst == r => {
+                let materialized = matches!(prev.checked_sub(1).and_then(|i| self.ins(i)),
+                  Some((2, other, 0, 1, _)) if other == r);
+                // If the test continues a compound guard, its
+                // materialized value can still be a temporary.
+                !materialized || !self.continues_guard(pc)
+              }
+              _ => false,
+            }
+          });
+        (
+          if tested_literal {
+            Expr::RetainedLocal(r)
+          } else {
+            operand_expr(r)
+          },
+          c != 0,
+        )
       }
       _ => return None,
     };
@@ -762,23 +793,31 @@ impl Lift<'_> {
     } else {
       end
     };
-    self.join_guard_terms(first, end, depth, local_target, last_target)
+    self.join_guard_terms(
+      first,
+      end,
+      self.branch_predicate(first)?,
+      local_target,
+      last_target,
+      |lift, start, test| lift.guard_operand(start, test, depth),
+    )
   }
 
   fn join_guard_terms(
     &mut self,
     first: usize,
     end: usize,
-    depth: usize,
+    first_condition: Expr,
     local_target: impl Fn(usize) -> usize,
     last_target: usize,
+    mut operand: impl FnMut(&mut Self, usize, usize) -> Option<Expr>,
   ) -> Option<(usize, Expr)> {
     let first_jump = local_target(self.target(first + 1)?);
     if first_jump <= first + 2 || first_jump > last_target {
       return None;
     }
     let mut groups = vec![Guard {
-      condition: self.branch_predicate(first)?,
+      condition: first_condition,
       jump: first_jump,
     }];
     let mut start = first + 2;
@@ -794,7 +833,7 @@ impl Lift<'_> {
       if jump <= fallthrough || jump > last_target || self.crosses_loop_header(first, fallthrough) {
         break;
       }
-      let Some(mut condition) = self.guard_operand(start, test, depth) else {
+      let Some(mut condition) = operand(self, start, test) else {
         break;
       };
       while let Some(left) = groups.last() {
@@ -826,8 +865,11 @@ impl Lift<'_> {
   ) -> Option<(Expr, Option<usize>)> {
     let exit = latch + 1;
     let first = self.next_guard_test(start, exit)?;
+    let (first_condition, written) = self.inline_guard_operand(start, first, depth)?;
+    let first_written = |written: Registers| (0..256).find(|&slot| written.contains(slot));
+    let mut base = first_written(written);
     let condition = if first + 1 == latch {
-      self.branch_predicate(first)?
+      first_condition
     } else {
       // Treat the back edge as the false exit when joining condition
       // terms. The true exit is the fallthrough after the latch.
@@ -835,24 +877,36 @@ impl Lift<'_> {
       let (last, condition) = self.join_guard_terms(
         first,
         exit,
-        depth,
+        first_condition,
         |target| match target {
           target if target == head => false_exit,
           target if target <= exit => target,
           _ => usize::MAX,
         },
         false_exit,
+        |lift, start, test| {
+          let (condition, written) = lift.inline_guard_operand(start, test, depth)?;
+          if let Some(next_base) = first_written(written) {
+            // Each test term starts with the same active locals. Two
+            // nested repeat loops can jump to the same bytecode address.
+            if base.is_some_and(|base| base != next_base) {
+              return None;
+            }
+            base = Some(next_base);
+          }
+          Some(condition)
+        },
       )?;
       if last + 1 != latch {
         return None;
       }
       condition
     };
-    let (condition, written) = self.inline_operand(start, first, condition, depth)?;
-    let base = (0..self.f.signature[3] as usize).find(|&slot| written.contains(slot));
-    self
-      .dead_on_edges(first, written)
-      .then_some((condition, base))
+    if base.is_some_and(|base| condition.reads() & !Registers::below(base) != Registers::EMPTY) {
+      return None;
+    }
+    let base = base.or_else(|| super::retained_repeat_test_base(&condition));
+    Some((condition, base))
   }
 
   // Lua emits direct jumps to the loop exit for the early terms of a
@@ -989,11 +1043,35 @@ impl Lift<'_> {
     None
   }
 
+  fn continues_guard(&self, test: usize) -> bool {
+    let Some(jump) = self.target(test + 1).filter(|&jump| jump > test + 2) else {
+      return false;
+    };
+    self
+      .next_guard_test(test + 2, self.f.code.len())
+      .is_some_and(|next| {
+        self
+          .target(next + 1)
+          .is_some_and(|target| target > next + 2 && (target == jump || jump == next + 2))
+      })
+  }
+
   fn guard_operand(&mut self, start: usize, test: usize, depth: usize) -> Option<Expr> {
+    self
+      .inline_guard_operand(start, test, depth)
+      .map(|(condition, _)| condition)
+  }
+
+  fn inline_guard_operand(
+    &mut self,
+    start: usize,
+    test: usize,
+    depth: usize,
+  ) -> Option<(Expr, Registers)> {
     // A later test can use a local introduced inside the preceding arm.
     let predicate = self.branch_predicate(test)?;
     let (cond, written) = self.inline_operand(start, test, predicate, depth)?;
-    self.dead_on_edges(test, written).then_some(cond)
+    self.dead_on_edges(test, written).then_some((cond, written))
   }
 
   pub(super) fn inline_operand(

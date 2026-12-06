@@ -603,9 +603,7 @@ impl Render {
     level: usize,
   ) -> Result<String> {
     let (last, prefix) = body.split_last().unwrap();
-    for stmt in prefix {
-      self.statement(stmt, n, s, id, level, false)?;
-    }
+    self.block_statements(prefix, n, s, id, level, matches!(last, Stmt::Locals(..)))?;
     match last {
       Stmt::Locals(slots, body, ..) => {
         let (inner, rest) = self.local_bindings(*slots, body, n, s, id, level)?;

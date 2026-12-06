@@ -6310,6 +6310,96 @@ fn generated_terminal_loop_bodies_keep_compiler_emitted_code() -> Result<()> {
 }
 
 #[test]
+fn generated_nested_loop_back_edges_preserve_their_register_boundaries() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local saved
+    function Record(value)
+      if type(value) == "function" then
+        saved = value
+      else
+        assert(value == "live", "ran an unreachable loop statement")
+        trace[#trace + 1] = value
+      end
+    end
+    function Values(n) trace[#trace + 1] = "values:" .. n; return n end
+    function Choose() error("evaluated an unreachable repeat condition") end
+    for _, enabled in ipairs({false, true}) do
+      for _, guard in ipairs({false, true}) do
+        saved = nil
+        local result = Probe(enabled, guard)
+        trace[#trace + 1] = tostring(result.flag)
+        if saved then trace[#trace + 1] = "captured:" .. tostring(saved()) end
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  for (opening, capture, closing) in [
+    (
+      "repeat\nrepeat",
+      "",
+      "until Choose(guard)\nuntil Choose(enabled)",
+    ),
+    (
+      "repeat\nlocal outer = 8\nrepeat",
+      "",
+      "until Choose(count)\nRecord('dead')\nuntil Choose(outer)",
+    ),
+    (
+      "while true do\nrepeat",
+      "",
+      "until Choose(count)\nRecord('dead')\nend",
+    ),
+    ("repeat\nwhile true do", "", "end\nuntil Choose(enabled)"),
+    (
+      "repeat\nrepeat",
+      "Record(function() return count end)",
+      "until Choose(count)\nuntil Choose(enabled)",
+    ),
+  ] {
+    for declaration in ["local count", "local count = 7", "local count = Values(3)"] {
+      for dead in ["", "if guard then Record('yes') else Record('no') end"] {
+        let sample = format!(
+          r#"
+          function Probe(enabled, guard)
+            {opening}
+              {declaration}
+              {capture}
+              do return {{flag = guard}} end
+              {dead}
+            {closing}
+          end
+          "#,
+        );
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &["until "]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+  for literal in ["1", "'done'", "true"] {
+    let sample = format!(
+      r#"
+      function Probe(enabled, guard)
+        repeat
+          if enabled then
+            local temporary = Values(3)
+            return {{flag = guard}}
+          else
+            Record("live")
+          end
+          local stop = {literal}
+        until stop
+        return {{flag = enabled}}
+      end
+      "#,
+    );
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+    check(&sample, exercise, &["repeat", "until "]).with_context(|| sample.clone())?;
+  }
+  Ok(())
+}
+
+#[test]
 fn retains_the_source_local_of_a_single_testset_before_return() -> Result<()> {
   let sample = r#"
     function Convert(value)
