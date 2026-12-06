@@ -711,12 +711,27 @@ impl Lift<'_> {
       _ => None,
     };
     // Consecutive closure allocations reserve the frame above these
-    // declarations. Skip the closure capture words when locating them.
-    let after = next_closure(pc + 1, base).and_then(|next| next_closure(next, base + 1));
+    // declarations. A short-circuit local initializer can occupy the
+    // first slot in that frame before the closures.
+    let guarded = pc + 5;
+    let guarded_initializer = guarded < end
+      && matches!(self.ins(pc + 1), Some((4 | 5, dst, ..)) if dst == base)
+      && matches!(self.ins(pc + 2), Some((26, dst, _, 1, _)) if dst == base)
+      && matches!(self.ins(pc + 3), Some((22, ..)))
+      && self.target(pc + 3) == Some(guarded)
+      && matches!(self.ins(pc + 4), Some((4 | 5, dst, ..)) if dst == base);
+    let (start, first_closure) = if guarded_initializer {
+      (guarded, base + 1)
+    } else {
+      (pc + 1, base)
+    };
+    let after =
+      next_closure(start, first_closure).and_then(|next| next_closure(next, first_closure + 1));
     let slots = range(first, base);
     after.is_some_and(|after| {
       after <= end
-        && (self.live_at(pc + 1) | self.captured_at(pc)) & slots == Registers::EMPTY
+        && self.captured_at(pc) & slots == Registers::EMPTY
+        && (guarded_initializer || self.live_at(pc + 1) & slots == Registers::EMPTY)
         && !self.has_external_entry(pc, after)
     })
   }

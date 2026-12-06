@@ -1372,10 +1372,31 @@ fn prepare_close_declarations(
   let mut previous = 0;
   for (index, stmt) in prefix.iter().enumerate() {
     let captured = new_captures(stmt) & slots & !Live::below(next_slot);
-    let Some(end) = (next_slot..256).rfind(|&slot| captured.contains(slot)) else {
+    if captured == Live::EMPTY {
       continue;
+    }
+    let recursive = match stmt {
+      Stmt::Set(to, from) => match (to.as_slice(), from.as_slice()) {
+        ([Reg(dst)], [Closure { base, .. }])
+          if *dst == *base
+            && captured.contains(*dst)
+            && settings.optimization == OptimizationLevel::Roundtrip
+            && !prefix[..index]
+              .iter()
+              .any(|stmt| stmt.free_registers().contains(*dst)) =>
+        {
+          Some((*dst, to, from))
+        }
+        _ => None,
+      },
+      _ => None,
     };
-    let end = end + 1;
+    // The first use of a recursive function's slot can be its CLOSURE.
+    // An earlier explicit declaration still owns the slot when present.
+    let earlier = captured & !recursive.map_or(Live::EMPTY, |(slot, ..)| bit(slot));
+    let end = (next_slot..256)
+      .rfind(|&slot| earlier.contains(slot))
+      .map_or(next_slot, |slot| slot + 1);
     while next_slot < end {
       let pinned = open | (slots & Live::below(next_slot));
       let prepare = |limit| {
@@ -1404,6 +1425,26 @@ fn prepare_close_declarations(
       group.end += previous;
       previous = group.end;
       groups.push(group);
+    }
+    if let Some((dst, to, from)) = recursive {
+      if dst != next_slot || outside.contains(dst) {
+        return None;
+      }
+      let mut closure = from.clone();
+      if let [Closure {
+        recursive_declaration,
+        ..
+      }] = closure.as_mut_slice()
+      {
+        *recursive_declaration = true;
+      }
+      groups.push(PreparedDeclarations {
+        start: index,
+        end: index + 1,
+        bindings: vec![bit(dst)],
+        setup: vec![Stmt::Set(to.clone(), closure)],
+      });
+      next_slot += 1;
     }
     // This closure can capture the earlier binding and initialize the
     // next one. Its store then belongs to the next declaration group.

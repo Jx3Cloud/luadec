@@ -1427,7 +1427,7 @@ impl Render<'_> {
       }
     }
     if let Some((first, rest)) = body.split_first() {
-      if first.local_initializer() == Some(slots) {
+      if first.local_initializer() == Some(slots) && n.can_initialize(first, slots) {
         self.statement(first, n, &inner, id, level, true)?;
         return Ok((inner, rest));
       }

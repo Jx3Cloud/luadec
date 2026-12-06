@@ -65,6 +65,7 @@ pub(crate) enum Expr {
     base: usize,
     prototype: usize,
     captures: Vec<Capture>,
+    recursive_declaration: bool,
   },
 }
 
@@ -151,7 +152,9 @@ impl Stmt {
     })?;
     (slots != Registers::EMPTY
       && slots.count() == targets.len()
-      && values.iter().all(|v| v.reads() & slots == Registers::EMPTY))
+      && (values.iter().all(|v| v.reads() & slots == Registers::EMPTY)
+        || matches!((targets.as_slice(), values.as_slice()),
+          ([Expr::Reg(dst)], [Expr::Closure { base, recursive_declaration: true, .. }]) if dst == base)))
     .then_some(slots)
   }
 
@@ -3322,6 +3325,7 @@ impl<'a> Lift<'a> {
             base: a,
             prototype: bx,
             captures: up,
+            recursive_declaration: false,
           })
         }
         37 if b == 0 => {

@@ -420,8 +420,9 @@ impl Lift<'_> {
       && !stored_test
       && self.optimization == OptimizationLevel::Roundtrip
       && join < end
-      && !self.live_at(join).contains(dst)
-      && self.fallback_reserves_slot(join, end, dst);
+      && (!self.live_at(join).contains(dst) && self.fallback_reserves_slot(join, end, dst)
+        || self.all_captures.contains(dst)
+          && matches!(self.ins(join), Some((36, base, ..)) if base == dst + 1));
     if dst >= self.f.signature[3] as usize
       || self.crosses_loop_header(first, join)
       || (tail.is_none() && single_test_in_place && !stored_test && !reserved_result)

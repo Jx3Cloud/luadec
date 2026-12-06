@@ -3608,6 +3608,56 @@ fn solver_keeps_a_negation_inside_its_guarded_update() -> Result<()> {
 }
 
 #[test]
+fn preserves_outer_declarations_across_a_recursive_closure_scope() -> Result<()> {
+  let sample = r#"
+    function Install()
+      local exports = {}
+      local transform, walk, pick, read
+      do
+        local apply = Preferred or Fallback
+        local function bracket(value) return "[" .. value .. "]" end
+        local function format(value) return bracket(value * 2) end
+        local function applyFormat(value) return apply(format(value)) end
+        function transform(value) return applyFormat(value) end
+        local function repeatFormat(n)
+          if n <= 1 then return format(n) end
+          return repeatFormat(n - 1) .. format(n)
+        end
+        function walk(n) return apply(repeatFormat(n)) end
+      end
+      exports.transform = transform
+      exports.walk = walk
+      local config = MakeConfig()
+      function pick() return config.key end
+      function read() return config.name end
+      exports.pick = pick
+      exports.read = read
+      return exports
+    end
+  "#;
+  let exercise = r#"
+    Preferred = function(value) return "preferred:" .. value end
+    Fallback = function(value) return "fallback:" .. value end
+    local config = {key = 3, name = "first"}
+    function MakeConfig() return config end
+    local first = Install()
+    Preferred = nil
+    config = {key = 7, name = "second"}
+    local second = Install()
+    assert(first.transform(8) == "preferred:[16]")
+    assert(first.walk(3) == "preferred:[2][4][6]")
+    assert(second.transform(4) == "fallback:[8]")
+    assert(second.walk(2) == "fallback:[2][4]")
+    config.key = 11
+    assert(first.pick() == 3 and first.read() == "first")
+    assert(second.pick() == 11 and second.read() == "second")
+    return first.walk(4) .. "/" .. second.read()
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
   let sample = r#"
     function Arrive(world, guest)
