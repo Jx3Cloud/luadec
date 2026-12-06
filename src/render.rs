@@ -54,6 +54,7 @@ enum LayoutChoice {
   ContinueGuard(bool, usize),
   GuardFallback(usize, usize),
   RetainOperand(usize),
+  RetainStoredOperand(usize),
   ReuseLocals,
   SharedContinuation(bool),
   SharedContinuationGuard,
@@ -992,6 +993,9 @@ impl Render<'_> {
       {
         continue;
       }
+      if self.choices.is_some() && self.render_stored_operand(stmt, n, &mut scope, id, level)? {
+        continue;
+      }
       let s = &scope;
       let declared = s.locals | n.cells;
       if self.choices.is_some() && self.render_retained_operand(&body[index..], n, s, id, level)? {
@@ -1370,6 +1374,9 @@ impl Render<'_> {
       if self.choices.is_some()
         && self.render_continuing_guard(&body[index..], n, &mut scope, id, level)?
       {
+        continue;
+      }
+      if self.choices.is_some() && self.render_stored_operand(stmt, n, &mut scope, id, level)? {
         continue;
       }
       if self.choices.is_some()
@@ -2090,6 +2097,44 @@ impl Render<'_> {
     }
     self.branch(shared.otherwise, n, s, id, inner)?;
     self.line(level, "until true");
+    Ok(true)
+  }
+
+  fn render_stored_operand(
+    &mut self,
+    stmt: &Stmt,
+    n: &Node,
+    s: &mut Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let Stmt::Set(targets, values) = stmt else {
+      return Ok(false);
+    };
+    let ([target], [value]) = (targets.as_slice(), values.as_slice()) else {
+      return Ok(false);
+    };
+    let declared = s.locals | n.cells;
+    if stmt.free_registers() & !declared != Registers::EMPTY {
+      return Ok(false);
+    }
+    let Some(saved) = operand::stored_value_slot(target, value, &n.f.code) else {
+      return Ok(false);
+    };
+    if saved >= s.regs.len()
+      || (declared | n.captured).contains(saved)
+      || self
+        .choose(stmt, LayoutChoice::RetainStoredOperand(saved), id)
+        .is_none()
+    {
+      return Ok(false);
+    }
+    let name = s.register(saved)?.read();
+    let initial = self.expr(value, n, s, id, level)?;
+    self.line(level, &format!("local {name} = {initial}"));
+    s.locals |= slot(saved);
+    let lhs = self.expr(target, n, s, id, level)?;
+    self.line(level, &format!("{lhs} = {name}"));
     Ok(true)
   }
 

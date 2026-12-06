@@ -34,8 +34,64 @@ fn receiver_write(word: u32, base: usize, receiver: &Expr) -> bool {
         && register_or_constant(key).is_none_or(|rk| rk == c)
     }
     (28, Expr::Call(_, _, result) | Expr::Method(_, _, _, result)) => c == 2 && *result == base,
+    (10, Expr::Table { base: result, .. }) => *result == base,
     _ => false,
   }
+}
+
+fn expression_base(value: &Expr) -> Option<usize> {
+  match value {
+    Expr::Call(_, _, base) | Expr::Method(_, _, _, base) | Expr::Table { base, .. } => Some(*base),
+    _ => None,
+  }
+}
+
+fn stores_value(word: u32, target: &Expr, source: usize) -> bool {
+  match (fields(word), target) {
+    ((0, a, b, ..), Expr::Reg(dst) | Expr::RetainedLocal(dst)) => a == *dst && b == source,
+    ((7, a, _, _, bx), Expr::Global(dst)) => a == source && bx == *dst,
+    ((8, a, b, ..), Expr::Up(dst)) => a == source && b == *dst,
+    ((9, a, b, c, _), Expr::Field(receiver, key)) => {
+      c == source
+        && register_or_constant(receiver) == Some(a)
+        && register_or_constant(key) == Some(b)
+    }
+    _ => false,
+  }
+}
+
+fn keeps_slot(code: &[u32], next: usize, slot: usize) -> bool {
+  match code.get(next).copied().map(fields) {
+    Some((0..=6 | 10..=21 | 28 | 36 | 37, a, ..)) => a == slot + 1,
+    Some((23..=26, ..)) => super::guard::reserves_tested_slot(code, next, slot),
+    _ => false,
+  }
+}
+
+fn prepares_slot(code: &[u32], value: &Expr, slot: usize) -> bool {
+  // The producer can precede stores into the new table or the evaluation of
+  // a field's RHS. Stop at the most recent write into the operand's slot.
+  code
+    .iter()
+    .rev()
+    .copied()
+    .take_while(|word| !matches!(word & 63, 22..=27 | 29..=33 | 35..=37))
+    .find(|word| matches!(fields(*word), (0..=6 | 10..=21 | 28, dst, ..) if dst == slot))
+    .is_some_and(|word| receiver_write(word, slot, value))
+}
+
+pub(super) fn stored_value_slot(target: &Expr, value: &Expr, code: &[u32]) -> Option<usize> {
+  let slot = expression_base(value)?;
+  code
+    .iter()
+    .copied()
+    .enumerate()
+    .any(|(pc, word)| {
+      stores_value(word, target, slot)
+        && keeps_slot(code, pc + 1, slot)
+        && prepares_slot(&code[..pc], value, slot)
+    })
+    .then_some(slot)
 }
 
 /// A field lookup or length can write a lower local while its receiver or

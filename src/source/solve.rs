@@ -103,6 +103,8 @@ pub fn solve_roundtrip(
           root = alternate;
           sites = alternate_sites;
           differences = next;
+          result.source = source;
+          result.compiled = compiled;
         }
       }
     }
@@ -120,6 +122,9 @@ pub fn solve_roundtrip(
   }
   let mut selected = Vec::new();
   for (prototype, sites) in groups {
+    if result.attempts == COMPILATION_BUDGET {
+      break;
+    }
     if !differences.contains(prototype) {
       continue;
     }
@@ -146,15 +151,16 @@ pub fn solve_roundtrip(
         });
       }
       if !next.contains(prototype) && next.is_subset(&differences) {
+        result.source = source;
+        result.compiled = compiled;
         improved = Some((trial, next));
         break;
       }
     }
-    let Some((next_choices, next_differences)) = improved else {
-      return Ok(result);
-    };
-    selected = next_choices;
-    differences = next_differences;
+    if let Some((next_choices, next_differences)) = improved {
+      selected = next_choices;
+      differences = next_differences;
+    }
   }
   Ok(result)
 }

@@ -5270,6 +5270,112 @@ fn solves_locals_that_end_before_register_reuse() -> Result<()> {
 }
 
 #[test]
+fn solves_setters_with_locals_live_after_the_store() -> Result<()> {
+  let sample = r#"
+    local stored
+
+    function SaveNumber(number)
+      local record = {number = number}
+      stored = record
+      Signal("number")
+    end
+
+    function GetNumber()
+      return stored.number
+    end
+
+    function SaveRecord(receiver, a, b)
+      local row = {x = a, y = b}
+      receiver.record = row
+      Signal("record")
+    end
+
+    function Replace(target, id)
+      local result = Allocate(id)
+      target = result
+      Signal("replace")
+      return target
+    end
+
+  "#;
+  let exercise = r#"
+    local events = {}
+    local function add(event) events[#events + 1] = event end
+    local receiver = setmetatable({}, {
+      __newindex = function(_, key, record)
+        assert(key == "record" and record.x == 4 and record.y == 8)
+        add("store")
+      end,
+    })
+    function Signal(name) add(name) end
+    function Allocate(id) add("allocate"); return {id = id} end
+    SaveRecord(receiver, 4, 8)
+    assert(Replace(receiver, 12).id == 12)
+    SaveNumber(7)
+    assert(GetNumber() == 7)
+    local result = table.concat(events, ",")
+    assert(result == "store,record,allocate,replace,number")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let result = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(result.source)?;
+  assert!(result.solved, "{source}");
+  compare_executable(&chunk.main, &result.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
+fn keeps_verified_source_when_an_earlier_prototype_cannot_roundtrip() -> Result<()> {
+  let lua = Lua::new();
+  let sample = r#"
+    function First(receiver, value)
+      local record = {number = value}
+      receiver.first = record
+      Signal("first")
+    end
+    function Second(receiver, value)
+      local record = {number = value}
+      receiver.second = record
+      Signal("second")
+    end
+    function Done()
+      return true
+    end
+  "#;
+  let compile = |source: &[u8]| Chunk::decode(&lua.load(source).into_function()?.dump(true));
+  let mut chunk = compile(sample.as_bytes())?;
+  // The executable can carry an unused constant that the compiler will
+  // never intern when it reads a reconstruction of these instructions.
+  chunk.main.children[0]
+    .constants
+    .push(Constant::String(b"unused constant".to_vec()));
+  let result = solve_roundtrip(&chunk, compile)?;
+  let source = String::from_utf8(result.source)?;
+  assert!(!result.solved && result.attempts >= 2, "{source}");
+  assert!(chunk.main.children[0].constants != result.compiled.main.children[0].constants);
+  for i in [1, 2] {
+    compare_executable(
+      &chunk.main.children[i],
+      &result.compiled.main.children[i],
+      &source,
+    );
+  }
+  compare_executable(
+    &result.compiled.main,
+    &compile(source.as_bytes())?.main,
+    &source,
+  );
+  Ok(())
+}
+
+#[test]
 fn solves_shared_guard_continuations_once() -> Result<()> {
   let sample = r#"
     function Decide(config, probe, record)
@@ -6121,7 +6227,16 @@ fn solves_a_terminal_loop_return_with_iteration_locals() -> Result<()> {
   let source = String::from_utf8(solved.source)?;
   assert!(solved.solved, "{source}");
   assert_eq!(source.matches("while true do").count(), 2, "{source}");
-  assert!(source.contains("local receiver"), "{source}");
+  let (receiver, _) = source
+    .lines()
+    .find(|line| line.contains(":Lookup(\"first\")"))
+    .and_then(|line| line.trim().strip_prefix("local "))
+    .and_then(|declaration| declaration.split_once(" = "))
+    .with_context(|| source.clone())?;
+  assert!(
+    source.contains(&format!("{receiver}.value = position")),
+    "{source}"
+  );
   compare_executable(&input.main, &solved.compiled.main, &source);
   assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
   Ok(())
