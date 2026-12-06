@@ -1598,15 +1598,47 @@ impl<'a> Lift<'a> {
       _ => None,
     }
   }
-  fn terminal_assignment_base(&self, pc: usize, next: usize) -> Option<usize> {
+  fn assignment_successor(&self, mut next: usize, end: usize) -> (usize, Registers, bool) {
+    let mut reads = Registers::EMPTY;
+    let mut constant_stores = true;
+    let limit = end.min(next + 32);
+    // These stores can run between two operand frames without allocating.
+    // Remember their operands to rule out reuse across a live temporary.
+    while next < limit {
+      match self.ins(next) {
+        Some((7 | 8, value, ..)) => {
+          reads |= slot(value);
+          constant_stores = false;
+        }
+        Some((9, table, key, value, _)) => {
+          reads |= slot(table) | slot(key) | slot(value);
+          constant_stores &= value >= 256;
+        }
+        _ => break,
+      }
+      next += 1;
+    }
+    (next, reads, constant_stores)
+  }
+  fn terminal_assignment_base(&self, pc: usize, next: usize, end: usize) -> Option<usize> {
     let base = match self.ins(pc)? {
       (9, _, _, source, _) if source < 256 => source,
       (7 | 8, source, ..) => source,
       _ => return None,
     };
+    let existing = |operand| operand < base || operand >= 256;
+    if next == end {
+      return Some(base);
+    }
     match self.ins(next)? {
       (30, _, 1, ..) => Some(base),
       (30, returned, 2, ..) if returned < base => Some(base),
+      // An edge leaving a block may consume no temporary registers. The
+      // staged source of the final store supplies a candidate in this case.
+      (22, ..) if self.target(next)? >= end => Some(base),
+      (23..=25, _, left, right, _) if existing(left) && existing(right) => Some(base),
+      (26, tested, ..) if tested < base => Some(base),
+      (31 | 33 | 35, ..) => Some(base),
       _ => None,
     }
   }
@@ -3245,12 +3277,43 @@ impl<'a> Lift<'a> {
       let raw_setup = operand_setup && matches!(stmt, Stmt::Set(..));
       let raw_assignment = self.optimization == OptimizationLevel::Roundtrip && raw_setup;
       self.push_statement(&mut body, stmt, next, end);
-      if raw_assignment && matches!(op, 0 | 7..=9) && next < end {
-        let reused = self.assignment_reuse_base(next, end, false);
+      if raw_assignment
+        && matches!(op, 0 | 7..=9)
+        && matches!(body.last(), Some(Stmt::Set(_, values)) if matches!(values.as_slice(), [Reg(_)]))
+      {
+        let (following, reads, constant_stores) = self.assignment_successor(next, end);
+        let eligible = |base: &usize| reads & !Registers::below(*base) == Registers::EMPTY;
+        let reused = (following < end)
+          .then(|| {
+            self
+              .assignment_reuse_base(following, end, false)
+              .or_else(|| {
+                (following != next)
+                  .then(|| self.prepared_assignment_base(following, end))
+                  .flatten()
+              })
+          })
+          .flatten()
+          .filter(eligible);
         let ordered_stores = || {
-          self
-            .terminal_assignment_base(pc, next)
-            .or_else(|| self.assignment_reuse_base(next, end, true))
+          // Without a following allocation, register-valued stores may
+          // still be consuming earlier results of this same assignment.
+          constant_stores
+            .then(|| self.terminal_assignment_base(pc, following, end))
+            .flatten()
+            .or_else(|| {
+              if following >= end {
+                return None;
+              }
+              self
+                .assignment_reuse_base(following, end, true)
+                .or_else(|| self.prepared_assignment_base(following, end))
+                .or_else(|| match self.ins(following)? {
+                  (36, base, ..) => Some(base),
+                  _ => None,
+                })
+            })
+            .filter(eligible)
         };
         if let Some(base) = reused.or_else(ordered_stores) {
           if let Some((start, stores)) =

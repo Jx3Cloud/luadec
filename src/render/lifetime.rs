@@ -250,6 +250,43 @@ pub(super) fn branch_rebindings(
   (!later.is_empty()).then_some((initializers, later))
 }
 
+pub(super) fn iteration_locals(
+  stmt: &Stmt,
+  following: &[Stmt],
+  needed: Registers,
+) -> Option<(Registers, Vec<*const Stmt>)> {
+  if needed == Registers::EMPTY {
+    return None;
+  }
+  let (first_free, bounds, body) = match stmt {
+    Stmt::For(first, bounds, body, _) => (first + 1, bounds, body),
+    Stmt::Each(first, count, bounds, body, _) => (first + count, bounds, body),
+    _ => return None,
+  };
+  let occupied = bounds
+    .iter()
+    .fold(Registers::below(first_free), |used, value| {
+      used | value.reads()
+    });
+  let occupied = following
+    .iter()
+    .fold(occupied, |used, stmt| used | stmt.free_registers());
+  let available = needed & !occupied;
+  let mut moved = Registers::EMPTY;
+  let mut sites = Vec::new();
+  for r in (first_free..256).filter(|&r| available.contains(r)) {
+    let before = sites.len();
+    // Each iteration can declare its own local only if every use follows
+    // an initializer inside that iteration's body or one of its branches.
+    if lexical_initializer_sites(body, slot(r), &mut sites) && sites.len() > before {
+      moved |= slot(r);
+    } else {
+      sites.truncate(before);
+    }
+  }
+  (!sites.is_empty()).then_some((moved, sites))
+}
+
 fn rebound_before_read(body: &[Step<'_>], mut released: Registers) -> bool {
   for step in body {
     released &= !step.bindings;

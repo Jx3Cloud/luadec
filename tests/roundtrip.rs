@@ -8263,6 +8263,153 @@ fn reuses_the_operand_slots_of_adjacent_indexed_assignments() -> Result<()> {
 }
 
 #[test]
+fn recovers_indexed_assignments_before_stores_and_block_exits() -> Result<()> {
+  let sample = r#"
+    function Place(frame, x, y, offset)
+      frame.x, frame.y = x, y + offset
+      frame.visible = true
+      Notify(frame)
+    end
+
+    function Track(target, source, enabled)
+      if enabled then
+        target.left, target.right = source.min, source.max
+      else
+        Notify(target)
+      end
+      return target
+    end
+
+    function Fill(rows, source)
+      for i = 1, #rows do
+        local row = rows[i]
+        row.left, row.right = source.values.min, source.values.max
+      end
+    end
+
+    function Each(rows, source)
+      for _, row in ipairs(rows) do
+        row.left, row.right = source.values.min, source.values.max
+      end
+    end
+
+    function Toggle(target, source, condition)
+      target.left, target.right = source.min, source.max
+      if condition == 5 then Notify(target) end
+      return target
+    end
+
+    function Stage(target, source)
+      target.left, target.right = source.min, source.max
+      target.width, target.height = source.width, source.height
+      target.visible = true
+    end
+
+    function StoreMany(target, a, b, c, d, e)
+      target[1], target[2], target[3], target[4], target[5] = a, b, c, d, e
+    end
+
+    function Connect(target, source)
+      do
+        local handle = target:Open()
+        target.action = function() return handle end
+        target.left, target.right = source.min, source.max
+      end
+      Notify(target)
+      return target
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function add(...) trace[#trace + 1] = table.concat({...}, ":") end
+    local state = {Open = function() add("open"); return "handle" end}
+    local target = setmetatable({}, {
+      __index = state,
+      __newindex = function(_, key, value)
+        if type(value) == "function" then add(key, "function")
+        else add(key, tostring(value)) end
+        state[key] = value
+      end,
+    })
+    local values = setmetatable({}, {
+      __index = function(_, key)
+        add("read", key)
+        return ({min = 4, max = 9, width = 16, height = 27})[key]
+      end,
+    })
+    local source = setmetatable({values = values}, {__index = values})
+    function Notify(frame) assert(frame == target); add("notify") end
+    Place(target, 16, 4, 2)
+    assert(target.x == 16 and target.y == 6 and target.visible)
+    assert(Track(target, source, false) == target)
+    assert(Track(target, source, true) == target)
+    Fill({target, target}, source)
+    Each({target, target}, source)
+    Toggle(target, source, 5)
+    Stage(target, source)
+    StoreMany(target, 2, 4, 6, 8, 10)
+    assert(Connect(target, source) == target and target.action() == "handle")
+    assert(target.left == 4 and target.right == 9 and target.width == 16 and target.height == 27)
+    local result = table.concat(trace, ",")
+    assert(result:find("x:16", 1, true) and result:find("y:6,x:16,visible:true,notify", 1, true))
+    assert(result:find("read:min,read:max,right:9,left:4", 1, true))
+    assert(result:find("5:10,4:8,3:6,2:4,1:2", 1, true))
+    return result
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
+fn solves_loop_locals_that_first_initialize_inside_a_branch() -> Result<()> {
+  let sample = r#"
+    function Decode(str)
+      local result = {}
+      local value = 0
+      for i = 1, #str do
+        local digit = string.byte(str, i) - 31
+        if digit < 1 or digit >= 85 then return nil, i end
+        value = value * 85 + digit
+        if i % 5 == 0 then
+          local divisor = 16777216
+          while divisor ~= 0 do
+            local byte = math.floor(value / divisor) % 256
+            table.insert(result, byte)
+            divisor = math.floor(divisor / 256)
+          end
+          value = 0
+        end
+      end
+      return result
+    end
+  "#;
+  let exercise = r#"
+    local partial = Decode("0123")
+    assert(#partial == 0)
+    local invalid, position = Decode("012" .. string.char(1) .. "4")
+    assert(invalid == nil and position == 4)
+    local block = Decode("01234")
+    local repeated = Decode("0123401234")
+    assert(#block == 4 and #repeated == 8)
+    local once = table.concat(block, ",")
+    assert(table.concat(repeated, ",") == once .. "," .. once)
+    return once
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let result = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(result.source)?;
+  assert!(result.solved, "{source}");
+  compare_executable(&chunk.main, &result.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn generated_parallel_assignments_preserve_call_and_vararg_arity() -> Result<()> {
   let exercise = r##"
     local trace = {}

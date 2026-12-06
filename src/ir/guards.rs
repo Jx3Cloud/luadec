@@ -2,7 +2,7 @@
 //! Operand preparation can move into a short-circuit expression only if its
 //! temporary writes cannot be observed after either edge.
 use super::{binary, negate, rk, Constant, Expr, Lift, OptimizationLevel, Stmt};
-use crate::registers::{slot, Registers};
+use crate::registers::{range, slot, Registers};
 use std::collections::BTreeSet;
 
 const MAX_GUARD_TERMS: usize = 64;
@@ -659,13 +659,25 @@ impl Lift<'_> {
   }
 
   pub(super) fn prepared_value_base(&self, start: usize, end: usize) -> Option<usize> {
-    let (first, base, ..) = self.ins(start)?;
+    self.prepared_base(start, end, false)
+  }
+
+  pub(super) fn prepared_assignment_base(&self, start: usize, end: usize) -> Option<usize> {
+    self.prepared_base(start, end, true)
+  }
+
+  fn prepared_base(&self, start: usize, end: usize, staged_stores: bool) -> Option<usize> {
+    let (first, base, last, ..) = self.ins(start)?;
     if !super::values::value_instruction(self.f.code[start]) {
       return None;
     }
     let roundtrip = self.optimization == OptimizationLevel::Roundtrip;
     let mut constructor_slots = Registers::EMPTY;
-    let mut prepared = Registers::EMPTY;
+    let mut prepared = if staged_stores && first == 3 {
+      range(base, last + 1)
+    } else {
+      Registers::EMPTY
+    };
     let mut fallback_jump = None;
     for pc in start + 1..end.min(start + 32) {
       if fallback_jump == Some(pc) {
@@ -687,6 +699,11 @@ impl Lift<'_> {
       let indexed_store = roundtrip && op == 9 && dest < base && uses_base;
       if tested || indexed_store || dest == base && (call || computed_return || store) {
         return Some(base);
+      }
+      if staged_stores && op == 9 && dest < base && ready(count) && ready(other) {
+        // A parallel indexed assignment may write another result first.
+        // Its last store still consumes the value at the start of the frame.
+        continue;
       }
       if roundtrip && op == 28 && self.parallel_field_stores_use_base(pc, end, base, prepared) {
         return Some(base);
@@ -723,7 +740,11 @@ impl Lift<'_> {
         break;
       }
       if (op != 28 || other == 2) && (op != 37 || count == 2) {
-        prepared |= slot(dest);
+        prepared |= if staged_stores && op == 3 {
+          range(dest, count + 1)
+        } else {
+          slot(dest)
+        };
       }
       // A lower destination can reuse the temporaries above it.
       constructor_slots &= Registers::below(dest);

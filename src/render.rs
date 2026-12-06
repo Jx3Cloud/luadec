@@ -55,6 +55,7 @@ enum LayoutChoice {
   DeferLocals,
   GuardFallback(usize, usize),
   InitializeGuardResult(bool, usize),
+  IterationLocals,
   RebindBranchLocal(usize),
   RetainOperand(usize),
   RetainStoredOperand(usize),
@@ -1057,6 +1058,17 @@ impl Render<'_> {
         }
         if let Some((slots, initializers)) = branch_locals(stmt, &body[index + 1..], needed) {
           if self.choose(stmt, LayoutChoice::BranchLocals, id).is_some() {
+            needed &= !slots;
+            self.scoped_initializers.extend(initializers);
+          }
+        }
+        if let Some((slots, initializers)) =
+          lifetime::iteration_locals(stmt, &body[index + 1..], needed)
+        {
+          if self
+            .choose(stmt, LayoutChoice::IterationLocals, id)
+            .is_some()
+          {
             needed &= !slots;
             self.scoped_initializers.extend(initializers);
           }
