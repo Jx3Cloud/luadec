@@ -3658,6 +3658,60 @@ fn preserves_outer_declarations_across_a_recursive_closure_scope() -> Result<()>
 }
 
 #[test]
+fn solver_recovers_unused_locals_before_field_closures() -> Result<()> {
+  let sample = r#"
+    function InstallGlobal(prefix)
+      Notify(prefix)
+      local width, height = 1920, 1080
+      function Receiver.describe(value) return prefix .. value end
+      function Receiver.greet(value) return prefix .. " hello " .. value end
+    end
+
+    local captured = {}
+    function InstallCaptured(suffix)
+      Notify(suffix)
+      local discarded = "unused"
+      function captured.describe(value) return value .. suffix end
+      return captured
+    end
+  "#;
+  let exercise = r#"
+    Receiver = {}
+    local events = {}
+    function Notify(value) events[#events + 1] = value end
+    InstallGlobal("first:")
+    local receiver = InstallCaptured(":last")
+    assert(Receiver.describe("value") == "first:value")
+    assert(Receiver.greet("value") == "first: hello value")
+    assert(events[1] == "first:" and events[2] == ":last")
+    return receiver.describe("value")
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
+fn solver_keeps_field_allocation_above_a_lower_store() -> Result<()> {
+  let sample = r#"
+    function Install()
+      local receiver = {}
+      Publish(receiver)
+      local unused = 5
+      receiver.flag = 17
+      function receiver.finish(value) return value + 2 end
+      return receiver
+    end
+  "#;
+  let exercise = r#"
+    local published
+    function Publish(receiver) published = receiver end
+    local result = Install()
+    assert(result == published and result.flag == 17)
+    return tostring(result.finish(result.flag))
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
 fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
   let sample = r#"
     function Arrive(world, guest)

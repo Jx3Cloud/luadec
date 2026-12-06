@@ -2472,7 +2472,20 @@ fn attach_exported_table(body: &mut Vec<Stmt>) {
   }
 }
 
-fn global_field_closure_start(body: &[Stmt], capture: usize, pins: Live) -> Option<usize> {
+fn preceding_scalar_initializers(body: &[Stmt], start: usize, base: usize, pins: Live) -> usize {
+  let count = body[..start].iter().rev().zip((0..base).rev())
+    .take_while(|(stmt, slot)| !pins.contains(*slot) && matches!(stmt, Stmt::Set(to, from)
+      if matches!((to.as_slice(), from.as_slice()), ([Reg(r)], [K(_) | Bool(_) | Nil]) if r == slot)))
+    .count();
+  start - count
+}
+
+fn loaded_field_closure_start(
+  body: &[Stmt],
+  capture: usize,
+  pins: Live,
+  try_register_lifetimes: bool,
+) -> Option<usize> {
   let [Stmt::Set(result, value), Stmt::Set(target, source)] = body.get(capture..capture + 2)?
   else {
     return None;
@@ -2509,9 +2522,24 @@ fn global_field_closure_start(body: &[Stmt], capture: usize, pins: Live) -> Opti
   };
   // Keep the lookup and store together before later captures can pin the
   // same register for an unrelated local.
-  matches!(&body[start], Stmt::Set(target, value)
-    if matches!((target.as_slice(), value.as_slice()), ([Reg(slot)], [Global(_)]) if slot == receiver))
-  .then_some(start)
+  let (Reg(slot), value) = single_store(&body[start])? else {
+    return None;
+  };
+  if slot != receiver
+    || !(matches!(value, Global(_)) || try_register_lifetimes && matches!(value, Up(_)))
+  {
+    return None;
+  }
+  // Keep adjacent declarations in this window when the loaded receiver
+  // is the first temporary above them. A computed key can reserve another.
+  let temporaries = capture - start;
+  Some(
+    if try_register_lifetimes && *closure == receiver + temporaries {
+      preceding_scalar_initializers(body, start, *receiver, pins)
+    } else {
+      start
+    },
+  )
 }
 
 fn arithmetic_closure_start(body: &[Stmt], capture: usize, pins: Live) -> Option<usize> {
@@ -2552,7 +2580,7 @@ fn capture_setup_start(
   body: &[Stmt],
   capture: usize,
   pins: Live,
-  optimization: OptimizationLevel,
+  settings: &Simplification<'_>,
 ) -> usize {
   // A folded call already contains its capture and the allocation that
   // separates its arguments from the locals below them.
@@ -2565,7 +2593,9 @@ fn capture_setup_start(
       && matches!(store, Some((Global(_) | Up(_), Reg(slot))) if results.contains(*slot));
     return capture + 1 + usize::from(stores_result);
   }
-  if let Some(start) = global_field_closure_start(body, capture, pins) {
+  if let Some(start) =
+    loaded_field_closure_start(body, capture, pins, settings.try_register_lifetimes)
+  {
     return start;
   }
   if let Some(start) = arithmetic_closure_start(body, capture, pins) {
@@ -2594,7 +2624,7 @@ fn capture_setup_start(
     field.as_slice(),
     source.as_slice(),
   ) {
-    if optimization == OptimizationLevel::Roundtrip
+    if settings.optimization == OptimizationLevel::Roundtrip
       && !pins.contains(*local)
       && *base == *local + 1
       && closure == base
@@ -2602,11 +2632,7 @@ fn capture_setup_start(
     {
       // Adjacent scalar declarations reserve the slots below the allocation.
       // Keep the entire consecutive group with the closure store.
-      let adjacent = body[..start].iter().rev().zip((0..*local).rev())
-        .take_while(|(stmt, slot)| !pins.contains(*slot) && matches!(stmt, Stmt::Set(to, from)
-          if matches!((to.as_slice(), from.as_slice()), ([Reg(r)], [K(_) | Bool(_) | Nil]) if r == slot)))
-        .count();
-      return start - adjacent;
+      return preceding_scalar_initializers(body, capture, *base, pins);
     }
   }
   capture
@@ -2852,7 +2878,7 @@ pub fn block(
           {
             i + 1
           }
-          _ => capture_setup_start(body, i, pins, optimization),
+          _ => capture_setup_start(body, i, pins, &settings),
         };
         if segments
           .last()
@@ -4518,7 +4544,7 @@ fn simplify_capture_scope(
     if let Some(first) = body
       .iter()
       .position(|stmt| new_captures(stmt) & fresh_captures != Live::EMPTY)
-      .map(|index| capture_setup_start(body, index, pins, settings.optimization))
+      .map(|index| capture_setup_start(body, index, pins, settings))
       .filter(|&index| index > 0)
     {
       // Finish initializers while fresh bindings are still private, then
@@ -5059,6 +5085,26 @@ fn simplify_with_prepared_suffix(
                 .rev()
                 .find(|(stmt, _)| !uses_only_lower_registers(stmt, *r, cells))
                 .map(|(stmt, _)| stmt);
+              // The field's receiver is evaluated before its value. A global
+              // or upvalue uses one temporary above the enclosing locals.
+              let before_field_allocation = try_register_lifetimes
+                && preserve_slot
+                && next_write.is_some_and(|stmt| {
+                  let Some((Field(receiver, key), Table { base, .. } | Closure { base, .. })) =
+                    single_store(stmt)
+                  else {
+                    return false;
+                  };
+                  let next = *r + 1;
+                  lower_rk(key, next, cells)
+                    && match receiver.as_ref() {
+                      Reg(owner) | RetainedLocal(owner) => {
+                        *owner < next && !cells.contains(*owner) && *base == next
+                      }
+                      Global(_) | Up(_) => *base == next + 1,
+                      _ => false,
+                    }
+                });
               let initialized_before_assignment = preserve_slot && (
                 keep_unused_initializers && next_write.is_some_and(|stmt| {
                   stmt.local_initializer() == Some(bit(*r))
@@ -5242,6 +5288,7 @@ fn simplify_with_prepared_suffix(
                 && !assigned_result
                 && !preserve_local_write
                 && !adjacent_local
+                && !before_field_allocation
                 && !clears_local
                 && !initialized_before_effect
                 && !between_calls
