@@ -4799,6 +4799,95 @@ fn solves_shared_short_circuit_fallbacks_and_retains_concat_operands() -> Result
 }
 
 #[test]
+fn keeps_an_assigned_call_result_as_the_following_field_receiver() -> Result<()> {
+  let sample = r#"
+    function Update(enabled, receiver, build, key, value)
+      if enabled then
+        receiver = build()
+        receiver[key] = value
+      end
+      return value
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local receiver = { field = 7 }
+    local replacement = setmetatable({}, { __newindex = function(t, key, value)
+      trace[#trace + 1] = key .. ':' .. value
+      rawset(t, key, value)
+    end })
+    local function build()
+      trace[#trace + 1] = "build"
+      return replacement, receiver
+    end
+    assert(Update(false, receiver, build, "field", 9) == 9)
+    assert(replacement.field == nil and receiver.field == 7)
+    assert(Update(true, receiver, build, "field", 19) == 19)
+    assert(replacement.field == 19 and receiver.field == 7)
+    local calls = table.concat(trace, ",")
+    assert(calls == "build,field:19")
+    return calls
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn solves_separate_logical_assignments_and_guards_before_else() -> Result<()> {
+  let sample = r#"
+    function Initialize(mode, obj)
+      local selected = obj.first or obj.second
+      selected = selected or obj.third
+      if mode == 1 then return selected end
+      return selected, selected
+    end
+
+    function Update(mode, obj, read, value)
+      if mode == 1 then
+        if not value then value = obj.first end
+      elseif mode == 2 then
+        value = read("other")
+      end
+      return value or 0
+    end
+  "#;
+  let exercise = r#"
+    local calls, values = {}, { first = false, second = "second", third = "third" }
+    local obj = setmetatable({}, { __index = function(_, key)
+      calls[#calls + 1] = key
+      return values[key]
+    end })
+    local function read(key)
+      calls[#calls + 1] = key
+      return 12, 24
+    end
+    local first, second = Initialize(0, obj)
+    assert(first == "second" and second == first)
+    values.second = nil
+    assert(Initialize(1, obj) == "third")
+    assert(Update(1, obj, read, 7) == 7)
+    assert(Update(1, obj, read, false) == 0)
+    assert(Update(2, obj, read, true) == 12)
+    assert(Update(0, obj, read, "old") == "old")
+    local log = table.concat(calls, ",")
+    assert(log == "first,second,first,second,third,first,other")
+    return log
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved && solved.attempts >= 2, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn solves_shared_terminal_guards_with_and_without_an_explicit_else() -> Result<()> {
   let exercise = r#"
     local trace = {}

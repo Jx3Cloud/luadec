@@ -34,6 +34,8 @@ pub(crate) struct RenderSite(*const Stmt, LayoutChoice);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayoutChoice {
   BranchLocals,
+  GuardedAssignment,
+  LogicalInitializer(usize),
   Receiver,
   ReturningLoop,
   ReuseLocals,
@@ -273,6 +275,59 @@ fn logical_terms<'a>(value: &'a Expr, operator: &str, out: &mut Vec<&'a Expr>) {
     }
   }
   out.push(value);
+}
+
+fn guarded_assignment(stmt: &Stmt) -> Option<(usize, &'static str, &Expr, bool)> {
+  use Expr::{Binary, Reg, RetainedLocal, Unary};
+  match stmt {
+    Stmt::Set(lhs, rhs) => match (lhs.as_slice(), rhs.as_slice()) {
+      ([Reg(dst)], [Binary(op @ ("and" | "or"), left, right, _)]) if matches!(left.as_ref(), Reg(src) | RetainedLocal(src) if src == dst) => {
+        Some((*dst, *op, right, true))
+      }
+      _ => None,
+    },
+    Stmt::If(test, yes, no) => {
+      let (assignment, sense) = match (yes.as_slice(), no.as_slice()) {
+        ([stmt], []) => (stmt, true),
+        ([], [stmt]) => (stmt, false),
+        _ => return None,
+      };
+      let (test, sense) = match test {
+        Unary(UnaryOp::Not, value) => (value.as_ref(), !sense),
+        value => (value, sense),
+      };
+      let (Reg(src) | RetainedLocal(src)) = test else {
+        return None;
+      };
+      let Stmt::Set(lhs, rhs) = assignment else {
+        return None;
+      };
+      match (lhs.as_slice(), rhs.as_slice()) {
+        ([Reg(dst)], [value]) if dst == src => {
+          Some((*dst, if sense { "and" } else { "or" }, value, false))
+        }
+        _ => None,
+      }
+    }
+    _ => None,
+  }
+}
+
+fn has_logical_initializer_boundary(code: &[u32], dst: usize, op: &str) -> bool {
+  use crate::func::boolean::jump_target;
+  use crate::source::fields;
+  // The first test's jump stops at another test of the same register.
+  // An initialized local can hold the first value across that boundary.
+  let test = |word| matches!(fields(word), (26, slot, _, sense, _) if slot == dst && (sense != 0) == (op == "or"));
+  code.windows(2).enumerate().any(|(pc, pair)| {
+    test(pair[0])
+      && pair[1] & 63 == 22
+      && jump_target(code, pc + 1).is_some_and(|next| {
+        next > pc + 2
+          && code.get(next).copied().is_some_and(test)
+          && code.get(next + 1).is_some_and(|word| word & 63 == 22)
+      })
+  })
 }
 
 fn shared_terminal_guard(stmt: &Stmt) -> Option<(Expr, &[Stmt], &[Stmt])> {
@@ -1011,6 +1066,44 @@ impl Render<'_> {
     self.block_statements(prefix, n, s, id, level, true)?;
     self.block(std::slice::from_ref(scope), n, s, id, level)
   }
+
+  fn branch_before_else(
+    &mut self,
+    b: &[Stmt],
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<()> {
+    if let Some((last, prefix)) = b.split_last().filter(|_| self.choices.is_some()) {
+      if let Some((dst, op, value, explicit_guard)) = guarded_assignment(last) {
+        if !s.cells.contains_key(&dst)
+          && self
+            .choose(last, LayoutChoice::GuardedAssignment, id)
+            .is_some()
+        {
+          // The jump over the else arm can absorb the guard's pending
+          // jumps. A completed value expression still targets its own end.
+          self.block_statements(prefix, n, s, id, level, true)?;
+          let name = s.register(dst)?.read();
+          if explicit_guard {
+            let test = if op == "or" { "not " } else { "" };
+            self.line(level, &format!("if {test}{name} then"));
+            let rhs = self.expr(value, n, s, id, level + 1)?;
+            self.line(level + 1, &format!("{name} = {rhs}"));
+            self.line(level, "end");
+          } else {
+            let expression = binary(op, Expr::Reg(dst), value.clone());
+            let rhs = self.expr(&expression, n, s, id, level)?;
+            self.line(level, &format!("{name} = {rhs}"));
+          }
+          return Ok(());
+        }
+      }
+    }
+    self.branch(b, n, s, id, level)
+  }
+
   fn repeat_body(
     &mut self,
     body: &[Stmt],
@@ -1133,6 +1226,41 @@ impl Render<'_> {
     let text = match stmt {
       Stmt::Set(lhs, rhs) => {
         let local = local || self.scoped_initializers.contains(&std::ptr::from_ref(stmt));
+        if local && self.choices.is_some() {
+          if let ([Reg(dst)], [value @ Binary(op @ ("or" | "and"), ..)]) =
+            (lhs.as_slice(), rhs.as_slice())
+          {
+            let mut terms = Vec::new();
+            logical_terms(value, op, &mut terms);
+            if terms.len() > 2 && has_logical_initializer_boundary(&n.f.code, *dst, op) {
+              let cuts: Vec<_> = (2..terms.len())
+                .filter(|&cut| {
+                  self
+                    .choose(stmt, LayoutChoice::LogicalInitializer(cut), id)
+                    .is_some()
+                })
+                .collect();
+              if !cuts.is_empty() {
+                let name = s.register(*dst)?.read();
+                let mut first = 0;
+                for end in cuts.into_iter().chain([terms.len()]) {
+                  let (initial, rest, declaration) = if first == 0 {
+                    (terms[0].clone(), &terms[1..end], "local ")
+                  } else {
+                    (Reg(*dst), &terms[first..end], "")
+                  };
+                  let value = rest
+                    .iter()
+                    .fold(initial, |left, right| binary(op, left, (*right).clone()));
+                  let value = self.expr(&value, n, s, id, d)?;
+                  self.line(d, &format!("{declaration}{name} = {value}"));
+                  first = end;
+                }
+                return Ok(());
+              }
+            }
+          }
+        }
         if let ([Field(receiver, key)], [_]) = (lhs.as_slice(), rhs.as_slice()) {
           if matches!(receiver.as_ref(), Call(..) | Method(..) | Table { .. }) {
             if let Some(index) = self.choose(stmt, LayoutChoice::Receiver, id) {
@@ -1261,11 +1389,16 @@ impl Render<'_> {
           Some((test, yes, no)) => (vec![(test, *yes)], *no),
           None => branch_arms(stmt),
         };
+        let count = arms.len();
         for (index, (test, branch)) in arms.into_iter().enumerate() {
           let keyword = if index == 0 { "if" } else { "elseif" };
           let c = self.condition(test, n, s, id, d)?;
           self.line(d, &format!("{keyword} {c} then"));
-          self.branch(branch, n, s, id, d + 1)?;
+          if index + 1 < count || !tail.is_empty() {
+            self.branch_before_else(branch, n, s, id, d + 1)?;
+          } else {
+            self.branch(branch, n, s, id, d + 1)?;
+          }
         }
         if !tail.is_empty() {
           self.line(d, "else");

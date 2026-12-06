@@ -1285,6 +1285,18 @@ impl<'a> Lift<'a> {
       && first.get(target) == Some(&pc)
   }
   fn retains_assigned_field_receiver(&self, pc: usize, table: usize, result: usize) -> bool {
+    // The call fills a temporary, then a MOVE updates the binding that
+    // the store reads as its receiver.
+    if self.optimization == OptimizationLevel::Roundtrip
+      && pc >= 2
+      && matches!(
+        (self.ins(pc - 2), self.ins(pc - 1)),
+        (Some((28, base, _, 2, _)), Some((0, dst, src, ..)))
+          if dst == table && table < src && base == src
+      )
+    {
+      return true;
+    }
     // The first call assigns its result to an existing local. The next
     // call reuses the temporary for the field value.
     table < result

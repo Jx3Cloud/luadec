@@ -26,7 +26,7 @@ impl Function {
   }
 }
 
-fn jump_target(code: &[u32], pc: usize) -> Option<usize> {
+pub(crate) fn jump_target(code: &[u32], pc: usize) -> Option<usize> {
   let (_, _, _, _, bx) = fields(*code.get(pc)?);
   (pc + 1).checked_add_signed(bx as isize - 131_071)
 }
