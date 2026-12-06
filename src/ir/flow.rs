@@ -553,6 +553,37 @@ impl Lift<'_> {
     false
   }
 
+  pub(super) fn call_reassigns_below_literal(
+    &self,
+    pc: usize,
+    end: usize,
+    register: usize,
+  ) -> bool {
+    let start = pc + 1;
+    let base = register + 1;
+    if !matches!(self.ins(start), Some((0 | 4..=6 | 11, dst, ..)) if dst == base)
+      || self.captured_at(pc).contains(register)
+      || self.live_at(start).contains(register)
+    {
+      return false;
+    }
+    // The first call copies to an older binding. The next operand frame
+    // starts at the same base, so the dead literal below it is a local.
+    let call = (start..end)
+      .take_while(|&at| {
+        super::values::value_instruction(self.f.code[at]) && fields(self.f.code[at]).1 >= base
+      })
+      .find(|&at| matches!(self.ins(at), Some((28, dst, _, 2, _)) if dst == base));
+    call.is_some_and(|call| {
+      let following = call + 2;
+      following < end
+        && matches!(self.ins(call + 1), Some((0, dst, src, ..)) if dst < register && src == base)
+        && (self.assignment_reuse_base(following, end, false) == Some(base)
+          || self.prepared_assignment_base(following, end) == Some(base))
+        && !self.has_external_entry(start, following)
+    })
+  }
+
   pub(super) fn field_store_reuses_slot_above_nil_group(
     &self,
     pc: usize,

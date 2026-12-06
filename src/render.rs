@@ -377,7 +377,24 @@ fn has_field_assignment_boundary(code: &[u32], dst: usize, op: &str) -> bool {
   })
 }
 
-fn scalar_return_write(code: &[u32], dst: usize, value: &Expr) -> bool {
+fn return_local_write(code: &[u32], dst: usize, value: &Expr) -> bool {
+  if matches!(value, Expr::Binary(..)) && value.is_boolean() {
+    return code.windows(3).any(|words| {
+      operand::boolean_result(words[0], words[1]) == Some(dst)
+        && matches!(fields(words[2]), (30, slot, 2, ..) if slot == dst)
+    });
+  }
+  if !matches!(
+    value,
+    Expr::Reg(_)
+      | Expr::RetainedLocal(_)
+      | Expr::K(_)
+      | Expr::Bool(_)
+      | Expr::Nil
+      | Expr::PaddedNil
+  ) {
+    return false;
+  }
   code.windows(2).any(|words| {
     if !matches!(fields(words[1]), (30, slot, 2, _, _) if slot == dst) {
       return false;
@@ -2535,14 +2552,10 @@ impl Render<'_> {
         if let (Some(dst), [value]) = (base, v.as_slice()) {
           let bound = s.locals.contains(*dst);
           if self.choices.is_some()
-            && matches!(
-              value,
-              Reg(_) | RetainedLocal(_) | K(_) | Bool(_) | Nil | PaddedNil
-            )
             && (bound || matches!(value, Reg(_) | RetainedLocal(_)))
             && !n.captured.contains(*dst)
             && !s.cells.contains_key(dst)
-            && scalar_return_write(&n.f.code, *dst, value)
+            && return_local_write(&n.f.code, *dst, value)
             && self.choose(stmt, LayoutChoice::ReturnLocal, id).is_some()
           {
             let declaration = if bound { "" } else { "local " };

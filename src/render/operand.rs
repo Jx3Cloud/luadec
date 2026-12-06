@@ -1,6 +1,7 @@
 //! Recover local slots kept live across adjacent statements.
 
-use super::{register_or_constant, Materialization};
+use super::{comparison_opcode, register_or_constant, Materialization};
+use crate::func::boolean::jump_target;
 use crate::ir::{Expr, Stmt, UnaryOp};
 use crate::source::fields;
 
@@ -68,6 +69,13 @@ fn keeps_slot(code: &[u32], next: usize, slot: usize) -> bool {
   }
 }
 
+pub(super) fn boolean_result(first: u32, second: u32) -> Option<usize> {
+  let (2, result, 0, 1, _) = fields(first) else {
+    return None;
+  };
+  matches!(fields(second), (2, dst, 1, 0, _) if dst == result).then_some(result)
+}
+
 fn prepares_slot(code: &[u32], value: &Expr, slot: usize) -> bool {
   // The producer can precede stores into the new table or the evaluation of
   // a field's RHS. Stop at the most recent write into the operand's slot.
@@ -81,6 +89,37 @@ fn prepares_slot(code: &[u32], value: &Expr, slot: usize) -> bool {
 }
 
 pub(super) fn stored_value_slot(target: &Expr, value: &Expr, code: &[u32]) -> Option<usize> {
+  if let Expr::Binary(op, left, right, _) = value {
+    let (opcode, swapped) = comparison_opcode(op)?;
+    if !matches!(
+      target,
+      Expr::Reg(_) | Expr::RetainedLocal(_) | Expr::Global(_) | Expr::Up(_)
+    ) {
+      return None;
+    }
+    let (left, right) = if swapped {
+      (right, left)
+    } else {
+      (left, right)
+    };
+    let (left, right) = (register_or_constant(left), register_or_constant(right));
+    let sense = usize::from(*op != "~=");
+    // The test writes a boolean into a temporary before copying it to the
+    // destination. The next statement starts above that temporary.
+    return code.windows(5).enumerate().find_map(|(pc, words)| {
+      let (op, a, b, c, _) = fields(words[0]);
+      let result = boolean_result(words[2], words[3])?;
+      (op == opcode
+        && a == sense
+        && left.is_none_or(|operand| operand == b)
+        && right.is_none_or(|operand| operand == c)
+        && words[1] & 63 == 22
+        && jump_target(code, pc + 1) == Some(pc + 3)
+        && stores_value(words[4], target, result)
+        && keeps_slot(code, pc + 5, result))
+      .then_some(result)
+    });
+  }
   let slot = expression_base(value)?;
   code
     .iter()

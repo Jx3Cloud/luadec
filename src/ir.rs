@@ -3281,7 +3281,9 @@ impl<'a> Lift<'a> {
         let single_literal = op == 1 || op == 2 && c == 0 || op == 3 && a == b;
         if single_literal && self.releases_literal_slot(pc, end, a) {
           Stmt::Locals(slot(a), vec![stmt], LocalScopeEnd::BeforeReuse)
-        } else if single_literal && self.guard_reserves_literal_slot(pc, end, a)
+        } else if single_literal
+          && (self.guard_reserves_literal_slot(pc, end, a)
+            || self.call_reassigns_below_literal(pc, end, a))
           || op == 3
             && a < b
             && (self.call_reassigns_nil_group(pc, end, a, b)

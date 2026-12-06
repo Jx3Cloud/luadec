@@ -263,13 +263,19 @@ impl Lift<'_> {
     let prev = test.checked_sub(1)?;
     let (op, result, input, count, _) = self.ins(prev)?;
     let first = test + 2;
+    let (allocation, reads, _) = self.assignment_successor(first, self.target(test + 1)?);
+    let prepares_closure = self.optimization == OptimizationLevel::Roundtrip
+      && op == 28
+      && count == 2
+      && reads & !Registers::below(result) == Registers::EMPTY
+      && matches!(self.ins(allocation), Some((36, dst, ..)) if dst == result);
     let reuses_slot = match self.ins(first)? {
       (11, base, ..) => base == result,
       (4..=6, dst, ..) if dst == result => {
         matches!(self.ins(first + 1), Some((11, base, receiver, ..))
           if base == result && receiver == result)
       }
-      _ => false,
+      _ => prepares_closure,
     };
     if !reuses_slot || !self.all_captures.contains(result) || !condition.reads().contains(result) {
       return None;
@@ -284,7 +290,18 @@ impl Lift<'_> {
       return None;
     }
     let (begin, receiver, statements) = match (op, value) {
-      (6, Expr::Field(..)) => (prev, input, 1),
+      (6, Expr::Field(..)) => (prev, Some(input), 1),
+      (28, Expr::Call(..)) if prepares_closure && input > 0 => {
+        let begin = prev.checked_sub(input)?;
+        let simple_setup = (begin..prev).enumerate().all(|(offset, pc)| {
+          matches!(self.ins(pc), Some((0 | 1 | 4..=6, dst, ..)) if dst == result + offset)
+            || matches!(self.ins(pc), Some((2, dst, _, 0, _)) if dst == result + offset)
+        });
+        if !simple_setup {
+          return None;
+        }
+        (begin, None, input + 1)
+      }
       (28, Expr::Method(..)) => {
         if self.enters_span_after_start(prev, test) || !self.dead_on_edges(test, slot(result)) {
           return None;
@@ -311,11 +328,11 @@ impl Lift<'_> {
         if base != result {
           return None;
         }
-        (method, object, 3)
+        (method, Some(object), 3)
       }
       _ => return None,
     };
-    let load = receiver == result
+    let load = receiver == Some(result)
       && begin > start
       && matches!(self.ins(begin - 1), Some((4 | 5, dst, ..)) if dst == result);
     let begin = begin - usize::from(load);

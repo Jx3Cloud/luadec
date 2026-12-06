@@ -14278,6 +14278,109 @@ fn keeps_nil_locals_when_a_call_assigns_only_the_first_one() -> Result<()> {
 }
 
 #[test]
+fn solver_retains_comparison_result_locals() -> Result<()> {
+  let sample = r#"
+    function Scan(source, visit)
+      local finished = false
+      for index, item in ipairs(source.items) do
+        local comparison = index == #source.items
+        finished = comparison
+        visit(item, finished)
+      end
+      return finished
+    end
+    function IsAllowed(source)
+      local allowed = false
+      local data = Fetch(source)
+      if not data then return end
+      allowed = data.enabled == true or data.score >= 2
+      return allowed
+    end
+  "#;
+  let exercise = r#"
+    local trace, items = {}, {"first", "last"}
+    local source = setmetatable({}, {__index = function(_, key)
+      assert(key == "items")
+      trace[#trace + 1] = "items"
+      return items
+    end})
+    local function visit(item, finished)
+      trace[#trace + 1] = item .. "=" .. tostring(finished)
+    end
+    assert(Scan(source, visit) == true)
+    assert(Scan({items = {}}, visit) == false)
+    function Fetch(value) return value end
+    assert(IsAllowed({enabled = true, score = 0}) == true)
+    assert(IsAllowed({enabled = false, score = 3}) == true)
+    assert(IsAllowed({enabled = false, score = 0}) == false)
+    assert(IsAllowed(nil) == nil)
+    local result = table.concat(trace, ",")
+    assert(result == "items,items,first=false,items,last=true")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
+  assert_eq!(run(source.as_bytes(), exercise)?, run(&original, exercise)?);
+  Ok(())
+}
+
+#[test]
+fn keeps_call_initializers_separate_from_reused_closure_slots() -> Result<()> {
+  let sample = r#"
+    local output = {}
+    if ReadMode("file") == "on" then
+      output.enabled = true
+      function output.Report() return "enabled" end
+    else
+      output.enabled = false
+      function output.Report() return "disabled" end
+    end
+    local function Result(size, done)
+      return output.Report() .. ":" .. size .. ":" .. tostring(done)
+    end
+    function Inspect(source)
+      local size, done = 0, false
+      size = Measure(source)
+      done = Check(source, size)
+      return Result(size, done)
+    end
+  "#;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  for mode in ["on", "off"] {
+    for level in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+      let mut source = Vec::new();
+      reconstruct_with_optimization(&chunk, &mut source, level)?;
+      for tested in [&original, &source] {
+        let vm = Lua::new();
+        vm.load(format!(
+          r#"
+            function ReadMode(kind) assert(kind == "file"); return "{mode}" end
+            function Measure(input) assert(input == "test"); return 4 end
+            function Check(input, size) assert(input == "test"); return size == 4 end
+          "#
+        ))
+        .exec()?;
+        vm.load(tested).exec()?;
+        let result: String = vm.load("return Inspect('test')").eval()?;
+        let label = if mode == "on" { "enabled" } else { "disabled" };
+        assert_eq!(result, format!("{label}:4:true"));
+      }
+    }
+  }
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_unused_nil_bindings_below_table_stores() -> Result<()> {
   let sample = r#"
     function Install()
