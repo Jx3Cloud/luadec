@@ -71,6 +71,49 @@ struct InstructionFlow {
 }
 
 impl Lift<'_> {
+  pub(super) fn staged_store_operand(&self, pc: usize, start: usize, base: usize) -> bool {
+    if self.optimization != super::OptimizationLevel::Roundtrip || base >= 256 {
+      return false;
+    }
+    let (references, target) = match self.ins(pc) {
+      Some((8, _, upvalue, ..)) => (&self.first_references().upvalues, upvalue),
+      Some((9, receiver, key @ 256.., _, _))
+        if receiver < base
+          && pc > start
+          && matches!(self.ins(pc - 1), Some((21, dst, ..)) if dst == base) =>
+      {
+        (&self.first_references().constants, key - 256)
+      }
+      _ => return false,
+    };
+    if references.get(target) != Some(&pc) {
+      return false;
+    }
+    let mut needed = slot(base);
+    for at in (start..pc).rev() {
+      if !super::values::value_instruction(self.f.code[at]) {
+        break;
+      }
+      let Some(InstructionFlow {
+        reads,
+        successors: [Some((next, writes)), None],
+      }) = self.instruction_flow(at)
+      else {
+        break;
+      };
+      if next != at + 1 || needed & writes == Registers::EMPTY {
+        break;
+      }
+      // Inlining the operand would put its target ahead of the names
+      // that Lua encountered first while parsing the separate value.
+      if references[..target].contains(&at) {
+        return !self.has_external_entry(at, pc + 1);
+      }
+      needed = ((needed & !writes) | reads) & !Registers::below(base);
+    }
+    false
+  }
+
   // Lua may forward a break past the JMP following a for loop. Both paths
   // leave the iterator at the same place without executing any Lua code.
   pub(super) fn exit_targets(&self, exit: usize) -> Vec<usize> {

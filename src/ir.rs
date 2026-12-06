@@ -1199,6 +1199,11 @@ enum FieldArithmetic {
   ResultLocal,
 }
 
+struct FirstReferences {
+  constants: Vec<usize>,
+  upvalues: Vec<usize>,
+}
+
 struct Lift<'a> {
   f: &'a Function,
   optimization: OptimizationLevel,
@@ -1207,7 +1212,7 @@ struct Lift<'a> {
   loop_headers: std::cell::OnceCell<std::collections::BTreeMap<usize, usize>>,
   next_control: std::cell::OnceCell<Vec<usize>>,
   live_before: std::cell::OnceCell<Vec<Registers>>,
-  first_constant_reference: std::cell::OnceCell<Vec<usize>>,
+  first_references: std::cell::OnceCell<FirstReferences>,
   assignment_nils: HashSet<usize>,
   entry_assignment_base: Option<usize>,
   graph_budget: Option<usize>,
@@ -1222,7 +1227,7 @@ impl<'a> Lift<'a> {
       loop_headers: std::cell::OnceCell::new(),
       next_control: std::cell::OnceCell::new(),
       live_before: std::cell::OnceCell::new(),
-      first_constant_reference: std::cell::OnceCell::new(),
+      first_references: std::cell::OnceCell::new(),
       assignment_nils: HashSet::new(),
       entry_assignment_base: None,
       graph_budget: None,
@@ -1232,18 +1237,28 @@ impl<'a> Lift<'a> {
     Some(fields(*self.f.code.get(pc)?))
   }
   fn first_constant_references(&self) -> &[usize] {
-    self.first_constant_reference.get_or_init(|| {
-      let mut references = vec![usize::MAX; self.f.constants.len()];
+    &self.first_references().constants
+  }
+  fn first_references(&self) -> &FirstReferences {
+    self.first_references.get_or_init(|| {
+      let mut constants = vec![usize::MAX; self.f.constants.len()];
+      let mut upvalues = vec![usize::MAX; usize::from(self.f.signature[0])];
       let mut code = self.f.code.iter().copied().enumerate();
       while let Some((pc, word)) = code.next() {
         let (op, _, b, c, bx) = fields(word);
         let mut mark = |index: usize| {
-          if let Some(first) = references.get_mut(index) {
+          if let Some(first) = constants.get_mut(index) {
             *first = (*first).min(pc);
           }
         };
         match op {
           1 | 5 | 7 => mark(bx),
+          4 | 8 => {
+            // GETUPVAL after a CLOSURE can be the first reference too.
+            if let Some(first) = upvalues.get_mut(b) {
+              *first = (*first).min(pc);
+            }
+          }
           6 | 11 if c >= 256 => mark(c - 256),
           9 | 12..=17 | 23..=25 => {
             if b >= 256 {
@@ -1259,7 +1274,10 @@ impl<'a> Lift<'a> {
           _ => {}
         }
       }
-      references
+      FirstReferences {
+        constants,
+        upvalues,
+      }
     })
   }
   fn retain_call_before_global_store(&self, pc: usize, slot: usize, target: usize) -> bool {
@@ -1658,25 +1676,28 @@ impl<'a> Lift<'a> {
       (23..=25, _, left, right, _) if existing(left) && existing(right) => Some(base),
       (26, tested, ..) if tested < base => Some(base),
       (31 | 33 | 35, ..) => Some(base),
+      (1 | 3, dst, ..) if dst == base => Some(base),
       _ => None,
     }
   }
-  fn reversed_assignment_names(&self, start: usize, end: usize, references: &[usize]) -> bool {
-    // Lua interns global names and field keys from left to right and
-    // writes their targets from right to left. Fresh names preserve this
-    // evidence even without a following operand allocation.
-    let mut previous = None;
+  fn reversed_assignment_names(&self, start: usize, end: usize) -> bool {
+    // The parser visits the targets from left to right, interning names
+    // and numbering upvalues before the compiler emits the reversed stores.
+    let references = self.first_references();
+    let mut constant = None;
+    let mut upvalue = None;
     for pc in start..end {
-      let index = match self.ins(pc) {
-        Some((7, _, _, _, name)) => name,
-        Some((9, _, key @ 256.., _, _)) => key - 256,
+      let (index, first, previous) = match self.ins(pc) {
+        Some((7, _, _, _, name)) => (name, &references.constants, &mut constant),
+        Some((9, _, key @ 256.., _, _)) => (key - 256, &references.constants, &mut constant),
+        Some((8, _, index, _, _)) => (index, &references.upvalues, &mut upvalue),
         _ => continue,
       };
-      if references.get(index) == Some(&pc) {
+      if first.get(index) == Some(&pc) {
         if previous.is_some_and(|higher| higher > index) {
           return true;
         }
-        previous = Some(index);
+        *previous = Some(index);
       }
     }
     false
@@ -2691,7 +2712,9 @@ impl<'a> Lift<'a> {
           Stmt::Set(vec![Expr::Global(bx)], vec![value])
         }
         8 => {
-          let value = if self.assigned_call_result_before_store(pc) == Some(a) {
+          let value = if self.assigned_call_result_before_store(pc) == Some(a)
+            || self.staged_store_operand(pc, start, a)
+          {
             Expr::RetainedLocal(a)
           } else {
             Reg(a)
@@ -2746,6 +2769,7 @@ impl<'a> Lift<'a> {
             && self.branch_value_base(pc + 1) == Some(c + 1);
           let value = if table_after_close
             || assigned_call == Some(c)
+            || self.staged_store_operand(pc, start, c)
             || self.retain_call_before_direct_field_store(pc, a, b, c)
             || self.retain_field_read_before_next_store(pc, a, c)
             || pc.checked_sub(1).is_some_and(|arithmetic| {
@@ -3431,7 +3455,7 @@ impl<'a> Lift<'a> {
                 && match &assignment {
                   Stmt::Set(targets, values) => {
                     let references = self.first_constant_references();
-                    (reused.is_some() || self.reversed_assignment_names(first, next, references))
+                    (reused.is_some() || self.reversed_assignment_names(first, next))
                       && crate::simplify::assignment_constants_in_order(
                         &body[..start],
                         targets,

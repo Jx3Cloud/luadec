@@ -13931,6 +13931,96 @@ fn recovers_parallel_assignments_to_upvalues_and_globals_in_store_order() -> Res
 }
 
 #[test]
+fn recovers_the_first_upvalue_references_across_parallel_stores() -> Result<()> {
+  let sample = r#"
+    local left, right, upper, lower, scale, result = false, false, false, false, 4, nil
+
+    function Copy(a, source)
+      left, right = a, source.value
+    end
+
+    function Reset()
+      left, right = nil
+      upper, lower = 1, 2
+      local done = Report()
+      return done
+    end
+
+    function Adjust(value)
+      local computed = Record(value / scale) + 1
+      result = computed
+    end
+
+    function Values()
+      return left, right, upper, lower, result
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    local function record(value) events[#events + 1] = value end
+    function Report()
+      local left, right, upper, lower = Values()
+      assert(left == nil and right == nil and upper == 1 and lower == 2)
+      record("reset")
+      return "done"
+    end
+    function Record(value)
+      local left, right, _, _, previous = Values()
+      assert(left == nil and right == nil and previous == nil and value == 3)
+      record("computed")
+      return 17, "unused"
+    end
+    Copy(42, setmetatable({}, {__index = function(_, key)
+      assert(key == "value")
+      local left, right = Values()
+      assert(left == false and right == false)
+      record("lookup")
+      return 24
+    end}))
+    local left, right = Values()
+    assert(left == 42 and right == 24)
+    assert(Reset() == "done")
+    Adjust(12)
+    assert(select(5, Values()) == 18)
+    local trace = table.concat(events, ",")
+    assert(trace == "lookup,reset,computed")
+    return trace
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_concatenated_value_before_its_first_field_store() -> Result<()> {
+  let sample = r#"
+    function Render(row)
+      local label = Title("heading") .. Detail("unit")
+      row.tooltip = label
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    local function record(event) events[#events + 1] = event end
+    function Title(name)
+      record(name)
+      return setmetatable({}, {__concat = function(_, suffix)
+        record("concat")
+        return "active " .. suffix
+      end})
+    end
+    function Detail(name) record(name); return "in stock" end
+    Render(setmetatable({}, {__newindex = function(_, key, value)
+      record(key .. "=" .. value)
+    end}))
+    local trace = table.concat(events, ",")
+    assert(trace == "heading,unit,concat,tooltip=active in stock")
+    return trace
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn mixed_assignments_read_the_table_before_the_call() -> Result<()> {
   let sample = r#"
     local selected = 7

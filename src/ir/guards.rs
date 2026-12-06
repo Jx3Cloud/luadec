@@ -718,8 +718,11 @@ impl Lift<'_> {
       if tested || indexed_store || dest == base && (call || computed_return || store) {
         return Some(base);
       }
-      if staged_stores && op == 9 && dest < base && ready(count) && ready(other) {
-        // A parallel indexed assignment may write another result first.
+      if staged_stores
+        && (op == 9 && dest < base && ready(count) && ready(other)
+          || matches!(op, 7 | 8) && prepared.contains(dest))
+      {
+        // A parallel assignment may write another result first.
         // Its last store still consumes the value at the start of the frame.
         continue;
       }
