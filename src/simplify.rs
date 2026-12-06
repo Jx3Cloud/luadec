@@ -4368,14 +4368,15 @@ fn guard_call_at(test: &Expr, slot: usize) -> bool {
 // enclosing locals. Its result may still be in a separate register write.
 fn locals_below_test_call(test: &Expr, preceding: Option<&Stmt>) -> Live {
   let is_rk_constant = |expr: &Expr| matches!(expr, K(index) if *index < 256);
-  let operand = match test {
+  // The first test starts with no short-circuit temporaries reserved.
+  let operand = match first_test(test) {
     Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) if is_rk_constant(left) => {
       right.as_ref()
     }
     Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) if is_rk_constant(right) => {
       left.as_ref()
     }
-    _ => test,
+    operand => operand,
   };
   match (operand, preceding) {
     (Call(_, _, base) | Method(_, _, _, base), _) => Live::below(*base),
@@ -5100,6 +5101,14 @@ fn simplify_with_prepared_suffix(
                 .rev()
                 .find(|(stmt, _)| !uses_only_lower_registers(stmt, *r, cells))
                 .map(|(stmt, _)| stmt);
+              // Direct stores can leave an unread local allocated before a
+              // call computes a new value for one of the reserved slots.
+              let before_call_reassignment = try_register_lifetimes
+                && preserve_slot
+                && matches!(next_write, Some(Stmt::Set(to, from))
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(dst)], [Call(_, _, base) | Method(_, _, _, base)])
+                      if *dst <= *r && *base == *r + 1));
               // The field's receiver is evaluated before its value. A global
               // or upvalue uses one temporary above the enclosing locals.
               let before_field_allocation = try_register_lifetimes
@@ -5177,11 +5186,19 @@ fn simplify_with_prepared_suffix(
                 && matches!(value, K(_) | Bool(_))
                 && matches!(remaining.last(), Some(Stmt::Call { base, .. }) if base == r)
                 && matches!(rev.last(), Some((Stmt::Call { base, .. }, _)) if *base == *r + 1);
-              // A scalar write below the preceding call's base updates a
+              // A scalar write below the preceding call's frame updates a
               // slot that was already allocated when the call ran.
-              let updates_local_after_call = keep_unused_initializers
-                && matches!(value, K(_) | Bool(_))
-                && matches!(remaining.last(), Some(Stmt::Call { base, .. }) if *base > *r);
+              let updates_local_after_call =
+                keep_unused_initializers && matches!(value, K(_) | Bool(_)) && {
+                  let mut preceding = remaining.iter().rev();
+                  match preceding.next() {
+                    Some(Stmt::Call { base, .. }) => *base > *r,
+                    Some(Stmt::If(test, ..)) => {
+                      locals_below_test_call(test, preceding.next()).contains(*r)
+                    }
+                    _ => false,
+                  }
+                };
               // Two direct stores use existing operands. The intervening
               // flag write does not supply a temporary to either store.
               let direct_field_store = |stmt: &Stmt| {
@@ -5304,6 +5321,7 @@ fn simplify_with_prepared_suffix(
                 && !preserve_local_write
                 && !adjacent_local
                 && !before_field_allocation
+                && !before_call_reassignment
                 && !clears_local
                 && !initialized_before_effect
                 && !between_calls

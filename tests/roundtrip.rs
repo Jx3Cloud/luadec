@@ -17166,6 +17166,101 @@ fn arithmetic_updates_keep_the_original_local_declarations() -> Result<()> {
 }
 
 #[test]
+fn preserves_literal_local_updates_on_both_arithmetic_operands() -> Result<()> {
+  let sample = r#"
+    function Step(again, record)
+      while again() do
+        local count = 0
+        count = count + 1
+        local distance = 2
+        distance = 7 - distance
+        record(count, distance)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local count = 0
+      Step(function() return count < 2 end, function(left, right)
+        assert(left == 1 and right == 5)
+        count = count + 1
+      end)
+      return tostring(count)
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_local_writes_across_a_short_circuit_call() -> Result<()> {
+  let sample = r#"
+    function Apply(read, allow, calculate, record)
+      local count = read()
+      local changed = false
+      local extra = calculate()
+      if allow() >= 1 and extra then
+        changed = true
+        count = count + extra.amount
+        record(count)
+      else
+        record(count)
+      end
+      extra = 0
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local seen = {}
+      local function read() return 3 end
+      local function extra() return {amount = 5} end
+      local function record(value) seen[#seen + 1] = value end
+      Apply(read, function() return 1 end, extra, record)
+      Apply(read, function() return 0 end, extra, record)
+      assert(seen[1] == 8 and seen[2] == 3)
+      return table.concat(seen, ',')
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn solver_keeps_unused_initializers_below_reused_call_slots() -> Result<()> {
+  let sample = r#"
+    function Split(items, now, record, format)
+      for id, state in pairs(items) do
+        if state.limit then
+          local value = (state.limit or 0) - now()
+          local hours, minutes, seconds = 0, 0, 0
+          state.id = id
+          state.active = true
+          hours = math.floor(value / 3600)
+          value = value - hours * 3600
+          minutes = math.floor(value / 60)
+          value = value - minutes * 60
+          seconds = math.floor(value)
+          record(format(hours, minutes, seconds))
+        end
+      end
+    end
+  "#;
+  check_solved_roundtrip(
+    sample,
+    r#"
+      local state = {limit = 3668.5}
+      local time
+      Split({entry = state}, function() return 5 end,
+            function(value) time = value end, function(...) return table.concat({...}, ':') end)
+      assert(state.id == 'entry' and state.active and time == '1:1:3')
+      return time
+    "#,
+  )
+}
+
+#[test]
 fn splits_merged_nil_initializers_across_a_capture_scope() -> Result<()> {
   let sample = r#"
     function MakeCounter(initial)

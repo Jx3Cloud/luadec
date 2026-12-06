@@ -2856,6 +2856,16 @@ impl<'a> Lift<'a> {
         }
         12..=17 => {
           let layout = self.field_arithmetic(pc, start, end);
+          // A numeric literal that fits in RK would be encoded directly as
+          // an arithmetic operand. LOADK into the result slot followed by
+          // a self-read preserves a separate initializer and assignment.
+          let initializes_result = self.optimization == OptimizationLevel::Roundtrip
+            && pc > start
+            && ((b == a && c >= 256) || (c == a && b >= 256))
+            && matches!(self.ins(pc - 1), Some((1, dst, _, _, constant))
+              if dst == a && constant < 256
+                && matches!(self.f.constants.get(constant), Some(Constant::Number(_))))
+            && !self.enters_span_after_start(pc - 1, pc);
           // A computation in a higher temporary can assign back to a local
           // before a second expression reads it into a lower destination.
           let reassigned = match self.ins(pc.saturating_sub(1)) {
@@ -2874,7 +2884,8 @@ impl<'a> Lift<'a> {
             _ => None,
           };
           let operand = |slot| {
-            if (matches!(layout, Some(FieldArithmetic::ResultLocal)) && slot == a)
+            if ((initializes_result || matches!(layout, Some(FieldArithmetic::ResultLocal)))
+              && slot == a)
               || reassigned == Some(slot)
             {
               Expr::RetainedLocal(slot)
