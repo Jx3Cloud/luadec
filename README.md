@@ -28,10 +28,13 @@ cargo run --release -p luadec -- --roundtrip extracted/scripts > roundtrip.jsonl
 
 The command reconstructs and recompiles each local Lua 5.1 chunk. Each report row records whether decoding and re-encoding reproduced the input bytes and whether the recompiled executable structure matches. The source comparison uses the layouts declared by the two chunks, ignores debug metadata, and compares function signatures, instructions, constants, and child prototypes. `unreachable_suffix_only` identifies differences confined to code that control flow cannot reach. Add `--require-identical` to make any executable difference fail the command. A chunk using a different Lua number model receives its own status.
 
-Use `--luac PROGRAM` to verify with a specific Lua 5.1 compiler. By default the roundtrip uses bundled Lua 5.1.5. Lua 5.1.4 and 5.1.5 emit different instructions for `value and true or false`. The chunk header records Lua 5.1 and its layout, and both releases use that same version marker.
+Use `--luac PROGRAM` to verify with a specific Lua 5.1 compiler. By default the roundtrip uses bundled Lua 5.1.5. Lua 5.1.2 through 5.1.4 emit the same instructions for `value and true or false`, and Lua 5.1.5 changes that sequence. The chunk header records the binary layout and the version marker shared by these Lua 5.1 releases.
+
+Use the Lua 5.1 compiler release that produced the input when checking for bytecode equality. For chunks produced by Lua 5.1.2, select that release explicitly.
 
 ```sh
-target/release/luadec -O0 --roundtrip --luac /path/to/luac-5.1.4 extracted/scripts
+target/release/luadec -O0 --roundtrip --roundtrip-details \
+  --luac /path/to/lua-5.1.2/src/luac /path/to/compiled-scripts > roundtrip-5.1.2.jsonl
 ```
 
 The `boolean_coercion_only` field identifies chunks whose differing instructions normalize to the same boolean conversion and matching branch destinations. This comparison covers the literal truthiness sequences emitted by both compiler releases and the corresponding `NOT` sequences. With `--roundtrip-details`, the same field identifies individual prototypes. These results still have status `different` and fail `--require-identical`.
