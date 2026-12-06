@@ -3554,6 +3554,60 @@ fn solver_declares_captured_call_results_in_register_order() -> Result<()> {
 }
 
 #[test]
+fn solver_keeps_a_negation_inside_its_guarded_update() -> Result<()> {
+  let sample = r#"
+    function WhenAvailable(row, guest, private)
+      local owner = not guest
+      local result = owner and row.owner or guest and row.guest
+      if result then
+        local common = not private
+        result = common and row.common or private and row.private
+      end
+      if result then Commit(result) end
+      return result
+    end
+
+    function WhenMissing(row, usePreferred, private)
+      local result = usePreferred and row.preferred
+      if not result then
+        local common = not private
+        result = common and row.common or private and row.private
+      end
+      if result then Commit(result) end
+      return result
+    end
+  "#;
+  let exercise = r#"
+    local trace, committed
+    local token = {}
+    function Commit(value)
+      trace[#trace + 1] = "commit"
+      committed = value
+    end
+    local function check(selectValue, values, flag, private, expected, accesses)
+      trace, committed = {}, nil
+      local record = setmetatable({}, {__index = function(_, field)
+        trace[#trace + 1] = field
+        return values[field]
+      end})
+      assert(selectValue(record, flag, private) == expected)
+      assert(committed == (expected or nil))
+      assert(table.concat(trace, ",") == accesses)
+    end
+    check(WhenAvailable, {owner = nil}, nil, false, nil, "owner")
+    check(WhenAvailable, {guest = false}, true, true, false, "guest")
+    check(WhenAvailable, {owner = "ready", common = 0}, false, nil, 0, "owner,common,commit")
+    check(WhenAvailable, {guest = true, private = false}, true, true, false, "guest,private")
+    check(WhenAvailable, {owner = true}, nil, nil, nil, "owner,common")
+    check(WhenMissing, {preferred = token}, true, false, token, "preferred,commit")
+    check(WhenMissing, {preferred = false, private = "ok"}, true, 0, "ok", "preferred,private,commit")
+    check(WhenMissing, {common = "fallback"}, nil, nil, "fallback", "common,commit")
+    return "checked"
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
 fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
   let sample = r#"
     function Arrive(world, guest)

@@ -6,6 +6,62 @@ use crate::ir::{binary, invert_guard, Expr, Node, Stmt, UnaryOp};
 use crate::registers::{slot, Registers};
 use crate::source::fields;
 
+pub(super) struct GuardedNegation<'a> {
+  pub negation: &'a Expr,
+  pub update: Expr,
+}
+
+pub(super) fn guarded_negation<'a>(
+  operator: &'static str,
+  terms: &[&'a Expr],
+  dst: usize,
+  code: &[u32],
+) -> Option<GuardedNegation<'a>> {
+  fn replace_first_operand(value: &Expr, scratch: usize) -> Option<(&Expr, usize, Expr)> {
+    match value {
+      Expr::Binary(op @ ("and" | "or"), left, right, _) => {
+        let (negation, input, left) = replace_first_operand(left, scratch)?;
+        Some((negation, input, binary(op, left, right.as_ref().clone())))
+      }
+      Expr::Unary(UnaryOp::Not | UnaryOp::MaterializedNot, inner) => match inner.as_ref() {
+        Expr::Reg(input) | Expr::RetainedLocal(input) => Some((value, *input, Expr::Reg(scratch))),
+        _ => None,
+      },
+      _ => None,
+    }
+  }
+
+  let scratch = dst + 1;
+  let bindings = slot(dst) | slot(scratch);
+  if terms
+    .iter()
+    .any(|term| term.reads() & bindings != Registers::EMPTY)
+  {
+    return None;
+  }
+  let (first, rest) = terms.split_first()?;
+  let (negation, input, first) = replace_first_operand(first, scratch)?;
+  let skip_on_truthy = usize::from(operator == "or");
+  // The first test skips the entire update. Inside that arm, Lua writes
+  // the negation to its own slot before the next short-circuit test.
+  code
+    .windows(5)
+    .enumerate()
+    .any(|(pc, words)| {
+      matches!(fields(words[0]), (26, reg, 0, sense, _) if reg == dst && sense == skip_on_truthy)
+        && words[1] & 63 == 22
+        && matches!(fields(words[2]), (19, reg, source, 0, _) if reg == scratch && source == input)
+        && matches!(fields(words[3]), (26, reg, ..) if reg == scratch)
+        && words[4] & 63 == 22
+        && matches!((jump_target(code, pc + 1), jump_target(code, pc + 4)), (Some(exit), Some(branch))
+          if (pc + 5..=exit).contains(&branch) && exit < code.len())
+    })
+    .then(|| GuardedNegation {
+      negation,
+      update: rest.iter().fold(first, |left, right| binary(operator, left, (*right).clone())),
+    })
+}
+
 pub(super) fn false_fallback(value: &Expr) -> Option<Expr> {
   fn without_fallback(value: &Expr) -> Option<Expr> {
     let Expr::Binary("or", first, rest, _) = value else {

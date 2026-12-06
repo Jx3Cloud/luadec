@@ -47,6 +47,7 @@ enum LayoutChoice {
   FalseFallback(usize),
   FieldResult(usize),
   GuardedAssignment,
+  StageGuardNegation(usize),
   LogicalAssignmentSplit(usize),
   LogicalValueBranches(usize, bool),
   LoopHeaderGuard,
@@ -1844,6 +1845,52 @@ impl Render<'_> {
     };
     Ok(parts.join(&separator))
   }
+  fn render_guarded_negation(
+    &mut self,
+    stmt: &Stmt,
+    dst: usize,
+    operator: &'static str,
+    terms: &[&Expr],
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let scratch = dst + 1;
+    if scratch >= s.regs.len() || (s.locals | n.cells).contains(scratch) {
+      return Ok(false);
+    }
+    let Some((cut, guard::GuardedNegation { negation, update })) =
+      (1..terms.len()).find_map(|cut| {
+        let candidate = guard::guarded_negation(operator, &terms[cut..], dst, &n.f.code)?;
+        self
+          .choose(stmt, LayoutChoice::StageGuardNegation(cut), id)
+          .map(|_| (cut, candidate))
+      })
+    else {
+      return Ok(false);
+    };
+    let name = s.register(dst)?.read();
+    let temporary = s.register(scratch)?.read();
+    let initial = terms[1..cut].iter().fold(terms[0].clone(), |left, right| {
+      binary(operator, left, (*right).clone())
+    });
+    let initial = self.expr(&initial, n, s, id, level)?;
+    self.line(level, &format!("local {name} = {initial}"));
+    let test = if operator == "and" {
+      name.clone()
+    } else {
+      format!("not {name}")
+    };
+    self.line(level, &format!("if {test} then"));
+    let negation = self.expr(negation, n, s, id, level + 1)?;
+    self.line(level + 1, &format!("local {temporary} = {negation}"));
+    let update = self.expr(&update, n, s, id, level + 1)?;
+    self.line(level + 1, &format!("{name} = {update}"));
+    self.line(level, "end");
+    Ok(true)
+  }
+
   fn render_logical_value_branches(
     &mut self,
     stmt: &Stmt,
@@ -2745,6 +2792,9 @@ impl Render<'_> {
           {
             let mut terms = Vec::new();
             logical_terms(value, op, &mut terms);
+            if local && self.render_guarded_negation(stmt, *dst, op, &terms, n, s, id, d)? {
+              return Ok(());
+            }
             let cuts = if local
               && terms.len() > 2
               && has_logical_initializer_boundary(&n.f.code, *dst, op)
