@@ -5015,6 +5015,114 @@ fn solves_materialized_lookups_and_explicit_value_branches() -> Result<()> {
 }
 
 #[test]
+fn solves_fallback_slots_before_comparison_arithmetic_and_store() -> Result<()> {
+  let sample = r#"
+    function BeforeTest(resolve, label, ready)
+      local row = resolve()
+      if not row then return end
+      local score = row.score(label)
+      score = score or 0
+      if score >= 15 then
+        for i = 1, 2 do row.record(i) end
+      end
+    end
+
+    function BeforeSum(lookup, effects, initial, record)
+      local effect = effects()
+      local count = effect.count
+      local offset = 0
+      if initial then offset = lookup[initial.key] end
+      offset = offset or 0
+      offset = offset + count
+      if offset == 0 then
+        offset = 1
+      elseif offset > 12 then
+        offset = offset - 12
+      end
+      record(offset)
+      return offset
+    end
+
+    local selected
+    function Store(obj, report)
+      if obj then
+        local result = obj:Build("store")
+        selected = result or 0
+      end
+      report(selected)
+      return selected
+    end
+
+    function WithReturn(read, backup)
+      local result = read()
+      return (result or backup()) + 3
+    end
+
+    function WithAnd(read, convert)
+      local result = read()
+      result = result and convert()
+      if result == nil then return "nil" end
+      return result
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function add(value) trace[#trace + 1] = value end
+    local function report(v) add(tostring(v)) end
+    local score
+    local row = {
+      score = function(label) add(label); return score, 99 end,
+      record = function(i) add("taken:" .. i) end,
+    }
+    BeforeTest(function() end, "absent")
+    BeforeTest(function() return row end, "default")
+    score = 15
+    BeforeTest(function() return row end, "present")
+    local counts = setmetatable({}, {
+      __index = function(_, key) add("get:" .. key); if key == "match" then return 12 end end,
+    })
+    local function effect() add("effect"); return {count = 2} end
+    assert(BeforeSum(counts, effect, {key = "missing"}, report) == 2)
+    assert(BeforeSum(counts, effect, {key = "match"}, report) == 2)
+    assert(BeforeSum(counts, effect, nil, report) == 2)
+    local response
+    local obj = { Build = function(_, label) add(label); return response, 99 end }
+    assert(Store(nil, report) == nil)
+    assert(Store(obj, report) == 0)
+    response = 6
+    assert(Store(obj, report) == 6)
+    local function backup() add("backup"); return 8, 9 end
+    assert(WithReturn(function() return false, 99 end, backup) == 11)
+    assert(WithReturn(function() return 0, 99 end, backup) == 3)
+    assert(WithAnd(function() return nil, 99 end, backup) == "nil")
+    assert(WithAnd(function() return 0, 99 end, backup) == 8)
+    local result = table.concat(trace, ",")
+    assert(result == "default,present,taken:1,taken:2,effect,get:missing,2,effect,get:match,2,effect,2,nil,store,0,store,6,backup,backup")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let foreign = Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..chunk.layout
+  };
+  let input = Chunk::decode(&chunk.encode(foreign)?)?;
+  let solved = solve_roundtrip(&input, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&input.main, &solved.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn solves_locals_retained_across_guard_conditions() -> Result<()> {
   let sample = r#"
     function Scan(reader)

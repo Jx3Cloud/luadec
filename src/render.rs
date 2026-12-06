@@ -1,5 +1,7 @@
 //! Render structured IR in lexical scopes. A prototype with unstructured
 //! edges shares upvalue cells with its surrounding lexical functions.
+mod fallback;
+
 use crate::func::{Chunk, Constant, Function, Layout};
 use crate::ir::{binary, global_name, invert_guard, negate, Capture, Expr, Node, Stmt, UnaryOp};
 use crate::registers::{range, slot, Registers};
@@ -40,6 +42,7 @@ enum LayoutChoice {
   LogicalAssignmentSplit(usize),
   LogicalValueBranches,
   LogicalValueBranchesSwapped,
+  MaterializeFallback(usize),
   Receiver,
   ReturnLocal,
   ReturningLoop,
@@ -375,6 +378,17 @@ fn arithmetic_opcode(op: &str) -> Option<usize> {
     .map(|i| i + 12)
 }
 
+fn comparison_opcode(op: &str) -> Option<(usize, bool)> {
+  Some(match op {
+    "==" | "~=" => (23, false),
+    "<" => (24, false),
+    ">" => (24, true),
+    "<=" => (25, false),
+    ">=" => (25, true),
+    _ => return None,
+  })
+}
+
 fn register_or_constant(value: &Expr) -> Option<usize> {
   match value {
     Expr::Reg(slot) | Expr::RetainedLocal(slot) => Some(*slot),
@@ -439,14 +453,7 @@ fn materialized_operand<'a>(
   use Expr::*;
   let (value, replacement, test_op, use_c, other) = match test {
     Binary(operator, left, right, _) => {
-      let (test_op, swapped) = match *operator {
-        "==" | "~=" => (23, false),
-        "<" => (24, false),
-        ">" => (24, true),
-        "<=" => (25, false),
-        ">=" => (25, true),
-        _ => return None,
-      };
+      let (test_op, swapped) = comparison_opcode(operator)?;
       let (value, other, replacement) = if right_operand {
         // Move the right operand ahead of a read only when that read
         // cannot observe a call or a table access in the initializer.
@@ -1683,70 +1690,137 @@ impl Render<'_> {
     let [yes_slot, no_slot] =
       [first_call_slot(yes), first_call_slot(no)].map(|base| base?.checked_sub(1));
     let candidates = [yes_slot, no_slot.filter(|_| no_slot != yes_slot)];
-    if candidates == [None, None] {
-      return Ok(false);
-    }
     let occupied = s.locals | n.cells | n.captured | stmt.free_registers();
+    let private = s.locals & !(n.cells | n.captured);
     let mut terms = Vec::new();
     logical_terms(test, "and", &mut terms);
     for (index, term) in terms.iter().enumerate() {
       if index != 0 && !no.is_empty() {
         break;
       }
-      for dst in candidates
+      let prepared = candidates
         .into_iter()
         .flatten()
         .filter(|&dst| !occupied.contains(dst))
-      {
-        for right_operand in [false, true] {
-          let Some((value, test)) = materialized_operand(term, right_operand, dst, n) else {
-            continue;
-          };
-          if self
-            .choose(
-              stmt,
-              LayoutChoice::RetainGuardOperand(index, right_operand, dst),
-              id,
-            )
-            .is_none()
+        .find_map(|dst| {
+          [false, true].into_iter().find_map(|right_operand| {
+            let (initializer, result) = materialized_operand(term, right_operand, dst, n)?;
+            self
+              .choose(
+                stmt,
+                LayoutChoice::RetainGuardOperand(index, right_operand, dst),
+                id,
+              )
+              .map(|_| fallback::Fallback {
+                slot: dst,
+                initializer,
+                result,
+                local: true,
+              })
+          })
+        })
+        .or_else(|| {
+          let prepared = fallback::materialize(term, &n.f.code, private, occupied)?;
+          if terms[index + 1..]
+            .iter()
+            .any(|term| term.reads().contains(prepared.slot))
           {
-            continue;
+            return None;
           }
-          let chain = |first: Expr, tail: &[&Expr]| {
-            tail
-              .iter()
-              .fold(first, |left, right| binary("and", left, (*right).clone()))
-          };
-          if index == 0 {
-            self.line(level, "do");
-          } else {
-            let prefix = chain(terms[0].clone(), &terms[1..index]);
-            let prefix = self.condition(&prefix, n, s, id, level)?;
-            self.line(level, &format!("if {prefix} then"));
-          }
-          let inner = level + 1;
-          let name = s.register(dst)?.read();
-          let value = self.expr(value, n, s, id, inner)?;
-          self.line(inner, &format!("local {name} = {value}"));
-          let test = chain(test, &terms[index + 1..]);
-          let test = self.condition(&test, n, s, id, inner)?;
-          self.line(inner, &format!("if {test} then"));
-          let mut scope = s.clone();
-          scope.locals |= slot(dst);
-          if no.is_empty() {
-            self.branch(yes, n, &scope, id, inner + 1)?;
-          } else {
-            self.branch_before_else(yes, n, &scope, id, inner + 1)?;
-            self.line(inner, "else");
-            self.branch(no, n, &scope, id, inner + 1)?;
-          }
-          self.line(inner, "end");
-          self.line(level, "end");
-          return Ok(true);
-        }
+          self
+            .choose(stmt, LayoutChoice::MaterializeFallback(index), id)
+            .map(|_| prepared)
+        });
+      let Some(prepared) = prepared else {
+        continue;
+      };
+      let chain = |first: Expr, tail: &[&Expr]| {
+        tail
+          .iter()
+          .fold(first, |left, right| binary("and", left, (*right).clone()))
+      };
+      if index == 0 {
+        self.line(level, "do");
+      } else {
+        let prefix = chain(terms[0].clone(), &terms[1..index]);
+        let prefix = self.condition(&prefix, n, s, id, level)?;
+        self.line(level, &format!("if {prefix} then"));
       }
+      let inner = level + 1;
+      self.fallback_initializer(&prepared, n, s, id, inner)?;
+      let dst = prepared.slot;
+      let test = chain(prepared.result, &terms[index + 1..]);
+      let test = self.condition(&test, n, s, id, inner)?;
+      self.line(inner, &format!("if {test} then"));
+      let mut scope = s.clone();
+      scope.locals |= slot(dst);
+      if no.is_empty() {
+        self.branch(yes, n, &scope, id, inner + 1)?;
+      } else {
+        self.branch_before_else(yes, n, &scope, id, inner + 1)?;
+        self.line(inner, "else");
+        self.branch(no, n, &scope, id, inner + 1)?;
+      }
+      self.line(inner, "end");
+      self.line(level, "end");
+      return Ok(true);
     }
     Ok(false)
+  }
+
+  fn fallback_initializer(
+    &mut self,
+    prepared: &fallback::Fallback<'_>,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<()> {
+    let name = s.register(prepared.slot)?.read();
+    let value = self.expr(prepared.initializer, n, s, id, level)?;
+    let local = if prepared.local { "local " } else { "" };
+    self.line(level, &format!("{local}{name} = {value}"));
+    Ok(())
+  }
+
+  fn render_fallback_consumer(
+    &mut self,
+    stmt: &Stmt,
+    value: &Expr,
+    target: Option<&Expr>,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let occupied = s.locals | n.cells | n.captured | stmt.free_registers();
+    let private = s.locals & !(n.cells | n.captured);
+    let Some(prepared) = fallback::materialize(value, &n.f.code, private, occupied) else {
+      return Ok(false);
+    };
+    if self
+      .choose(stmt, LayoutChoice::MaterializeFallback(0), id)
+      .is_none()
+    {
+      return Ok(false);
+    }
+    let block = prepared.local && target.is_some();
+    let inner = level + usize::from(block);
+    if block {
+      self.line(level, "do");
+    }
+    self.fallback_initializer(&prepared, n, s, id, inner)?;
+    let value = self.expr(&prepared.result, n, s, id, inner)?;
+    if let Some(target) = target {
+      let target = self.expr(target, n, s, id, inner)?;
+      self.line(inner, &format!("{target} = {value}"));
+    } else {
+      self.line(inner, &format!("return {value}"));
+    }
+    if block {
+      self.line(level, "end");
+    }
+    Ok(true)
   }
 
   fn statement(
@@ -1763,6 +1837,13 @@ impl Render<'_> {
       Stmt::Set(lhs, rhs) => {
         let local = local || self.scoped_initializers.contains(&std::ptr::from_ref(stmt));
         if self.choices.is_some() {
+          if let ([target @ (Reg(_) | Up(_) | Global(_))], [value]) =
+            (lhs.as_slice(), rhs.as_slice())
+          {
+            if !local && self.render_fallback_consumer(stmt, value, Some(target), n, s, id, d)? {
+              return Ok(());
+            }
+          }
           if let [value] = rhs.as_slice() {
             if !local && self.render_arithmetic_assignment(stmt, lhs, value, n, s, id, d)? {
               return Ok(());
@@ -1906,6 +1987,13 @@ impl Render<'_> {
         return Ok(());
       }
       Stmt::Return { base, values: v } => {
+        if let [value] = v.as_slice() {
+          if self.choices.is_some()
+            && self.render_fallback_consumer(stmt, value, None, n, s, id, d)?
+          {
+            return Ok(());
+          }
+        }
         if let (Some(dst), [value]) = (base, v.as_slice()) {
           let bound = s.locals.contains(*dst);
           if self.choices.is_some()
