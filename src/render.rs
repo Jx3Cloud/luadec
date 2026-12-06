@@ -57,6 +57,7 @@ enum LayoutChoice {
   ReturningLoop,
   RetainGuardOperand(usize, usize, bool, usize),
   ContinueGuard(bool, usize),
+  ContinueGuardThroughLoop(bool, usize),
   DeferLocals,
   GuardFallback(usize, usize),
   InitializeGuardResult(bool, usize),
@@ -78,6 +79,12 @@ enum LayoutChoice {
   StagedArithmetic,
   StoreGuardField(usize, usize, bool, usize),
   ShortenScope(usize),
+  TerminalBreakElse,
+}
+
+enum RenderedGuard {
+  Guard,
+  GuardAndLoop,
 }
 
 struct Materialization<'a> {
@@ -1110,10 +1117,15 @@ impl Render<'_> {
     let mut rebindings = Vec::<lifetime::BranchRebinding>::new();
     let mut statements = body.iter().enumerate();
     while let Some((index, stmt)) = statements.next() {
-      if self.choices.is_some()
-        && self.render_continuing_guard(&body[index..], n, &mut scope, id, level)?
-      {
-        continue;
+      if self.choices.is_some() {
+        if let Some(rendered) =
+          self.render_continuing_guard(&body[index..], n, &mut scope, id, level)?
+        {
+          if matches!(rendered, RenderedGuard::GuardAndLoop) {
+            statements.next();
+          }
+          continue;
+        }
       }
       if self.choices.is_some() && self.render_stored_operand(stmt, n, &mut scope, id, level)? {
         continue;
@@ -1571,10 +1583,15 @@ impl Render<'_> {
     let mut scope = s.clone();
     let mut statements = body.iter().enumerate();
     while let Some((index, stmt)) = statements.next() {
-      if self.choices.is_some()
-        && self.render_continuing_guard(&body[index..], n, &mut scope, id, level)?
-      {
-        continue;
+      if self.choices.is_some() {
+        if let Some(rendered) =
+          self.render_continuing_guard(&body[index..], n, &mut scope, id, level)?
+        {
+          if matches!(rendered, RenderedGuard::GuardAndLoop) {
+            statements.next();
+          }
+          continue;
+        }
       }
       if self.choices.is_some() && self.render_stored_operand(stmt, n, &mut scope, id, level)? {
         continue;
@@ -2104,6 +2121,8 @@ impl Render<'_> {
     Ok(false)
   }
 
+  // A selected guard renders this statement, and can also render the
+  // immediately following loop with the same local binding.
   fn render_continuing_guard(
     &mut self,
     tail: &[Stmt],
@@ -2111,18 +2130,20 @@ impl Render<'_> {
     s: &mut Scope,
     id: &str,
     level: usize,
-  ) -> Result<bool> {
+  ) -> Result<Option<RenderedGuard>> {
     let [stmt @ Stmt::If(test, yes, no), following @ ..] = tail else {
-      return Ok(false);
+      return Ok(None);
     };
     let declared = s.locals | n.cells;
     let pending = stmt.free_registers() & !declared;
     if pending != Registers::EMPTY {
-      return self.render_initialized_guard(stmt, pending, n, s, id, level);
+      return self
+        .render_initialized_guard(stmt, pending, n, s, id, level)
+        .map(|rendered| rendered.then_some(RenderedGuard::Guard));
     }
-    if following.is_empty() {
-      return Ok(false);
-    }
+    let [next, ..] = following else {
+      return Ok(None);
+    };
     let excluded = declared | n.captured;
     for right in [false, true] {
       let Some(operand) = guard::Operand::from_test(test, right, n) else {
@@ -2133,7 +2154,16 @@ impl Render<'_> {
         if following
           .iter()
           .any(|stmt| stmt.free_registers().contains(dst))
-          || self
+        {
+          continue;
+        }
+        let loop_assignment = lifetime::while_assignment(next, dst, &n.f.code);
+        let render_loop = loop_assignment.is_some()
+          && self
+            .choose(stmt, LayoutChoice::ContinueGuardThroughLoop(right, dst), id)
+            .is_some();
+        if !render_loop
+          && self
             .choose(stmt, LayoutChoice::ContinueGuard(right, dst), id)
             .is_none()
         {
@@ -2150,10 +2180,17 @@ impl Render<'_> {
           id,
           level,
         )?;
-        return Ok(true);
+        if let Some((condition, body)) = loop_assignment.filter(|_| render_loop) {
+          let condition = self.condition(condition, n, s, id, level)?;
+          self.line(level, &format!("while {condition} do"));
+          self.branch(body, n, s, id, level + 1)?;
+          self.line(level, "end");
+          return Ok(Some(RenderedGuard::GuardAndLoop));
+        }
+        return Ok(Some(RenderedGuard::Guard));
       }
     }
-    Ok(false)
+    Ok(None)
   }
 
   fn render_initialized_guard(
@@ -2848,10 +2885,22 @@ impl Render<'_> {
           .flatten()
           .filter(|_| self.choose(stmt, LayoutChoice::SharedReturn, id).is_some());
         let shared = returned.map(|(test, yes)| (test, yes, &[][..])).or(shared);
-        let (arms, tail) = match &shared {
+        let (mut arms, tail) = match &shared {
           Some((test, yes, no)) => (vec![(test, *yes)], *no),
           None => branch_arms(stmt),
         };
+        if self.choices.is_some() && shared.is_none() {
+          if let Some((test, continuation, exit)) = guard::terminal_break_arm(tail, &n.f.code) {
+            if self
+              .choose(stmt, LayoutChoice::TerminalBreakElse, id)
+              .is_some()
+            {
+              arms.push((&test, continuation));
+              self.write_if(arms.into_iter(), exit, n, s, id, d)?;
+              return Ok(());
+            }
+          }
+        }
         self.write_if(arms.into_iter(), tail, n, s, id, d)?;
         return Ok(());
       }

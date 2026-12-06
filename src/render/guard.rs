@@ -103,6 +103,31 @@ pub(super) fn break_condition(stmt: &Stmt) -> Option<Expr> {
   }
 }
 
+pub(super) fn terminal_break_arm<'a>(
+  tail: &'a [Stmt],
+  code: &[u32],
+) -> Option<(Expr, &'a [Stmt], &'a [Stmt])> {
+  let [guard @ Stmt::If(_, yes, no), continuation @ ..] = tail else {
+    return None;
+  };
+  let condition = invert_guard(break_condition(guard)?);
+  if continuation.is_empty() || !fits_expression(&condition) {
+    return None;
+  }
+  // A final else break can sit between a jump over its arm and the
+  // while back edge. Lua can forward the former to the loop header.
+  let original_has_break_arm = code.windows(3).enumerate().any(|(pc, words)| {
+    words.iter().all(|word| word & 63 == 22)
+      && jump_target(code, pc + 2).is_some_and(|head| {
+        head <= pc
+          && jump_target(code, pc).is_some_and(|target| target == head || target == pc + 2)
+          && jump_target(code, pc + 1).is_some_and(|exit| exit >= pc + 3)
+      })
+  });
+  let exit = if yes.is_empty() { no } else { yes };
+  original_has_break_arm.then_some((condition, continuation, exit))
+}
+
 fn guard_operand_write(code: &[u32], slot: usize, value: &Expr) -> bool {
   // Scan back over straight-line instructions that can prepare an operand.
   let write = code

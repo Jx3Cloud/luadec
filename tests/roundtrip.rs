@@ -48,6 +48,21 @@ fn check_executable_roundtrip(sample: &str) -> Result<()> {
   Ok(())
 }
 
+fn check_solved_roundtrip(sample: &str, exercise: &str) -> Result<()> {
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let result = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(result.source)?;
+  assert!(result.solved, "{source}");
+  compare_executable(&chunk.main, &result.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
 // Compile the sample with the bundled Lua 5.1 compiler. Exercise original
 // bytecode and reconstructed source in separate VMs so globals cannot leak.
 fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
@@ -702,6 +717,135 @@ fn preserves_unread_fallback_results_above_stores_and_loop_controls() -> Result<
   "#;
   check(sample, exercise, &[])?;
   check_executable_roundtrip(sample)
+}
+
+#[test]
+fn solver_reuses_a_tested_local_in_the_following_while_body() -> Result<()> {
+  let sample = r#"
+    function Walk(input, last, read)
+      local index = 1
+      local value = read(input, index)
+      if value == "-" then
+        index = index + 1
+      end
+      while index <= last do
+        value = read(input, index)
+        if value == "!" then
+          break
+        end
+        Record(value)
+        index = index + 1
+      end
+      return index, true
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Record(value) trace[#trace + 1] = "record:" .. value end
+    local function read(input, index)
+      trace[#trace + 1] = index
+      return string.sub(input, index, index)
+    end
+    local index, valid = Walk("-ab!c", 5, read)
+    assert(index == 4 and valid)
+    assert(Walk("z", 0, read) == 1)
+    local result = table.concat(trace, ",")
+    assert(result == "1,2,record:a,3,record:b,4,1")
+    return result
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
+fn solver_recovers_the_break_arm_at_the_end_of_a_while_branch() -> Result<()> {
+  let sample = r#"
+    function Step(input, last, read)
+      local index = 1
+      local finished = false
+      while index <= last do
+        local value = read(input, index)
+        if value == "a" and index < last then
+          index = index + 1
+        elseif value == "b" then
+          index = index + 1
+        elseif (value == "c" or value == "d") and not finished then
+          finished = true
+          index = index + 1
+          if read(input, index) == "+" then
+            index = index + 1
+          end
+        else
+          break
+        end
+      end
+      return index, finished
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function read(input, index)
+      trace[#trace + 1] = index
+      return string.sub(input, index, index)
+    end
+    local index, finished = Step("ac+bd", 5, read)
+    assert(index == 5 and finished)
+    local last, repeated = Step("a", 1, read)
+    assert(last == 1 and not repeated)
+    local result = table.concat(trace, ",")
+    assert(result == "1,2,3,4,5,1")
+    return result
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
+fn solver_combines_a_reused_loop_binding_with_a_terminal_break_arm() -> Result<()> {
+  let sample = r#"
+    function Scan(input, first, last, read)
+      local index = first
+      local fraction = false
+      local exponent = false
+      local char = read(input, index)
+      if char == "-" then
+        index = index + 1
+      end
+      while index <= last do
+        char = read(input, index)
+        if "0" <= char and char <= "9" then
+          index = index + 1
+        elseif char == "." and not fraction and not exponent then
+          fraction = true
+          index = index + 1
+        elseif (char == "e" or char == "E") and not exponent then
+          fraction = true
+          exponent = true
+          index = index + 1
+          local sign = read(input, index)
+          if sign == "+" or sign == "-" then
+            index = index + 1
+          end
+        else
+          break
+        end
+      end
+      return index, fraction
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function read(input, index)
+      trace[#trace + 1] = index
+      return string.sub(input, index, index)
+    end
+    local index, fraction = Scan("-12.3E-4.5", 1, 10, read)
+    assert(index == 9 and fraction)
+    local last, integer = Scan("12?", 1, 3, read)
+    assert(last == 3 and not integer)
+    local result = table.concat(trace, ",")
+    assert(result == "1,2,3,4,5,6,7,8,9,1,1,2,3")
+    return result
+  "#;
+  check_solved_roundtrip(sample, exercise)
 }
 
 #[test]

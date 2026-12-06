@@ -1,7 +1,7 @@
 //! Plan lexical scope exits where the bytecode reuses the released slots.
 
 use super::{branch_arms, guard, loop_scopes, register_or_constant};
-use crate::ir::{Expr, Node, Stmt};
+use crate::ir::{Expr, LocalScopeEnd, Node, Stmt};
 use crate::registers::{range, slot, Registers};
 use crate::source::fields;
 use std::ops::Range;
@@ -368,6 +368,45 @@ pub(super) fn iteration_locals(
   // Every use must follow an initializer inside the iteration or one
   // of its own branches.
   scope_rebindings(body, needed & !occupied)
+}
+
+pub(super) fn while_assignment<'a>(
+  stmt: &'a Stmt,
+  register: usize,
+  code: &[u32],
+) -> Option<(&'a Expr, &'a [Stmt])> {
+  let Stmt::While(setup, condition, body, None) = stmt else {
+    return None;
+  };
+  let [Stmt::Locals(slots, body, LocalScopeEnd::Inferred)] = body.as_slice() else {
+    return None;
+  };
+  let Some(Stmt::Set(to, from)) = body.first() else {
+    return None;
+  };
+  let ([Expr::Reg(dst)], [call @ (Expr::Call(_, _, base) | Expr::Method(_, _, _, base))]) =
+    (to.as_slice(), from.as_slice())
+  else {
+    return None;
+  };
+  if !setup.is_empty()
+    || *slots != slot(register)
+    || condition.reads().contains(register)
+    || *dst != register
+    || *base != register + 1
+    || call.reads().contains(register)
+  {
+    return None;
+  }
+  // The call produces a result above the tested local, then assigns
+  // back to it. A new iteration local would use the lower call base.
+  code
+    .windows(2)
+    .any(|pair| {
+      matches!(fields(pair[0]), (28, base, _, 2, _) if base == register + 1)
+        && matches!(fields(pair[1]), (0, dst, src, ..) if dst == register && src == register + 1)
+    })
+    .then_some((condition, body))
 }
 
 fn rebound_before_read(body: &[Step<'_>], mut released: Registers) -> bool {
