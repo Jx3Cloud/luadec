@@ -344,9 +344,18 @@ impl Lift<'_> {
     let stored_test = matches!(self.ins(join), Some((26, test, ..)) if test == dst);
     let single_test = tests.len() == 1;
     let single_test_in_place = single_test && self.ins(first)?.0 == 26;
+    // A fallback result can be unread and still reserve a local. The next
+    // operand frame starts above it when the declaration remains in scope.
+    let reserved_result = single_test_in_place
+      && !stored_test
+      && self.optimization == OptimizationLevel::Roundtrip
+      && join < end
+      && !self.live_at(join).contains(dst)
+      && (self.assignment_reuse_base(join, end, false) == Some(dst + 1)
+        || self.prepared_value_base(join, end) == Some(dst + 1));
     if dst >= self.f.signature[3] as usize
       || self.crosses_loop_header(first, join)
-      || (tail.is_none() && single_test_in_place && !stored_test)
+      || (tail.is_none() && single_test_in_place && !stored_test && !reserved_result)
       || ((tail.is_some() || single_test_in_place) && self.has_external_entry(first, join))
     {
       return None;

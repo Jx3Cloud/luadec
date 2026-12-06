@@ -1296,7 +1296,10 @@ fn prepare_adjacent_locals(
       .rposition(|stmt| {
         !matches!(stmt, Stmt::Set(to, values)
           if to.iter().all(|left| matches!(left, Reg(reg) if *reg >= base))
-            && operand_captures(values) == Live::EMPTY)
+            && (operand_captures(values) == Live::EMPTY
+              || settings.optimization == OptimizationLevel::Roundtrip
+                && matches!(values.as_slice(), [Closure { .. }])
+                && operand_captures(values) & !(open | Live::below(base)) == Live::EMPTY))
       })
       .map_or(0, |last| last + 1);
     let mut setup = prefix[start..end]
@@ -1387,7 +1390,13 @@ fn prepare_close_declarations(
       previous = group.end;
       groups.push(group);
     }
-    previous = index + 1;
+    // This closure can capture the earlier binding and initialize the
+    // next one. Its store then belongs to the next declaration group.
+    let next_initializer = settings.optimization == OptimizationLevel::Roundtrip
+      && stmt
+        .local_initializer()
+        .is_some_and(|locals| locals.contains(next_slot) && locals & slots != Live::EMPTY);
+    previous = index + usize::from(!next_initializer);
     if slots & !Live::below(next_slot) == Live::EMPTY {
       return Some(groups);
     }
@@ -1485,6 +1494,52 @@ fn remove_implicit_break_closes(body: &mut Vec<Stmt>, bindings: Live) {
   }
 }
 
+fn split_nil_initializer_at_close(body: &mut Vec<Stmt>, close: usize) -> Option<()> {
+  let (prefix, tail) = body.split_at_mut(close);
+  let [Stmt::Close {
+    base,
+    slots,
+    kind: CloseKind::Scope(lexical),
+    ..
+  }, ..] = tail
+  else {
+    return None;
+  };
+  let base = *base;
+  let captured = *slots | *lexical;
+  let first_capture = prefix
+    .iter()
+    .position(|stmt| new_captures(stmt) & captured != Live::EMPTY)?;
+  let initializer = prefix[..first_capture]
+    .iter()
+    .rposition(|stmt| stmt.free_registers().contains(base))?;
+  let Stmt::Set(targets, values) = &mut prefix[initializer] else {
+    return None;
+  };
+  let [Reg(first), ..] = targets.as_slice() else {
+    return None;
+  };
+  let [value] = values.as_mut_slice() else {
+    return None;
+  };
+  if !matches!(value, Nil)
+    || base <= *first
+    || base >= first + targets.len()
+    || targets
+      .iter()
+      .enumerate()
+      .any(|(i, expr)| expr != &Reg(first + i))
+  {
+    return None;
+  }
+  // Lua coalesces consecutive nil declarations even when the upper
+  // bindings belong to the scope ended by this CLOSE.
+  let inner = targets.split_off(base - first);
+  *value = RetainedLiteral(Box::new(Nil));
+  body.insert(initializer + 1, Stmt::Set(inner, vec![Nil]));
+  Some(())
+}
+
 // Explicit closes can belong to a local block whose enclosing arm or loop
 // continues. Only recover a block when its initializer and uses are private.
 fn scope_closes(
@@ -1511,11 +1566,17 @@ fn scope_closes(
     .iter()
     .position(|stmt| matches!(stmt, Stmt::Close { .. }))
   {
-    let close = next + offset;
+    let mut close = next + offset;
     next = close + 1;
     if next == body.len() && matches!(position, ClosePosition::BeforeEnd | ClosePosition::Function)
     {
       break;
+    }
+    if settings.optimization == OptimizationLevel::Roundtrip
+      && split_nil_initializer_at_close(body, close).is_some()
+    {
+      close += 1;
+      next += 1;
     }
     let (prefix, rest) = body.split_at(close);
     let [Stmt::Close {

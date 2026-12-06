@@ -14381,6 +14381,84 @@ fn keeps_call_initializers_separate_from_reused_closure_slots() -> Result<()> {
 }
 
 #[test]
+fn keeps_an_unused_fallback_local_below_a_following_call_frame() -> Result<()> {
+  let sample = r#"
+    function Preview(key, target)
+      local report = Lookup(key) or {}
+      local chapters = report.chapters or {}
+      local count, total = Totals(key)
+      target:SetProgress(count, total)
+      return count, total
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, target = {}, {}
+      local function record(event) trace[#trace + 1] = event end
+      function Lookup(key)
+        record("lookup " .. key)
+        if key == "missing" then return nil end
+        return setmetatable({}, {__index = function(_, name)
+          record("read " .. name)
+          if key == "ready" then return {1, 2} end
+          return false
+        end})
+      end
+      function Totals(key)
+        record("totals " .. key)
+        return key == "ready" and 3 or 0, 7
+      end
+      function target:SetProgress(count, total)
+        assert(self == target and total == 7)
+        record("progress " .. count)
+      end
+      local count, total = Preview("ready", target)
+      assert(count == 3 and total == 7)
+      assert(Preview("empty", target) == 0)
+      assert(Preview("missing", target) == 0)
+      local result = table.concat(trace, ",")
+      assert(result == "lookup ready,read chapters,totals ready,progress 3,lookup empty,read chapters,totals empty,progress 0,lookup missing,totals missing,progress 0")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn splits_merged_nil_initializers_across_a_capture_scope() -> Result<()> {
+  let sample = r#"
+    function MakeCounter(initial)
+      local function readDefault() return initial end
+      local update
+      do
+        local total
+        local function reset() total = readDefault() end
+        reset()
+        update = function(step)
+          if step then total = total + step else reset() end
+          return total
+        end
+      end
+      return {update = update, readDefault = readDefault}
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local first, second = MakeCounter(10), MakeCounter(20)
+      assert(first.readDefault() == 10 and second.readDefault() == 20)
+      assert(first.update(3) == 13 and second.update(2) == 22)
+      assert(first.update() == 10 and second.update(1) == 23)
+      return first.update(4) .. "/" .. second.update()
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_unused_nil_bindings_below_table_stores() -> Result<()> {
   let sample = r#"
     function Install()
