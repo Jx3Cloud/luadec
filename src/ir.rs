@@ -235,10 +235,26 @@ pub(crate) struct Node<'a> {
 }
 impl<'a> Node<'a> {
   pub fn lift(f: &'a Function, optimization: OptimizationLevel) -> Self {
+    Self::lift_with_terminal_assignments(f, optimization, None)
+  }
+
+  pub(crate) fn lift_with_terminal_assignments(
+    f: &'a Function,
+    optimization: OptimizationLevel,
+    choices: Option<(&HashSet<String>, &str)>,
+  ) -> Self {
     let children: Vec<_> = f
       .children
       .iter()
-      .map(|child| Self::lift(child, optimization))
+      .enumerate()
+      .map(|(index, child)| match choices {
+        Some((enabled, path)) => Self::lift_with_terminal_assignments(
+          child,
+          optimization,
+          Some((enabled, &format!("{path}.{index}"))),
+        ),
+        None => Self::lift(child, optimization),
+      })
       .collect();
     let mut globals: HashSet<_> = children
       .iter()
@@ -363,6 +379,7 @@ impl<'a> Node<'a> {
           cells,
           Registers::below(incoming),
           optimization,
+          false,
         );
         body.splice(..0, setup);
       }
@@ -383,6 +400,7 @@ impl<'a> Node<'a> {
         cells,
         Registers::below(f.signature[1] as usize) | returned_local,
         optimization,
+        choices.is_some_and(|(enabled, path)| enabled.contains(path)),
       );
       body.splice(..0, initial);
       crate::simplify::restore_literal_initializers(body);

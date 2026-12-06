@@ -890,7 +890,14 @@ pub(super) fn scope_terminal_captures(
         // Fold the call before scoping locals that reuse its receiver or
         // argument slots. Those temporaries precede the captured bindings.
         let mut setup = arm.drain(index..index + length).collect();
-        block(&mut setup, constants, Live::EMPTY, used, optimization);
+        block(
+          &mut setup,
+          constants,
+          Live::EMPTY,
+          used,
+          optimization,
+          false,
+        );
         arm.splice(index..index, setup);
       }
       used |= arm[index].free_registers();
@@ -2142,6 +2149,7 @@ struct Simplification<'a> {
   iterator_values: Live,
   guard_slot: Option<usize>,
   branch_inputs: Live,
+  try_terminal_assignments: bool,
   optimization: OptimizationLevel,
 }
 
@@ -2160,6 +2168,7 @@ impl<'a> Simplification<'a> {
       iterator_values: Live::EMPTY,
       guard_slot: None,
       branch_inputs: Live::EMPTY,
+      try_terminal_assignments: false,
       optimization,
     }
   }
@@ -2510,8 +2519,12 @@ pub fn block(
   cells: Live,
   parameters: Live,
   optimization: OptimizationLevel,
+  try_terminal_assignments: bool,
 ) {
-  let settings = Simplification::new(constants, cells, parameters, optimization);
+  let settings = Simplification {
+    try_terminal_assignments,
+    ..Simplification::new(constants, cells, parameters, optimization)
+  };
   fold_captured_calls(body, constants, cells);
   if optimization == OptimizationLevel::Roundtrip {
     if let Some(init @ Stmt::Set(targets, _)) = body.first() {
@@ -3371,7 +3384,7 @@ fn staged_assignment_values(
       let scalar_uses_slot = match last_staged_target {
         None => true,
         Some(target @ (Field(..) | Global(_) | Up(_))) => match values.first() {
-          Some(Field(..) | Global(_) | Up(_)) => true,
+          Some(Field(..) | Global(_) | Up(_) | Table { .. }) => true,
           Some(Binary("+" | "-" | "*" | "/" | "%" | "^", left, right, _)) => {
             !matches!((&**left, &**right), (K(_), K(_)))
           }
@@ -3685,7 +3698,7 @@ fn staged_indexed_assignment(
       if !valid_target(target)
         || !matches!(
           value,
-          Reg(_) | RetainedLocal(_) | K(_) | Bool(_) | Nil | Call(..) | Method(..)
+          Reg(_) | RetainedLocal(_) | K(_) | Bool(_) | Nil | Call(..) | Method(..) | Table { .. }
         )
       {
         return None;
@@ -3733,19 +3746,25 @@ fn staged_indexed_assignment(
         _ => false,
       }
   };
-  // A following statement that allocates at this base proves the prepared
-  // operands were temporary. An adjacent write alone does not prove that.
+  let terminal = settings.try_terminal_assignments
+    && matches!(following, [(Stmt::Return { values, .. }, _)]
+      if matches!(values.as_slice(), [] | [Reg(_) | RetainedLocal(_)]));
+  // An allocation at this base proves the prepared operands were temporary.
+  // A direct return leaves no subsequent allocations to constrain the base.
+  // In that case, try the contiguous indexed setup and check its live slots
+  // and the constant order below.
+  let staged = (0..base)
+    .rev()
+    .zip(before_stores[..producer].iter().rev())
+    .map_while(|(slot, statement)| {
+      let (Reg(dst), value) = single_store(statement)? else {
+        return None;
+      };
+      (*dst == slot && indexed.contains(slot)).then_some((slot, value))
+    });
   let mut prepared = Vec::new();
-  let mut slot = base;
-  loop {
-    slot = slot.checked_sub(1)?;
-    let index = producer.checked_sub(prepared.len() + 1)?;
-    let (Reg(dst), value) = single_store(&before_stores[index])? else {
-      return None;
-    };
-    if *dst != slot || !indexed.contains(slot) {
-      return None;
-    }
+  let mut base_confirmed = false;
+  for (slot, value) in staged {
     prepared.push(value);
     // A pair of nonlocal receivers also exposes the staging base without a
     // subsequent allocation. Lua loads both before storing either field.
@@ -3754,9 +3773,31 @@ fn staged_indexed_assignment(
         if matches!((&**left, &**right, &**left_key, &**right_key),
           (Reg(a), Reg(b), K(x), K(y)) if *a == slot && *b == slot + 1 && x < y));
     if reuses(slot) || nonlocal_pair {
+      base_confirmed = true;
       break;
     }
   }
+  if !base_confirmed {
+    if !terminal {
+      return None;
+    }
+    let start = producer - prepared.len();
+    let occupied = body[..start].iter().fold(
+      settings.parameters
+        | settings.branch_inputs
+        | settings.loop_outer_slots
+        | settings.iterator_values,
+      |slots, stmt| slots | stmt.free_registers(),
+    );
+    // Stop above a binding that already existed before these operands.
+    if let Some(slot) = (base - prepared.len()..base).rfind(|&slot| occupied.contains(slot)) {
+      prepared.truncate(base - slot - 1);
+    }
+  }
+  if prepared.is_empty() {
+    return None;
+  }
+  let slot = base - prepared.len();
   let temporaries = range(slot, base + targets.len());
   if (live | reads(&values) | settings.cells) & temporaries != Live::EMPTY {
     return None;
@@ -4184,6 +4225,7 @@ fn simplify_with_prepared_suffix(
     guard_slot,
     branch_inputs,
     optimization,
+    ..
   } = *settings;
   let keep_unused_initializers = optimization == OptimizationLevel::Roundtrip;
   let mut live = exit;

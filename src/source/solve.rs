@@ -43,9 +43,9 @@ pub fn solve_roundtrip(
   original: &Chunk,
   mut compile: impl FnMut(&[u8]) -> Result<Chunk>,
 ) -> Result<SolvedSource> {
-  let root = Node::lift(&original.main, OptimizationLevel::Roundtrip);
+  let mut root = Node::lift(&original.main, OptimizationLevel::Roundtrip);
   let mut source = Vec::new();
-  let prototypes = write_node(original.layout, &root, &mut source, Some(&[]))?;
+  let mut prototypes = write_node(original.layout, &root, &mut source, Some(&[]))?;
   let compiled = compile(&source)?;
   let mut result = SolvedSource {
     source,
@@ -58,6 +58,40 @@ pub fn solve_roundtrip(
     return Ok(result);
   }
   let mut differences = differing_functions(&original.main, &result.compiled.main);
+  if differences.is_empty() {
+    return Ok(result);
+  }
+  // A terminal assignment can leave the same stores with either staged
+  // operands or existing locals. Recompile the alternate lowering before
+  // using it, and leave already exact prototypes on the ordinary path.
+  let alternate = Node::lift_with_terminal_assignments(
+    &original.main,
+    OptimizationLevel::Roundtrip,
+    Some((&differences, "0")),
+  );
+  let mut source = Vec::new();
+  let alternate_prototypes = write_node(original.layout, &alternate, &mut source, Some(&[]))?;
+  if source != result.source {
+    result.attempts += 1;
+    if let Ok(compiled) = compile(&source) {
+      if number_model(original) == number_model(&compiled) {
+        let next = differing_functions(&original.main, &compiled.main);
+        if next.is_empty() {
+          return Ok(SolvedSource {
+            source,
+            compiled,
+            attempts: result.attempts,
+            solved: true,
+          });
+        }
+        if next.len() < differences.len() && next.is_subset(&differences) {
+          root = alternate;
+          prototypes = alternate_prototypes;
+          differences = next;
+        }
+      }
+    }
+  }
   let mut selected = Vec::new();
   while !differences.is_empty() && result.attempts < COMPILATION_BUDGET {
     let eligible: Vec<_> = prototypes

@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use mlua::Lua;
 use luadec::func::{Chunk, Constant, Function, Layout};
-use luadec::source::{reconstruct, reconstruct_with_optimization, OptimizationLevel};
+use luadec::source::{
+  reconstruct, reconstruct_with_optimization, solve_roundtrip, OptimizationLevel,
+};
 
 fn abc(op: u32, a: u32, b: u32, c: u32) -> u32 {
   op | (a << 6) | (b << 23) | (c << 14)
@@ -21,24 +23,24 @@ fn run(source: &[u8], exercise: &str) -> Result<String> {
   Ok(lua.load(exercise).eval()?)
 }
 
-fn check_executable_roundtrip(sample: &str) -> Result<()> {
-  fn compare(before: &Function, after: &Function, source: &str) {
-    assert_eq!(before.signature, after.signature, "{source}");
-    assert_eq!(before.code, after.code, "{source}");
-    assert!(before.constants == after.constants, "{source}");
-    assert_eq!(before.children.len(), after.children.len(), "{source}");
-    for (left, right) in before.children.iter().zip(&after.children) {
-      compare(left, right, source);
-    }
+fn compare_executable(before: &Function, after: &Function, source: &str) {
+  assert_eq!(before.signature, after.signature, "{source}");
+  assert_eq!(before.code, after.code, "{source}");
+  assert!(before.constants == after.constants, "{source}");
+  assert_eq!(before.children.len(), after.children.len(), "{source}");
+  for (left, right) in before.children.iter().zip(&after.children) {
+    compare_executable(left, right, source);
   }
+}
 
+fn check_executable_roundtrip(sample: &str) -> Result<()> {
   let lua = Lua::new();
   let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
   strip_debug(&mut original.main);
   let mut recovered = Vec::new();
   reconstruct(&original, &mut recovered)?;
   let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
-  compare(
+  compare_executable(
     &original.main,
     &rebuilt.main,
     &String::from_utf8_lossy(&recovered),
@@ -9049,6 +9051,97 @@ fn recovers_two_field_stores_with_a_direct_final_operand() -> Result<()> {
     &[],
   )?;
   check_executable_roundtrip(sample)
+}
+
+#[test]
+fn parallel_indexed_stores_recover_the_frame_before_a_direct_return() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function log(value) trace[#trace + 1] = value end
+    local function sink(name)
+      return setmetatable({}, {__newindex = function(_, key, value)
+        log(name .. '.' .. key .. '=' .. value)
+      end})
+    end
+    for _, update in ipairs({Parallel, Staged}) do
+      local fields = {result = sink('original'), target = 'first'}
+      local state = setmetatable({}, {
+        __index = function(_, key) log('read ' .. key); return fields[key] end,
+        __newindex = function(_, key, value) log('state.' .. key .. '=' .. value) end,
+      })
+      local element = { Resolve = function()
+        log('resolve')
+        fields.result, fields.target = sink('replacement'), 'second'
+        return 21, 34, 55
+      end }
+      update(state, element)
+    end
+    local sequence = 'read result,read target,resolve,original.first=34,state.action=21'
+    local actual = table.concat(trace, ',')
+    assert(actual == sequence .. ',' .. sequence, actual)
+    return actual
+  "#;
+  for tail in ["return state", "return", ""] {
+    let sample = format!(
+      "function Parallel(state, element)\n\
+         state.action, state.result[state.target] = element:Resolve()\n{tail}\nend\n\
+       function Staged(state, element)\n\
+         local result, key = state.result, state.target\n\
+         local action, value = element:Resolve()\n\
+         result[key] = value\nstate.action = action\n{tail}\nend\n\
+       function Reassigned(state, element, result)\n\
+         Observe('action')\nresult = state.result\nlocal key = state.target\n\
+         state.action, result[key] = element:Resolve()\nreturn state\nend\n\
+       function Reused(state, element)\n\
+         Observe('action')\nlocal result = Old(state)\nUse(result)\n\
+         result = state.result\nlocal key = state.target\n\
+         state.action, result[key] = element:Resolve()\nreturn state\nend"
+    );
+    let lua = Lua::new();
+    let original = Chunk::decode(&lua.load(&sample).into_function()?.dump(true))?;
+    let solved = solve_roundtrip(&original, |source| {
+      Chunk::decode(&lua.load(source).into_function()?.dump(true))
+    })?;
+    let source = String::from_utf8(solved.source)?;
+    compare_executable(&original.main, &solved.compiled.main, &source);
+    assert!(source.contains(".action,"), "{source}");
+    assert_eq!(
+      run(sample.as_bytes(), exercise)?,
+      run(source.as_bytes(), exercise)?
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn recovers_parallel_assignments_with_constructor_results() -> Result<()> {
+  let sample = r#"
+    local step = DoStep
+    function Build(first, second)
+      Other.first, Other.second = {key = step('one', first)}, {key = step('two', second)}
+      Observe(first)
+    end
+  "#;
+  let sample =
+    format!("function DoStep(label, value) Observe(label); return value, 'extra' end\n{sample}");
+  check_executable_roundtrip(&sample)?;
+  check(
+    &sample,
+    r#"
+      local trace, stored = {}, {}
+      function Observe(value) trace[#trace + 1] = tostring(value) end
+      Other = setmetatable({}, {__newindex = function(_, key, value)
+        Observe(key .. '=' .. value.key)
+        stored[key] = value.key
+      end})
+      Build(8, 13)
+      assert(stored.first == 8 and stored.second == 13)
+      local actual = table.concat(trace, ',')
+      assert(actual == 'one,two,second=13,first=8,8', actual)
+      return actual
+    "#,
+    &["Other.first, Other.second ="],
+  )
 }
 
 #[test]
