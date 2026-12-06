@@ -870,14 +870,9 @@ impl Render<'_> {
       }
       Binary(op, l, r, _) => {
         let prec = precedence(e);
-        let right_assoc = matches!(*op, ".." | "^");
-        let left = operand(l, sub(l)?, prec, right_assoc || prec == 3);
-        let right = operand(
-          r,
-          sub(r)?,
-          if *op == "^" { 7 } else { prec },
-          !right_assoc && !matches!(*op, "and" | "or"),
-        );
+        let ((left_level, group_left), (right_level, group_right)) = binary_operands(op, prec);
+        let left = operand(l, sub(l)?, left_level, group_left);
+        let right = operand(r, sub(r)?, right_level, group_right);
         format!("{left} {op} {right}")
       }
       Field(t, k) => {
@@ -2768,6 +2763,21 @@ fn precedence(e: &Expr) -> u8 {
     _ => 9,
   }
 }
+fn binary_operands(op: &str, prec: u8) -> ((u8, bool), (u8, bool)) {
+  let right_assoc = matches!(op, ".." | "^");
+  (
+    (prec, right_assoc || prec == 3),
+    (
+      if op == "^" { 7 } else { prec },
+      !right_assoc && !matches!(op, "and" | "or"),
+    ),
+  )
+}
+
+fn groups_operand(child: u8, level: u8, group_equal: bool) -> bool {
+  child < level || (group_equal && child == level)
+}
+
 fn operand(e: &Expr, text: String, level: u8, group_equal: bool) -> String {
   // The VM stores negative numbers as constants. In source the minus is
   // a unary operator, so e.g. a negative base must be grouped before '^'.
@@ -2776,11 +2786,61 @@ fn operand(e: &Expr, text: String, level: u8, group_equal: bool) -> String {
   } else {
     precedence(e)
   };
-  if child < level || (group_equal && child == level) {
+  if groups_operand(child, level, group_equal) {
     format!("({text})")
   } else {
     text
   }
+}
+
+pub(super) const MAX_EXPRESSION_HEIGHT: usize = 256;
+
+pub(super) fn fits_expression(value: &Expr) -> bool {
+  // Lua's subexpr parses a left-associative chain in a loop. Charge only
+  // for recursive operands and parentheses, while separately bounding
+  // the recursive walks over the IR itself.
+  fn fits(value: &Expr, nesting: usize, height: usize) -> bool {
+    if nesting > 32 || height == MAX_EXPRESSION_HEIGHT {
+      return false;
+    }
+    let child = |value: &Expr, extra| fits(value, nesting + extra, height + 1);
+    let grouped = |value: &Expr, (level, same)| {
+      // A negative numeric constant can render as a unary expression.
+      let prec = if matches!(value, Expr::K(_)) {
+        7
+      } else {
+        precedence(value)
+      };
+      usize::from(groups_operand(prec, level, same))
+    };
+    match value {
+      Expr::Binary(op, left, right, _) => {
+        let (l, r) = binary_operands(op, precedence(value));
+        child(left, grouped(left, l)) && child(right, 1 + grouped(right, r))
+      }
+      Expr::Unary(_, value) => child(value, 1 + grouped(value, (7, false))),
+      Expr::Field(receiver, key) => {
+        child(receiver, usize::from(!is_prefix(receiver))) && child(key, 1)
+      }
+      Expr::Call(receiver, args, _) | Expr::Method(receiver, _, args, _) => {
+        child(receiver, usize::from(!is_prefix(receiver)))
+          && args.iter().enumerate().all(|(i, arg)| {
+            let grouped = i + 1 == args.len()
+              && matches!(arg, Expr::Call(..) | Expr::Method(..) | Expr::Varargs);
+            child(arg, 1 + usize::from(grouped))
+          })
+      }
+      Expr::Table { fields, .. } => fields.iter().all(|(key, value)| {
+        let grouped =
+          key.is_none() && matches!(value, Expr::Call(..) | Expr::Method(..) | Expr::Varargs);
+        key.as_ref().is_none_or(|key| child(key, 1)) && child(value, 1 + usize::from(grouped))
+      }),
+      Expr::SingleResult(value) => child(value, 1),
+      Expr::Spread(value) | Expr::RetainedLiteral(value) => child(value, 0),
+      _ => true,
+    }
+  }
+  fits(value, 1, 0)
 }
 fn call_result_name(name: &str) -> Option<String> {
   // Keep the verb for predicates, including package APIs such as UI_IsDrawerOpen.
@@ -2879,8 +2939,8 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
     }
   }
 }
-fn prefix(e: &Expr, s: String) -> String {
-  if matches!(
+fn is_prefix(e: &Expr) -> bool {
+  matches!(
     e,
     Expr::Global(_)
       | Expr::Reg(_)
@@ -2889,7 +2949,10 @@ fn prefix(e: &Expr, s: String) -> String {
       | Expr::Call(..)
       | Expr::Method(..)
       | Expr::Field(..)
-  ) {
+  )
+}
+fn prefix(e: &Expr, s: String) -> String {
+  if is_prefix(e) {
     s
   } else {
     format!("({s})")

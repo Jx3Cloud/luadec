@@ -14427,6 +14427,78 @@ fn keeps_an_unused_fallback_local_below_a_following_call_frame() -> Result<()> {
 }
 
 #[test]
+fn folds_a_flat_arithmetic_chain_without_reordering_calls() -> Result<()> {
+  let expression = (1..=180)
+    .map(|index| format!("term({index})"))
+    .collect::<Vec<_>>()
+    .join(" + ");
+  let sample = format!(
+    "function Calculate(term, finish)\n  local result = finish({expression})\n  return result\nend"
+  );
+  check(
+    &sample,
+    r#"
+      local calls = 0
+      local mt = {}
+      function mt.__add(left, right)
+        return setmetatable({value = (left.value * 19 + right.value) % 4093}, mt)
+      end
+      local function term(index)
+        calls = calls + 1
+        assert(index == calls)
+        return setmetatable({value = index}, mt), "surplus"
+      end
+      local function finish(...)
+        assert(select('#', ...) == 1)
+        return (...).value
+      end
+      local expected = 1
+      for index = 2, 180 do expected = (expected * 19 + index) % 4093 end
+      assert(Calculate(term, finish) == expected and calls == 180)
+      return tostring(expected)
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(&sample)
+}
+
+#[test]
+fn arithmetic_updates_keep_the_original_local_declarations() -> Result<()> {
+  let sample = r#"
+    function Place(view, area)
+      if area then
+        local width, height = view:GetSize()
+        local x, y = 0, 0
+        x = area[1] + area[3]
+        y = area[2] + area[4] - height
+        view:SetAbsolutePosition(x, y)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, view = {}, {}
+      local area = setmetatable({}, {__index = function(_, index)
+        trace[#trace + 1] = index
+        return index * 10
+      end})
+      function view:GetSize() return 100, 12 end
+      function view:SetAbsolutePosition(x, y)
+        assert(self == view and x == 40 and y == 48)
+      end
+      Place(view, nil)
+      Place(view, area)
+      local result = table.concat(trace, ",")
+      assert(result == "1,3,2,4")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn splits_merged_nil_initializers_across_a_capture_scope() -> Result<()> {
   let sample = r#"
     function MakeCounter(initial)

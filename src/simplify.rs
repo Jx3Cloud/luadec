@@ -266,7 +266,7 @@ impl UseSite {
   }
 
   fn visit(&mut self, e: &mut Expr, level: usize) {
-    if level > 55 {
+    if level >= crate::render::MAX_EXPRESSION_HEIGHT {
       self.count = 2;
       return;
     }
@@ -385,25 +385,7 @@ fn substitute_with_cells(
   if site.count != 1 || (!site.ordered && !stable) {
     return false;
   }
-  // Keep compound expressions shallow enough for Lua 5.1's parser.
-  fn depth(e: &Expr) -> usize {
-    match e {
-      Field(a, b) | Binary(_, a, b, _) => 1 + depth(a).max(depth(b)),
-      Unary(_, x) | Spread(x) | SingleResult(x) => 1 + depth(x),
-      Call(f, v, _) | Method(f, _, v, _) => {
-        1 + depth(f).max(v.iter().map(depth).max().unwrap_or(0))
-      }
-      Table { fields, .. } => {
-        1 + fields
-          .iter()
-          .map(|(k, v)| k.as_ref().map_or(0, depth).max(depth(v)))
-          .max()
-          .unwrap_or(0)
-      }
-      _ => 1,
-    }
-  }
-  if depth(value) > 32 {
+  if !crate::render::fits_expression(value) {
     return false;
   }
   site.replacement = Some(value.clone());

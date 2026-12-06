@@ -584,6 +584,37 @@ impl Lift<'_> {
     })
   }
 
+  pub(super) fn arithmetic_reassigns_below_literal(
+    &self,
+    pc: usize,
+    end: usize,
+    register: usize,
+  ) -> bool {
+    let start = pc + 1;
+    let base = register + 1;
+    // Each expression prepares operands above the literal and writes
+    // back into an older binding. The second write can replace the
+    // literal before anything reads its initial value.
+    let update = |start: usize, limit: usize| {
+      if !matches!(self.ins(start), Some((0 | 4..=6, dst, ..)) if dst == base) {
+        return None;
+      }
+      let store = (start..end).find(|&at| {
+        !super::values::value_instruction(self.f.code[at]) || fields(self.f.code[at]).1 < base
+      })?;
+      let (op, dst, _, _, _) = self.ins(store)?;
+      (matches!(op, 12..=17) && dst < limit && self.write_inputs_above(store, dst).contains(base))
+        .then_some(store + 1)
+    };
+    update(start, register)
+      .and_then(|next| update(next, base))
+      .is_some_and(|after| {
+        !self.live_at(start).contains(register)
+          && !self.captured_at(pc).contains(register)
+          && !self.has_external_entry(start, after)
+      })
+  }
+
   pub(super) fn field_store_reuses_slot_above_nil_group(
     &self,
     pc: usize,
