@@ -523,28 +523,34 @@ impl Lift<'_> {
     if !matches!(self.ins(start), Some((0 | 4..=6 | 11, dst, ..)) if dst == base) {
       return false;
     }
-    let call =
-      (start..end.min(start + 32)).find(|&at| !super::values::value_instruction(self.f.code[at]));
-    let Some(call) = call else {
-      return false;
-    };
-    let Some((28, dest, _, result_count, _)) = self.ins(call) else {
-      return false;
-    };
-    let count = result_count.saturating_sub(1);
-    if dest != base || count < base - first || call + 1 + count > end {
-      return false;
-    }
-    // One parallel assignment can update older locals alongside the nil
-    // group. The result slots still start just above the whole group.
-    let mut pending = range(first, base);
-    (0..count).all(|index| match self.ins(call + 1 + index) {
-      Some((0, dst, src, ..)) if dst < base && src == base + count - 1 - index => {
-        pending &= !slot(dst);
-        true
+    for call in start..end {
+      if let Some((28, dest, _, result_count, _)) = self.ins(call) {
+        let count = result_count.saturating_sub(1);
+        if dest == base && count > 0 && call + 1 + count <= end {
+          // An assignment can also update older locals and can leave some
+          // of the newly declared locals nil for later statements.
+          let mut group_written = false;
+          let copies = (0..count).all(|index| match self.ins(call + 1 + index) {
+            Some((0, dst, src, ..)) if dst < base && src == base + count - 1 - index => {
+              group_written |= dst >= first;
+              true
+            }
+            _ => false,
+          });
+          // A repeat loop can re-enter at the call setup with these locals
+          // still in scope. Entries into the middle of the assignment do
+          // not provide the same evidence for a complete result copy.
+          if copies && group_written && !self.has_external_entry(start, call + 1 + count) {
+            return true;
+          }
+        }
       }
-      _ => false,
-    }) && pending == Registers::EMPTY
+      if !super::values::value_instruction(self.f.code[call]) || fields(self.f.code[call]).1 < base
+      {
+        break;
+      }
+    }
+    false
   }
 
   // Solve liveness once per prototype. A later read can reach its producer

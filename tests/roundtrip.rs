@@ -14204,6 +14204,123 @@ fn keeps_a_nil_declaration_before_multiple_call_results() -> Result<()> {
 }
 
 #[test]
+fn declares_nil_locals_before_assigning_multiple_call_results() -> Result<()> {
+  let sample = r#"
+    function Read(source, enabled)
+      if not enabled then return end
+      local marker, x, y, z
+      x, y, z = source:Coordinates()
+      if x and z then
+        marker = source:Place(x, y, z)
+      end
+      return marker, x, y, z
+    end
+  "#;
+  let exercise = r##"
+    local trace, source = {}, {}
+    function source:Coordinates()
+      trace[#trace + 1] = "read"
+      return 8, nil, 4, 25
+    end
+    function source:Place(x, y, z)
+      assert(x == 8 and y == nil and z == 4)
+      trace[#trace + 1] = "place"
+      return "marker"
+    end
+    assert(select("#", Read(source, false)) == 0)
+    local marker, x, y, z = Read(source, true)
+    assert(marker == "marker" and x == 8 and y == nil and z == 4)
+    local result = table.concat(trace, ",")
+    assert(result == "read,place")
+    return result
+  "##;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_nil_locals_when_a_call_assigns_only_the_first_one() -> Result<()> {
+  let sample = r#"
+    function Read(source)
+      Begin()
+      local value, label
+      value = source:Next()
+      if value then label = Name(value) end
+      return value, label
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, source = {}, {values = {8, false, 4}}
+      function Begin() trace[#trace + 1] = "begin" end
+      function source:Next()
+        trace[#trace + 1] = "next"
+        return table.remove(self.values, 1), "unused"
+      end
+      function Name(value)
+        trace[#trace + 1] = "name"
+        return "value" .. value
+      end
+      local value, label = Read(source)
+      assert(value == 8 and label == "value8")
+      value, label = Read(source)
+      assert(value == false and label == nil)
+      value, label = Read(source)
+      assert(value == 4 and label == "value4")
+      local result = table.concat(trace, ",")
+      assert(result == "begin,next,name,begin,next,begin,next,name")
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_nil_locals_outside_a_repeated_call_inside_an_iterator() -> Result<()> {
+  let sample = r#"
+    function Collect(count, choose, accept)
+      local results = {}
+      for index = 1, count do
+        local done = false
+        local tries = 0
+        local x, y
+        repeat
+          x, y = choose(index)
+          tries = tries + 1
+          if accept(x, y) then
+            results[#results + 1] = {x, y}
+            done = true
+          end
+        until done or tries >= 3
+      end
+      return results
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      local function choose(index)
+        calls[index] = (calls[index] or 0) + 1
+        return index, calls[index]
+      end
+      local results = Collect(3, choose, function(x, y)
+        return x < 3 and x == y
+      end)
+      assert(#results == 2)
+      assert(results[1][1] == 1 and results[1][2] == 1)
+      assert(results[2][1] == 2 and results[2][2] == 2)
+      assert(table.concat(calls, ",") == "1,2,3")
+      return table.concat(calls, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_scalar_declarations_before_multiple_call_results() -> Result<()> {
   let sample = r#"
     function Reposition(window, rect, width, height)
