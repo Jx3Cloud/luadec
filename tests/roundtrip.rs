@@ -3785,6 +3785,32 @@ fn solver_combines_register_lifetimes_with_capture_scopes() -> Result<()> {
 }
 
 #[test]
+fn preserves_an_unread_initializer_before_a_local_function() -> Result<()> {
+  let sample = r#"
+    function Build()
+      Notify()
+      local size = 5
+      local ignored = 188
+      local function convert(value)
+        return value + 3
+      end
+      return size, function(value) return convert(value) end
+    end
+  "#;
+  let exercise = r#"
+    local calls = 0
+    function Notify() calls = calls + 1 end
+    local first, read_first = Build()
+    local second, read_second = Build()
+    assert(first == 5 and second == 5 and calls == 2)
+    assert(read_first(2) == 5 and read_second(10) == 13)
+    return tostring(read_first(read_second(10)))
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
   let sample = r#"
     function Arrive(world, guest)

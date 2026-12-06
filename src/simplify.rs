@@ -5069,6 +5069,9 @@ fn simplify_with_prepared_suffix(
                     ([Reg(next), ..], [Call(_, _, base) | Method(_, _, _, base)]) => {
                       *next == *r + 1 && (to.len() == 1 || keep_unused_initializers && base == next)
                     }
+                    ([Reg(next)], [Closure { base, .. }]) => {
+                      keep_unused_initializers && *base == *r + 1 && base == next
+                    }
                     // A folded assignment still records where its value was allocated.
                     ([Global(_) | Up(_)], [Table { base, .. } | Closure { base, .. }]) => {
                       *base == *r + 1
