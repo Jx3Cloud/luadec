@@ -41,6 +41,15 @@ The `boolean_coercion_only` field identifies chunks whose differing instructions
 
 Use `--roundtrip-details` to locate differences by prototype path. Paths such as `main.0.2` use zero-based child indices, as in the disassembly. Each entry gives the first differing instruction word or constant index, both sizes, and both signatures in the order upvalues, parameters, vararg flags, and stack slots. A change in the number of child functions appears on their parent.
 
+Add `--compare-ir` to include an `ir` field with indexed and resolved comparisons of the renderer input. The resolved comparison looks up constants by value and skips stack ceilings and `CLOSE` instruction addresses. Both comparisons preserve register numbers, scopes and captures. `first_difference` gives the first prototype that differs in the resolved comparison.
+
+Add `--solve` at `-O0` to search declaration choices with the selected compiler. The renderer can keep a computed field receiver in a local to recover the allocation used by later statements. The search uses up to 32 additional compilations per chunk. It emits a new source form only after an exact executable roundtrip, and uses ordinary reconstruction when the search finds no exact candidate. Roundtrip reports include the search attempt count and whether it found a new exact form.
+
+```sh
+target/release/luadec -O0 --source --solve \
+  --luac /path/to/lua-5.1.2/src/luac script.luac > recovered.lua
+```
+
 To run the bytecode produced from the recovered source, write it to a new tree.
 
 ```sh

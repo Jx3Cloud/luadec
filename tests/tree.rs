@@ -1,6 +1,7 @@
 use anyhow::Result;
 use mlua::Lua;
 use luadec::func::{Chunk, Layout};
+use luadec::source::{compare_ir, OptimizationLevel};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -359,6 +360,121 @@ fn roundtrip_checks_the_selected_compiler_before_creating_an_export() -> Result<
   assert!(!output.status.success());
   assert!(String::from_utf8_lossy(&output.stderr).contains("check Lua 5.1 compiler"));
   assert!(!exported.exists());
+  Ok(())
+}
+
+#[test]
+fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let input = dir.path().join("input");
+  let output = dir.path().join("source");
+  fs::create_dir(&input)?;
+  let chunk = input.join("receivers.luac");
+  let lua = Lua::new();
+  let original = lua
+    .load(
+      r#"
+    function Retained(receiver, peer, key)
+      local selected = receiver:Lookup('selected')
+      selected.kind = key
+      peer.kind = key
+      local result = Resolve(key)
+      peer:Check(result)
+    end
+    function Scoped(receiver, peer, key)
+      do
+        local selected = receiver:Lookup('selected')
+        selected.kind = key
+      end
+      peer.kind = key
+      local result = Resolve(key)
+      peer:Check(result)
+    end
+    function Parallel(receiver, peer, key)
+      receiver:Lookup('selected').kind, peer.kind = key, key
+      local result = Resolve(key)
+      peer:Check(result)
+    end
+  "#,
+    )
+    .into_function()?
+    .dump(true);
+  let decoded = Chunk::decode(&original)?;
+  let foreign = Layout {
+    little_endian: !decoded.layout.little_endian,
+    size_t: 4,
+    int: 2,
+    ..decoded.layout
+  };
+  fs::write(&chunk, decoded.encode(foreign)?)?;
+
+  let run = |flags: &[&str]| {
+    Command::new(env!("CARGO_BIN_EXE_luadec"))
+      .args(flags)
+      .arg(&chunk)
+      .output()
+  };
+  let baseline = run(&["--roundtrip", "--compare-ir"])?;
+  let row: serde_json::Value = serde_json::from_slice(&baseline.stdout)?;
+  assert_eq!(row["status"], "different");
+  assert_eq!(row["ir"]["first_difference"], "main.0");
+  let verified = run(&[
+    "--roundtrip",
+    "--compare-ir",
+    "--solve",
+    "--require-identical",
+  ])?;
+  assert!(verified.status.success(), "{:?}", verified.stderr);
+  let row: serde_json::Value = serde_json::from_slice(&verified.stdout)?;
+  assert_eq!(row["solver"]["solved"], true);
+  assert_eq!(row["ir"]["indexed_match"], true);
+
+  let source = run(&["--source", "--solve"])?;
+  assert!(source.status.success(), "{:?}", source.stderr);
+  let directory = Command::new(env!("CARGO_BIN_EXE_luadec"))
+    .args(["--source", "--solve", "--output-dir"])
+    .arg(&output)
+    .arg(&input)
+    .output()?;
+  assert!(directory.status.success(), "{:?}", directory.stderr);
+  assert_eq!(fs::read(output.join("receivers.luac"))?, source.stdout);
+  let rebuilt = Chunk::decode(&lua.load(&source.stdout).into_function()?.dump(true))?;
+  fn same_function(
+    a: &luadec::func::Function,
+    b: &luadec::func::Function,
+  ) {
+    assert_eq!(a.signature, b.signature);
+    assert_eq!(a.code, b.code);
+    assert!(a.constants == b.constants);
+    assert_eq!(a.children.len(), b.children.len());
+    for (a, b) in a.children.iter().zip(&b.children) {
+      same_function(a, b);
+    }
+  }
+  same_function(&decoded.main, &rebuilt.main);
+  Ok(())
+}
+
+#[test]
+fn ir_comparison_resolves_constant_values() -> Result<()> {
+  let lua = Lua::new();
+  let bytes = lua
+    .load("return 'first', 'second'")
+    .into_function()?
+    .dump(true);
+  let original = Chunk::decode(&bytes)?;
+  let mut reordered = Chunk::decode(&bytes)?;
+  reordered.main.constants.swap(0, 1);
+  assert!(!compare_ir(&original, &reordered, OptimizationLevel::Roundtrip).resolved_match);
+  for instruction in &mut reordered.main.code {
+    if *instruction & 63 == 1 {
+      *instruction ^= 1 << 14;
+    }
+  }
+  let comparison = compare_ir(&original, &reordered, OptimizationLevel::Roundtrip);
+  assert!(!comparison.indexed_match);
+  assert!(comparison.resolved_match);
+  assert_eq!(comparison.first_difference, None);
   Ok(())
 }
 

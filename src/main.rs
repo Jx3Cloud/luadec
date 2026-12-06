@@ -3,7 +3,9 @@ mod tree;
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use luadec::source::{reconstruct_with_optimization, OptimizationLevel};
+use luadec::source::{
+  reconstruct_with_optimization, solve_roundtrip, OptimizationLevel,
+};
 use luadec::{func::Chunk, listing::listing};
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -35,8 +37,14 @@ struct Args {
   /// Include the path and first mismatch for each differing prototype.
   #[arg(long, requires = "roundtrip")]
   roundtrip_details: bool,
-  /// Use this Lua 5.1 compiler for roundtrip verification.
-  #[arg(long, requires = "roundtrip", value_name = "PROGRAM")]
+  /// Include a structured IR comparison in the roundtrip report.
+  #[arg(long, requires = "roundtrip")]
+  compare_ir: bool,
+  /// Search declaration choices and emit a candidate verified by the compiler.
+  #[arg(long, requires = "reconstruction")]
+  solve: bool,
+  /// Use this Lua 5.1 compiler for roundtrip verification or source solving.
+  #[arg(long, requires = "reconstruction", value_name = "PROGRAM")]
   luac: Option<PathBuf>,
   /// Source optimization level. 0 favors roundtrips. 3 also folds return branches and removes unused scalar initializers.
   #[arg(short = 'O', long, value_parser = ["0", "3"], requires = "reconstruction")]
@@ -50,18 +58,36 @@ fn main() -> Result<()> {
   } else {
     OptimizationLevel::Roundtrip
   };
+  ensure!(
+    !args.solve || optimization == OptimizationLevel::Roundtrip,
+    "--solve requires -O0"
+  );
+  ensure!(
+    args.roundtrip || args.solve || args.luac.is_none(),
+    "--luac requires --roundtrip or --solve"
+  );
   if args.roundtrip {
     return roundtrip::run(
       &args.name,
-      args.recompiled_dir.as_deref(),
-      args.require_identical,
-      args.roundtrip_details,
-      optimization,
-      args.luac.as_deref(),
+      roundtrip::Options {
+        dest: args.recompiled_dir.as_deref(),
+        require_identical: args.require_identical,
+        details: args.roundtrip_details,
+        optimization,
+        luac: args.luac.as_deref(),
+        compare_ir: args.compare_ir,
+        solve: args.solve,
+      },
     );
   }
+  let compiler = args
+    .solve
+    .then(|| roundtrip::Compiler::select(args.luac.as_deref()))
+    .transpose()?;
   if let Some(dest) = args.output_dir {
-    let counts = tree::reconstruct_tree(&args.name, &dest, optimization)?;
+    let counts = tree::reconstruct_tree(&args.name, &dest, |chunk, name, out| {
+      write_source(chunk, name, out, optimization, compiler.as_ref())
+    })?;
     eprintln!(
       "Reconstructed {} chunks and copied {} other files.",
       counts.chunks, counts.copied
@@ -76,9 +102,31 @@ fn main() -> Result<()> {
   let mut out = BufWriter::new(io::stdout().lock());
   let chunk = Chunk::decode(&bytes)?;
   if args.source {
-    reconstruct_with_optimization(&chunk, &mut out, optimization)?;
+    write_source(
+      &chunk,
+      &args.name,
+      &mut out,
+      optimization,
+      compiler.as_ref(),
+    )?;
   } else {
     listing(&chunk, args.line, &mut out)?;
   }
   Ok(out.flush()?)
+}
+
+fn write_source(
+  chunk: &Chunk,
+  path: &std::path::Path,
+  out: &mut impl Write,
+  optimization: OptimizationLevel,
+  compiler: Option<&roundtrip::Compiler<'_>>,
+) -> Result<()> {
+  if let Some(compiler) = compiler {
+    let result = solve_roundtrip(chunk, |source| compiler.compile(source, path))?;
+    out.write_all(&result.source)?;
+    Ok(())
+  } else {
+    reconstruct_with_optimization(chunk, out, optimization)
+  }
 }

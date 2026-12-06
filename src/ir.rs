@@ -1,5 +1,6 @@
 //! Lift Lua 5.1 instructions into expressions, statements and single-entry regions.
 //! Registers remain explicit until the value/liveness pass can eliminate them.
+pub(crate) mod compare;
 pub(crate) mod flow;
 mod guards;
 mod names;
@@ -28,7 +29,7 @@ pub(crate) enum UnaryOp {
   MaterializedNot,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Expr {
   Reg(usize),
   // This operand requires an existing local binding.
@@ -67,13 +68,13 @@ pub(crate) enum Expr {
   },
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct IterationCaptures {
   pub lexical: Registers,
   pub carried: Registers,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct ConditionalScope {
   pub first_local: usize,
   pub captures: IterationCaptures,
@@ -87,14 +88,14 @@ pub(crate) enum LocalScopeEnd {
   BeforeReuse,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum CloseKind {
   // A scope can require CLOSE even when every path to it has no open upvalue.
   Scope(Registers),
   Break(Registers),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Stmt {
   Set(Vec<Expr>, Vec<Expr>),
   // Operand folding can erase the register that held the original callable.

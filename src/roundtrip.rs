@@ -2,7 +2,7 @@ use anyhow::{ensure, Context, Result};
 use mlua::Lua;
 use luadec::{
   func::{Chunk, Function, LUA},
-  source::{reconstruct_with_optimization, OptimizationLevel},
+  source::{compare_ir, reconstruct_with_optimization, solve_roundtrip, OptimizationLevel},
 };
 use serde_json::{json, Value};
 use std::{
@@ -12,7 +12,7 @@ use std::{
   process::{Command, Stdio},
 };
 
-enum Compiler<'a> {
+pub(super) enum Compiler<'a> {
   Bundled(Lua),
   External {
     program: &'a Path,
@@ -21,7 +21,7 @@ enum Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-  fn select(program: Option<&'a Path>) -> Result<Self> {
+  pub(super) fn select(program: Option<&'a Path>) -> Result<Self> {
     let Some(program) = program else {
       return Ok(Self::Bundled(Lua::new()));
     };
@@ -35,7 +35,7 @@ impl<'a> Compiler<'a> {
     Ok(compiler)
   }
 
-  fn compile(&self, source: &[u8], name: &Path) -> Result<Chunk> {
+  pub(super) fn compile(&self, source: &[u8], name: &Path) -> Result<Chunk> {
     let bytecode = match self {
       Self::Bundled(lua) => lua
         .load(source)
@@ -167,18 +167,27 @@ fn compare(
   compiler: &Compiler<'_>,
   path: &Path,
   bytes: &[u8],
-  details: bool,
   export: Option<&Path>,
-  optimization: OptimizationLevel,
+  options: &Options<'_>,
 ) -> Result<Value> {
   let original = Chunk::decode(bytes).context("decode original chunk")?;
   let binary_identical = original.encode(original.layout)? == bytes;
-  let mut source = Vec::new();
-  reconstruct_with_optimization(&original, &mut source, optimization)
-    .context("reconstruct Lua source")?;
-  let recompiled = compiler
-    .compile(&source, path)
-    .context("compile reconstructed Lua source")?;
+  let (recompiled, solver) = if options.solve {
+    let result = solve_roundtrip(&original, |source| compiler.compile(source, path))
+      .context("solve Lua source layout")?;
+    (
+      result.compiled,
+      Some(json!({"attempts": result.attempts, "solved": result.solved})),
+    )
+  } else {
+    let mut source = Vec::new();
+    reconstruct_with_optimization(&original, &mut source, options.optimization)
+      .context("reconstruct Lua source")?;
+    let recompiled = compiler
+      .compile(&source, path)
+      .context("compile reconstructed Lua source")?;
+    (recompiled, None)
+  };
   let same_number_model = (original.layout.number, original.layout.integral)
     == (recompiled.layout.number, recompiled.layout.integral);
   if let Some(target) = export {
@@ -190,7 +199,7 @@ fn compare(
       .write_all(&data)?;
   }
   let mut diff = Differences {
-    prototypes: details.then(Vec::new),
+    prototypes: options.details.then(Vec::new),
     ..Default::default()
   };
   diff.compare(
@@ -222,6 +231,14 @@ fn compare(
   if let Some(prototypes) = diff.prototypes {
     row["prototype_differences"] = json!(prototypes);
   }
+  if let Some(solver) = solver {
+    row["solver"] = solver;
+  }
+  if options.compare_ir {
+    let result = compare_ir(&original, &recompiled, options.optimization);
+    row["ir"] = json!({"indexed_match": result.indexed_match,
+      "resolved_match": result.resolved_match, "first_difference": result.first_difference});
+  }
   Ok(row)
 }
 
@@ -234,22 +251,25 @@ struct Counts {
   errors: usize,
 }
 
-pub fn run(
-  input: &Path,
-  dest: Option<&Path>,
-  require_identical: bool,
-  details: bool,
-  optimization: OptimizationLevel,
-  luac: Option<&Path>,
-) -> Result<()> {
-  let compiler = Compiler::select(luac)?;
+pub struct Options<'a> {
+  pub dest: Option<&'a Path>,
+  pub require_identical: bool,
+  pub details: bool,
+  pub optimization: OptimizationLevel,
+  pub luac: Option<&'a Path>,
+  pub compare_ir: bool,
+  pub solve: bool,
+}
+
+pub fn run(input: &Path, options: Options<'_>) -> Result<()> {
+  let compiler = Compiler::select(options.luac)?;
   let metadata = fs::symlink_metadata(input).with_context(|| input.display().to_string())?;
   let root = if metadata.is_dir() {
     input
   } else {
     input.parent().unwrap_or(Path::new(""))
   };
-  let output = if let Some(dest) = dest {
+  let output = if let Some(dest) = options.dest {
     let source = metadata.is_dir().then(|| root.canonicalize()).transpose()?;
     Some(crate::tree::reserve_output(dest, source.as_deref())?)
   } else {
@@ -291,15 +311,7 @@ pub fn run(
         return Ok(None);
       }
       file.read_to_end(&mut bytes)?;
-      compare(
-        &compiler,
-        name,
-        &bytes,
-        details,
-        target.as_deref(),
-        optimization,
-      )
-      .map(Some)
+      compare(&compiler, name, &bytes, target.as_deref(), &options).map(Some)
     })();
     let mut row = match result {
       Ok(Some(row)) => {
@@ -333,7 +345,7 @@ pub fn run(
     "some chunks failed round-trip verification"
   );
   ensure!(
-    !require_identical || counts.different + counts.different_number_model == 0,
+    !options.require_identical || counts.different + counts.different_number_model == 0,
     "some recompiled chunks differ from the original"
   );
   if let Some(output) = output {

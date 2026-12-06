@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write;
 
-struct Render {
+struct Render<'a> {
   layout: Layout,
   encoding: TextEncoding,
   out: String,
@@ -17,6 +17,12 @@ struct Render {
   env: bool,
   setlist: bool,
   legacy_args: bool,
+  choices: Option<RenderChoices<'a>>,
+}
+
+struct RenderChoices<'a> {
+  selected: &'a [usize],
+  prototypes: Vec<String>,
 }
 #[derive(Clone)]
 struct Scope {
@@ -122,7 +128,7 @@ fn allocate(base: String, names: &mut HashSet<String>) -> String {
 fn id_for(parent: &str, i: usize) -> String {
   format!("{parent}.{i}")
 }
-impl Render {
+impl Render<'_> {
   fn scope(&self, node: &Node, up: Vec<Binding>) -> Scope {
     let mut used = reserved_names(node);
     used.extend(up.iter().map(|u| u.name().to_owned()));
@@ -691,6 +697,30 @@ impl Render {
     use Expr::*;
     let text = match stmt {
       Stmt::Set(lhs, rhs) => {
+        if let ([Field(receiver, key)], [_], Some(choices)) =
+          (lhs.as_slice(), rhs.as_slice(), &mut self.choices)
+        {
+          if matches!(receiver.as_ref(), Call(..) | Method(..) | Table { .. }) {
+            let index = choices.prototypes.len();
+            choices.prototypes.push(id.to_owned());
+            if choices.selected.contains(&index) {
+              let mut used = reserved_names(n);
+              used.extend(s.regs.iter().chain(s.cells.values()).cloned());
+              used.extend(s.up.iter().map(|b| b.name().to_owned()));
+              let name = allocate(format!("receiver{}", index + 1), &mut used);
+              let receiver = self.expr(receiver, n, s, id, d)?;
+              self.line(d, &format!("local {name} = {receiver}"));
+              let field = if let Some(name) = self::key(n, key) {
+                format!(".{name}")
+              } else {
+                format!("[{}]", self.expr(key, n, s, id, d)?)
+              };
+              let value = self.expr(&rhs[0], n, s, id, d)?;
+              self.line(d, &format!("{name}{field} = {value}"));
+              return Ok(());
+            }
+          }
+        }
         // Lua 5.1 coalesces consecutive ascending local clears into LOADNIL.
         // A parallel assignment clears temporary slots before copying them.
         if !local
@@ -1073,38 +1103,51 @@ fn prefix(e: &Expr, s: String) -> String {
 }
 pub fn write_chunk(c: &Chunk, out: &mut impl Write, optimization: OptimizationLevel) -> Result<()> {
   let root = Node::lift(&c.main, optimization);
+  write_node(c.layout, &root, out, None).map(|_| ())
+}
+
+pub(super) fn write_node(
+  layout: Layout,
+  root: &Node,
+  out: &mut impl Write,
+  selected: Option<&[usize]>,
+) -> Result<Vec<String>> {
   let mut r = Render {
-    layout: c.layout,
-    encoding: TextEncoding::infer(&c.main),
+    layout,
+    encoding: TextEncoding::infer(root.f),
     out: String::new(),
     helpers: false,
     env: false,
     setlist: false,
     legacy_args: false,
+    choices: selected.map(|selected| RenderChoices {
+      selected,
+      prototypes: Vec::new(),
+    }),
   };
-  r.factories(&root, "0", false)?;
+  r.factories(root, "0", false)?;
   let factories = std::mem::take(&mut r.out);
   if root.body.is_some() {
-    let mut taken = reserved_names(&root);
+    let mut taken = reserved_names(root);
     let up = (0..root.f.signature[0])
       .map(|i| allocate(format!("upvalue{}", i + 1), &mut taken))
       .collect::<Vec<_>>();
-    let scope = r.scope(&root, up.iter().cloned().map(Binding::Value).collect());
+    let scope = r.scope(root, up.iter().cloned().map(Binding::Value).collect());
     if !up.is_empty() {
       r.line(0, &format!("local {}", up.join(", ")))
     }
     if r.helpers || root.f.signature[1] > 0 {
       r.line(
         0,
-        &format!("local function __lua_main({})", params(&root, &scope)),
+        &format!("local function __lua_main({})", params(root, &scope)),
       );
-      r.body(&root, &scope, "0", 1)?;
+      r.body(root, &scope, "0", 1)?;
       r.line(0, "end");
       if !r.helpers {
         r.line(0, "return __lua_main(...)")
       }
     } else {
-      r.body(&root, &scope, "0", 0)?;
+      r.body(root, &scope, "0", 0)?;
     }
   } else {
     r.env = true;
@@ -1150,5 +1193,8 @@ end
     writeln!(out, "end\n")?;
   }
   out.write_all(r.out.as_bytes())?;
-  Ok(())
+  Ok(
+    r.choices
+      .map_or_else(Vec::new, |choices| choices.prototypes),
+  )
 }

@@ -1,6 +1,11 @@
 //! Reconstruct executable Lua 5.1 source. Each basic block contains ordinary
 //! Lua expressions. Block transitions preserve arbitrary branches in stripped
 //! prototypes, including branches which cannot be expressed as a single loop.
+mod solve;
+
+pub use crate::ir::compare::{compare_ir, IrComparison};
+pub use solve::{solve_roundtrip, SolvedSource};
+
 use crate::func::{Chunk, Constant, Function, Layout};
 use crate::listing::{literal, quoted, quoted_text};
 use anyhow::{bail, ensure, Context, Result};

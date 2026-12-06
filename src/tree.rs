@@ -1,8 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use luadec::{
-  func::{Chunk, LUA},
-  source::{reconstruct_with_optimization, OptimizationLevel},
-};
+use luadec::func::{Chunk, LUA};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
@@ -16,7 +13,7 @@ pub struct Counts {
 pub fn reconstruct_tree(
   root: &Path,
   dest: &Path,
-  optimization: OptimizationLevel,
+  mut reconstruct: impl FnMut(&Chunk, &Path, &mut BufWriter<File>) -> Result<()>,
 ) -> Result<Counts> {
   let root = root
     .canonicalize()
@@ -44,7 +41,7 @@ pub fn reconstruct_tree(
           "expected a regular file or directory: {}",
           input.display()
         );
-        convert(&input, &target, &mut counts, optimization)
+        convert(&input, &target, &mut counts, &mut reconstruct)
           .with_context(|| input.display().to_string())?;
       }
     }
@@ -81,7 +78,7 @@ fn convert(
   input: &Path,
   target: &Path,
   counts: &mut Counts,
-  optimization: OptimizationLevel,
+  reconstruct: &mut impl FnMut(&Chunk, &Path, &mut BufWriter<File>) -> Result<()>,
 ) -> Result<()> {
   let mut file = File::open(input)?;
   let mut bytes = Vec::new();
@@ -89,7 +86,7 @@ fn convert(
   let mut out = BufWriter::new(File::create_new(target)?);
   if bytes == LUA {
     file.read_to_end(&mut bytes)?;
-    reconstruct_with_optimization(&Chunk::decode(&bytes)?, &mut out, optimization)?;
+    reconstruct(&Chunk::decode(&bytes)?, input, &mut out)?;
     counts.chunks += 1;
   } else {
     out.write_all(&bytes)?;
