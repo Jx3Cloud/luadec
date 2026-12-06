@@ -511,6 +511,32 @@ impl Lift<'_> {
       && !self.has_external_entry(pc, test + 1)
   }
 
+  // An unread initializer can still occupy a local below the complete
+  // operand frame of an if or while condition.
+  pub(super) fn condition_reserves_slot(&self, pc: usize, end: usize, register: usize) -> bool {
+    let start = pc + 1;
+    let base = register + 1;
+    if !matches!(self.ins(start), Some((0..=2 | 4..=6 | 11, dst, ..)) if dst == base)
+      || (self.captured_at(pc) | self.live_at(start)).contains(register)
+    {
+      return false;
+    }
+    let Some(test) = self.next_guard_test(start, end) else {
+      return false;
+    };
+    self
+      .instruction_flow(test)
+      .is_some_and(|flow| flow.reads.contains(base))
+      && self.dead_on_edges(test, slot(base))
+      && !self.has_external_entry(start, test + 2)
+      && (start..test).all(|at| {
+        self.instruction_flow(at).is_some_and(|flow| {
+          matches!(flow.successors, [Some((next, written)), None]
+            if next == at + 1 && written & Registers::below(base) == Registers::EMPTY)
+        })
+      })
+  }
+
   pub(super) fn iteration_reserves_nil(
     &self,
     start: usize,

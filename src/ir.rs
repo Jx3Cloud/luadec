@@ -3319,6 +3319,7 @@ impl<'a> Lift<'a> {
           Stmt::Locals(slot(a), vec![stmt], LocalScopeEnd::BeforeReuse)
         } else if (single_literal
           && (self.guard_reserves_literal_slot(pc, end, a)
+            || self.condition_reserves_slot(pc, end, a)
             || self.call_reassigns_below_literal(pc, end, a)
             || self.literal_after_call_copy(pc, a)
             || self.arithmetic_reassigns_below_literal(pc, end, a)))

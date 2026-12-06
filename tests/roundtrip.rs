@@ -628,6 +628,83 @@ fn retains_unused_nil_declarations_at_the_start_of_an_iteration() -> Result<()> 
 }
 
 #[test]
+fn retains_unread_locals_below_if_and_while_operands() -> Result<()> {
+  let sample = r#"
+    function ReadEntries(source, output)
+      local index = 1
+      local reserved = true
+      while source["entry" .. index] do
+        output[index] = source["entry" .. index]
+        index = index + 1
+      end
+    end
+
+    function ClearEntry(source, output, key)
+      local reserved = 7
+      if source[key] and source[key].stale then
+        output[key] = false
+      end
+    end
+  "#;
+  let exercise = r#"
+    local reads = {}
+    local source = setmetatable({}, {__index = function(_, key)
+      reads[#reads + 1] = key
+      if key == "entry1" or key == "drop" then return {stale = true} end
+    end})
+    local result = {}
+    ReadEntries(source, result)
+    ClearEntry(source, result, "keep")
+    ClearEntry(source, result, "drop")
+    assert(result[1].stale and result.keep == nil and result.drop == false)
+    return table.concat(reads, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_unread_fallback_results_above_stores_and_loop_controls() -> Result<()> {
+  let sample = r#"
+    function ApplyFallback(limit, output)
+      local reserved = Lookup() or {}
+      output.enabled = true
+      output.value = Values.current
+      local count = 0
+      for index = 1, limit do
+        count = count + index
+      end
+      return count
+    end
+
+    function CountWithFallback(limit)
+      local reserved = Lookup() or {}
+      for index = 1, limit do
+        Mark(index)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Lookup()
+      trace[#trace + 1] = "lookup"
+      if #trace > 1 then return true end
+    end
+    function Mark(index) trace[#trace + 1] = index end
+    Values = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      return 19
+    end})
+    local result = {}
+    assert(ApplyFallback(3, result) == 6 and result.enabled and result.value == 19)
+    CountWithFallback(2)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn scoped_field_assignments_release_receivers_and_keep_close_bases() -> Result<()> {
   let sample = r#"
     local backing = Fallback

@@ -421,8 +421,7 @@ impl Lift<'_> {
       && self.optimization == OptimizationLevel::Roundtrip
       && join < end
       && !self.live_at(join).contains(dst)
-      && (self.assignment_reuse_base(join, end, false) == Some(dst + 1)
-        || self.prepared_value_base(join, end) == Some(dst + 1));
+      && self.fallback_reserves_slot(join, end, dst);
     if dst >= self.f.signature[3] as usize
       || self.crosses_loop_header(first, join)
       || (tail.is_none() && single_test_in_place && !stored_test && !reserved_result)
@@ -528,6 +527,32 @@ impl Lift<'_> {
       return None;
     }
     Some((join, Stmt::Set(vec![Expr::Reg(dst)], vec![group.value])))
+  }
+
+  fn fallback_reserves_slot(&self, join: usize, end: usize, dst: usize) -> bool {
+    let base = dst + 1;
+    let (start, _, _) = self.assignment_successor(join, end);
+    if start >= end {
+      return false;
+    }
+    if self.assignment_reuse_base(start, end, false) == Some(base)
+      || self.prepared_value_base(start, end) == Some(base)
+    {
+      return true;
+    }
+    // A numeric for also reserves its three hidden registers immediately
+    // above the locals. Its control values can require operand setup.
+    matches!(self.ins(start), Some((0..=2 | 4..=6 | 11..=21, first, ..)) if first == base)
+      && (start + 1..end.min(start + 32))
+        .find(|&pc| !value_instruction(self.f.code[pc]) || fields(self.f.code[pc]).1 < base)
+        .is_some_and(|prep| {
+          matches!(self.ins(prep), Some((32, first, ..)) if first == base)
+            && self.target(prep).is_some_and(|latch| {
+              (prep + 1..end).contains(&latch)
+                && matches!(self.ins(latch), Some((31, first, ..)) if first == base)
+                && self.target(latch) == Some(prep + 1)
+            })
+        })
   }
 
   // Lua's exp2reg emits this tail when some short-circuit edges carry a
