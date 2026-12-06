@@ -4688,6 +4688,90 @@ fn retains_nil_groups_before_guards_and_mixed_call_results_in_loops() -> Result<
 }
 
 #[test]
+fn solves_branch_and_loop_locals_reused_by_later_bindings() -> Result<()> {
+  let sample = r#"
+    function Build(mode, load)
+      local adapter
+      if mode == 2 then
+        adapter = nil
+      elseif mode == 1 then
+        local ok, result = pcall(load)
+        if ok then adapter = result end
+      end
+      local arithmetic = adapter and adapter.math or math
+      local strings = adapter and adapter.string or string
+      local values = {}
+      for index = 1, 3 do
+        local key = strings.char(index + 64)
+        values[key] = index
+        values[key .. key] = index + 1
+      end
+      local first, second, third, fourth = "a", "b", "c", "d"
+      local label = {name = "lookup"}
+      return function(key)
+        return label.name .. first .. second .. third .. fourth,
+          arithmetic.floor(3.75), values[key], strings.upper(key)
+      end
+    end
+
+    function Keep(allowed, load)
+      local value
+      if allowed then value = load() end
+      local read = function() return value end
+      local observed = read()
+      value = "later"
+      return observed, read
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    local function load()
+      events[#events + 1] = "load"
+      return {
+        math = {floor = function(x) return math.floor(x) + 1 end},
+        string = {
+          char = function(n) return string.char(n + 2) end,
+          upper = string.upper
+        }
+      }
+    end
+    local custom = Build(1, load)
+    local built_in = Build(2, function() error("unused") end)
+    local fallback = Build(1, function() error("fallback") end)
+    local skipped = Build(0, function() error("skipped") end)
+    local label, number, value, key = custom("CC")
+    assert(label == "lookupabcd" and number == 4 and value == 2 and key == "CC")
+    label, number, value, key = built_in("B")
+    assert(label == "lookupabcd" and number == 3 and value == 2 and key == "B")
+    assert(select(3, fallback("CC")) == 4)
+    assert(select(3, skipped("CC")) == 4)
+    local old, read = Keep(true, function() return "early" end)
+    assert(old == "early" and read() == "later")
+    old, read = Keep(false, function() error("unused") end)
+    assert(old == nil and read() == "later")
+    return table.concat(events, ",")
+  "#;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let source = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let text = String::from_utf8(source.source)?;
+  assert!(source.solved && source.attempts >= 3, "{text}");
+  assert!(
+    text
+      .lines()
+      .any(|line| line.starts_with("    local ") && line.contains(" = pcall(")),
+    "{text}"
+  );
+  assert!(text.contains("elseif"), "{text}");
+  compare_executable(&chunk.main, &source.compiled.main, &text);
+  assert_eq!(run(&original, exercise)?, run(text.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn solves_a_terminal_loop_return_with_iteration_locals() -> Result<()> {
   let sample = r#"
     function Search(position, subject, probe)

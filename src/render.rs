@@ -18,6 +18,7 @@ struct Render<'a> {
   setlist: bool,
   legacy_args: bool,
   choices: Option<RenderChoices<'a>>,
+  scoped_initializers: Vec<RenderSite>,
 }
 
 struct RenderChoices<'a> {
@@ -120,6 +121,105 @@ fn loop_scopes(mut body: &[Stmt], outer: Registers) -> Vec<(Registers, &[Stmt])>
   }
   scopes.push((locals, body));
   scopes
+}
+
+/// Find the registers whose first use in a block is an unconditional local
+/// initializer. A parallel initializer must introduce all its targets.
+fn first_initializers(
+  body: &[Stmt],
+  slots: Registers,
+) -> impl Iterator<Item = (RenderSite, Registers)> + '_ {
+  body
+    .iter()
+    .scan(slots, |unseen, stmt| {
+      let initialized = stmt
+        .local_initializer()
+        .filter(|targets| *targets & !*unseen == Registers::EMPTY);
+      *unseen &= !stmt.free_registers();
+      Some(initialized.map(|slots| (RenderSite(stmt), slots)))
+    })
+    .flatten()
+}
+
+fn reused_locals(
+  stmt: &Stmt,
+  following: &[Stmt],
+  needed: Registers,
+) -> Option<(Registers, Vec<RenderSite>)> {
+  if needed == Registers::EMPTY {
+    return None;
+  }
+  let reads = |values: &[Expr]| {
+    values
+      .iter()
+      .fold(Registers::EMPTY, |slots, value| slots | value.reads())
+  };
+  let (blocks, header) = match stmt {
+    Stmt::If(..) | Stmt::ElseIf(..) => {
+      let (arms, tail) = branch_arms(stmt);
+      let header = arms
+        .iter()
+        .fold(Registers::EMPTY, |live, (test, _)| live | test.reads());
+      (
+        arms.into_iter().map(|(_, arm)| arm).chain([tail]).collect(),
+        header,
+      )
+    }
+    Stmt::For(index, bounds, body, _) => (
+      vec![body.as_slice()],
+      reads(bounds) | Registers::below(index + 1),
+    ),
+    Stmt::Each(index, count, bounds, body, _) => (
+      vec![body.as_slice()],
+      reads(bounds) | Registers::below(index + count),
+    ),
+    Stmt::While(setup, test, body, _) if setup.is_empty() => (vec![body.as_slice()], test.reads()),
+    Stmt::Repeat(body, test, None, _) => (vec![body.as_slice()], test.reads()),
+    _ => return None,
+  };
+  // A later local can reuse the register only after the block's binding
+  // has gone out of scope. Keep registers read or captured by the header
+  // or captured inside the block.
+  let available = needed & !(header | crate::simplify::captures(std::slice::from_ref(stmt)));
+  let rebound = first_initializers(following, available)
+    .fold(Registers::EMPTY, |rebound, (_, slots)| rebound | slots);
+  if rebound == Registers::EMPTY {
+    return None;
+  }
+  let mut placed = Vec::new();
+  for block in blocks {
+    let used = block
+      .iter()
+      .fold(Registers::EMPTY, |used, stmt| used | stmt.free_registers())
+      & rebound;
+    let mut initialized = Registers::EMPTY;
+    for (site, slots) in first_initializers(block, used) {
+      initialized |= slots;
+      placed.push(site);
+    }
+    if initialized != used {
+      return None;
+    }
+  }
+  (!placed.is_empty()).then_some((rebound, placed))
+}
+
+fn branch_arms(stmt: &Stmt) -> (Vec<(&Expr, &[Stmt])>, &[Stmt]) {
+  let mut arms = Vec::new();
+  let mut tail = std::slice::from_ref(stmt);
+  loop {
+    match tail {
+      [Stmt::If(test, branch, rest)] => {
+        arms.push((test, branch.as_slice()));
+        tail = rest;
+      }
+      [Stmt::ElseIf(chain, rest)] => {
+        arms.extend(chain.iter().map(|(test, branch)| (test, branch.as_slice())));
+        tail = rest;
+      }
+      _ => return (arms, tail),
+    }
+  }
 }
 
 fn iterator_roles(n: &Node, iter: &[Expr]) -> &'static [&'static str] {
@@ -499,13 +599,23 @@ impl Render<'_> {
           break;
         }
       }
-      let needed = stmt.free_registers() & !declared;
+      let mut needed = stmt.free_registers() & !declared;
+      let checkpoint = self.scoped_initializers.len();
+      if self.choices.is_some() {
+        if let Some((slots, initializers)) = reused_locals(stmt, &body[index + 1..], needed) {
+          if self.choose(stmt, id).is_some_and(|(_, selected)| selected) {
+            needed &= !slots;
+            self.scoped_initializers.extend(initializers);
+          }
+        }
+      }
       declared |= needed;
       let inline = n.can_initialize(stmt, needed);
       if !inline {
         declare(self, needed);
       }
       self.statement_in_block(stmt, n, s, id, level, inline, index + 1 < body.len())?;
+      self.scoped_initializers.truncate(checkpoint);
     }
     Ok(())
   }
@@ -810,6 +920,7 @@ impl Render<'_> {
     use Expr::*;
     let text = match stmt {
       Stmt::Set(lhs, rhs) => {
+        let local = local || self.scoped_initializers.contains(&RenderSite(stmt));
         if let ([Field(receiver, key)], [_]) = (lhs.as_slice(), rhs.as_slice()) {
           if matches!(receiver.as_ref(), Call(..) | Method(..) | Table { .. }) {
             if let Some((index, true)) = self.choose(stmt, id) {
@@ -911,28 +1022,12 @@ impl Render<'_> {
         )
       }
       Stmt::If(..) | Stmt::ElseIf(..) => {
-        let mut keyword = "if";
-        let mut arm = |test: &Expr, branch: &[Stmt]| -> Result<()> {
+        let (arms, tail) = branch_arms(stmt);
+        for (index, (test, branch)) in arms.into_iter().enumerate() {
+          let keyword = if index == 0 { "if" } else { "elseif" };
           let c = self.condition(test, n, s, id, d)?;
           self.line(d, &format!("{keyword} {c} then"));
-          keyword = "elseif";
-          self.branch(branch, n, s, id, d + 1)
-        };
-        let mut tail = std::slice::from_ref(stmt);
-        loop {
-          match tail {
-            [Stmt::If(test, branch, rest)] => {
-              arm(test, branch)?;
-              tail = rest;
-            }
-            [Stmt::ElseIf(arms, rest)] => {
-              for (test, branch) in arms {
-                arm(test, branch)?;
-              }
-              tail = rest;
-            }
-            _ => break,
-          }
+          self.branch(branch, n, s, id, d + 1)?;
         }
         if !tail.is_empty() {
           self.line(d, "else");
@@ -1233,6 +1328,7 @@ pub(super) fn write_node(
       selected,
       sites: Vec::new(),
     }),
+    scoped_initializers: Vec::new(),
   };
   r.factories(root, "0", false)?;
   let factories = std::mem::take(&mut r.out);
