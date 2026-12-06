@@ -1629,6 +1629,29 @@ impl<'a> Lift<'a> {
       _ => None,
     }
   }
+  fn guarded_assignment_reuse_base(&self, pc: usize, end: usize) -> Option<usize> {
+    let (op, tested, left, right, _) = self.ins(pc)?;
+    if !matches!(op, 23..=26) || self.ins(pc + 1)?.0 != 22 {
+      return None;
+    }
+    let start = pc + 2;
+    let stop = end.min(self.target(pc + 1)?);
+    if start >= stop {
+      return None;
+    }
+    // A guard over existing operands leaves the assignment's frame free
+    // for the first assignment or call in its fallthrough block.
+    let base = self
+      .assignment_reuse_base(start, stop, false)
+      .or_else(|| self.prepared_assignment_base(start, stop))?;
+    let existing = |operand| operand < base || operand >= 256;
+    (if op == 26 {
+      tested < base
+    } else {
+      existing(left) && existing(right)
+    })
+    .then_some(base)
+  }
   fn assignment_successor(&self, mut next: usize, end: usize) -> (usize, Registers, bool) {
     let mut reads = Registers::EMPTY;
     let mut constant_stores = true;
@@ -1662,6 +1685,7 @@ impl<'a> Lift<'a> {
   }
   fn terminal_assignment_base(&self, pc: usize, next: usize, end: usize) -> Option<usize> {
     let base = match self.ins(pc)? {
+      (0, dst, source, ..) if dst < source => source,
       (9, _, _, source, _) if source < 256 => source,
       (7 | 8, source, ..) => source,
       _ => return None,
@@ -2902,7 +2926,7 @@ impl<'a> Lift<'a> {
             return None;
           }
           let roundtrip = self.optimization == OptimizationLevel::Roundtrip;
-          let mut emit_boolean_value = |body: &mut Vec<Stmt>, first, join, value| {
+          let mut emit_operand_value = |body: &mut Vec<Stmt>, first, join, value| {
             if roundtrip && matches!(&value, Stmt::Set(..)) {
               // A materialized result can belong to the same operand
               // frame as the statements before and after its test.
@@ -2912,7 +2936,7 @@ impl<'a> Lift<'a> {
             body.push(value);
           };
           if let Some((join, value)) = self.literal_boolean_value(pc, pc, end, None) {
-            emit_boolean_value(&mut body, pc, join, value);
+            emit_operand_value(&mut body, pc, join, value);
             pc = join;
             continue;
           }
@@ -2924,7 +2948,7 @@ impl<'a> Lift<'a> {
             }
           }
           if let Some((join, value)) = self.logical_value(pc, end, depth) {
-            body.push(value);
+            emit_operand_value(&mut body, pc, join, value);
             pc = join;
             continue;
           }
@@ -3059,7 +3083,7 @@ impl<'a> Lift<'a> {
               continue;
             }
             if let Some((join, value)) = self.boolean_value(first_test, pc + 2, dest, end, &cond) {
-              emit_boolean_value(&mut body, first_test, join, value);
+              emit_operand_value(&mut body, first_test, join, value);
               pc = join;
               continue;
             }
@@ -3401,6 +3425,7 @@ impl<'a> Lift<'a> {
             self
               .assignment_reuse_base(following, end, false)
               .or_else(|| self.prepared_assignment_base(following, end))
+              .or_else(|| self.guarded_assignment_reuse_base(following, end))
           })
           .flatten()
           .filter(eligible);

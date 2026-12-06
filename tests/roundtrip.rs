@@ -14236,6 +14236,175 @@ fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
 }
 
 #[test]
+fn recovers_parallel_assignments_before_lower_register_guards() -> Result<()> {
+  let sample = r#"
+    function Capture(state, query, callback)
+      local first, second
+      first, second, state[1], state[2], state[3] = Fetch(state.subject, query, state.position)
+      if first then
+        state.previous, state.position = state.position, 1 + second
+        if callback then callback(Expand(state)) end
+        return state
+      end
+    end
+
+    function Inspect(state, query)
+      local first, second = state.first, state.second
+      local success, last
+      success, last, state.second, state.first = Fetch(first, query, second)
+      if success then
+        Apply(state)
+        return last
+      end
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    function Fetch(subject, query, position)
+      events[#events + 1] = subject .. ":" .. position
+      return query, position + 1, false, nil, 91
+    end
+    function Expand(state) return state.position, state.previous end
+    function Apply(state) assert(state.first == nil and state.second == false) end
+    local function state()
+      return setmetatable({subject = "position", position = 4}, {
+        __newindex = function(target, key, value)
+          events[#events + 1] = tostring(key)
+          rawset(target, key, value)
+        end,
+      })
+    end
+    local current = state()
+    local called = false
+    assert(Capture(current, true, function(new, old)
+      assert(new == 6 and old == 4)
+      called = true
+    end) == current)
+    assert(called and current[1] == false and current[2] == nil and current[3] == 91)
+    assert(Capture(state(), false) == nil)
+    assert(Inspect({first = "inspect", second = 7}, true) == 8)
+    assert(table.concat(events, ",") == "position:4,3,2,1,previous,position:4,3,2,1,inspect:7")
+    return table.concat(events, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_a_short_circuit_call_with_a_short_circuit_argument() -> Result<()> {
+  let sample = r#"
+    local first, second, third
+    function Reset(a, b, c)
+      first, second, third = a, b, c
+    end
+    function Update(value)
+      first = (first or second or third) and Decide(first or second or third) or Convert(value)
+      return first
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    function Decide(value)
+      events[#events + 1] = "decide:" .. value
+      if value == "second" then return false end
+      return value .. "!"
+    end
+    function Convert(value)
+      events[#events + 1] = "convert:" .. value
+      return value
+    end
+    Reset("first", "second", "third")
+    assert(Update("unused") == "first!")
+    Reset(false, "second", "third")
+    assert(Update("fallback") == "fallback")
+    Reset(nil, nil, "third")
+    assert(Update("unused") == "third!")
+    Reset(nil, false, nil)
+    assert(Update("empty") == "empty")
+    assert(table.concat(events, ",") == "decide:first,decide:second,convert:fallback,decide:third,convert:empty")
+    return table.concat(events, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_closure_inside_the_guarded_argument_of_a_method() -> Result<()> {
+  let sample = r#"
+    function Emit(receiver, text)
+      return receiver:write(Ready(text) and Adjust(text, function(part)
+        return receiver.prefix .. part
+      end) or text)
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    local receiver = setmetatable({prefix = "first:"}, {
+      __index = function(target, key)
+        assert(key == "write")
+        events[#events + 1] = "lookup"
+        return function(self, value)
+          assert(self == target)
+          return value
+        end
+      end,
+    })
+    function Ready(text)
+      events[#events + 1] = "ready:" .. text
+      return text ~= "skip"
+    end
+    function Adjust(text, callback)
+      events[#events + 1] = "adjust:" .. text
+      if text == "fallback" then return false end
+      return callback(text .. "!")
+    end
+    assert(Emit(receiver, "value") == "first:value!")
+    receiver.prefix = "second:"
+    assert(Emit(receiver, "new") == "second:new!")
+    assert(Emit(receiver, "skip") == "skip")
+    assert(Emit(receiver, "fallback") == "fallback")
+    assert(table.concat(events, ",") ==
+      "lookup,ready:value,adjust:value,lookup,ready:new,adjust:new,lookup,ready:skip,lookup,ready:fallback,adjust:fallback")
+    return table.concat(events, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_short_circuit_operand_in_a_parallel_upvalue_assignment() -> Result<()> {
+  let sample = r#"
+    local left, right = 0, 0
+    local function number(value)
+      return Number(value)
+    end
+    function Assign(first, second)
+      left, right = number(first), number(second or 12)
+    end
+    function Read()
+      return left, right
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    function Number(value)
+      events[#events + 1] = tostring(value)
+      return tonumber(value)
+    end
+    Assign("5", nil)
+    local a, b = Read()
+    assert(a == 5 and b == 12)
+    Assign("9", "8")
+    a, b = Read()
+    assert(a == 9 and b == 8)
+    assert(table.concat(events, ",") == "5,12,9,8")
+    return table.concat(events, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_assignments_to_upvalues_and_globals_in_store_order() -> Result<()> {
   let sample = r#"
     local cached = 7

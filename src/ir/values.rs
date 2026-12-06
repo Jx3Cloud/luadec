@@ -363,6 +363,33 @@ impl Lift<'_> {
       .then_some(source)
   }
 
+  fn argument_choice_call(&self, test: usize, end: usize) -> Option<usize> {
+    let (26 | 27, argument, ..) = self.ins(test)? else {
+      return None;
+    };
+    let mut pc = test;
+    let mut join = test;
+    while pc < end {
+      let (op, dst, inputs, results, _) = self.ins(pc)?;
+      match op {
+        26 | 27 if dst == argument && self.ins(pc + 1)?.0 == 22 => {
+          let target = self.target(pc + 1)?;
+          if target <= pc + 2 || target >= end {
+            return None;
+          }
+          join = join.max(target);
+          pc += 2;
+        }
+        28 if dst < argument && argument < dst + inputs && results == 2 && pc >= join => {
+          return Some(pc);
+        }
+        _ if dst >= argument && value_instruction(self.f.code[pc]) => pc += 1,
+        _ => return None,
+      }
+    }
+    None
+  }
+
   // Recover a value expression from the true and false successors of each
   // operand. Edges to the common join must carry that operand's exact value.
   pub(super) fn logical_value(
@@ -384,9 +411,25 @@ impl Lift<'_> {
       join = join.max(target);
       tests.push((start, test, target));
       start = test + 2;
-      test = (start..join)
-        .find(|&pc| !value_instruction(self.f.code[pc]))
-        .unwrap_or(join);
+      let mut setup = start;
+      loop {
+        test = (setup..join)
+          .find(|&pc| !value_instruction(self.f.code[pc]))
+          .unwrap_or(join);
+        // Branches that only compute a call argument stay inside this
+        // operand. A closure's capture words are also part of its value.
+        // The ordinary operand lifter checks the whole setup.
+        if let Some(call) = self.argument_choice_call(test, join) {
+          setup = call + 1;
+        } else if let Some((36, _, _, _, child)) = self.ins(test).filter(|_| test < join) {
+          setup = test + 1 + usize::from(self.f.children.get(child)?.signature[0]);
+          if setup > join {
+            return None;
+          }
+        } else {
+          break;
+        }
+      }
       if test == join {
         break None;
       }
@@ -412,6 +455,8 @@ impl Lift<'_> {
       (dst, join)
     };
     let stored_test = matches!(self.ins(join), Some((26, test, ..)) if test == dst);
+    let argument = matches!(self.ins(join), Some((28 | 29, base, count, ..))
+      if base < dst && dst < base + count);
     let single_test = tests.len() == 1;
     let single_test_in_place = single_test && self.ins(first)?.0 == 26;
     // A fallback result can be unread and still reserve a local. The next
@@ -425,7 +470,7 @@ impl Lift<'_> {
           && matches!(self.ins(join), Some((36, base, ..)) if base == dst + 1));
     if dst >= self.f.signature[3] as usize
       || self.crosses_loop_header(first, join)
-      || (tail.is_none() && single_test_in_place && !stored_test && !reserved_result)
+      || (tail.is_none() && single_test_in_place && !stored_test && !reserved_result && !argument)
       || ((tail.is_some() || single_test_in_place) && self.has_external_entry(first, join))
     {
       return None;
@@ -517,6 +562,9 @@ impl Lift<'_> {
     }
     if keeps_old_value
       && self.write_inputs_above(fallback_end - 1, dst) & writes != Registers::EMPTY
+      && !matches!(value, Expr::Call(..) | Expr::Method(..)
+        if matches!(self.ins(start), Some((0 | 4..=6 | 11, callee, ..)) if callee == dst)
+          && matches!(self.ins(fallback_end - 1), Some((28, callee, _, 2, _)) if callee == dst))
     {
       // The fallback was evaluated above the slot that holds the old
       // value. Keep its conditional update separate from that initializer.
