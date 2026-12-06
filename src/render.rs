@@ -1,7 +1,7 @@
 //! Render structured IR in lexical scopes. A prototype with unstructured
 //! edges shares upvalue cells with its surrounding lexical functions.
 use crate::func::{Chunk, Constant, Layout};
-use crate::ir::{binary, global_name, negate, Capture, Expr, Node, Stmt, UnaryOp};
+use crate::ir::{binary, global_name, invert_guard, negate, Capture, Expr, Node, Stmt, UnaryOp};
 use crate::registers::Registers;
 use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
 use anyhow::{Context, Result};
@@ -37,6 +37,8 @@ enum LayoutChoice {
   Receiver,
   ReturningLoop,
   ReuseLocals,
+  SharedTerminalElse,
+  SharedTerminalGuard,
   ShortcutAssignment,
   ShortcutReturn,
 }
@@ -271,6 +273,44 @@ fn logical_terms<'a>(value: &'a Expr, operator: &str, out: &mut Vec<&'a Expr>) {
     }
   }
   out.push(value);
+}
+
+fn shared_terminal_guard(stmt: &Stmt) -> Option<(Expr, &[Stmt], &[Stmt])> {
+  let Stmt::If(test, yes, no) = stmt else {
+    return None;
+  };
+  let terminal = |body: &[Stmt]| matches!(body, [Stmt::Return { .. } | Stmt::Break]);
+  let (mut test, mut next, exit) = if terminal(no) {
+    (test.clone(), yes.as_slice(), no.as_slice())
+  } else if terminal(yes) {
+    (invert_guard(test.clone()), no.as_slice(), yes.as_slice())
+  } else {
+    return None;
+  };
+  // Follow the path that bypasses the shared exit. A short-circuit
+  // condition evaluates those tests in the same order as the nested arms.
+  let mut merged = false;
+  while let [Stmt::If(condition, yes, no)] = next {
+    let condition = if no == exit {
+      next = yes;
+      condition.clone()
+    } else if yes == exit {
+      next = no;
+      invert_guard(condition.clone())
+    } else {
+      break;
+    };
+    test = binary("and", test, condition);
+    merged = true;
+  }
+  if !merged {
+    return None;
+  }
+  Some(if next.is_empty() {
+    (invert_guard(test), exit, next)
+  } else {
+    (test, next, exit)
+  })
 }
 
 fn shared_branch_value(stmt: &Stmt) -> Option<(usize, Expr)> {
@@ -705,6 +745,9 @@ impl Render<'_> {
       if self.shortcut_return(&body[index..], declared | n.captured, n, s, id, level)? {
         break;
       }
+      if self.shared_terminal_else(&body[index..], declared, n, s, id, level)? {
+        break;
+      }
       let mut needed = stmt.free_registers() & !declared;
       let checkpoint = self.scoped_initializers.len();
       if self.choices.is_some() {
@@ -762,6 +805,42 @@ impl Render<'_> {
     }
     Ok(false)
   }
+
+  fn shared_terminal_else(
+    &mut self,
+    tail: &[Stmt],
+    declared: Registers,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let [guard @ Stmt::If(..), otherwise @ Stmt::Return { .. }] = tail else {
+      return Ok(false);
+    };
+    if self.choices.is_none()
+      || (guard.free_registers() | otherwise.free_registers()) & !declared != Registers::EMPTY
+    {
+      return Ok(false);
+    }
+    let Some((test, yes, [])) = shared_terminal_guard(guard) else {
+      return Ok(false);
+    };
+    if self
+      .choose(guard, LayoutChoice::SharedTerminalElse, id)
+      .is_none()
+    {
+      return Ok(false);
+    }
+    let test = self.condition(&test, n, s, id, level)?;
+    self.line(level, &format!("if {test} then"));
+    self.branch(yes, n, s, id, level + 1)?;
+    self.line(level, "else");
+    self.statement(otherwise, n, s, id, level + 1, false)?;
+    self.line(level, "end");
+    Ok(true)
+  }
+
   fn returning_loop(
     &mut self,
     tail: &[Stmt],
@@ -1168,7 +1247,20 @@ impl Render<'_> {
             }
           }
         }
-        let (arms, tail) = branch_arms(stmt);
+        let shared = self
+          .choices
+          .is_some()
+          .then(|| shared_terminal_guard(stmt))
+          .flatten()
+          .filter(|_| {
+            self
+              .choose(stmt, LayoutChoice::SharedTerminalGuard, id)
+              .is_some()
+          });
+        let (arms, tail) = match &shared {
+          Some((test, yes, no)) => (vec![(test, *yes)], *no),
+          None => branch_arms(stmt),
+        };
         for (index, (test, branch)) in arms.into_iter().enumerate() {
           let keyword = if index == 0 { "if" } else { "elseif" };
           let c = self.condition(test, n, s, id, d)?;

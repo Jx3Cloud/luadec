@@ -4799,6 +4799,60 @@ fn solves_shared_short_circuit_fallbacks_and_retains_concat_operands() -> Result
 }
 
 #[test]
+fn solves_shared_terminal_guards_with_and_without_an_explicit_else() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function invoke(first, second, value)
+      local function check(label)
+        trace[#trace + 1] = label
+        if label == "first" then return first end
+        return second
+      end
+      local function read(label)
+        trace[#trace + 1] = label
+        return value
+      end
+      local function mark(label)
+        trace[#trace + 1] = label
+        return label, "extra"
+      end
+      return Select(check, read, mark)
+    end
+    assert(select('#', invoke(false, true, 4)) == 1)
+    assert(invoke(true, true, 4) == nil)
+    assert(invoke(true, false, 4) == nil)
+    local value, extra = invoke(true, false, nil)
+    assert(value == "pass" and extra == "extra")
+    local calls = table.concat(trace, ",")
+    assert(calls == "first,first,second,first,second,value,first,second,value,pass")
+    return calls
+  "#;
+  for ending in [
+    "return nil end\nreturn mark('pass')",
+    "return nil else return mark('pass') end",
+  ] {
+    let sample = format!(
+      "function Select(check, read, mark)
+         if not check('first') or check('second') or (read('value') or 0) >= 1 then
+           {ending}
+       end"
+    );
+    check(&sample, exercise, &[])?;
+    let lua = Lua::new();
+    let original = lua.load(&sample).into_function()?.dump(true);
+    let chunk = Chunk::decode(&original)?;
+    let solved = solve_roundtrip(&chunk, |source| {
+      Chunk::decode(&lua.load(source).into_function()?.dump(true))
+    })?;
+    let source = String::from_utf8(solved.source)?;
+    assert!(solved.solved, "{source}");
+    compare_executable(&chunk.main, &solved.compiled.main, &source);
+    assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  }
+  Ok(())
+}
+
+#[test]
 fn solves_branch_and_loop_locals_reused_by_later_bindings() -> Result<()> {
   let sample = r#"
     function Build(mode, load)
