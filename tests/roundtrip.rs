@@ -18935,6 +18935,109 @@ fn preserves_a_boolean_assignment_with_a_local_fallback() -> Result<()> {
 }
 
 #[test]
+fn restores_boolean_assignments_that_share_a_jump_with_break() -> Result<()> {
+  let sample = r#"
+    function Neither(first, second)
+      local result = false
+      for i = 1, 2 do
+        result = not first(i) and not second(i)
+        break
+      end
+      return result
+    end
+
+    function EitherMissing(first, second)
+      local result = false
+      for i = 1, 2 do
+        result = not first(i) or not second(i)
+        break
+      end
+      return result
+    end
+  "#;
+  let exercise = r#"
+    local first, second, trace
+    local function left(i)
+      assert(i == 1)
+      trace[#trace + 1] = "left"
+      return first
+    end
+    local function right(i)
+      assert(i == 1)
+      trace[#trace + 1] = "right"
+      return second
+    end
+    local function run(fn, lhs, rhs, expected, calls)
+      first, second, trace = lhs, rhs, {}
+      assert(fn(left, right) == expected and table.concat(trace, ",") == calls)
+    end
+    run(Neither, nil, false, true, "left,right")
+    run(Neither, false, 0, false, "left,right")
+    run(Neither, {}, nil, false, "left")
+    run(EitherMissing, false, nil, true, "left")
+    run(EitherMissing, 0, "yes", false, "left,right")
+    run(EitherMissing, {}, nil, true, "left,right")
+    return "checked"
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_an_unread_initializer_below_consecutive_method_calls() -> Result<()> {
+  let sample = r#"
+    function Send(view, ready)
+      local active = ready ~= nil
+      local label = ""
+      view:First(active)
+      view:Second(not active)
+      local allowed = view:Allowed()
+      if active then
+        label = Fetch(view, Identity()).value
+        view:Show(label, allowed)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, view = {}, {}
+    function view:First(ready)
+      assert(self == view)
+      trace[#trace + 1] = "first:" .. tostring(ready)
+      return "ignored", nil
+    end
+    function view:Second(inactive)
+      assert(self == view)
+      trace[#trace + 1] = "second:" .. tostring(inactive)
+    end
+    function view:Allowed()
+      assert(self == view)
+      trace[#trace + 1] = "allowed"
+      return true
+    end
+    function Identity()
+      trace[#trace + 1] = "identity"
+      return "primary", nil, "tail"
+    end
+    function Fetch(object, first, middle, last)
+      assert(object == view and first == "primary" and middle == nil and last == "tail")
+      trace[#trace + 1] = "fetch"
+      return {value = "label"}
+    end
+    function view:Show(label, allowed)
+      assert(self == view and label == "label" and allowed == true)
+      trace[#trace + 1] = label
+    end
+    Send(view, nil)
+    Send(view, true)
+    local result = table.concat(trace, ",")
+    assert(result == "first:false,second:true,allowed,first:true,second:false,allowed,identity,fetch,label")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_guarded_updates_with_an_implicit_fallback() -> Result<()> {
   let sample = r#"
     function Normalize(value)

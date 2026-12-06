@@ -686,12 +686,7 @@ impl Lift<'_> {
     })
   }
 
-  pub(super) fn call_reassigns_below_literal(
-    &self,
-    pc: usize,
-    end: usize,
-    register: usize,
-  ) -> bool {
+  pub(super) fn calls_reserve_literal_slot(&self, pc: usize, end: usize, register: usize) -> bool {
     let start = pc + 1;
     let base = register + 1;
     if !matches!(self.ins(start), Some((0 | 4..=6 | 11, dst, ..)) if dst == base)
@@ -700,20 +695,28 @@ impl Lift<'_> {
     {
       return false;
     }
-    // The first call copies to an older binding. The next operand frame
-    // starts at the same base, so the dead literal below it is a local.
-    let call = (start..end)
+    // Two statements allocate their operand frames above the unread local.
+    // The first call can discard its results or copy one to an older local.
+    let following = (start..end)
       .take_while(|&at| {
         super::values::value_instruction(self.f.code[at]) && fields(self.f.code[at]).1 >= base
+          || matches!(self.ins(at), Some((28, dst, _, 1, _)) if dst == base)
       })
-      .find(|&at| matches!(self.ins(at), Some((28, dst, _, 2, _)) if dst == base));
-    call.is_some_and(|call| {
-      let following = call + 2;
+      .find(|&at| matches!(self.ins(at), Some((28, dst, _, 1 | 2, _)) if dst == base))
+      .and_then(|call| match self.ins(call)? {
+        (28, _, _, 1, _) => Some(call + 1),
+        (28, _, _, 2, _)
+          if matches!(self.ins(call + 1), Some((0, dst, src, ..)) if dst < register && src == base) =>
+        {
+          Some(call + 2)
+        }
+        _ => None,
+      });
+    following.is_some_and(|following| {
       following < end
-        && matches!(self.ins(call + 1), Some((0, dst, src, ..)) if dst < register && src == base)
         && (self.assignment_reuse_base(following, end, false) == Some(base)
           || self.prepared_assignment_base(following, end) == Some(base))
-        && !self.has_external_entry(start, following)
+        && !self.has_external_entry(pc, following)
     })
   }
 

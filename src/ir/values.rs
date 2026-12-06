@@ -445,19 +445,26 @@ impl Lift<'_> {
       uses_boolean_tail |= literal.is_some();
       let (operand, jump_on_true) = if matches!(op, 26 | 27) {
         let r = if op == 26 { a } else { b };
-        if literal.is_some()
+        if literal.is_some_and(|value| op != 26 || value == (sense != 0))
           || (target == join && a != dst)
           || r >= self.f.signature[3] as usize
           || (op == 27 && a >= self.f.signature[3] as usize)
         {
           return None;
         }
-        let operand = if test == first && retained == Some(r) {
-          Expr::RetainedLocal(r)
+        // jumponcond turns a negated operand into TEST with the opposite
+        // sense. On that edge exp2reg supplies the literal instead of
+        // copying the tested value.
+        if let Some(value) = literal {
+          (negate(retain_local_operand(r, dst)), value)
         } else {
-          Expr::Reg(r)
-        };
-        (operand, sense != 0)
+          let operand = if test == first && retained == Some(r) {
+            Expr::RetainedLocal(r)
+          } else {
+            Expr::Reg(r)
+          };
+          (operand, sense != 0)
+        }
       } else {
         let base = if tail.is_some() && self.optimization == OptimizationLevel::Roundtrip {
           dst
@@ -559,7 +566,15 @@ impl Lift<'_> {
   // value in a register and others need to materialize a truth value.
   fn logical_boolean_tail(&self, skip: usize, end: usize) -> Option<(usize, usize)> {
     let join = skip + 3;
-    if join > end || self.ins(skip)?.0 != 22 || self.target(skip)? != join {
+    if join > end || self.ins(skip)?.0 != 22 {
+      return None;
+    }
+    // luaK_jump can append the pending exit to a following jump, such as
+    // a loop break. The literal still falls through to that instruction.
+    let target = self.target(skip)?;
+    if target != join
+      && !(matches!(self.ins(join), Some((22, 0, ..))) && self.target(join) == Some(target))
+    {
       return None;
     }
     let (2, dst, 0, 1, _) = self.ins(skip + 1)? else {
