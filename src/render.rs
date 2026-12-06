@@ -2,6 +2,7 @@
 //! edges shares upvalue cells with its surrounding lexical functions.
 mod continuation;
 mod fallback;
+mod guard;
 mod operand;
 
 use crate::func::{Chunk, Constant, Function, Layout};
@@ -48,7 +49,9 @@ enum LayoutChoice {
   Receiver,
   ReturnLocal,
   ReturningLoop,
-  RetainGuardOperand(usize, bool, usize),
+  RetainGuardOperand(usize, usize, bool, usize),
+  ContinueGuard(bool, usize),
+  GuardFallback(usize, usize),
   RetainOperand(usize),
   ReuseLocals,
   SharedContinuation(bool),
@@ -59,7 +62,7 @@ enum LayoutChoice {
   ShortcutAssignment,
   ShortcutReturn,
   StagedArithmetic,
-  StoreGuardField(usize, bool, usize),
+  StoreGuardField(usize, usize, bool, usize),
 }
 
 struct Materialization<'a> {
@@ -434,98 +437,6 @@ fn first_call_slot(body: &[Stmt]) -> Option<usize> {
     }
   }
   None
-}
-
-fn guard_operand_write(code: &[u32], slot: usize, value: &Expr) -> bool {
-  // Scan back over straight-line instructions that can prepare an operand.
-  let write = code
-    .iter()
-    .rev()
-    .copied()
-    .map(fields)
-    .take_while(|(op, _, _, c, _)| matches!(op, 0..=6 | 11..=21) || *op == 28 && *c == 2)
-    .find(|(_, a, ..)| *a == slot);
-  match (write, value) {
-    (Some((4, _, b, ..)), Expr::Up(up)) => b == *up,
-    (Some((5, _, _, _, k)), Expr::Global(global)) => k == *global,
-    (Some((6, _, b, c, _)), Expr::Field(table, key)) => {
-      register_or_constant(table).is_none_or(|rk| rk == b)
-        && register_or_constant(key).is_none_or(|rk| rk == c)
-    }
-    (Some((28, _, _, 2, _)), Expr::Call(_, _, base) | Expr::Method(_, _, _, base)) => *base == slot,
-    _ => false,
-  }
-}
-
-fn materialized_operand<'a>(
-  test: &'a Expr,
-  right_operand: bool,
-  slot: usize,
-  n: &Node,
-) -> Option<(&'a Expr, Expr)> {
-  use Expr::*;
-  let (value, replacement, test_op, use_c, other) = match test {
-    Binary(operator, left, right, _) => {
-      let (test_op, swapped) = comparison_opcode(operator)?;
-      let (value, other, replacement) = if right_operand {
-        // Move the right operand ahead of a read only when that read
-        // cannot observe a call or a table access in the initializer.
-        match left.as_ref() {
-          Reg(r) | RetainedLocal(r) if !n.captured.contains(*r) && !n.cells.contains(*r) => {}
-          K(_) | Nil | Bool(_) => {}
-          _ => return None,
-        }
-        (
-          right,
-          left,
-          binary(operator, left.as_ref().clone(), Reg(slot)),
-        )
-      } else {
-        (
-          left,
-          right,
-          binary(operator, Reg(slot), right.as_ref().clone()),
-        )
-      };
-      (
-        value.as_ref(),
-        replacement,
-        test_op,
-        right_operand ^ swapped,
-        Some(other.as_ref()),
-      )
-    }
-    Unary(UnaryOp::Not, value) if !right_operand => (
-      value.as_ref(),
-      Unary(UnaryOp::Not, Box::new(Reg(slot))),
-      26,
-      false,
-      None,
-    ),
-    value if !right_operand => (value, Reg(slot), 26, false, None),
-    _ => return None,
-  };
-  if !matches!(value, Global(_) | Up(_) | Field(..) | Call(..) | Method(..)) {
-    return None;
-  }
-  let code = &n.f.code;
-  code
-    .windows(2)
-    .enumerate()
-    .any(|(pc, pair)| {
-      let (op, a, b, c, _) = fields(pair[0]);
-      if op != test_op || pair[1] & 63 != 22 {
-        return false;
-      }
-      let matches_test = if let Some(other) = other {
-        let (tested, compared) = if use_c { (c, b) } else { (b, c) };
-        tested == slot && register_or_constant(other).is_none_or(|rk| rk == compared)
-      } else {
-        a == slot
-      };
-      matches_test && guard_operand_write(&code[..pc], slot, value)
-    })
-    .then_some((value, replacement))
 }
 
 fn logical_value_branches(value: &Expr, f: &Function, dst: usize) -> Option<(Expr, Expr, Expr)> {
@@ -1066,6 +977,11 @@ impl Render<'_> {
     scope.locals |= n.entry_locals;
     let mut statements = body.iter().enumerate();
     while let Some((index, stmt)) = statements.next() {
+      if self.choices.is_some()
+        && self.render_continuing_guard(&body[index..], n, &mut scope, id, level)?
+      {
+        continue;
+      }
       let s = &scope;
       let declared = s.locals | n.cells;
       if self.choices.is_some() && self.render_retained_operand(&body[index..], n, s, id, level)? {
@@ -1329,6 +1245,11 @@ impl Render<'_> {
     let mut scope = s.clone();
     let mut statements = body.iter().enumerate();
     while let Some((index, stmt)) = statements.next() {
+      if self.choices.is_some()
+        && self.render_continuing_guard(&body[index..], n, &mut scope, id, level)?
+      {
+        continue;
+      }
       if self.choices.is_some()
         && self.render_retained_operand(&body[index..], n, &scope, id, level)?
       {
@@ -1706,127 +1627,218 @@ impl Render<'_> {
     id: &str,
     level: usize,
   ) -> Result<bool> {
-    let (arms, no) = match stmt {
-      Stmt::If(test, yes, no) => (vec![(test, yes.as_slice())], no.as_slice()),
-      Stmt::ElseIf(..) => branch_arms(stmt),
-      _ => return Ok(false),
-    };
-    let Some(&(test, yes)) = arms.first() else {
-      return Ok(false);
-    };
-    let has_alternate = arms.len() > 1 || !no.is_empty();
-    // An arm can allocate its call one slot above a value already
-    // prepared for the test. Rendering the expression inline lets the
-    // compiler use the tested slot again as soon as the test is complete.
-    let [yes_slot, no_slot] =
-      [first_call_slot(yes), first_call_slot(no)].map(|base| base?.checked_sub(1));
-    let candidates = [yes_slot, no_slot.filter(|_| no_slot != yes_slot)];
+    let (arms, tail) = branch_arms(stmt);
     let occupied = s.locals | n.cells | n.captured | stmt.free_registers();
     let private = s.locals & !(n.cells | n.captured);
-    let mut terms = Vec::new();
-    logical_terms(test, "and", &mut terms);
-    for (index, term) in terms.iter().enumerate() {
-      if index != 0 && has_alternate {
-        break;
-      }
-      let prepared = candidates
-        .into_iter()
-        .flatten()
-        .filter(|&dst| !occupied.contains(dst))
-        .find_map(|dst| {
-          [false, true].into_iter().find_map(|right_operand| {
-            let (initializer, result) = materialized_operand(term, right_operand, dst, n)?;
-            self
-              .choose(
-                stmt,
-                LayoutChoice::RetainGuardOperand(index, right_operand, dst),
-                id,
-              )
-              .map(|_| Materialization {
-                slot: dst,
-                initializer,
-                result,
-                local: true,
-              })
+    for (arm_index, &(condition, yes)) in arms.iter().enumerate() {
+      let (next_arms, no) = match (arm_index, stmt) {
+        // Keep the renderer's existing distinction between an else block
+        // and an elseif ladder when changing the first condition.
+        (0, Stmt::If(_, _, no)) => (&[][..], no.as_slice()),
+        _ => (&arms[arm_index + 1..], tail),
+      };
+      let has_alternate = !next_arms.is_empty() || !no.is_empty();
+      let [yes_slot, no_slot] =
+        [first_call_slot(yes), first_call_slot(no)].map(|base| base?.checked_sub(1));
+      let call_slots = [yes_slot, no_slot.filter(|_| no_slot != yes_slot)];
+      let mut terms = Vec::new();
+      logical_terms(condition, "and", &mut terms);
+      for (index, term) in terms.iter().enumerate() {
+        if index != 0 && has_alternate {
+          break;
+        }
+        let prepared = call_slots
+          .into_iter()
+          .flatten()
+          .filter(|&dst| !occupied.contains(dst))
+          .find_map(|dst| {
+            [false, true].into_iter().find_map(|right| {
+              let prepared = guard::materialize(term, right, dst, n, true)?;
+              self
+                .choose(
+                  stmt,
+                  LayoutChoice::RetainGuardOperand(arm_index, index, right, dst),
+                  id,
+                )
+                .map(|_| prepared)
+            })
           })
-        })
-        .or_else(|| {
-          let prepared = fallback::materialize(term, &n.f.code, private, occupied)?;
-          if terms[index + 1..]
-            .iter()
-            .any(|term| term.reads().contains(prepared.slot))
-          {
-            return None;
-          }
-          self
-            .choose(stmt, LayoutChoice::MaterializeFallback(index), id)
-            .map(|_| prepared)
-        })
-        .or_else(|| {
-          let Expr::Binary(_, left, right, _) = term else {
-            return None;
-          };
-          for (value, from_right) in [(left, false), (right, true)] {
-            let mut seen = Registers::EMPTY;
-            for dst in operand::stored_field_slots(value, &n.f.code) {
-              if seen.contains(dst)
-                || !private.contains(dst)
-                || term.reads().contains(dst)
-                || terms[index + 1..]
-                  .iter()
-                  .any(|term| term.reads().contains(dst))
-              {
-                continue;
-              }
-              seen |= slot(dst);
-              if let Some((initializer, result)) = materialized_operand(term, from_right, dst, n) {
-                if self
-                  .choose(
-                    stmt,
-                    LayoutChoice::StoreGuardField(index, from_right, dst),
-                    id,
-                  )
-                  .is_some()
+          .or_else(|| {
+            let prepared = fallback::materialize(term, &n.f.code, private, occupied)?;
+            if terms[index + 1..]
+              .iter()
+              .any(|term| term.reads().contains(prepared.slot))
+            {
+              return None;
+            }
+            self
+              .choose(stmt, LayoutChoice::GuardFallback(arm_index, index), id)
+              .map(|_| prepared)
+          })
+          .or_else(|| {
+            let Expr::Binary(_, left, right, _) = term else {
+              return None;
+            };
+            for (value, from_right) in [(left, false), (right, true)] {
+              let mut seen = Registers::EMPTY;
+              for dst in operand::stored_field_slots(value, &n.f.code) {
+                if seen.contains(dst)
+                  || !private.contains(dst)
+                  || term.reads().contains(dst)
+                  || terms[index + 1..]
+                    .iter()
+                    .any(|term| term.reads().contains(dst))
                 {
-                  return Some(Materialization {
-                    slot: dst,
-                    initializer,
-                    result,
-                    local: false,
-                  });
+                  continue;
+                }
+                seen |= slot(dst);
+                if let Some(prepared) = guard::materialize(term, from_right, dst, n, false) {
+                  if self
+                    .choose(
+                      stmt,
+                      LayoutChoice::StoreGuardField(arm_index, index, from_right, dst),
+                      id,
+                    )
+                    .is_some()
+                  {
+                    return Some(prepared);
+                  }
                 }
               }
             }
-          }
-          None
-        });
-      let Some(prepared) = prepared else {
-        continue;
-      };
-      let chain = |first: Expr, tail: &[&Expr]| {
-        tail
-          .iter()
-          .fold(first, |left, right| binary("and", left, (*right).clone()))
-      };
-      if index == 0 {
-        self.line(level, "do");
-      } else {
-        let prefix = chain(terms[0].clone(), &terms[1..index]);
-        let prefix = self.condition(&prefix, n, s, id, level)?;
-        self.line(level, &format!("if {prefix} then"));
+            None
+          })
+          .or_else(|| {
+            let call_slots = call_slots
+              .into_iter()
+              .flatten()
+              .fold(Registers::EMPTY, |slots, dst| slots | slot(dst));
+            [false, true].into_iter().find_map(|right| {
+              let operand = guard::Operand::from_test(term, right, n)?;
+              let slots = operand.retained_slots(&n.f.code, occupied | call_slots);
+              (0..s.regs.len())
+                .filter(|&dst| slots.contains(dst))
+                .find_map(|dst| {
+                  self
+                    .choose(
+                      stmt,
+                      LayoutChoice::RetainGuardOperand(arm_index, index, right, dst),
+                      id,
+                    )
+                    .map(|_| operand.prepare(dst, true))
+                })
+            })
+          });
+        let Some(prepared) = prepared else { continue };
+        let chain = |first: Expr, tail: &[&Expr]| {
+          tail
+            .iter()
+            .fold(first, |left, right| binary("and", left, (*right).clone()))
+        };
+        let level = if arm_index > 0 {
+          self.write_if_arms(arms[..arm_index].iter().copied(), true, n, s, id, level)?;
+          self.line(level, "else");
+          level + 1
+        } else {
+          level
+        };
+        let scoped_block = arm_index == 0 || index != 0;
+        if index != 0 {
+          let prefix = chain(terms[0].clone(), &terms[1..index]);
+          let prefix = self.condition(&prefix, n, s, id, level)?;
+          self.line(level, &format!("if {prefix} then"));
+        } else if scoped_block {
+          self.line(level, "do");
+        }
+        let inner = level + usize::from(scoped_block);
+        self.write_materialized_value(&prepared, n, s, id, inner)?;
+        let dst = prepared.slot;
+        let test = chain(prepared.result, &terms[index + 1..]);
+        let mut scope = s.clone();
+        scope.locals |= slot(dst);
+        let remaining = std::iter::once((&test, yes)).chain(next_arms.iter().copied());
+        self.write_if(remaining, no, n, &scope, id, inner)?;
+        if scoped_block {
+          self.line(level, "end");
+        }
+        if arm_index > 0 {
+          self.line(level - 1, "end");
+        }
+        return Ok(true);
       }
-      let inner = level + 1;
-      self.write_materialized_value(&prepared, n, s, id, inner)?;
-      let dst = prepared.slot;
-      let test = chain(prepared.result, &terms[index + 1..]);
-      let mut scope = s.clone();
-      scope.locals |= slot(dst);
-      let arms = std::iter::once((&test, yes)).chain(arms.iter().copied().skip(1));
-      self.write_if(arms, no, n, &scope, id, inner)?;
-      self.line(level, "end");
-      return Ok(true);
     }
     Ok(false)
+  }
+
+  fn render_continuing_guard(
+    &mut self,
+    tail: &[Stmt],
+    n: &Node,
+    s: &mut Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let [stmt @ Stmt::If(test, yes, no), following @ ..] = tail else {
+      return Ok(false);
+    };
+    let declared = s.locals | n.cells;
+    if following.is_empty() || stmt.free_registers() & !declared != Registers::EMPTY {
+      return Ok(false);
+    }
+    let excluded = declared | n.captured;
+    for right in [false, true] {
+      let Some(operand) = guard::Operand::from_test(test, right, n) else {
+        continue;
+      };
+      let slots = operand.retained_slots(&n.f.code, excluded);
+      for dst in (0..s.regs.len()).filter(|&dst| slots.contains(dst)) {
+        if following
+          .iter()
+          .any(|stmt| stmt.free_registers().contains(dst))
+          || self
+            .choose(stmt, LayoutChoice::ContinueGuard(right, dst), id)
+            .is_none()
+        {
+          continue;
+        }
+        let prepared = operand.prepare(dst, true);
+        self.write_materialized_value(&prepared, n, s, id, level)?;
+        s.locals |= slot(dst);
+        self.write_if(
+          std::iter::once((&prepared.result, yes.as_slice())),
+          no,
+          n,
+          s,
+          id,
+          level,
+        )?;
+        return Ok(true);
+      }
+    }
+    Ok(false)
+  }
+
+  fn write_if_arms<'s>(
+    &mut self,
+    arms: impl Iterator<Item = (&'s Expr, &'s [Stmt])>,
+    alternate: bool,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<()> {
+    let mut arms = arms.enumerate().peekable();
+    while let Some((index, (test, branch))) = arms.next() {
+      let keyword = if index == 0 { "if" } else { "elseif" };
+      let condition = self.condition(test, n, s, id, level)?;
+      self.line(level, &format!("{keyword} {condition} then"));
+      if arms.peek().is_some() || alternate {
+        self.branch_before_else(branch, n, s, id, level + 1)?;
+      } else {
+        self.branch(branch, n, s, id, level + 1)?;
+      }
+    }
+    Ok(())
   }
 
   fn write_if<'s>(
@@ -1838,17 +1850,7 @@ impl Render<'_> {
     id: &str,
     level: usize,
   ) -> Result<()> {
-    let mut arms = arms.enumerate().peekable();
-    while let Some((index, (test, branch))) = arms.next() {
-      let keyword = if index == 0 { "if" } else { "elseif" };
-      let condition = self.condition(test, n, s, id, level)?;
-      self.line(level, &format!("{keyword} {condition} then"));
-      if arms.peek().is_some() || !tail.is_empty() {
-        self.branch_before_else(branch, n, s, id, level + 1)?;
-      } else {
-        self.branch(branch, n, s, id, level + 1)?;
-      }
-    }
+    self.write_if_arms(arms, !tail.is_empty(), n, s, id, level)?;
     if !tail.is_empty() {
       self.line(level, "else");
       self.branch(tail, n, s, id, level + 1)?;

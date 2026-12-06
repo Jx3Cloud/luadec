@@ -1,6 +1,6 @@
 //! Reconstruct short-circuit values that occupy a named slot before use.
 
-use super::{arithmetic_opcode, comparison_opcode, register_or_constant, Materialization};
+use super::{arithmetic_opcode, comparison_opcode, guard, register_or_constant, Materialization};
 use crate::func::boolean::jump_target;
 use crate::ir::Expr;
 use crate::registers::Registers;
@@ -76,10 +76,12 @@ pub(super) fn materialize<'a>(
   if logic {
     if let Call(_, _, base) | Method(_, _, _, base) = left.as_ref() {
       if !occupied.contains(*base)
-        && code.windows(3).any(|seq| {
+        && code.windows(3).enumerate().any(|(pc, seq)| {
           matches!(fields(seq[0]), (28, dst, _, 2, _) if dst == *base)
-            && matches_test(seq[1], 27, *base, operator)
             && seq[2] & 63 == 22
+            && (matches_test(seq[1], 27, *base, operator)
+              || matches_test(seq[1], 26, *base, operator)
+                && guard::reserves_tested_slot(code, pc + 1, *base))
         })
       {
         return Some(Materialization {

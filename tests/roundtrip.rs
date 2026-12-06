@@ -5015,6 +5015,98 @@ fn solves_materialized_lookups_and_explicit_value_branches() -> Result<()> {
 }
 
 #[test]
+fn solves_guard_locals_across_writes_later_arms_and_returns() -> Result<()> {
+  let sample = r#"
+    local flags = {fail = 1, found = 2, missing = 3}
+    function NoCallInArm(provider, item)
+      local current = provider.get()
+      if not current then return flags.fail end
+      local value = flags.fail
+      local present = current.detect(item)
+      if present then
+        value = flags.found
+      else
+        value = flags.missing
+      end
+      return value
+    end
+
+    function ChooseFallback(widget)
+      local checked = widget:IsSelected()
+      return checked and 0 or 1
+    end
+
+    function KeepThroughReturn(lookup, x)
+      local y = 4
+      local present = lookup:Find(x, y)
+      if not present then y = 1 end
+      return x * 4 + (y - 1)
+    end
+
+    function LaterCondition(state, key, actual, copy)
+      local ok = false
+      if state[key] then
+        if actual == state[key] then ok = copy == key end
+      else
+        local common = state.default
+        if actual == common then ok = copy == key - 1 end
+      end
+      return ok
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function add(label) trace[#trace+1] = label end
+    local response
+    local item = {detect = function(label) add(label); return response, "unused" end}
+    local provider = {get = function() add("get"); return item end}
+    assert(NoCallInArm({get = function() end}, "absent") == 1)
+    assert(NoCallInArm(provider, "missing") == 3)
+    response = 0
+    assert(NoCallInArm(provider, "present") == 2)
+    local widget = {IsSelected = function() add("selected"); return response end}
+    assert(ChooseFallback(widget) == 0)
+    response = false
+    assert(ChooseFallback(widget) == 1)
+    local lookup = {Find = function(_, x, y) add("find:" .. x .. ":" .. y); return response end}
+    assert(KeepThroughReturn(lookup, 3) == 12)
+    response = "found"
+    assert(KeepThroughReturn(lookup, 3) == 15)
+    local state = setmetatable({}, {__index = function(_, key)
+      add("read:" .. key)
+      if key == 3 then return 10 end
+      if key == "default" then return 7 end
+    end})
+    assert(LaterCondition(state, 3, 10, 3))
+    assert(LaterCondition(state, 4, 7, 3))
+    assert(not LaterCondition(state, 4, 9, 3))
+    local result = table.concat(trace, ",")
+    assert(result == "get,missing,get,present,selected,selected,find:3:4,find:3:4,read:3,read:3,read:4,read:default,read:4,read:default")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let foreign = Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..chunk.layout
+  };
+  let input = Chunk::decode(&chunk.encode(foreign)?)?;
+  let solved = solve_roundtrip(&input, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&input.main, &solved.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn solves_shared_guard_continuations_once() -> Result<()> {
   let sample = r#"
     function Decide(config, probe, record)
