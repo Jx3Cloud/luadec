@@ -1037,10 +1037,10 @@ fn trim_closes(
       Stmt::Each(first, count, _, b, slots) => {
         open |= scope_iteration(b, open, after, *first + *count, slots, settings);
       }
-      Stmt::Repeat(b, _, Some(scope)) => {
+      Stmt::Repeat(b, _, Some(scope), _) => {
         open |= scope_iteration(b, open, after, scope.first_local, &scope.captures, settings);
       }
-      Stmt::Repeat(b, _, None) => {
+      Stmt::Repeat(b, _, None, _) => {
         open |= captures(b);
         trim_closes(b, open, Live::ALL, None, settings);
       }
@@ -1893,12 +1893,15 @@ pub(super) fn scope_initializers(
           }
         }
       }
-      Stmt::Repeat(body, test, ..) => scope_suffix(
-        body,
-        earlier | live_after | test.reads(),
-        Block::ConditionalLoop,
-        reservations,
-      ),
+      Stmt::Repeat(body, test, _, base) => {
+        let condition_inputs = test.reads() & !base.map_or(Live::EMPTY, Live::below);
+        scope_suffix(
+          body,
+          earlier | live_after | condition_inputs,
+          Block::ConditionalLoop,
+          reservations,
+        );
+      }
       _ => {}
     }
     // Recovered block locals no longer reserve slots in later statements.
@@ -3945,7 +3948,23 @@ fn simplify(
         let body_pins = pins | captures(b) | local.lexical;
         simplify_capture_scope(b, across, live, body_pins, local.lexical & !pins, &inner);
       }
-      Stmt::Repeat(b, c, ..) => {
+      Stmt::Repeat(b, c, _, base) => {
+        // A terminal body cannot reach the test at runtime, but its
+        // local initializers still determine the test's register frame.
+        let bindings = c.reads() & base.map_or(Live::EMPTY, Live::below);
+        for stmt in b.iter_mut() {
+          if let Stmt::Set(targets, values) = stmt {
+            if let [value @ (K(_) | Bool(_) | Nil)] = values.as_mut_slice() {
+              if !targets.is_empty()
+                && targets
+                  .iter()
+                  .all(|target| matches!(target, Reg(r) if bindings.contains(*r)))
+              {
+                *value = RetainedLiteral(Box::new(std::mem::replace(value, Nil)));
+              }
+            }
+          }
+        }
         b.push(Stmt::If(std::mem::replace(c, Nil), vec![], vec![]));
         simplify(b, across | live, live, pins, settings);
         let Some(Stmt::If(value, _, _)) = b.pop() else {
@@ -4256,6 +4275,16 @@ fn simplify(
                   },
                   Some(Stmt::Call { base, .. }) => {
                     keep_unused_initializers && !empty_table && *base == *r + 1
+                  }
+                  // A returned constructor uses the first slot above
+                  // the locals even when its fields never read them.
+                  Some(Stmt::Return {
+                    base: Some(base),
+                    values,
+                  }) => {
+                    keep_unused_initializers
+                      && *base == *r + 1
+                      && matches!(values.as_slice(), [Table { base: table, .. }] if table == base)
                   }
                   _ => false,
                 };

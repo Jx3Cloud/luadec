@@ -6234,6 +6234,82 @@ fn generated_guard_bindings_preserve_slots_without_live_values() -> Result<()> {
 }
 
 #[test]
+fn generated_terminal_loop_bodies_keep_compiler_emitted_code() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    function Values(n) trace[#trace + 1] = "values:" .. n; return n end
+    function Record(message)
+      assert(message == "before", "executed a dead loop statement")
+      trace[#trace + 1] = message
+    end
+    function Choose() error("evaluated an unreachable condition") end
+    function Step() trace[#trace + 1] = "step"; return true end
+    for _, enabled in ipairs({false, true}) do
+      for _, guard in ipairs({false, true}) do
+        local result = Probe(enabled, guard)
+        trace[#trace + 1] = result and tostring(result.flag) or "none"
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  for (open, close, readable) in [
+    ("repeat", "until Choose(count)", "until Choose("),
+    ("repeat", "until Choose(guard) and Values(1)", "and Values("),
+    (
+      "if enabled then\nrepeat",
+      "until (Choose(count) and Values(1)) or Choose(guard)\nend",
+      "or Choose(",
+    ),
+    (
+      "for i = 1, 3 do\nrepeat",
+      "until count == Values(1)\nend",
+      "until ",
+    ),
+    ("while true do", "end", "while true do"),
+    ("while Step() do", "end", "while Step() do"),
+    ("for _, i in ipairs({1, 2}) do", "end", "in ipairs("),
+  ] {
+    for declaration in [
+      "local count = 3",
+      "Record('before'); local count = Values(3)",
+    ] {
+      for dead in [
+        "Record('dead')",
+        "local late = Values(9)",
+        "if guard then Record('dead true') else Record('dead false') end",
+      ] {
+        let sample = format!(
+          r#"
+          function Probe(enabled, guard)
+            {open}
+              {declaration}
+              do return {{flag = guard}} end
+              {dead}
+            {close}
+          end
+          "#,
+        );
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &[readable]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+  let repeat_break = r#"
+    function Probe(enabled, guard)
+      repeat
+        local count = 3
+        do break end
+        Record("dead")
+      until Choose(count)
+      return {flag = enabled}
+    end
+  "#;
+  check_executable_roundtrip(repeat_break)?;
+  check(repeat_break, exercise, &["until Choose(", "break"])?;
+  Ok(())
+}
+
+#[test]
 fn retains_the_source_local_of_a_single_testset_before_return() -> Result<()> {
   let sample = r#"
     function Convert(value)

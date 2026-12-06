@@ -752,7 +752,6 @@ impl Lift<'_> {
     local_target: impl Fn(usize) -> usize,
     loop_exit: Option<usize>,
   ) -> Option<(usize, Expr)> {
-    let first_jump = local_target(self.target(first + 1)?);
     // The body region stops before the back jump. Terms of a while
     // condition can share the exit immediately after that jump.
     let last_target = if self.optimization == OptimizationLevel::Roundtrip
@@ -763,6 +762,18 @@ impl Lift<'_> {
     } else {
       end
     };
+    self.join_guard_terms(first, end, depth, local_target, last_target)
+  }
+
+  fn join_guard_terms(
+    &mut self,
+    first: usize,
+    end: usize,
+    depth: usize,
+    local_target: impl Fn(usize) -> usize,
+    last_target: usize,
+  ) -> Option<(usize, Expr)> {
+    let first_jump = local_target(self.target(first + 1)?);
     if first_jump <= first + 2 || first_jump > last_target {
       return None;
     }
@@ -804,6 +815,44 @@ impl Lift<'_> {
       start = fallthrough;
     }
     best
+  }
+
+  pub(super) fn repeat_condition(
+    &mut self,
+    start: usize,
+    head: usize,
+    latch: usize,
+    depth: usize,
+  ) -> Option<(Expr, Option<usize>)> {
+    let exit = latch + 1;
+    let first = self.next_guard_test(start, exit)?;
+    let condition = if first + 1 == latch {
+      self.branch_predicate(first)?
+    } else {
+      // Treat the back edge as the false exit when joining condition
+      // terms. The true exit is the fallthrough after the latch.
+      let false_exit = exit + 1;
+      let (last, condition) = self.join_guard_terms(
+        first,
+        exit,
+        depth,
+        |target| match target {
+          target if target == head => false_exit,
+          target if target <= exit => target,
+          _ => usize::MAX,
+        },
+        false_exit,
+      )?;
+      if last + 1 != latch {
+        return None;
+      }
+      condition
+    };
+    let (condition, written) = self.inline_operand(start, first, condition, depth)?;
+    let base = (0..self.f.signature[3] as usize).find(|&slot| written.contains(slot));
+    self
+      .dead_on_edges(first, written)
+      .then_some((condition, base))
   }
 
   // Lua emits direct jumps to the loop exit for the early terms of a

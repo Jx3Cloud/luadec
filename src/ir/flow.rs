@@ -229,13 +229,21 @@ impl Lift<'_> {
   }
 
   pub(super) fn has_external_entry(&self, start: usize, end: usize) -> bool {
-    (0..start).chain(end..self.f.code.len()).any(|pc| {
+    self.has_edge((0..start).chain(end..self.f.code.len()), start + 1..end)
+  }
+
+  pub(super) fn has_edge(
+    &self,
+    mut from: impl Iterator<Item = usize>,
+    to: std::ops::Range<usize>,
+  ) -> bool {
+    from.any(|pc| {
       self.instruction_flow(pc).is_some_and(|flow| {
         flow
           .successors
           .into_iter()
           .flatten()
-          .any(|(next, _)| (start + 1..end).contains(&next))
+          .any(|(next, _)| to.contains(&next))
       })
     })
   }

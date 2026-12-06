@@ -450,14 +450,14 @@ impl Render {
     };
     declare(self, n.entry_locals);
     declared |= n.entry_locals;
-    for stmt in body {
+    for (index, stmt) in body.iter().enumerate() {
       let needed = stmt.free_registers() & !declared;
       declared |= needed;
       let inline = n.can_initialize(stmt, needed);
       if !inline {
         declare(self, needed);
       }
-      self.statement(stmt, n, s, id, level, inline)?;
+      self.statement_in_block(stmt, n, s, id, level, inline, index + 1 < body.len())?;
     }
     Ok(())
   }
@@ -507,10 +507,49 @@ impl Render {
       }
       return self.block(rest, n, &inner, id, level);
     }
-    for stmt in b {
-      self.statement(stmt, n, s, id, level, false)?
+    self.block_statements(b, n, s, id, level, false)
+  }
+  fn block_statements(
+    &mut self,
+    body: &[Stmt],
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+    following: bool,
+  ) -> Result<()> {
+    for (index, stmt) in body.iter().enumerate() {
+      self.statement_in_block(
+        stmt,
+        n,
+        s,
+        id,
+        level,
+        false,
+        following || index + 1 < body.len(),
+      )?;
     }
     Ok(())
+  }
+  fn statement_in_block(
+    &mut self,
+    stmt: &Stmt,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+    local: bool,
+    following: bool,
+  ) -> Result<()> {
+    if following && matches!(stmt, Stmt::Return { .. } | Stmt::Break) {
+      // Lua only accepts a return or break at the end of its block.
+      self.line(level, "do");
+      self.statement(stmt, n, s, id, level + 1, false)?;
+      self.line(level, "end");
+      Ok(())
+    } else {
+      self.statement(stmt, n, s, id, level, local)
+    }
   }
   fn branch(&mut self, b: &[Stmt], n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
     // A local introduced in the branch's suffix goes out of scope at the
@@ -518,10 +557,30 @@ impl Render {
     let Some((scope @ Stmt::Locals(..), prefix)) = b.split_last() else {
       return self.block(b, n, s, id, level);
     };
-    for stmt in prefix {
-      self.statement(stmt, n, s, id, level, false)?;
-    }
+    self.block_statements(prefix, n, s, id, level, true)?;
     self.block(std::slice::from_ref(scope), n, s, id, level)
+  }
+  fn repeat_body(
+    &mut self,
+    body: &[Stmt],
+    cond: &Expr,
+    test_base: usize,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<String> {
+    if let Some((Stmt::Locals(slots, inner, end), prefix)) = body.split_last() {
+      if crate::ir::bindings_reach_repeat_test(*slots, end, test_base) {
+        // The test allocates above these bindings, so their source
+        // scope includes the until condition.
+        self.block_statements(prefix, n, s, id, level, true)?;
+        let (scope, rest) = self.local_bindings(*slots, inner, n, s, id, level)?;
+        return self.repeat_body(rest, cond, test_base, n, &scope, id, level);
+      }
+    }
+    self.block_statements(body, n, s, id, level, false)?;
+    self.condition(cond, n, s, id, level - 1)
   }
   fn captured_repeat_condition(body: &[Stmt], base: usize, has_locals: bool) -> bool {
     match body.last() {
@@ -741,10 +800,15 @@ impl Render {
         self.block(body, n, &inner, id, d + 1)?;
         "end".into()
       }
-      Stmt::Repeat(b, cond, ..) => {
+      Stmt::Repeat(b, cond, _, test_base) => {
         self.line(d, "repeat");
-        self.block(b, n, s, id, d + 1)?;
-        format!("until {}", self.condition(cond, n, s, id, d)?)
+        let test = if let Some(base) = test_base {
+          self.repeat_body(b, cond, *base, n, s, id, d + 1)?
+        } else {
+          self.block(b, n, s, id, d + 1)?;
+          self.condition(cond, n, s, id, d)?
+        };
+        format!("until {test}")
       }
       Stmt::While(setup, Expr::Bool(true), b, Some(scope))
         if setup.is_empty()

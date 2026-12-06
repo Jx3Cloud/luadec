@@ -115,7 +115,8 @@ pub(crate) enum Stmt {
   For(usize, Vec<Expr>, Vec<Stmt>, IterationCaptures),
   Each(usize, usize, Vec<Expr>, Vec<Stmt>, IterationCaptures),
   While(Vec<Stmt>, Expr, Vec<Stmt>, Option<ConditionalScope>),
-  Repeat(Vec<Stmt>, Expr, Option<ConditionalScope>),
+  // The test's first temporary distinguishes locals still in scope at until.
+  Repeat(Vec<Stmt>, Expr, Option<ConditionalScope>, Option<usize>),
 }
 
 impl Stmt {
@@ -175,9 +176,28 @@ impl Stmt {
       Stmt::For(i, v, b, _) => all(v) | (block(b) & !slot(*i)),
       Stmt::Each(i, n, v, b, _) => all(v) | (block(b) & !range(*i, *i + *n)),
       Stmt::While(a, c, b, ..) => block(a) | c.reads() | block(b),
-      Stmt::Repeat(b, c, ..) => block(b) | c.reads(),
+      Stmt::Repeat(b, c, _, base) => {
+        let mut bindings = Registers::EMPTY;
+        let mut scope = b.as_slice();
+        while let Some(Stmt::Locals(slots, inner, end)) = scope.last() {
+          if !base.is_some_and(|base| bindings_reach_repeat_test(*slots, end, base)) {
+            break;
+          }
+          bindings |= *slots;
+          scope = inner;
+        }
+        block(b) | (c.reads() & !bindings)
+      }
     }
   }
+}
+
+pub(super) fn bindings_reach_repeat_test(
+  slots: Registers,
+  end: &LocalScopeEnd,
+  base: usize,
+) -> bool {
+  *end != LocalScopeEnd::BeforeReuse && slots & !Registers::below(base) == Registers::EMPTY
 }
 
 pub(crate) struct Node<'a> {
@@ -496,22 +516,10 @@ impl<'a> Node<'a> {
         node.body = None;
         node.cells = Registers::EMPTY;
         node.entry_locals = Registers::EMPTY;
-      } else {
-        if retained_suffix {
-          // Lua requires an explicit return to be the end of its block.
-          // Wrap after simplifying so its operands can still be folded.
-          let last = body.len().saturating_sub(1);
-          for stmt in &mut body[..last] {
-            if matches!(stmt, Stmt::Return { .. }) {
-              let terminal = std::mem::replace(stmt, Stmt::Empty);
-              *stmt = Stmt::locals(Registers::EMPTY, vec![terminal]);
-            }
-          }
-        } else {
-          trim_implicit_return(f, body, optimization);
-          if optimization == OptimizationLevel::Roundtrip && node.captured == Registers::EMPTY {
-            scope_locals_before_tail_call(f, body, &mut node.entry_locals);
-          }
+      } else if !retained_suffix {
+        trim_implicit_return(f, body, optimization);
+        if optimization == OptimizationLevel::Roundtrip && node.captured == Registers::EMPTY {
+          scope_locals_before_tail_call(f, body, &mut node.entry_locals);
         }
       }
     }
@@ -1892,14 +1900,42 @@ impl<'a> Lift<'a> {
     depth: usize,
     loop_exit: Option<usize>,
   ) -> Option<Vec<Stmt>> {
-    self
-      .region_with_end(start, end, depth, loop_exit)
-      .map(|(body, _)| body)
+    let (mut body, next) = self.region_with_end(start, end, depth, loop_exit)?;
+    self.append_dead_block(&mut body, next, end, depth, loop_exit);
+    Some(body)
+  }
+
+  fn append_dead_block(
+    &mut self,
+    body: &mut Vec<Stmt>,
+    next: usize,
+    end: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+  ) {
+    let mut statements_end = end;
+    // Lua already emits these closing instructions when it leaves the
+    // enclosing source block, including after an unconditional return.
+    while statements_end > next && self.ins(statements_end - 1).is_some_and(|ins| ins.0 == 35) {
+      statements_end -= 1;
+    }
+    if self.optimization == OptimizationLevel::Roundtrip
+      && next < statements_end
+      && matches!(body.last(), Some(Stmt::Return { .. } | Stmt::Break))
+      && !self.has_edge((0..next).chain(end..self.f.code.len()), next..end)
+    {
+      let budget = self.graph_budget;
+      if let Some(suffix) = self.sequential_regions(next, statements_end, depth, loop_exit) {
+        body.extend(suffix);
+      } else {
+        self.graph_budget = budget;
+      }
+    }
   }
 
   fn function_region(&mut self) -> Option<(Vec<Stmt>, bool)> {
     let end = self.f.code.len();
-    let (mut body, mut next) = self.region_with_end(0, end, 0, None)?;
+    let (mut body, next) = self.region_with_end(0, end, 0, None)?;
     let implicit_return = end.saturating_sub(1);
     if self.optimization != OptimizationLevel::Roundtrip
       || next >= implicit_return
@@ -1912,19 +1948,84 @@ impl<'a> Lift<'a> {
 
     // The compiler keeps code after `do return ... end`. Lift each remaining
     // region in order, leaving the final implicit return for recompilation.
-    let mut suffix = Vec::new();
-    while next < implicit_return {
-      let Some((statements, after)) = self.region_with_end(next, implicit_return, 0, None) else {
-        return Some((body, false));
-      };
-      if after <= next {
-        return Some((body, false));
-      }
-      suffix.extend(statements);
-      next = after;
+    if let Some(suffix) = self.sequential_regions(next, implicit_return, 0, None) {
+      body.extend(suffix);
+      return Some((body, true));
     }
-    body.extend(suffix);
-    Some((body, true))
+    Some((body, false))
+  }
+
+  // A return ends one source block. The compiler can still emit
+  // subsequent blocks before the end of the surrounding region.
+  fn sequential_regions(
+    &mut self,
+    mut start: usize,
+    end: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+  ) -> Option<Vec<Stmt>> {
+    let mut body = Vec::new();
+    while start < end {
+      let (statements, next) = match self.region_with_end(start, end, depth, loop_exit) {
+        Some(region) => region,
+        None if self.graph_budget.is_none() => {
+          // A dead block can still contain a branch threaded directly
+          // to its enclosing loop's latch.
+          self.graph_budget = Some(256 + 8 * (end - start));
+          let lifted = self.region_with_end(start, end, depth, loop_exit);
+          self.graph_budget = None;
+          lifted?
+        }
+        None => return None,
+      };
+      if next <= start {
+        return None;
+      }
+      body.extend(statements);
+      start = next;
+    }
+    Some(body)
+  }
+
+  fn loop_after_terminal(
+    &mut self,
+    body: &mut Vec<Stmt>,
+    index: usize,
+    head: usize,
+    after: usize,
+    latch: usize,
+    depth: usize,
+  ) -> Option<Stmt> {
+    let exit = latch + 1;
+    if self.has_external_entry(head, exit) || self.has_edge(head..after, after..exit) {
+      return None;
+    }
+    // Find the earliest suffix entirely consumed by the until test.
+    // Any preceding instructions remain in the repeat's lexical body.
+    if self.unconditional_back_edge(latch) == Some(head) {
+      let suffix = self.sequential_regions(after, latch, depth + 1, Some(exit))?;
+      let mut repeated = body.split_off(index);
+      repeated.extend(suffix);
+      let scope = self.conditional_scope(&mut repeated, head, latch, exit);
+      return Some(Stmt::While(Vec::new(), Expr::Bool(true), repeated, scope));
+    }
+    for start in after..latch {
+      let budget = self.graph_budget;
+      let recovered = self
+        .repeat_condition(start, head, latch, depth + 1)
+        .and_then(|(condition, base)| {
+          let suffix = self.sequential_regions(after, start, depth + 1, Some(exit))?;
+          let mut repeated = body.split_off(index);
+          repeated.extend(suffix);
+          let scope = self.conditional_scope(&mut repeated, head, latch, exit);
+          Some(Stmt::Repeat(repeated, condition, scope, base))
+        });
+      if recovered.is_some() {
+        return recovered;
+      }
+      self.graph_budget = budget;
+    }
+    None
   }
 
   fn region_with_end(
@@ -1997,9 +2098,23 @@ impl<'a> Lift<'a> {
               Some(while_loop(inner, scope, has_entry_break))
             } else if latch > pc && matches!(self.ins(latch - 1)?.0, 23..=26) {
               let condition = self.predicate(latch - 1)?;
-              let mut inner = self.region(pc, latch - 1, depth + 1, Some(latch + 1))?;
+              let (mut inner, after) =
+                self.region_with_end(pc, latch - 1, depth + 1, Some(latch + 1))?;
+              if self.optimization == OptimizationLevel::Roundtrip
+                && after < latch - 1
+                && matches!(inner.last(), Some(Stmt::Return { .. } | Stmt::Break))
+              {
+                if let Some(repeated) =
+                  self.loop_after_terminal(&mut inner, 0, pc, after, latch, depth)
+                {
+                  body.push(repeated);
+                  pc = latch + 1;
+                  continue;
+                }
+              }
+              self.append_dead_block(&mut inner, after, latch - 1, depth + 1, Some(latch + 1));
               let scope = self.conditional_scope(&mut inner, pc, latch - 1, latch + 1);
-              Some(Stmt::Repeat(inner, condition, scope))
+              Some(Stmt::Repeat(inner, condition, scope, None))
             } else {
               None
             };
@@ -2353,7 +2468,7 @@ impl<'a> Lift<'a> {
               return None;
             }
             let scope = self.conditional_scope(&mut repeated, dest, pc, pc + 2);
-            body.push(Stmt::Repeat(repeated, cond, scope));
+            body.push(Stmt::Repeat(repeated, cond, scope, None));
             pc += 2;
             continue;
           }
@@ -2715,7 +2830,8 @@ impl<'a> Lift<'a> {
           assignment_origins.clear();
         }
       }
-      let terminates = matches!(stmt, Stmt::Return { .. } | Stmt::Break);
+      let returns = matches!(stmt, Stmt::Return { .. });
+      let terminates = returns || matches!(stmt, Stmt::Break);
       let raw_assignment = assignment_instruction && matches!(stmt, Stmt::Set(..));
       self.push_statement(&mut body, stmt, next, end);
       if raw_assignment && matches!(op, 0 | 7..=9) && next < end {
@@ -2754,6 +2870,31 @@ impl<'a> Lift<'a> {
       }
       assignment_end = (next, body.len());
       pc = next;
+      if returns && self.optimization == OptimizationLevel::Roundtrip {
+        // A repeat and its enclosing for can share an entry. Use the
+        // back edge within this region, even if a later latch shares it.
+        let repeat = (!offsets.is_empty())
+          .then(|| {
+            (pc..end).rev().find_map(|latch| {
+              let (22, ..) = self.ins(latch)? else {
+                return None;
+              };
+              let head = self.target(latch)?;
+              let &index = offsets.get(&head)?;
+              Some((head, index, latch))
+            })
+          })
+          .flatten();
+        if let Some((head, index, latch)) = repeat {
+          if let Some(repeated) = self.loop_after_terminal(&mut body, index, head, pc, latch, depth)
+          {
+            body.push(repeated);
+            offsets.retain(|&offset, _| offset < head);
+            pc = latch + 1;
+            continue;
+          }
+        }
+      }
       if terminates {
         // The region has a single entry. Other branches entering later
         // instructions are lifted separately by the enclosing region.
