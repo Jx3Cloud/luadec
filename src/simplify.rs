@@ -4777,6 +4777,18 @@ fn simplify_with_prepared_suffix(
                     && matches!(key.as_ref(), K(_) | Reg(_) | RetainedLocal(_))),
                 _ => false,
               };
+              // A short-circuit value has already met at its result slot.
+              // Folding its following test into the expression would turn
+              // the value-producing edges into direct branches.
+              let before_stored_guard = keep_unused_initializers
+                && matches!(value, Binary("and" | "or", ..))
+                && match &*next {
+                  Stmt::If(Reg(tested), ..) => tested == r,
+                  Stmt::If(Unary("not", operand), ..) => {
+                    matches!(&**operand, Reg(tested) if tested == r)
+                  }
+                  _ => false,
+                };
               // A branch can reuse a temporary above the guard's local
               // after writing a call result back into an outer local.
               let guard_local = matches!(value, Call(..) | Method(..)) || value.is_boolean();
@@ -4984,6 +4996,7 @@ fn simplify_with_prepared_suffix(
                 && !before_call_choice_reassignment
                 && !before_choice_return
                 && !before_constructor
+                && !before_stored_guard
                 && !before_branch_slot
                 && !before_following_slot
                 && !before_branch_call

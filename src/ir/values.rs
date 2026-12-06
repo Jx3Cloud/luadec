@@ -245,7 +245,7 @@ impl Lift<'_> {
   ) -> Option<(usize, Stmt)> {
     let mut tests = Vec::new();
     let (mut start, mut test, mut join) = (first, first, first);
-    loop {
+    let tail = loop {
       if tests.len() >= 24 || self.ins(test + 1)?.0 != 22 {
         return None;
       }
@@ -260,45 +260,62 @@ impl Lift<'_> {
         .find(|&pc| !value_instruction(self.f.code[pc]))
         .unwrap_or(join);
       if test == join {
-        break;
+        break None;
+      }
+      if let Some((dst, exit)) = self.logical_boolean_tail(test, end) {
+        if join > exit {
+          return None;
+        }
+        join = exit;
+        break Some((dst, test));
       }
       if !matches!(self.ins(test)?.0, 23..=27) {
         return None;
       }
-    }
-    if (tests.len() < 2 && self.ins(first)?.0 != 27) || self.crosses_loop_header(first, join) {
+    };
+    let (dst, fallback_end) = if let Some(tail) = tail {
+      tail
+    } else {
+      let join_test = tests.iter().find(|(_, _, to)| *to == join)?.1;
+      let (op, dst, ..) = self.ins(join_test)?;
+      if !matches!(op, 26 | 27) {
+        return None;
+      }
+      (dst, join)
+    };
+    let stored_test = matches!(self.ins(join), Some((26, test, ..)) if test == dst);
+    let single_test = tests.len() == 1;
+    let single_test_in_place = single_test && self.ins(first)?.0 == 26;
+    if dst >= self.f.signature[3] as usize
+      || self.crosses_loop_header(first, join)
+      || (tail.is_none() && single_test_in_place && !stored_test)
+      || ((tail.is_some() || single_test_in_place) && self.has_external_entry(first, join))
+    {
       return None;
     }
-    let join_test = tests.iter().find(|(_, _, to)| *to == join)?.1;
-    let (op, dst, _, _, _) = self.ins(join_test)?;
-    if !matches!(op, 26 | 27) || dst >= self.f.signature[3] as usize {
-      return None;
-    }
-    let retained = (tests.len() == 1)
+    let retained = single_test
       .then(|| self.retained_testset_source(first, join))
       .flatten();
     let result = slot(dst);
-    if self.optimization == OptimizationLevel::Roundtrip
-      && matches!(self.ins(join - 1), Some((0, local, value, ..)) if local == dst && value > dst
-        && matches!(self.ins(join - 2), Some((28, base, _, 2, _)) if base == value))
-      && tests.iter().any(|&(_, test, target)| {
-        target == join && matches!(self.ins(test), Some((26, local, _, 1, _)) if local == dst)
-      })
-    {
-      // The fallback call starts above a reserved local and copies back
-      // into it. A value expression would allocate that call in dst.
-      return None;
-    }
+    let keeps_old_value = tests.iter().any(|&(_, test, target)| {
+      target == join && matches!(self.ins(test), Some((26, local, ..)) if local == dst)
+    });
     let mut work = Vec::new();
     let mut groups = Vec::new();
+    let mut uses_boolean_tail = false;
     for (start, test, target) in tests {
       let (op, a, b, sense, _) = self.ins(test)?;
-      if target == join && (!matches!(op, 26 | 27) || a != dst) {
-        return None;
-      }
+      let literal = tail
+        .filter(|&(_, skip)| target == skip + 1 || target == skip + 2)
+        .map(|(_, skip)| target == skip + 2);
+      uses_boolean_tail |= literal.is_some();
       let (operand, jump_on_true) = if matches!(op, 26 | 27) {
         let r = if op == 26 { a } else { b };
-        if r >= self.f.signature[3] as usize || (op == 27 && a >= self.f.signature[3] as usize) {
+        if literal.is_some()
+          || (target == join && a != dst)
+          || r >= self.f.signature[3] as usize
+          || (op == 27 && a >= self.f.signature[3] as usize)
+        {
           return None;
         }
         (
@@ -306,7 +323,18 @@ impl Lift<'_> {
           sense != 0,
         )
       } else {
-        (self.predicate(test)?, false)
+        let base = if tail.is_some() && self.optimization == OptimizationLevel::Roundtrip {
+          dst
+        } else {
+          0
+        };
+        let predicate = self.predicate_with_base(test, base)?;
+        match literal {
+          Some(true) => (invert_guard(predicate), true),
+          Some(false) => (predicate, false),
+          None if target < fallback_end => (predicate, false),
+          None => return None,
+        }
       };
       let (value, writes) = self.inline_operand(start, test, operand, depth)?;
       let on_jump = writes | if op == 27 { slot(a) } else { Registers::EMPTY };
@@ -322,6 +350,7 @@ impl Lift<'_> {
           on_jump
         },
       ));
+      let target = if literal.is_some() { join } else { target };
       let (yes, no) = if jump_on_true {
         (target, test + 2)
       } else {
@@ -335,8 +364,19 @@ impl Lift<'_> {
       }
       .merge(&mut groups);
     }
-    let (value, writes) = self.inline_operand(start, join, Expr::Reg(dst), depth)?;
+    if tail.is_some() && !uses_boolean_tail {
+      return None;
+    }
+    let (value, writes) = self.inline_operand(start, fallback_end, Expr::Reg(dst), depth)?;
     if writes & result == Registers::EMPTY || writes & self.captured_at(first) != Registers::EMPTY {
+      return None;
+    }
+    if keeps_old_value
+      && matches!(self.ins(fallback_end - 1), Some((0, local, source, ..))
+        if local == dst && source > dst && writes.contains(source))
+    {
+      // The fallback was evaluated above the slot that holds the old
+      // value. Keep its conditional update separate from that initializer.
       return None;
     }
     ValueGroup {
@@ -352,6 +392,19 @@ impl Lift<'_> {
       return None;
     }
     Some((join, Stmt::Set(vec![Expr::Reg(dst)], vec![group.value])))
+  }
+
+  // Lua's exp2reg emits this tail when some short-circuit edges carry a
+  // value in a register and others need to materialize a truth value.
+  fn logical_boolean_tail(&self, skip: usize, end: usize) -> Option<(usize, usize)> {
+    let join = skip + 3;
+    if join > end || self.ins(skip)?.0 != 22 || self.target(skip)? != join {
+      return None;
+    }
+    let (2, dst, 0, 1, _) = self.ins(skip + 1)? else {
+      return None;
+    };
+    matches!(self.ins(skip + 2), Some((2, reg, 1, 0, _)) if reg == dst).then_some((dst, join))
   }
 
   // Both the guard's skip and TESTSET's rejected edge keep the old value.

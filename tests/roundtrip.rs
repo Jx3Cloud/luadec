@@ -15247,6 +15247,97 @@ fn short_circuit_guards_keep_each_call_lazy() -> Result<()> {
 }
 
 #[test]
+fn generated_logical_values_keep_their_join_before_a_truth_test() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    function Record(value) trace[#trace + 1] = type(value) .. ":" .. tostring(value) end
+    function Check(value) Record("check"); Record(value); return value end
+    function Number(value) Record("number"); return value and 4 or 0 end
+    function Predicate(value) Record("predicate"); Record(value); return value end
+    function FinishValue(value) Record("finish"); return value end
+    function Save(value) Record("save"); return value end
+    local values = {false, true, 0, "nil"}
+    local current
+    Holder = setmetatable({}, {__index = function(_, key)
+      Record(key)
+      if key == "read" then
+        return function(self, value)
+          assert(self == Holder)
+          return Predicate(value)
+        end
+      end
+      return current
+    end})
+    for _, a in ipairs(values) do
+      if a == "nil" then a = nil end
+      for _, b in ipairs(values) do
+        if b == "nil" then b = nil end
+        current = b
+        Record(Probe(a, b))
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  let branch = |test: &str| {
+    format!(
+      "if {test} then\n  local flag = b or false\n  Record(flag)\n  return flag\nend\nreturn a"
+    )
+  };
+  for expression in [
+    "Check(a) == true or Predicate(b)",
+    "Check(a) == true and Predicate(b)",
+    "Check(a) ~= false and Predicate(b)",
+    "Number(a) > 3 or Predicate(b)",
+    "Number(a) <= 3 and Predicate(b)",
+    "Check(a) or Predicate(b)",
+    "Check(a) and Predicate(b)",
+    "not Check(a) or Predicate(b)",
+    "(Check(a) == true and Predicate(b)) or FinishValue(b)",
+    "(Number(a) > 3 and Check(a) ~= false) or Predicate(b)",
+    "Check(a) and Number(a) > 3 and Predicate(b)",
+    "Check(a) or Number(b) > 3",
+    "Check(a) == true or Holder.value",
+    "Check(a) == true or Holder:read(b)",
+    "Check(a) == true or b",
+    "Check(a) == true or false",
+  ] {
+    let stored = format!("local result = {expression}");
+    for body in [
+      format!("{stored}\n{}", branch("not result")),
+      format!("{stored}\n{}", branch("result")),
+      format!(
+        "if a then\n{stored}\n{}\nend\nreturn b",
+        branch("not result")
+      ),
+      format!("{stored}\n{}", branch("result and FinishValue(a)")),
+      format!(
+        "local result = Save(a)\nresult = {expression}\n{}",
+        branch("not result")
+      ),
+      format!("{stored}\nif result then Record(result) end\nreturn result"),
+      format!("return {expression}"),
+      branch(&format!("not ({expression})")),
+      branch(&format!("({expression})")),
+    ] {
+      let sample = format!("function Probe(a, b)\n{body}\nend");
+      check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+      check(&sample, exercise, &[]).with_context(|| sample.clone())?;
+    }
+  }
+  for fallback in ["Predicate(b)", "Holder:read(b)", "{}"] {
+    for condition in ["result", "not result"] {
+      let sample = format!(
+        "function Probe(a, b)\nlocal result = Save(a)\nif {condition} then result = {fallback} end\n{}\nend",
+        branch("result")
+      );
+      check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+      check(&sample, exercise, &[]).with_context(|| sample.clone())?;
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn reconstructs_compound_while_guards_with_a_shared_exit() -> Result<()> {
   let sample = r#"
     function Drain(queue)
