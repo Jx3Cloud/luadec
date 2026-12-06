@@ -29,6 +29,8 @@ pub(crate) enum Expr {
   K(usize),
   Bool(bool),
   Nil,
+  // An assignment evaluates nil in a temporary and pads its remaining values.
+  PaddedNil,
   // The following computation allocates its operands above this original write.
   RetainedLiteral(Box<Expr>),
   Field(Box<Expr>, Box<Expr>),
@@ -372,7 +374,9 @@ impl<'a> Node<'a> {
         .fold(Registers::EMPTY, |slots, (pc, word)| {
           let (op, a, b, _, _) = fields(*word);
           match op {
-            3 if lift.nil_expression_operands(pc, a, b) => slots,
+            3 if lift.assignment_nils.contains(&pc) || lift.nil_expression_operands(pc, a, b) => {
+              slots
+            }
             // Nil values passed directly to a return or a single store
             // are temporary operands. Other branches can reuse their slots.
             3 if f.code.get(pc + 1).is_some_and(|next| {
@@ -1115,6 +1119,7 @@ struct Lift<'a> {
   next_control: std::cell::OnceCell<Vec<usize>>,
   live_before: std::cell::OnceCell<Vec<Registers>>,
   first_constant_reference: std::cell::OnceCell<Vec<usize>>,
+  assignment_nils: HashSet<usize>,
   graph_budget: Option<usize>,
 }
 impl<'a> Lift<'a> {
@@ -1128,6 +1133,7 @@ impl<'a> Lift<'a> {
       next_control: std::cell::OnceCell::new(),
       live_before: std::cell::OnceCell::new(),
       first_constant_reference: std::cell::OnceCell::new(),
+      assignment_nils: HashSet::new(),
       graph_budget: None,
     }
   }
@@ -1410,6 +1416,32 @@ impl<'a> Lift<'a> {
   }
   fn target(&self, pc: usize) -> Option<usize> {
     (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)
+  }
+  fn assignment_reuse_base(&self, pc: usize, end: usize) -> Option<usize> {
+    let (op, base, _, skip, _) = self.ins(pc)?;
+    match op {
+      10 | 11 => Some(base),
+      1..=3 if op != 2 || skip == 0 => {
+        // A following return can consume a single literal from this slot.
+        matches!(self.ins(pc + 1), Some((30, returned, 2, ..)) if returned == base).then_some(base)
+      }
+      4 | 5 => {
+        // A nonlocal read can also assign to a local directly. Look for
+        // use of this slot as the callee before another statement takes it.
+        for at in pc + 1..end {
+          match self.ins(at)? {
+            (28 | 29, callee, ..) if callee == base => return Some(base),
+            (6, dst, receiver, ..) if dst == base && receiver == base => {}
+            (0 | 1 | 3..=6 | 10..=21 | 28, dst, ..) if dst > base => {}
+            (2, dst, _, 0, _) if dst > base => {}
+            (9, table, ..) | (34, table, _, 1.., _) if table > base => {}
+            _ => break,
+          }
+        }
+        None
+      }
+      _ => None,
+    }
   }
   fn nil_expression_operands(&self, pc: usize, first: usize, last: usize) -> bool {
     // The false operand of `value or nil` writes into the tested slot.
@@ -1821,6 +1853,8 @@ impl<'a> Lift<'a> {
     };
     // Identify the start of repeated condition evaluation, including its operands.
     let mut offsets = std::collections::BTreeMap::new();
+    // Consecutive raw assignments have one instruction per statement.
+    let mut assignment_start = (start, 0);
     while pc < end {
       if let Some(remaining) = &mut self.graph_budget {
         *remaining = remaining.checked_sub(1)?;
@@ -2537,7 +2571,41 @@ impl<'a> Lift<'a> {
         self.retain_discarded_assignment_values(pc, end, &mut body, &mut stmt);
       }
       let terminates = matches!(stmt, Stmt::Return { .. } | Stmt::Break);
+      if body.len().checked_sub(assignment_start.1) != pc.checked_sub(assignment_start.0) {
+        assignment_start = (pc, body.len());
+      }
+      let raw_assignment = matches!(stmt, Stmt::Set(..)) && next == pc + 1;
       body.push(stmt);
+      if raw_assignment
+        && self.optimization == OptimizationLevel::Roundtrip
+        && matches!(op, 0 | 7..=9)
+        && next < end
+      {
+        if let Some(base) = self.assignment_reuse_base(next, end) {
+          if let Some((start, assignment)) = crate::simplify::parallel_nil_assignment(
+            &body,
+            base,
+            || (self.live_at(next), self.captured_at(pc)),
+            &self.f.constants,
+          ) {
+            if let Some(first) = next.checked_sub(body.len() - start) {
+              if first >= assignment_start.0 && !self.has_external_entry(first, next) {
+                // These LOADNIL writes supplied assignment operands.
+                // Their slots do not reserve locals in sibling regions.
+                self
+                  .assignment_nils
+                  .extend((first..next).filter(|&at| self.f.code[at] & 63 == 3));
+                body.truncate(start);
+                body.push(assignment);
+                assignment_start = (next, body.len());
+              }
+            }
+          }
+        }
+      }
+      if !raw_assignment {
+        assignment_start = (next, body.len());
+      }
       pc = next;
       if terminates {
         // The region has a single entry. Other branches entering later

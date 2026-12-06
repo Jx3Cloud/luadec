@@ -6012,6 +6012,73 @@ fn generated_reassignments_preserve_compiler_local_boundaries() -> Result<()> {
 }
 
 #[test]
+fn generated_parallel_nil_assignments_preserve_staging_and_store_order() -> Result<()> {
+  let exercise = r##"
+    local trace = {}
+    local function record(value)
+      trace[#trace + 1] = type(value) == "table" and "table" or tostring(value)
+    end
+    local function target(label)
+      return setmetatable({}, {
+        __index = function(_, key)
+          record(label .. ".get." .. key)
+          return 7
+        end,
+        __newindex = function(_, key, value)
+          record(label .. "." .. key .. "=" .. tostring(value))
+        end,
+      })
+    end
+    function Check() record("check") end
+    function Next() record("next") end
+    function Key(index) record("key:" .. index); return index end
+    function Observe(...)
+      for i = 1, select("#", ...) do record(select(i, ...)) end
+    end
+    Probe(target("left"), target("right"))
+    return table.concat(trace, ",")
+  "##;
+  for (setup, targets, observe) in [
+    ("", "left.one, right.two, left.one", "Next()"),
+    ("", "left[Key(1)], right[Key(2)], left[Key(3)]", "Next()"),
+    (
+      "local key = Key(9)",
+      "left[key], key, right.two",
+      "Observe(key)",
+    ),
+    ("", "left.one, left, right.two", "Observe(left)"),
+    (
+      "local first, second, third = Key(1), Key(2), Key(3)",
+      "first, second, third",
+      "Observe(first, second, third)",
+    ),
+    ("", "Exported, owned, right.two", "Observe(Exported, owned)"),
+  ] {
+    let owned = if targets.contains("owned") {
+      "local owned"
+    } else {
+      ""
+    };
+    for rhs in [
+      "nil",
+      "nil, 5",
+      "nil, nil, nil",
+      "left.value, nil",
+      "nil, left.value",
+    ] {
+      for tail in [observe, "return nil", "return 47", "return {flag = 47}"] {
+        let sample = format!(
+          "{owned}\nfunction Probe(left, right)\n  Check(left, right)\n  {setup}\n  {targets} = {rhs}\n  {tail}\nend"
+        );
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn retains_the_source_local_of_a_single_testset_before_return() -> Result<()> {
   let sample = r#"
     function Convert(value)

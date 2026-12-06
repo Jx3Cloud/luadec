@@ -2978,7 +2978,8 @@ fn prepared_assignment_targets(
         if matches!(operand, Reg(slot) | RetainedLocal(slot) if *slot == next)
           && matches!(saved, Some(Reg(local) | RetainedLocal(local)) if local == dst)
         {
-          *operand = Reg(*dst);
+          // Retain the binding that the compiler copied for this conflict.
+          *operand = RetainedLocal(*dst);
           used = true;
         }
       }
@@ -3064,6 +3065,156 @@ fn assignment_constants_in_order(
       ordered
     })
   })
+}
+
+// Decode the whole run of staged values before LOADNIL is split between
+// its consumers. An arity adjustment can write several missing values.
+fn staged_values_with_nil(body: &[Stmt], base: usize, count: usize) -> Option<(usize, Vec<Expr>)> {
+  let mut remaining = count;
+  let mut values = Vec::with_capacity(count);
+  let mut saw_nil = false;
+  for (index, stmt) in body.iter().enumerate().rev() {
+    let Stmt::Set(to, from) = stmt else {
+      return None;
+    };
+    let [value] = from.as_slice() else {
+      return None;
+    };
+    let value = if let RetainedLiteral(literal) = value {
+      literal.as_ref()
+    } else {
+      value
+    };
+    let start = base + remaining.checked_sub(to.len())?;
+    if to.is_empty()
+      || !to
+        .iter()
+        .enumerate()
+        .all(|(i, dest)| matches!(dest, Reg(r) if *r == start + i))
+      || !matches!(value, Nil) && (to.len() != 1 || matches!(value, Spread(..)))
+    {
+      return None;
+    }
+    saw_nil |= matches!(value, Nil);
+    values.extend(std::iter::repeat_n(value.clone(), to.len()));
+    remaining -= to.len();
+    if remaining == 0 {
+      values.reverse();
+      return saw_nil.then_some((index, values));
+    }
+  }
+  None
+}
+
+pub(super) fn parallel_nil_assignment(
+  body: &[Stmt],
+  first_temporary: usize,
+  registers_at_end: impl FnOnce() -> (Live, Live),
+  constants: &[Constant],
+) -> Option<(usize, Stmt)> {
+  let (_, Reg(base)) = single_store(body.last()?)? else {
+    return None;
+  };
+  let base = *base;
+  if first_temporary > base {
+    return None;
+  }
+  let valid_target = |target: &Expr| match target {
+    Reg(dst) => *dst < first_temporary,
+    Field(..) => target.reads() & !Live::below(base) == Live::EMPTY,
+    Global(_) | Up(_) => true,
+    _ => false,
+  };
+  let mut targets = Vec::new();
+  for stmt in body.iter().rev() {
+    let Some((target, Reg(source))) = single_store(stmt) else {
+      break;
+    };
+    if !valid_target(target) || *source != base + targets.len() {
+      break;
+    }
+    targets.push(target);
+  }
+  let staged_count = targets.len();
+  if staged_count == 0 {
+    return None;
+  }
+  let before_stores = &body[..body.len() - staged_count];
+  let (producer, mut values) = if let Some((producer, mut values)) =
+    staged_values_with_nil(before_stores, base, staged_count)
+  {
+    // The compiler stores the padded values from registers. Supplying
+    // an explicit last nil could instead make the final SETTABLE use RK.
+    while values.len() > 1 && matches!(values.last(), Some(Nil)) {
+      values.pop();
+    }
+    (producer, values)
+  } else {
+    let (last, before_last) = before_stores.split_last()?;
+    let (target, value) = single_store(last)?;
+    if !valid_target(target) || matches!(value, Varargs | Spread(_)) {
+      return None;
+    }
+    let (producer, mut values) = staged_values_with_nil(before_last, base, staged_count)?;
+    targets.push(target);
+    values.push(value.clone());
+    (producer, values)
+  };
+  let scratch = range(first_temporary, base + staged_count);
+  if targets.len() < 2 || reads(&values) & scratch != Live::EMPTY {
+    return None;
+  }
+  let (live, captured) = registers_at_end();
+  if (live | captured) & scratch != Live::EMPTY {
+    return None;
+  }
+  let setup_start = if first_temporary == base {
+    producer
+  } else {
+    body[..producer]
+      .iter()
+      .rposition(|stmt| {
+        !matches!(stmt, Stmt::Set(to, _) if to.iter().all(|target|
+          matches!(target, Reg(reg) if *reg >= first_temporary)))
+      })
+      .map_or(0, |index| index + 1)
+  };
+  let mut setup: Vec<_> = body[setup_start..producer]
+    .iter()
+    .map(|stmt| match stmt {
+      Stmt::Set(to, from) => Stmt::Set(to.clone(), from.clone()),
+      _ => unreachable!(),
+    })
+    .collect();
+  let prepared_slots = range(first_temporary, base);
+  if !setup.is_empty() {
+    let settings = Simplification::new(
+      constants,
+      Live::EMPTY,
+      Live::below(first_temporary),
+      OptimizationLevel::Roundtrip,
+    );
+    simplify(&mut setup, prepared_slots, Live::EMPTY, captured, &settings);
+  }
+  if setup.len() != prepared_slots.count() {
+    return None;
+  }
+  let prepared = setup
+    .iter()
+    .enumerate()
+    .map(|(index, stmt)| {
+      let (Reg(register), value) = single_store(stmt)? else {
+        return None;
+      };
+      (*register == first_temporary + index).then_some(value)
+    })
+    .collect::<Option<Vec<_>>>()?;
+  let targets = prepared_assignment_targets(&targets, &prepared, base, Live::EMPTY)?;
+  if matches!(values.as_slice(), [Nil]) {
+    values[0] = PaddedNil;
+  }
+  assignment_constants_in_order(&body[..setup_start], &targets, &values, constants)
+    .then_some((setup_start, Stmt::Set(targets, values)))
 }
 
 fn staged_indexed_assignment(

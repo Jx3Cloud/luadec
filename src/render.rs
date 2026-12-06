@@ -302,7 +302,7 @@ impl Render {
       ),
       Global(k) => self.global(n, *k)?,
       Bool(v) => v.to_string(),
-      Nil => "nil".into(),
+      Nil | PaddedNil => "nil".into(),
       Varargs => "...".into(),
       LegacyArgs => {
         self.legacy_args = true;
