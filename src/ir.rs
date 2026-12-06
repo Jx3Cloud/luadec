@@ -290,10 +290,12 @@ impl<'a> Node<'a> {
             optimization,
           );
         }
-        crate::simplify::recover_close_scopes(body, &f.constants, optimization);
-        if optimization == OptimizationLevel::Roundtrip {
-          crate::simplify::scope_function_closes(body, Registers::below(incoming));
-        }
+        crate::simplify::recover_close_scopes(
+          body,
+          Registers::below(incoming),
+          &f.constants,
+          optimization,
+        );
       }
       let mut shadows = 0;
       for stmt in body.iter() {

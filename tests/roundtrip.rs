@@ -6310,6 +6310,85 @@ fn generated_terminal_loop_bodies_keep_compiler_emitted_code() -> Result<()> {
 }
 
 #[test]
+fn generated_capture_scopes_keep_initializers_before_intervening_effects() -> Result<()> {
+  let exercise = r#"
+    local trace, callbacks = {}, {}
+    function Record(...)
+      for i = 1, select('#', ...) do
+        trace[#trace + 1] = tostring(select(i, ...))
+      end
+    end
+    function Choose(flag) Record("guard", flag); return flag end
+    function Values(value) Record("values", value); return value, value + 1 end
+    function Replacement(value) Record("replacement", value); return value + 10 end
+    function Identify(value) Record("identify", value); return tostring(value) end
+    Widget = {GetParent = function(self) assert(self == Widget); Record("method"); return 17 end}
+    Marker = setmetatable({}, {__newindex = function(_, name, value) Record(name, value) end})
+    function Receive(value)
+      if type(value) == "table" then
+        Record("receive", value.name)
+        value = value.callback
+      end
+      callbacks[#callbacks + 1] = value
+    end
+    for _, enabled in ipairs({true, false}) do
+      for _, guard in ipairs({true, false}) do
+        Record(Probe(enabled, guard).flag)
+      end
+    end
+    for _, callback in ipairs(callbacks) do
+      Record("captured", callback())
+    end
+    return table.concat(trace, ",")
+  "#;
+  for (open, close) in [
+    ("if enabled then", "else Record('alternate') end"),
+    ("do", "end"),
+    ("for i = 1, 2 do", "end"),
+  ] {
+    for (initializer, result) in [
+      ("local parent = Widget:GetParent()", "parent"),
+      ("local parent, peer = Values(17)", "parent, peer"),
+    ] {
+      for gap in [
+        "Record('between', parent)",
+        "Marker.name = Identify(parent)",
+        "if enabled then Record('yes', parent) else Record('no') end",
+        "parent = Replacement(parent)",
+        "for n = 1, 2 do Record('iteration', parent) end",
+        "do local inner = Values(25); Receive(function() return inner end) end",
+      ] {
+        for consumer in [
+          format!("Receive(function() return {result} end)"),
+          format!(
+            "Receive({{name = Identify(parent), callback = function() return {result} end}})"
+          ),
+        ] {
+          let sample = format!(
+            r#"
+            function Probe(enabled, guard)
+              {open}
+                if Choose(guard) then return {{flag = false}} end
+                {initializer}
+                {gap}
+                {consumer}
+                Record("after")
+              {close}
+              return {{flag = enabled}}
+            end
+            "#,
+          );
+          check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+          check(&sample, exercise, &["function Probe(", "Receive("])
+            .with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn generated_taken_arms_release_only_their_own_register_frame() -> Result<()> {
   let exercise = r#"
     local trace, saved = {}, {}

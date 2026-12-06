@@ -961,11 +961,21 @@ pub(super) fn scope_terminal_captures(
 
 pub(super) fn recover_close_scopes(
   body: &mut Vec<Stmt>,
+  incoming: Live,
   constants: &[Constant],
   optimization: OptimizationLevel,
 ) {
   let settings = Simplification::new(constants, Live::EMPTY, Live::EMPTY, optimization);
   trim_closes(body, Live::EMPTY, Live::EMPTY, None, &settings);
+  if optimization == OptimizationLevel::Roundtrip {
+    scope_closes(
+      body,
+      incoming,
+      Live::EMPTY,
+      ClosePosition::Function,
+      &settings,
+    );
+  }
 }
 
 #[derive(Clone, Copy)]
@@ -1070,16 +1080,17 @@ fn scope_iteration(
     body,
     open | scope.reserved,
     after,
-    ClosePosition::Iteration(scope, settings),
+    ClosePosition::Iteration(scope),
+    settings,
   );
   captures(body) & !slots.lexical
 }
 
 #[derive(Clone, Copy)]
-enum ClosePosition<'a> {
+enum ClosePosition {
   BeforeEnd,
-  Iteration(IterationScope, &'a Simplification<'a>),
-  BranchEnd(&'a Simplification<'a>),
+  Iteration(IterationScope),
+  BranchEnd,
   Function,
 }
 
@@ -1117,53 +1128,132 @@ fn adjacent_close_locals(
   None
 }
 
-fn prepare_adjacent_locals(
-  prefix: &[Stmt],
-  base: usize,
-  slots: Live,
-  outside: Live,
-  live: Live,
-  open: Live,
-  settings: &Simplification<'_>,
-) -> Option<(usize, Vec<Live>, Vec<Stmt>)> {
-  let end = (base..256).rfind(|&reg| slots.contains(reg))? + 1;
-  let locals = range(base, end);
-  if locals & outside != Live::EMPTY {
-    return None;
-  }
-  let start = prefix
-    .iter()
-    .rposition(|stmt| {
-      !matches!(stmt, Stmt::Set(to, values)
-        if to.iter().all(|left| matches!(left, Reg(reg) if *reg >= base))
-          && operand_captures(values) == Live::EMPTY)
-    })
-    .map_or(0, |last| last + 1);
-  let mut setup = prefix[start..]
-    .iter()
-    .map(|stmt| match stmt {
-      Stmt::Set(to, values) => Stmt::Set(to.clone(), values.clone()),
-      _ => unreachable!(),
-    })
-    .collect::<Vec<_>>();
-  let settings = Simplification {
-    parameters: Live::below(base),
-    ..*settings
-  };
-  // Earlier initializer operands can reuse the registers where later
-  // declarations will live. Check their completed writes after folding.
-  simplify(&mut setup, live | locals, Live::EMPTY, open, &settings);
-  let (0, declarations) = adjacent_close_locals(&setup, locals, outside)? else {
-    return None;
-  };
-  Some((start, declarations, setup))
-}
-
 struct PreparedDeclarations {
   start: usize,
   end: usize,
   bindings: Vec<Live>,
   setup: Vec<Stmt>,
+}
+
+fn allocates_above(value: &Expr, end: usize) -> bool {
+  let above = |value: &Expr| allocates_above(value, end);
+  match value {
+    Call(callee, args, base) | Method(callee, _, args, base) => {
+      *base >= end && above(callee) && args.iter().all(above)
+    }
+    Table { base, fields, .. } => {
+      *base >= end
+        && fields
+          .iter()
+          .all(|(key, value)| key.as_ref().is_none_or(above) && above(value))
+    }
+    Closure { base, .. } => *base >= end,
+    Field(a, b) | Binary(_, a, b, None) => above(a) && above(b),
+    Binary(_, a, b, Some(base)) => *base >= end && above(a) && above(b),
+    Unary(_, value) | Spread(value) | SingleResult(value) => above(value),
+    _ => true,
+  }
+}
+
+fn preserves_declaration_frame(stmt: &Stmt, locals: Live, end: usize) -> bool {
+  let above = |value: &Expr| allocates_above(value, end);
+  let block = |body: &[Stmt]| {
+    body
+      .iter()
+      .all(|stmt| preserves_declaration_frame(stmt, locals, end))
+  };
+  match stmt {
+    Stmt::Set(to, values) => {
+      to.iter().enumerate().all(|(index, target)| match target {
+        // A copy from above the frame assigns to an already active local.
+        Reg(slot) | RetainedLocal(slot) if locals.contains(*slot) => {
+          to.len() == values.len() && matches!(values.get(index), Some(Reg(src)) if *src >= end)
+        }
+        _ => above(target),
+      }) && values.iter().all(above)
+    }
+    Stmt::Call { base, expression } => *base >= end && above(expression),
+    Stmt::List(_, _, values) | Stmt::Return { values, .. } => values.iter().all(above),
+    Stmt::If(test, yes, no) => above(test) && block(yes) && block(no),
+    Stmt::ElseIf(arms, tail) => {
+      arms.iter().all(|(test, arm)| above(test) && block(arm)) && block(tail)
+    }
+    Stmt::Locals(slots, body, ..) => *slots & Live::below(end) == Live::EMPTY && block(body),
+    Stmt::For(first, bounds, body, _) | Stmt::Each(first, _, bounds, body, _) => {
+      *first >= end + 3 && bounds.iter().all(above) && block(body)
+    }
+    Stmt::While(setup, test, body, _) => block(setup) && above(test) && block(body),
+    Stmt::Repeat(body, test, ..) => above(test) && block(body),
+    Stmt::Close { base, slots, .. } => *base >= end && *slots & locals == Live::EMPTY,
+    Stmt::Break | Stmt::Empty => true,
+  }
+}
+
+fn prepare_adjacent_locals(
+  prefix: &[Stmt],
+  base: usize,
+  slots: Live,
+  outside: Live,
+  live_at: impl Fn(usize) -> Live,
+  open: Live,
+  settings: &Simplification<'_>,
+) -> Option<PreparedDeclarations> {
+  let end = (base..256).rfind(|&reg| slots.contains(reg))? + 1;
+  let locals = range(base, end);
+  if locals & outside != Live::EMPTY {
+    return None;
+  }
+  let settings = Simplification {
+    parameters: Live::below(base),
+    ..*settings
+  };
+  let prepare = |end| {
+    let start = prefix[..end]
+      .iter()
+      .rposition(|stmt| {
+        !matches!(stmt, Stmt::Set(to, values)
+          if to.iter().all(|left| matches!(left, Reg(reg) if *reg >= base))
+            && operand_captures(values) == Live::EMPTY)
+      })
+      .map_or(0, |last| last + 1);
+    let mut setup = prefix[start..end]
+      .iter()
+      .map(|stmt| match stmt {
+        Stmt::Set(to, values) => Stmt::Set(to.clone(), values.clone()),
+        _ => unreachable!(),
+      })
+      .collect::<Vec<_>>();
+    // Earlier initializer operands can reuse the registers where later
+    // declarations will live. Check their completed writes after folding.
+    simplify(
+      &mut setup,
+      live_at(end) | locals,
+      Live::EMPTY,
+      open,
+      &settings,
+    );
+    let (0, bindings) = adjacent_close_locals(&setup, locals, outside)? else {
+      return None;
+    };
+    Some(PreparedDeclarations {
+      start,
+      end,
+      bindings,
+      setup,
+    })
+  };
+  prepare(prefix.len()).or_else(|| {
+    if settings.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let last = prefix
+      .iter()
+      .rposition(|stmt| !preserves_declaration_frame(stmt, locals, end))?
+      + 1;
+    // Uses before the first capture still read this binding. Fold only
+    // its initializer, leaving intervening effects in their original order.
+    (last < prefix.len()).then(|| prepare(last)).flatten()
+  })
 }
 
 fn prepare_close_declarations(
@@ -1183,27 +1273,24 @@ fn prepare_close_declarations(
     if captured == Live::EMPTY {
       continue;
     }
-    let live = before(&prefix[index..], Live::EMPTY, on_break);
     let pinned = open | (slots & Live::below(next_slot));
-    let (start, bindings, setup) = prepare_adjacent_locals(
+    let mut group = prepare_adjacent_locals(
       &prefix[previous..index],
       next_slot,
       captured,
       outside,
-      live,
+      |end| before(&prefix[previous + end..], Live::EMPTY, on_break),
       pinned,
       settings,
     )?;
-    next_slot += bindings
+    next_slot += group
+      .bindings
       .iter()
       .map(|binding| binding.count())
       .sum::<usize>();
-    groups.push(PreparedDeclarations {
-      start: previous + start,
-      end: index,
-      bindings,
-      setup,
-    });
+    group.start += previous;
+    group.end += previous;
+    groups.push(group);
     previous = index + 1;
     if slots & !Live::below(next_slot) == Live::EMPTY {
       return Some(groups);
@@ -1293,15 +1380,21 @@ fn remove_implicit_break_closes(body: &mut Vec<Stmt>, bindings: Live) {
 
 // Explicit closes can belong to a local block whose enclosing arm or loop
 // continues. Only recover a block when its initializer and uses are private.
-fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePosition<'_>) {
+fn scope_closes(
+  body: &mut Vec<Stmt>,
+  open: Live,
+  after: Live,
+  position: ClosePosition,
+  settings: &Simplification<'_>,
+) {
   // In an iteration the caller knows which values can be read after
   // a break. A break before a declaration does not read its private slot.
   let in_iteration = matches!(position, ClosePosition::Iteration(..));
   let on_break = match position {
-    ClosePosition::Iteration(scope, _) => scope.on_break,
+    ClosePosition::Iteration(scope) => scope.on_break,
     _ => Live::ALL,
   };
-  let branch_end = matches!(position, ClosePosition::BranchEnd(_));
+  let branch_end = matches!(position, ClosePosition::BranchEnd);
   let mut next = if branch_end {
     body.len().saturating_sub(1)
   } else {
@@ -1348,6 +1441,7 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
     if slots == Live::EMPTY || slots & outside != Live::EMPTY {
       continue;
     }
+    let slots_end = (0..256).rfind(|&slot| slots.contains(slot)).unwrap() + 1;
     let Some(capture) = prefix
       .iter()
       .position(|stmt| new_captures(stmt) & slots != Live::EMPTY)
@@ -1360,6 +1454,10 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
       initializers
         .iter()
         .rposition(|stmt| stmt.local_initializer() == Some(slots))
+        .filter(|&start| {
+          settings.optimization != OptimizationLevel::Roundtrip
+            || !preserves_declaration_frame(&prefix[start], slots, slots_end)
+        })
         .filter(|&start| {
           !branch_end
             || prefix[start].table_destination().is_some_and(|slot| slots == bit(slot))
@@ -1384,15 +1482,9 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
     let mut prepared = None;
     let start = start
       .or_else(|| {
-        let settings = match position {
-          ClosePosition::Iteration(_, settings) => settings,
-          ClosePosition::BranchEnd(settings)
-            if settings.optimization == OptimizationLevel::Roundtrip =>
-          {
-            settings
-          }
-          _ => return None,
-        };
+        if !in_iteration && settings.optimization != OptimizationLevel::Roundtrip {
+          return None;
+        }
         let groups =
           prepare_close_declarations(prefix, *base, slots, outside, open, on_break, settings)?;
         let start = groups.first()?.start;
@@ -1465,11 +1557,12 @@ fn scope_branch(
       body,
       open | scope.reserved,
       after,
-      ClosePosition::Iteration(scope, settings),
+      ClosePosition::Iteration(scope),
+      settings,
     );
   } else {
-    scope_closes(body, open, after, ClosePosition::BeforeEnd);
-    scope_closes(body, open, after, ClosePosition::BranchEnd(settings));
+    scope_closes(body, open, after, ClosePosition::BeforeEnd, settings);
+    scope_closes(body, open, after, ClosePosition::BranchEnd, settings);
   }
   let Some((Stmt::Close { slots, .. }, prefix)) = body.split_last() else {
     return;
@@ -1492,10 +1585,6 @@ fn scope_branch(
   }
   let scoped = std::mem::take(body);
   body.push(Stmt::locals(private, scoped));
-}
-
-pub(super) fn scope_function_closes(body: &mut Vec<Stmt>, incoming: Live) {
-  scope_closes(body, incoming, Live::EMPTY, ClosePosition::Function);
 }
 
 pub(super) fn restore_literal_initializers(body: &mut [Stmt]) {
