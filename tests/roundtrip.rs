@@ -5015,6 +5015,113 @@ fn solves_materialized_lookups_and_explicit_value_branches() -> Result<()> {
 }
 
 #[test]
+fn solves_locals_retained_across_guard_conditions() -> Result<()> {
+  let sample = r#"
+    function Scan(reader)
+      for i = 1, 4 do
+        local widget = reader(i)
+        if not widget then break end
+        local count = widget.count
+        if count ~= 0 then
+          break
+        else
+          widget:Hide()
+        end
+      end
+    end
+
+    function Match(model, target)
+      if model.enabled and model.state == "active" then
+        local id = model.node:GetID()
+        if id == target then
+          model.state = "hidden"
+          model.node:Hide()
+        end
+      end
+    end
+
+    function Compare(limit, current, visit)
+      local id = userID
+      if id == current() and limit > 0 then
+        visit(limit)
+      end
+    end
+
+    function Confirm(show, item, update)
+      if show and item:IsVisible() then
+        local accepted = item:ApplyStyle()
+        if accepted then
+          update(item)
+        end
+      end
+    end
+
+    function TailGate(node, visit)
+      local amount = node.amount
+      if 0 < amount then
+        return visit(node)
+      end
+      return "closed"
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function add(value) trace[#trace + 1] = value end
+    local function widget(count)
+      return setmetatable({ Hide = function() add("hide") end }, {
+        __index = function(_, key) add(key .. ":" .. count); return count end
+      })
+    end
+    local row = {widget(0), widget(1), widget(0)}
+    Scan(function(i) add("row:" .. i); return row[i] end)
+    assert(table.concat(trace, ",") == "row:1,count:0,hide,row:2,count:1")
+    local node = { GetID = function() add("id"); return 10, 20 end,
+                   Hide = function() add("hide node") end }
+    local model = { enabled = false, state = "active", node = node }
+    Match(model, 10)
+    model.enabled = true
+    Match(model, 20)
+    assert(model.state == "active")
+    Match(model, 10)
+    assert(model.state == "hidden")
+    userID = 10
+    Compare(3, function() add("current"); userID = 20; return 10 end,
+      function(limit) add("visit:" .. limit) end)
+    local item = { IsVisible = function() add("visible"); return true end,
+                   ApplyStyle = function() add("applyStyle"); return false, true end }
+    Confirm(false, item, function() error("disabled") end)
+    Confirm(true, item, function() error("rejected") end)
+    local visit = function(value) add("tail"); return value.amount, "open" end
+    local amount, state = TailGate({amount = 3}, visit)
+    assert(amount == 3 and state == "open")
+    assert(TailGate({amount = 0}, visit) == "closed")
+    local result = table.concat(trace, ",")
+    assert(result == "row:1,count:0,hide,row:2,count:1,id,id,hide node,current,visit:3,visible,applyStyle,tail")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let foreign = Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..chunk.layout
+  };
+  let input = Chunk::decode(&chunk.encode(foreign)?)?;
+  let solved = solve_roundtrip(&input, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&input.main, &solved.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn solves_register_placement_of_returned_and_assigned_values() -> Result<()> {
   let sample = r#"
     function ReturnBool(arg, probe)
