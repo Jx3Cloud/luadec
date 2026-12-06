@@ -7,6 +7,7 @@ mod names;
 mod nodes;
 mod prototype;
 mod region;
+mod repeat;
 mod values;
 
 pub(crate) use crate::bytecode::Capture;
@@ -23,6 +24,7 @@ use crate::bytecode::{fields, jump_target, InstructionGraph};
 use crate::func::{Constant, Function};
 use crate::registers::{range, slot, Registers};
 use crate::source::OptimizationLevel;
+use crate::structure::RepeatRegion;
 use std::collections::HashSet;
 
 pub(super) fn closed_slots(stmt: &Stmt) -> Registers {
@@ -229,6 +231,7 @@ struct Lift<'a> {
   all_captures: Registers,
   open_at: std::cell::OnceCell<Vec<Registers>>,
   loop_headers: std::cell::OnceCell<std::collections::BTreeMap<usize, usize>>,
+  repeat_regions: std::collections::BTreeMap<usize, RepeatRegion>,
   next_control: std::cell::OnceCell<Vec<usize>>,
   live_before: std::cell::OnceCell<Vec<Registers>>,
   first_references: std::cell::OnceCell<FirstReferences>,
@@ -246,6 +249,7 @@ impl<'a> Lift<'a> {
       optimization,
       open_at: std::cell::OnceCell::new(),
       loop_headers: std::cell::OnceCell::new(),
+      repeat_regions: std::collections::BTreeMap::new(),
       next_control: std::cell::OnceCell::new(),
       live_before: std::cell::OnceCell::new(),
       first_references: std::cell::OnceCell::new(),

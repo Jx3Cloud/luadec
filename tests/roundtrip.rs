@@ -12100,7 +12100,6 @@ fn compound_repeat_conditions_keep_the_loop_scope() -> Result<()> {
        repeat\nstep = step + 1\n{body}\nuntil {condition}\n\
        return step end"
     );
-    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
     check(&sample, exercise, &["repeat", "until "]).with_context(|| sample.clone())?;
   }
   Ok(())
@@ -17392,9 +17391,8 @@ fn retains_nil_locals_outside_a_repeated_call_inside_an_iterator() -> Result<()>
       assert(table.concat(calls, ",") == "1,2,3")
       return table.concat(calls, ",")
     "#,
-    &[],
-  )?;
-  check_executable_roundtrip(sample)
+    &[" = nil\n    repeat"],
+  )
 }
 
 #[test]

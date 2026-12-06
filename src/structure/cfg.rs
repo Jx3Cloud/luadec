@@ -1,0 +1,106 @@
+use crate::bytecode::{Exit, InstructionGraph};
+use crate::registers::Registers;
+use std::ops::Range;
+
+pub(super) type BlockId = usize;
+
+pub(super) struct Block {
+  pub words: Range<usize>,
+  pub terminator: usize,
+  pub exit: Exit,
+  pub exit_writes: Registers,
+  pub successors: [Option<BlockId>; 2],
+  pub predecessors: Vec<BlockId>,
+}
+
+pub(super) struct ControlFlowGraph {
+  pub blocks: Vec<Block>,
+  starts: Vec<Option<BlockId>>,
+}
+
+impl ControlFlowGraph {
+  pub fn build(graph: &InstructionGraph<'_>) -> Option<Self> {
+    let boundaries: Vec<_> = graph.block_boundaries().into_iter().collect();
+    let mut starts = vec![None; *boundaries.last()?];
+    for (id, &start) in boundaries[..boundaries.len() - 1].iter().enumerate() {
+      starts[start] = Some(id);
+    }
+    let block_at = |pc: usize| starts.get(pc).copied().flatten();
+    let mut blocks = Vec::new();
+    for bounds in boundaries.windows(2) {
+      let words = bounds[0]..bounds[1];
+      let terminator = graph.lift_block(words.clone()).last()?.ok()?;
+      let targets = match terminator.exit {
+        Exit::Next => [Some(terminator.end), None],
+        Exit::Jump(target) => [Some(target), None],
+        Exit::Branch { taken, skipped } => [Some(taken), Some(skipped)],
+        Exit::Return => [None, None],
+        Exit::TailCall { resume } => [Some(resume), None],
+      };
+      let successors = [
+        map_target(targets[0], block_at)?,
+        map_target(targets[1], block_at)?,
+      ];
+      blocks.push(Block {
+        words,
+        terminator: terminator.pc,
+        exit: terminator.exit,
+        exit_writes: graph
+          .at(terminator.pc)?
+          .flow
+          .successors
+          .into_iter()
+          .flatten()
+          .fold(Registers::EMPTY, |writes, (_, edge_writes)| {
+            writes | edge_writes
+          }),
+        successors,
+        predecessors: Vec::new(),
+      });
+    }
+    for id in 0..blocks.len() {
+      for next in blocks[id].successors.into_iter().flatten() {
+        blocks[next].predecessors.push(id);
+      }
+    }
+    Some(Self { blocks, starts })
+  }
+
+  pub fn block_at(&self, pc: usize) -> Option<BlockId> {
+    self.starts.get(pc).copied().flatten()
+  }
+
+  pub fn reverse_postorder(&self) -> Vec<BlockId> {
+    let mut order = Vec::new();
+    let mut visited = vec![false; self.blocks.len()];
+    let mut pending = vec![(0, false)];
+    while let Some((block, complete)) = pending.pop() {
+      if complete {
+        order.push(block);
+      } else if let Some(seen) = visited.get_mut(block) {
+        if !std::mem::replace(seen, true) {
+          pending.push((block, true));
+          pending.extend(
+            self.blocks[block]
+              .successors
+              .into_iter()
+              .flatten()
+              .map(|next| (next, false)),
+          );
+        }
+      }
+    }
+    order.reverse();
+    order
+  }
+}
+
+fn map_target(
+  target: Option<usize>,
+  find: impl Fn(usize) -> Option<BlockId>,
+) -> Option<Option<BlockId>> {
+  match target {
+    Some(pc) => Some(Some(find(pc)?)),
+    None => Some(None),
+  }
+}

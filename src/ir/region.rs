@@ -122,6 +122,18 @@ impl Lift<'_> {
       if let Some(remaining) = &mut self.graph_budget {
         *remaining = remaining.checked_sub(1)?;
       }
+      if let Some(plan) = self
+        .repeat_regions
+        .get(&pc)
+        .copied()
+        .filter(|plan| open.is_none() && plan.continuation <= end)
+      {
+        if let Some(stmt) = self.raise_repeat(plan, depth + 1) {
+          body.push(stmt);
+          pc = plan.continuation;
+          continue;
+        }
+      }
       let loop_latch = self.loop_headers().get(&pc).copied();
       if let Some(latch) = loop_latch.filter(|&latch| {
         open.is_none() && latch < end && self.ins(latch).is_some_and(|i| i.0 == 22)

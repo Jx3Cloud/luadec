@@ -8,4 +8,5 @@ mod registers;
 mod render;
 mod simplify;
 pub mod source;
+mod structure;
 pub mod vm;
