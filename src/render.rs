@@ -1,6 +1,7 @@
 //! Render structured IR in lexical scopes. A prototype with unstructured
 //! edges shares upvalue cells with its surrounding lexical functions.
 mod fallback;
+mod operand;
 
 use crate::func::{Chunk, Constant, Function, Layout};
 use crate::ir::{binary, global_name, invert_guard, negate, Capture, Expr, Node, Stmt, UnaryOp};
@@ -47,6 +48,7 @@ enum LayoutChoice {
   ReturnLocal,
   ReturningLoop,
   RetainGuardOperand(usize, bool, usize),
+  RetainOperand(usize),
   ReuseLocals,
   SharedGuard,
   SharedGuardSwapped,
@@ -54,6 +56,14 @@ enum LayoutChoice {
   ShortcutAssignment,
   ShortcutReturn,
   StagedArithmetic,
+  StoreGuardField(usize, bool, usize),
+}
+
+struct Materialization<'a> {
+  slot: usize,
+  initializer: &'a Expr,
+  result: Expr,
+  local: bool,
 }
 
 pub(crate) struct RenderChoice {
@@ -1051,9 +1061,14 @@ impl Render<'_> {
     };
     declare(self, n.entry_locals);
     scope.locals |= n.entry_locals;
-    for (index, stmt) in body.iter().enumerate() {
+    let mut statements = body.iter().enumerate();
+    while let Some((index, stmt)) = statements.next() {
       let s = &scope;
       let declared = s.locals | n.cells;
+      if self.choices.is_some() && self.render_retained_operand(&body[index..], n, s, id, level)? {
+        statements.next();
+        continue;
+      }
       if let Stmt::Return {
         base: Some(dst),
         values,
@@ -1309,7 +1324,14 @@ impl Render<'_> {
     following: bool,
   ) -> Result<Scope> {
     let mut scope = s.clone();
-    for (index, stmt) in body.iter().enumerate() {
+    let mut statements = body.iter().enumerate();
+    while let Some((index, stmt)) = statements.next() {
+      if self.choices.is_some()
+        && self.render_retained_operand(&body[index..], n, &scope, id, level)?
+      {
+        statements.next();
+        continue;
+      }
       if self.returning_loop(&body[index..], Registers::EMPTY, n, &scope, id, level)? {
         break;
       }
@@ -1681,9 +1703,15 @@ impl Render<'_> {
     id: &str,
     level: usize,
   ) -> Result<bool> {
-    let Stmt::If(test, yes, no) = stmt else {
+    let (arms, no) = match stmt {
+      Stmt::If(test, yes, no) => (vec![(test, yes.as_slice())], no.as_slice()),
+      Stmt::ElseIf(..) => branch_arms(stmt),
+      _ => return Ok(false),
+    };
+    let Some(&(test, yes)) = arms.first() else {
       return Ok(false);
     };
+    let has_alternate = arms.len() > 1 || !no.is_empty();
     // An arm can allocate its call one slot above a value already
     // prepared for the test. Rendering the expression inline lets the
     // compiler use the tested slot again as soon as the test is complete.
@@ -1695,7 +1723,7 @@ impl Render<'_> {
     let mut terms = Vec::new();
     logical_terms(test, "and", &mut terms);
     for (index, term) in terms.iter().enumerate() {
-      if index != 0 && !no.is_empty() {
+      if index != 0 && has_alternate {
         break;
       }
       let prepared = candidates
@@ -1711,7 +1739,7 @@ impl Render<'_> {
                 LayoutChoice::RetainGuardOperand(index, right_operand, dst),
                 id,
               )
-              .map(|_| fallback::Fallback {
+              .map(|_| Materialization {
                 slot: dst,
                 initializer,
                 result,
@@ -1730,6 +1758,44 @@ impl Render<'_> {
           self
             .choose(stmt, LayoutChoice::MaterializeFallback(index), id)
             .map(|_| prepared)
+        })
+        .or_else(|| {
+          let Expr::Binary(_, left, right, _) = term else {
+            return None;
+          };
+          for (value, from_right) in [(left, false), (right, true)] {
+            let mut seen = Registers::EMPTY;
+            for dst in operand::stored_field_slots(value, &n.f.code) {
+              if seen.contains(dst)
+                || !private.contains(dst)
+                || term.reads().contains(dst)
+                || terms[index + 1..]
+                  .iter()
+                  .any(|term| term.reads().contains(dst))
+              {
+                continue;
+              }
+              seen |= slot(dst);
+              if let Some((initializer, result)) = materialized_operand(term, from_right, dst, n) {
+                if self
+                  .choose(
+                    stmt,
+                    LayoutChoice::StoreGuardField(index, from_right, dst),
+                    id,
+                  )
+                  .is_some()
+                {
+                  return Some(Materialization {
+                    slot: dst,
+                    initializer,
+                    result,
+                    local: false,
+                  });
+                }
+              }
+            }
+          }
+          None
         });
       let Some(prepared) = prepared else {
         continue;
@@ -1747,30 +1813,92 @@ impl Render<'_> {
         self.line(level, &format!("if {prefix} then"));
       }
       let inner = level + 1;
-      self.fallback_initializer(&prepared, n, s, id, inner)?;
+      self.write_materialized_value(&prepared, n, s, id, inner)?;
       let dst = prepared.slot;
       let test = chain(prepared.result, &terms[index + 1..]);
-      let test = self.condition(&test, n, s, id, inner)?;
-      self.line(inner, &format!("if {test} then"));
       let mut scope = s.clone();
       scope.locals |= slot(dst);
-      if no.is_empty() {
-        self.branch(yes, n, &scope, id, inner + 1)?;
-      } else {
-        self.branch_before_else(yes, n, &scope, id, inner + 1)?;
-        self.line(inner, "else");
-        self.branch(no, n, &scope, id, inner + 1)?;
-      }
-      self.line(inner, "end");
+      let arms = std::iter::once((&test, yes)).chain(arms.iter().copied().skip(1));
+      self.write_if(arms, no, n, &scope, id, inner)?;
       self.line(level, "end");
       return Ok(true);
     }
     Ok(false)
   }
 
-  fn fallback_initializer(
+  fn write_if<'s>(
     &mut self,
-    prepared: &fallback::Fallback<'_>,
+    arms: impl Iterator<Item = (&'s Expr, &'s [Stmt])>,
+    tail: &[Stmt],
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<()> {
+    let mut arms = arms.enumerate().peekable();
+    while let Some((index, (test, branch))) = arms.next() {
+      let keyword = if index == 0 { "if" } else { "elseif" };
+      let condition = self.condition(test, n, s, id, level)?;
+      self.line(level, &format!("{keyword} {condition} then"));
+      if arms.peek().is_some() || !tail.is_empty() {
+        self.branch_before_else(branch, n, s, id, level + 1)?;
+      } else {
+        self.branch(branch, n, s, id, level + 1)?;
+      }
+    }
+    if !tail.is_empty() {
+      self.line(level, "else");
+      self.branch(tail, n, s, id, level + 1)?;
+    }
+    self.line(level, "end");
+    Ok(())
+  }
+
+  fn render_retained_operand(
+    &mut self,
+    tail: &[Stmt],
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let [stmt @ Stmt::Set(targets, values), next, ..] = tail else {
+      return Ok(false);
+    };
+    let ([Expr::Reg(target)], [value]) = (targets.as_slice(), values.as_slice()) else {
+      return Ok(false);
+    };
+    let in_scope = s.locals | n.cells;
+    let used = stmt.free_registers() | next.free_registers();
+    if !s.locals.contains(*target) || used & !in_scope != Registers::EMPTY {
+      return Ok(false);
+    }
+    let Some(prepared) = operand::retained_value(value, *target, next, &n.f.code) else {
+      return Ok(false);
+    };
+    if prepared.slot >= s.regs.len()
+      || (in_scope | n.captured).contains(prepared.slot)
+      || self
+        .choose(stmt, LayoutChoice::RetainOperand(prepared.slot), id)
+        .is_none()
+    {
+      return Ok(false);
+    }
+    self.line(level, "do");
+    self.write_materialized_value(&prepared, n, s, id, level + 1)?;
+    let target = s.register(*target)?.read();
+    let result = self.expr(&prepared.result, n, s, id, level + 1)?;
+    self.line(level + 1, &format!("{target} = {result}"));
+    let mut scope = s.clone();
+    scope.locals |= slot(prepared.slot);
+    self.statement(next, n, &scope, id, level + 1, false)?;
+    self.line(level, "end");
+    Ok(true)
+  }
+
+  fn write_materialized_value(
+    &mut self,
+    prepared: &Materialization<'_>,
     n: &Node,
     s: &Scope,
     id: &str,
@@ -1809,7 +1937,7 @@ impl Render<'_> {
     if block {
       self.line(level, "do");
     }
-    self.fallback_initializer(&prepared, n, s, id, inner)?;
+    self.write_materialized_value(&prepared, n, s, id, inner)?;
     let value = self.expr(&prepared.result, n, s, id, inner)?;
     if let Some(target) = target {
       let target = self.expr(target, n, s, id, inner)?;
@@ -2067,22 +2195,8 @@ impl Render<'_> {
           Some((test, yes, no)) => (vec![(test, *yes)], *no),
           None => branch_arms(stmt),
         };
-        let count = arms.len();
-        for (index, (test, branch)) in arms.into_iter().enumerate() {
-          let keyword = if index == 0 { "if" } else { "elseif" };
-          let c = self.condition(test, n, s, id, d)?;
-          self.line(d, &format!("{keyword} {c} then"));
-          if index + 1 < count || !tail.is_empty() {
-            self.branch_before_else(branch, n, s, id, d + 1)?;
-          } else {
-            self.branch(branch, n, s, id, d + 1)?;
-          }
-        }
-        if !tail.is_empty() {
-          self.line(d, "else");
-          self.branch(tail, n, s, id, d + 1)?
-        }
-        "end".into()
+        self.write_if(arms.into_iter(), tail, n, s, id, d)?;
+        return Ok(());
       }
       Stmt::For(r, bounds, body, captures) => {
         let mut vals = self.values(bounds, n, s, id, d, false)?;

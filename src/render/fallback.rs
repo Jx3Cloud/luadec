@@ -1,17 +1,10 @@
 //! Reconstruct short-circuit values that occupy a named slot before use.
 
-use super::{arithmetic_opcode, comparison_opcode, register_or_constant};
+use super::{arithmetic_opcode, comparison_opcode, register_or_constant, Materialization};
 use crate::func::boolean::jump_target;
 use crate::ir::Expr;
 use crate::registers::Registers;
 use crate::source::fields;
-
-pub(super) struct Fallback<'a> {
-  pub slot: usize,
-  pub initializer: &'a Expr,
-  pub result: Expr,
-  pub local: bool,
-}
 
 fn matches_test(word: u32, opcode: usize, slot: usize, operator: &str) -> bool {
   let (op, a, b, sense, _) = fields(word);
@@ -74,7 +67,7 @@ pub(super) fn materialize<'a>(
   code: &[u32],
   private: Registers,
   occupied: Registers,
-) -> Option<Fallback<'a>> {
+) -> Option<Materialization<'a>> {
   use Expr::{Binary, Call, Method, Reg, RetainedLocal};
   let Binary(operator, left, right, allocation) = value else {
     return None;
@@ -89,7 +82,7 @@ pub(super) fn materialize<'a>(
             && seq[2] & 63 == 22
         })
       {
-        return Some(Fallback {
+        return Some(Materialization {
           slot: *base,
           initializer: left,
           result: Binary(operator, Box::new(Reg(*base)), right.clone(), *allocation),
@@ -122,7 +115,7 @@ pub(super) fn materialize<'a>(
           && !other.reads().contains(*slot)
           && updates_before_use(code, *slot, logic, opcode, from_right ^ swap, other)
         {
-          return Some(Fallback {
+          return Some(Materialization {
             slot: *slot,
             initializer: operand,
             result: replace(Reg(*slot), from_right),

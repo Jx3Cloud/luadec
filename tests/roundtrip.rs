@@ -5015,6 +5015,131 @@ fn solves_materialized_lookups_and_explicit_value_branches() -> Result<()> {
 }
 
 #[test]
+fn solves_locals_retained_across_adjacent_statements() -> Result<()> {
+  let sample = r#"
+    function BeforeCall(read, publish, key, enabled)
+      local selected = 0
+      if enabled then
+        local row = read()
+        selected = row[key]
+        publish(selected)
+      end
+      publish("end")
+      return selected
+    end
+
+    function BeforeAssignedCall(provider, initial, slot)
+      local count, display = nil
+      if initial then
+        local info = provider:GetInfo(slot)
+        count = info.total
+        display = provider:GetDisplay(slot)
+      else
+        count = 0
+        display = {}
+      end
+      provider:Show(count, display)
+      return count, display
+    end
+
+    function BeforeReturn(known, key)
+      local count = 0
+      if known.cache then
+        local row = known.buckets[key] or {}
+        count = #row
+        return known.buckets[key], count
+      else
+        count = #known.buckets
+        return known.buckets, count
+      end
+    end
+
+    function BeforeTest(provider, amount, initial)
+      local result = 0
+      local limit, previous = nil
+      if initial then
+        previous = initial.total
+      else
+        previous = 0
+      end
+      limit = provider:GetInfo(amount + 1).total
+      if amount >= limit then
+        result = 2
+      elseif amount <= previous then
+        result = 1
+      else
+        result = 0
+      end
+      return result
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function add(value) trace[#trace + 1] = value end
+    local function publish(value) add(tostring(value)) end
+    local function read()
+      add("read")
+      return setmetatable({}, {
+        __index = function(_, key) add("key:" .. key); return 3 end,
+      }), "ignored"
+    end
+    assert(BeforeCall(read, publish, "id", false) == 0)
+    assert(BeforeCall(read, publish, "id", true) == 3)
+    local provider = {
+      GetInfo = function(_, slot)
+        add("info:" .. slot)
+        return setmetatable({}, { __index = function(_, key)
+          add(key)
+          return slot == 7 and 8 or 5
+        end }), "ignored"
+      end,
+      GetDisplay = function(_, slot) add("display:" .. slot); return {slot = slot}, "ignored" end,
+      Show = function(_, count, display) add("show:" .. count .. ":" .. tostring(display.slot)) end,
+    }
+    local count, display = BeforeAssignedCall(provider, true, 7)
+    assert(count == 8 and display.slot == 7)
+    assert(BeforeAssignedCall(provider, false, 7) == 0)
+    local cached = {6, 7}
+    local buckets = setmetatable({8, 9}, { __index = function(_, key)
+      add("bucket:" .. key)
+      if key == "hit" then return cached end
+    end })
+    local row, length = BeforeReturn({buckets = buckets, cache = true}, "miss")
+    assert(row == nil and length == 0)
+    row, length = BeforeReturn({buckets = buckets, cache = true}, "hit")
+    assert(row == cached and length == 2)
+    row, length = BeforeReturn({buckets = buckets}, "hit")
+    assert(row == buckets and length == 2)
+    assert(BeforeTest(provider, 6, {total = 2}) == 0)
+    assert(BeforeTest(provider, 2, {total = 3}) == 1)
+    assert(BeforeTest(provider, 8) == 2)
+    local result = table.concat(trace, ",")
+    assert(result == "end,read,key:id,3,end,info:7,total,display:7,show:8:7,show:0:nil,bucket:miss,bucket:miss,bucket:hit,bucket:hit,info:7,total,info:3,total,info:9,total")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let foreign = Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..chunk.layout
+  };
+  let input = Chunk::decode(&chunk.encode(foreign)?)?;
+  let solved = solve_roundtrip(&input, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&input.main, &solved.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn solves_fallback_slots_before_comparison_arithmetic_and_store() -> Result<()> {
   let sample = r#"
     function BeforeTest(resolve, label, ready)
