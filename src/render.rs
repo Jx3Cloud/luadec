@@ -40,13 +40,14 @@ pub(crate) struct RenderSite(*const Stmt, LayoutChoice);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayoutChoice {
   ArithmeticPrefix(usize),
+  BooleanCallArgument,
+  BooleanReturn,
   BranchLocals,
   EntryReturnLocals,
   FieldResult(usize),
   GuardedAssignment,
   LogicalAssignmentSplit(usize),
-  LogicalValueBranches,
-  LogicalValueBranchesSwapped,
+  LogicalValueBranches(usize, bool),
   MaterializeFallback(usize),
   Receiver,
   ReturnLocal,
@@ -315,6 +316,74 @@ fn logical_terms<'a>(value: &'a Expr, operator: &str, out: &mut Vec<&'a Expr>) {
   out.push(value);
 }
 
+fn whole_boolean(
+  value: &Expr,
+  base: usize,
+  code: &[u32],
+  consumes_result: impl Fn(u32) -> bool,
+) -> Option<Expr> {
+  fn strip(value: &Expr, changed: &mut bool) -> Expr {
+    match value {
+      Expr::Binary(op @ ("and" | "or"), left, right, _) => {
+        binary(op, strip(left, changed), strip(right, changed))
+      }
+      Expr::Unary(UnaryOp::Not | UnaryOp::MaterializedNot, inner) => match inner.as_ref() {
+        Expr::Unary(UnaryOp::Not | UnaryOp::MaterializedNot, operand) => {
+          *changed = true;
+          operand.as_ref().clone()
+        }
+        _ => value.clone(),
+      },
+      _ => value.clone(),
+    }
+  }
+
+  // Lua can leave the final operand's two NOTs before the short-circuit
+  // boolean loads. Rebuild that source form when all outcomes are booleans.
+  if !matches!(value, Expr::Binary("and" | "or", ..))
+    || !value.is_boolean()
+    || !code.windows(6).any(|words| {
+      matches!(fields(words[0]), (19, intermediate, ..)
+        if matches!(fields(words[1]), (19, result, from, ..)
+          if intermediate == from && result == base))
+        && words[2] & 63 == 22
+        && operand::boolean_result(words[3], words[4]) == Some(base)
+        && consumes_result(words[5])
+    })
+  {
+    return None;
+  }
+  let mut changed = false;
+  let inner = strip(value, &mut changed);
+  // Each and/or edge only tests truthiness. One outer conversion preserves
+  // both the short-circuit order and the strict boolean result.
+  let result = Expr::Unary(
+    UnaryOp::Not,
+    Box::new(Expr::Unary(UnaryOp::Not, Box::new(inner))),
+  );
+  (changed && fits_expression(&result)).then_some(result)
+}
+
+fn boolean_call_argument(call: &Expr, code: &[u32]) -> Option<Expr> {
+  let (arguments, base, first_arg) = match call {
+    Expr::Call(_, args, base) => (args, *base, *base + 1),
+    Expr::Method(_, _, args, base) => (args, *base, *base + 2),
+    _ => return None,
+  };
+  let (last, earlier) = arguments.split_last()?;
+  let argument = first_arg + earlier.len();
+  let boolean = whole_boolean(last, argument, code, |word| {
+    matches!(fields(word), (28, callee, count, ..)
+      if callee == base && callee + count == argument + 1)
+  })?;
+  let args = earlier.iter().cloned().chain([boolean]).collect();
+  Some(match call {
+    Expr::Call(callee, _, _) => Expr::Call(callee.clone(), args, base),
+    Expr::Method(receiver, name, _, _) => Expr::Method(receiver.clone(), name.clone(), args, base),
+    _ => unreachable!(),
+  })
+}
+
 fn guarded_assignment(stmt: &Stmt) -> Option<(usize, &'static str, &Expr, bool)> {
   use Expr::{Binary, Reg, RetainedLocal, Unary};
   match stmt {
@@ -464,11 +533,11 @@ fn first_call_slot(body: &[Stmt]) -> Option<usize> {
   None
 }
 
-fn logical_value_branches(value: &Expr, f: &Function, dst: usize) -> Option<(Expr, Expr, Expr)> {
+fn logical_value_branches(value: &Expr, f: &Function, dst: usize) -> Vec<(Expr, Expr, Expr)> {
   use crate::source::fields;
   use Expr::{Binary, Bool, Closure, Table};
   let Binary(op @ ("and" | "or"), left, right, _) = value else {
-    return None;
+    return Vec::new();
   };
   if *op == "or" {
     if let Binary("and", test, yes, _) = left.as_ref() {
@@ -500,11 +569,11 @@ fn logical_value_branches(value: &Expr, f: &Function, dst: usize) -> Option<(Exp
         _ => false,
       };
       if stored {
-        return Some((
+        return vec![(
           test.as_ref().clone(),
           yes.as_ref().clone(),
           right.as_ref().clone(),
-        ));
+        )];
       }
     }
   }
@@ -512,26 +581,39 @@ fn logical_value_branches(value: &Expr, f: &Function, dst: usize) -> Option<(Exp
   if !f.code.iter().any(|&word| {
     matches!(fields(word), (2, slot, literal, 0, _) if slot == dst && literal == usize::from(truth))
   }) {
-    return None;
+    return Vec::new();
   }
-  // A Boolean operand can short circuit the expression with a known
-  // value. Keep the rest of the chain lazy in the other arm.
   let mut terms = Vec::new();
   logical_terms(value, op, &mut terms);
-  let [head, rest, tail @ ..] = terms.as_slice() else {
-    return None;
+  let prefix = terms[..terms.len() - 1]
+    .iter()
+    .take_while(|term| term.is_boolean())
+    .count();
+  let counts: &[usize] = match prefix {
+    0 => return Vec::new(),
+    1 => &[1],
+    _ => &[1, prefix],
   };
-  if !head.is_boolean() {
-    return None;
-  }
-  let fallback = tail.iter().fold((*rest).clone(), |left, right| {
-    binary(op, left, (*right).clone())
-  });
-  Some(if truth {
-    ((*head).clone(), Bool(true), fallback)
-  } else {
-    ((*head).clone(), fallback, Bool(false))
-  })
+  let combine = |parts: &[&Expr]| {
+    parts[1..].iter().fold(parts[0].clone(), |left, right| {
+      binary(op, left, (*right).clone())
+    })
+  };
+  // Every operand in the prefix short-circuits with the same Boolean
+  // value. Lua can use one literal store for all of them.
+  counts
+    .iter()
+    .map(|&count| {
+      let (tests, tail) = terms.split_at(count);
+      let test = combine(tests);
+      let fallback = combine(tail);
+      if truth {
+        (test, Bool(true), fallback)
+      } else {
+        (test, fallback, Bool(false))
+      }
+    })
+    .collect()
 }
 
 fn shared_guard(stmt: &Stmt) -> Option<(Expr, &[Stmt], &[Stmt])> {
@@ -1684,22 +1766,27 @@ impl Render<'_> {
     if self.choices.is_none() || s.cells.contains_key(&dst) {
       return Ok(false);
     }
-    let Some((test, yes, no)) = logical_value_branches(value, n.f, dst) else {
-      return Ok(false);
-    };
-    let forward = self
-      .choose(stmt, LayoutChoice::LogicalValueBranches, id)
-      .is_some();
-    let swapped = self
-      .choose(stmt, LayoutChoice::LogicalValueBranchesSwapped, id)
-      .is_some();
-    if !forward && !swapped {
-      return Ok(false);
+    let mut selected = None;
+    for (index, (test, yes, no)) in logical_value_branches(value, n.f, dst)
+      .into_iter()
+      .enumerate()
+    {
+      let forward = self
+        .choose(stmt, LayoutChoice::LogicalValueBranches(index, false), id)
+        .is_some();
+      let swapped = self
+        .choose(stmt, LayoutChoice::LogicalValueBranches(index, true), id)
+        .is_some();
+      if forward || swapped {
+        selected = Some(if swapped {
+          (invert_guard(test), no, yes)
+        } else {
+          (test, yes, no)
+        });
+      }
     }
-    let (test, yes, no) = if swapped {
-      (invert_guard(test), no, yes)
-    } else {
-      (test, yes, no)
+    let Some((test, yes, no)) = selected else {
+      return Ok(false);
     };
     let name = s.register(dst)?.read();
     let test = self.condition(&test, n, s, id, level)?;
@@ -2525,7 +2612,21 @@ impl Render<'_> {
           if local { "local " } else { "" }
         )
       }
-      Stmt::Call { expression, .. } => self.expr(expression, n, s, id, d)?,
+      Stmt::Call { expression, .. } => {
+        if self.choices.is_some() {
+          if let Some(call) = boolean_call_argument(expression, &n.f.code) {
+            if self
+              .choose(stmt, LayoutChoice::BooleanCallArgument, id)
+              .is_some()
+            {
+              let result = self.expr(&call, n, s, id, d)?;
+              self.line(d, &result);
+              return Ok(());
+            }
+          }
+        }
+        self.expr(expression, n, s, id, d)?
+      }
       Stmt::Break => "break".into(),
       Stmt::Empty => return Ok(()),
       Stmt::Locals(..) => {
@@ -2555,6 +2656,20 @@ impl Render<'_> {
           }
         }
         if let (Some(dst), [value]) = (base, v.as_slice()) {
+          if self.choices.is_some() {
+            if let Some(coerced) = whole_boolean(
+              value,
+              *dst,
+              &n.f.code,
+              |word| matches!(fields(word), (30, result, 2, ..) if result == *dst),
+            ) {
+              if self.choose(stmt, LayoutChoice::BooleanReturn, id).is_some() {
+                let result = self.expr(&coerced, n, s, id, d)?;
+                self.line(d, &format!("return {result}"));
+                return Ok(());
+              }
+            }
+          }
           let bound = s.locals.contains(*dst);
           if self.choices.is_some()
             && (bound || matches!(value, Reg(_) | RetainedLocal(_)))

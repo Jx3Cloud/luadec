@@ -197,6 +197,100 @@ fn solver_places_nil_locals_before_guarded_returns() -> Result<()> {
 }
 
 #[test]
+fn solver_recovers_boolean_conversion_after_short_circuiting() -> Result<()> {
+  let sample = r#"
+    function Includes(class, mixin)
+      CheckClass(class)
+      return not not (class.mixins[mixin] or class.super and class.super:includes(mixin))
+    end
+
+    function Notify(view, enabled, ready)
+      view:Enable(not not (enabled and ready))
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function CheckClass(class) trace[#trace + 1] = "check" end
+    local super = {includes = function(_, key)
+      trace[#trace + 1] = key
+      if key == "empty" then return "" end
+      return false
+    end}
+    local class = setmetatable({mixins = {present = 0}}, {__index = function(_, key)
+      assert(key == "super")
+      trace[#trace + 1] = key
+      return super
+    end})
+    local view = {Enable = function(self, value, extra)
+      assert(type(value) == "boolean" and extra == nil)
+      trace[#trace + 1] = tostring(value)
+    end}
+    assert(Includes(class, "present") == true)
+    assert(Includes(class, "empty") == true)
+    assert(Includes(class, "missing") == false)
+    assert(Includes({mixins = {}}, "absent") == false)
+    Notify(view, false, "")
+    Notify(view, 0, "")
+    local result = table.concat(trace, ",")
+    assert(result == "check,check,super,super,empty,check,super,super,missing,check,false,true")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
+  assert_eq!(run(source.as_bytes(), exercise)?, run(&original, exercise)?);
+  Ok(())
+}
+
+#[test]
+fn solver_groups_boolean_guards_that_store_the_same_value() -> Result<()> {
+  let sample = r#"
+    function Select(source, text)
+      local result = false
+      if not source or not text or text == "" then
+        result = true
+      else
+        result = Lookup(source, text)
+      end
+      return result
+    end
+  "#;
+  let exercise = r#"
+    local calls = 0
+    function Lookup(source, text)
+      calls = calls + 1
+      assert(source == "source" and text == "valid")
+      return 0, "unused"
+    end
+    assert(Select(nil, "valid") == true)
+    assert(Select("source", nil) == true)
+    assert(Select("source", "") == true)
+    local value, extra = Select("source", "valid")
+    assert(value == 0 and extra == nil and calls == 1)
+    return tostring(calls)
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
+  assert_eq!(run(source.as_bytes(), exercise)?, run(&original, exercise)?);
+  Ok(())
+}
+
+#[test]
 fn retains_captured_table_receiver_below_later_calls() -> Result<()> {
   let sample = r#"
     local styleState = {}
