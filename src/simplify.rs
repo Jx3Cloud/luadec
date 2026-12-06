@@ -3209,11 +3209,12 @@ fn prepared_assignment_targets(
 
 // Moving indexed operands into the left-hand side can change when Lua
 // interns their constants. Keep the order of their first appearances.
-fn assignment_constants_in_order(
+pub(super) fn assignment_constants_in_order(
   prefix: &[Stmt],
   targets: &[Expr],
   values: &[Expr],
   constants: &[Constant],
+  already_interned: impl Fn(usize) -> bool,
 ) -> bool {
   fn visit(expr: &Expr, constants: &[Constant], check: &mut impl FnMut(usize) -> bool) -> bool {
     match expr {
@@ -3259,7 +3260,7 @@ fn assignment_constants_in_order(
   let mut last = None;
   targets.iter().chain(values).all(|expr| {
     visit(expr, constants, &mut |index| {
-      if !seen.insert(index) {
+      if already_interned(index) || !seen.insert(index) {
         return true;
       }
       let ordered = last.is_none_or(|last| last < index);
@@ -3276,6 +3277,7 @@ fn staged_assignment_values(
   base: usize,
   count: usize,
   at_entry: bool,
+  last_staged_target: Option<&Expr>,
 ) -> Option<(usize, Vec<Expr>)> {
   let mut remaining = count;
   let mut values = Vec::with_capacity(count);
@@ -3323,8 +3325,23 @@ fn staged_assignment_values(
     }
     remaining = unfilled;
     if remaining == 0 {
+      // Lua stages every earlier RHS in a register, but stores the last
+      // scalar directly when the target accepts its expression form.
+      let scalar_uses_slot = match last_staged_target {
+        None => true,
+        Some(target @ (Field(..) | Global(_) | Up(_))) => match values.first() {
+          Some(Field(..) | Global(_) | Up(_)) => true,
+          Some(Binary("+" | "-" | "*" | "/" | "%" | "^", left, right, _)) => {
+            !matches!((&**left, &**right), (K(_), K(_)))
+          }
+          Some(K(index)) => *index >= 256 || !matches!(target, Field(..)),
+          Some(Bool(_)) => !matches!(target, Field(..)),
+          _ => false,
+        },
+        _ => false,
+      };
       values.reverse();
-      return has_arity_adjustment.then_some((index, values));
+      return (has_arity_adjustment || scalar_uses_slot).then_some((index, values));
     }
   }
   // The compiler omits nil initialization at instruction zero when
@@ -3373,6 +3390,51 @@ fn simplify_assignment_setup(
   setup
 }
 
+fn valid_staged_target(target: &Expr, base: usize, first_temporary: usize) -> bool {
+  match target {
+    Reg(dst) => *dst < first_temporary,
+    Field(..) => target.reads() & !Live::below(base) == Live::EMPTY,
+    Global(_) | Up(_) => true,
+    _ => false,
+  }
+}
+
+fn staged_store_targets(body: &[Stmt], base: usize, first_temporary: usize) -> Vec<&Expr> {
+  let mut targets = Vec::new();
+  for stmt in body.iter().rev() {
+    let Some((target, Reg(source))) = single_store(stmt) else {
+      break;
+    };
+    if *source != base + targets.len() || !valid_staged_target(target, base, first_temporary) {
+      break;
+    }
+    targets.push(target);
+  }
+  targets
+}
+
+pub(super) fn retained_staged_stores(
+  body: &[Stmt],
+  following_base: usize,
+) -> Option<(usize, usize)> {
+  let (_, Reg(base)) = single_store(body.last()?)? else {
+    return None;
+  };
+  let base = *base;
+  if following_base <= base {
+    return None;
+  }
+  let count = staged_store_targets(body, base, base).len();
+  if count < 2 || following_base != base + count {
+    return None;
+  }
+  // All store operands remain below the next allocation. Their values
+  // may be dead even though their local declarations still occupy slots.
+  let stores = body.len() - count;
+  let (start, values) = staged_assignment_values(&body[..stores], base, count, false, None)?;
+  (reads(&values) & range(base, following_base) == Live::EMPTY).then_some((start, stores))
+}
+
 pub(super) fn parallel_assignment(
   body: &[Stmt],
   first_temporary: usize,
@@ -3387,33 +3449,45 @@ pub(super) fn parallel_assignment(
   if first_temporary > base {
     return None;
   }
-  let valid_target = |target: &Expr| match target {
-    Reg(dst) => *dst < first_temporary,
-    Field(..) => target.reads() & !Live::below(base) == Live::EMPTY,
-    Global(_) | Up(_) => true,
-    _ => false,
-  };
-  let mut targets = Vec::new();
-  for stmt in body.iter().rev() {
-    let Some((target, Reg(source))) = single_store(stmt) else {
-      break;
-    };
-    if !valid_target(target) || *source != base + targets.len() {
-      break;
-    }
-    targets.push(target);
-  }
+  let mut targets = staged_store_targets(body, base, first_temporary);
   let staged_count = targets.len();
   if staged_count == 0 {
     return None;
   }
+  let registers_at_end = std::cell::LazyCell::new(registers_at_end);
+  if let [target @ (Field(..) | Global(_) | Up(_))] = targets.as_slice() {
+    if first_temporary == base {
+      let start = body.len().checked_sub(2)?;
+      if let Some((Reg(dst), source @ (Reg(from) | RetainedLocal(from)))) =
+        single_store(&body[start])
+      {
+        let slots = bit(base);
+        let (live, captured) = *registers_at_end;
+        if *dst == base && *from < base && (live | captured) & slots == Live::EMPTY {
+          // When the last destination is an unchanged local, Lua emits
+          // no store for it. Keep the staged copy used by the visible store.
+          let stores = vec![
+            Stmt::Set(vec![Reg(base)], vec![source.clone()]),
+            Stmt::Set(vec![(*target).clone()], vec![RetainedLocal(base)]),
+          ];
+          return Some((
+            start,
+            Stmt::Locals(slots, stores, LocalScopeEnd::BeforeReuse),
+          ));
+        }
+      }
+    }
+  }
   let scratch = range(first_temporary, base + staged_count);
   let may_omit_initial_nil = at_entry && first_temporary == base;
-  let registers_at_end = std::cell::LazyCell::new(registers_at_end);
-  let operands = |body: &[Stmt]| {
-    if let Some((start, values)) =
-      staged_assignment_values(body, base, staged_count, may_omit_initial_nil)
-    {
+  let operands = |body: &[Stmt], last_staged_target: Option<&Expr>| {
+    if let Some((start, values)) = staged_assignment_values(
+      body,
+      base,
+      staged_count,
+      may_omit_initial_nil,
+      last_staged_target,
+    ) {
       if reads(&values) & scratch == Live::EMPTY {
         return Some((start, values));
       }
@@ -3448,6 +3522,7 @@ pub(super) fn parallel_assignment(
       base,
       staged_count,
       may_omit_initial_nil && start == 0,
+      last_staged_target,
     )?
     else {
       return None;
@@ -3455,7 +3530,8 @@ pub(super) fn parallel_assignment(
     (reads(&values) & scratch == Live::EMPTY).then_some((start, values))
   };
   let before_stores = &body[..body.len() - staged_count];
-  let (producer, mut values) = if let Some((producer, mut values)) = operands(before_stores) {
+  let staged = operands(before_stores, targets.last().copied());
+  let (producer, mut values) = if let Some((producer, mut values)) = staged {
     // The compiler stores the padded values from registers. Supplying
     // an explicit last nil could instead make the final SETTABLE use RK.
     while values.len() > 1 && matches!(values.last(), Some(Nil)) {
@@ -3470,10 +3546,10 @@ pub(super) fn parallel_assignment(
   } else {
     let (last, before_last) = before_stores.split_last()?;
     let (target, value) = single_store(last)?;
-    if !valid_target(target) || matches!(value, Varargs | Spread(_)) {
+    if !valid_staged_target(target, base, first_temporary) || matches!(value, Varargs | Spread(_)) {
       return None;
     }
-    let (producer, mut values) = operands(before_last)?;
+    let (producer, mut values) = operands(before_last, None)?;
     if matches!(values.last(), Some(Spread(_))) {
       return None;
     }
@@ -3525,8 +3601,7 @@ pub(super) fn parallel_assignment(
   if matches!(values.as_slice(), [Nil]) {
     values[0] = PaddedNil;
   }
-  assignment_constants_in_order(&body[..setup_start], &targets, &values, constants)
-    .then_some((setup_start, Stmt::Set(targets, values)))
+  Some((setup_start, Stmt::Set(targets, values)))
 }
 
 fn staged_indexed_assignment(
@@ -3648,8 +3723,14 @@ fn staged_indexed_assignment(
   prepared.reverse();
   let recovered = prepared_assignment_targets(&targets, &prepared, base, settings.cells)?;
   let start = producer - prepared.len();
-  assignment_constants_in_order(&body[..start], &recovered, &values, settings.constants)
-    .then_some((start, Stmt::Set(recovered, values)))
+  assignment_constants_in_order(
+    &body[..start],
+    &recovered,
+    &values,
+    settings.constants,
+    |_| false,
+  )
+  .then_some((start, Stmt::Set(recovered, values)))
 }
 
 // Lua interns the field keys on the left before it emits the method lookup

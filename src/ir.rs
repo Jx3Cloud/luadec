@@ -3018,6 +3018,21 @@ impl<'a> Lift<'a> {
       self.push_statement(&mut body, stmt, next, end);
       if raw_assignment && matches!(op, 0 | 7..=9) && next < end {
         if let Some(base) = self.assignment_reuse_base(next, end) {
+          if let Some((start, stores)) = crate::simplify::retained_staged_stores(&body, base) {
+            if let Ok(origin) = assignment_origins.binary_search_by_key(&start, |&(index, _)| index)
+            {
+              if !self.has_external_entry(assignment_origins[origin].1, next) {
+                for stmt in &mut body[stores..] {
+                  let Stmt::Set(_, values) = stmt else {
+                    unreachable!();
+                  };
+                  if let [Reg(source)] = values.as_mut_slice() {
+                    values[0] = Expr::RetainedLocal(*source);
+                  }
+                }
+              }
+            }
+          }
           let at_entry = assignment_origins.first() == Some(&(0, 0))
             && base >= self.f.signature[1] as usize + usize::from(self.f.signature[2] & 4 != 0);
           if let Some((start, assignment)) = crate::simplify::parallel_assignment(
@@ -3030,7 +3045,24 @@ impl<'a> Lift<'a> {
             if let Ok(origin) = assignment_origins.binary_search_by_key(&start, |&(index, _)| index)
             {
               let first = assignment_origins[origin].1;
-              if !self.has_external_entry(first, next) {
+              // A key can already be interned by a test in an enclosing
+              // branch, outside the statements lifted for this arm.
+              if !self.has_external_entry(first, next)
+                && match &assignment {
+                  Stmt::Set(targets, values) => {
+                    let references = self.first_constant_references();
+                    crate::simplify::assignment_constants_in_order(
+                      &body[..start],
+                      targets,
+                      values,
+                      &self.f.constants,
+                      |index| references.get(index).is_some_and(|&pc| pc < first),
+                    )
+                  }
+                  Stmt::Locals(..) => true,
+                  _ => unreachable!(),
+                }
+              {
                 // These LOADNIL writes supplied assignment operands.
                 // Their slots do not reserve locals in sibling regions.
                 self

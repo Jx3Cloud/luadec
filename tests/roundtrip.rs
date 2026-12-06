@@ -541,6 +541,83 @@ fn recovers_parallel_field_pair_before_call_guard() -> Result<()> {
 }
 
 #[test]
+fn scalar_assignment_slots_follow_the_next_allocation() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local source = { first = 17, second = 23 }
+    local function mark(event)
+      trace[#trace + 1] = event
+    end
+    local input = setmetatable({}, {__index = function(_, key)
+      mark("read:" .. key)
+      return source[key]
+    end})
+    local function store(key, value)
+      mark("write:" .. key .. "=" .. tostring(value))
+      if key == "second" or key == "Right" then source.first = 91 end
+    end
+    local output = setmetatable({}, {__newindex = function(_, key, value) store(key, value) end})
+    local env = setmetatable({}, {
+      __index = function(_, key)
+        assert(key == "Check")
+        return function(owner, a, b)
+          assert(owner == output)
+          mark("check:" .. tostring(a) .. "/" .. tostring(b))
+        end
+      end,
+      __newindex = function(_, key, value) store(key, value) end,
+    })
+    setfenv(Probe, env)
+    local a, b, c, d = Probe(output, input, 7, 11)
+    mark("return:" .. tostring(a) .. "/" .. tostring(b) .. "/" .. tostring(c) .. "/" .. tostring(d))
+    return table.concat(trace, ",")
+  "#;
+  for (left, right) in [
+    ("dst.first", "dst.second"),
+    ("Left", "Right"),
+    ("leftValue", "rightValue"),
+    ("dst.first", "Right"),
+    ("dst.first", "dst.first"),
+  ] {
+    for (first, second) in [
+      ("src.first", "src.second"),
+      ("left + 1", "right * 2"),
+      ("src.first", "right"),
+    ] {
+      for assignment in [
+        format!("{left}, {right} = {first}, {second}"),
+        format!("local a, b = {first}, {second}\n{right} = b\n{left} = a"),
+      ] {
+        let sample = format!(
+          r#"
+            local leftValue, rightValue = 0, 0
+            function Probe(dst, src, left, right)
+              if src.first then
+                {assignment}
+                Check(dst, left, right)
+              end
+              return leftValue, rightValue, left, right
+            end
+          "#,
+        );
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &[]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+
+  let sample = r#"
+    function Probe(dst, src, left, right)
+      dst.first, right = left, right
+      Check(dst, left, right)
+      return 0, 0, left, right
+    end
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
 fn retains_captured_receiver_across_consecutive_field_stores() -> Result<()> {
   let sample = r#"
     local styleState = {}
