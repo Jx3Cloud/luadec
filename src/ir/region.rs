@@ -123,14 +123,14 @@ impl Lift<'_> {
         *remaining = remaining.checked_sub(1)?;
       }
       if let Some(plan) = self
-        .repeat_regions
+        .loop_regions
         .get(&pc)
         .copied()
-        .filter(|plan| open.is_none() && plan.continuation <= end)
+        .filter(|plan| open.is_none() && plan.continuation() <= end)
       {
-        if let Some(stmt) = self.raise_repeat(plan, depth + 1) {
+        if let Some(stmt) = self.raise_loop(plan, depth + 1) {
           body.push(stmt);
-          pc = plan.continuation;
+          pc = plan.continuation();
           continue;
         }
       }

@@ -1,29 +1,40 @@
 //! Recover regions from basic-block control flow.
 mod cfg;
 mod dominators;
+mod loops;
 mod repeat;
 #[cfg(test)]
 mod tests;
+mod while_loop;
 
 use crate::bytecode::InstructionGraph;
-use crate::registers::Registers;
+use loops::LoopAnalysis;
 use std::collections::BTreeMap;
 
 pub(crate) use repeat::RepeatRegion;
+pub(crate) use while_loop::WhileRegion;
 
-pub(crate) fn recover_repeat_regions(
-  graph: &InstructionGraph<'_>,
-) -> BTreeMap<usize, RepeatRegion> {
-  // A closing jump goes backwards without writing registers. Straight-line
-  // functions can skip the block and dominance analyses.
-  if !graph.iter().any(|(pc, instruction)| {
-    matches!(instruction.flow.successors,
-      [Some((target, writes)), None] if target < pc && writes == Registers::EMPTY)
-  }) {
-    return BTreeMap::new();
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LoopRegion {
+  Repeat(RepeatRegion),
+  While(WhileRegion),
+}
+
+impl LoopRegion {
+  pub fn continuation(self) -> usize {
+    match self {
+      Self::Repeat(region) => region.continuation,
+      Self::While(region) => region.continuation,
+    }
   }
-  let Some(cfg) = cfg::ControlFlowGraph::build(graph) else {
+}
+
+pub(crate) fn recover_loop_regions(graph: &InstructionGraph<'_>) -> BTreeMap<usize, LoopRegion> {
+  let Some(analysis) = LoopAnalysis::build(graph) else {
     return BTreeMap::new();
   };
-  repeat::recover(&cfg)
+  let repeats = repeat::recover(&analysis).map(|region| (region.entry, LoopRegion::Repeat(region)));
+  let whiles =
+    while_loop::recover(&analysis).map(|region| (region.entry, LoopRegion::While(region)));
+  repeats.chain(whiles).collect()
 }
