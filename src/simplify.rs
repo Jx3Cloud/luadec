@@ -240,6 +240,31 @@ impl UseSite {
     }
   }
 
+  fn statement(&mut self, stmt: &mut Stmt) {
+    if let Stmt::Set(targets, values) = stmt {
+      if let ([Field(table, key)], [value]) = (targets.as_mut_slice(), values.as_mut_slice()) {
+        // SETTABLE reads native registers after the RHS. Computed table
+        // operands run before it. Preserve an earlier snapshot of a
+        // captured binding if the RHS can change it.
+        let table_reg = self.native_register(table);
+        let key_reg = self.native_register(key);
+        if self.delays_captured_read {
+          self.ordered &= (table_reg != Some(self.reg) || (key.inert() && value.inert()))
+            && (key_reg != Some(self.reg) || value.inert());
+        }
+        if table_reg.is_none() || table_reg == Some(self.reg) {
+          self.visit(table, 0);
+        }
+        if key_reg.is_none() || key_reg == Some(self.reg) {
+          self.visit(key, 0);
+        }
+        self.visit(value, 0);
+        return;
+      }
+    }
+    operands(stmt, |operand| self.visit(operand, 0));
+  }
+
   fn visit(&mut self, e: &mut Expr, level: usize) {
     if level > 55 {
       self.count = 2;
@@ -355,7 +380,7 @@ fn substitute_with_cells(
     ordered: true,
     replacement: None,
   };
-  operands(s, |e| site.visit(e, 0));
+  site.statement(s);
   let stable = value.inert() && value.reads() & captured == Live::EMPTY && !matches!(value, Up(_));
   if site.count != 1 || (!site.ordered && !stable) {
     return false;
@@ -382,7 +407,7 @@ fn substitute_with_cells(
     return false;
   }
   site.replacement = Some(value.clone());
-  operands(s, |e| site.visit(e, 0));
+  site.statement(s);
   true
 }
 pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) -> bool {

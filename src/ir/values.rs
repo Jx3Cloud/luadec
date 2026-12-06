@@ -274,11 +274,23 @@ impl Lift<'_> {
     let (27, dst, source, ..) = self.ins(test)? else {
       return None;
     };
+    let reads_choice = match self.ins(join) {
+      Some((30, register, 2, ..)) => register == dst,
+      // CONCAT starts its operand window above the source of the short
+      // circuit. That earlier binding was already reserved before Lua
+      // evaluated the concatenation's first operand.
+      Some((21, _, first, last, _)) => source < first && first < dst && dst <= last,
+      // The tested local sits between the table and the RHS result. The
+      // compiler copies its false value into the RHS instead of testing
+      // the same temporary that will supply the store.
+      Some((9, table, _, value, _)) => table < source && value == dst,
+      _ => false,
+    };
     (self.optimization == OptimizationLevel::Roundtrip
       && source < dst
       && join > test + 2
-      && matches!(self.ins(join), Some((30, register, 2, ..)) if register == dst))
-    .then_some(source)
+      && reads_choice)
+      .then_some(source)
   }
 
   // Recover a value expression from the true and false successors of each
@@ -339,9 +351,7 @@ impl Lift<'_> {
     {
       return None;
     }
-    let retained = single_test
-      .then(|| self.retained_testset_source(first, join))
-      .flatten();
+    let retained = self.retained_testset_source(first, join);
     let result = slot(dst);
     let keeps_old_value = tests.iter().any(|&(_, test, target)| {
       target == join && matches!(self.ins(test), Some((26, local, ..)) if local == dst)
@@ -364,10 +374,12 @@ impl Lift<'_> {
         {
           return None;
         }
-        (
-          retained.map_or(Expr::Reg(r), Expr::RetainedLocal),
-          sense != 0,
-        )
+        let operand = if test == first && retained == Some(r) {
+          Expr::RetainedLocal(r)
+        } else {
+          Expr::Reg(r)
+        };
+        (operand, sense != 0)
       } else {
         let base = if tail.is_some() && self.optimization == OptimizationLevel::Roundtrip {
           dst

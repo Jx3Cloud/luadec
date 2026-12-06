@@ -1,7 +1,7 @@
 //! Render structured IR in lexical scopes. A prototype with unstructured
 //! edges shares upvalue cells with its surrounding lexical functions.
 use crate::func::{Chunk, Constant, Layout};
-use crate::ir::{global_name, Capture, Expr, Node, Stmt, UnaryOp};
+use crate::ir::{binary, global_name, negate, Capture, Expr, Node, Stmt, UnaryOp};
 use crate::registers::Registers;
 use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
 use anyhow::{Context, Result};
@@ -18,7 +18,7 @@ struct Render<'a> {
   setlist: bool,
   legacy_args: bool,
   choices: Option<RenderChoices<'a>>,
-  scoped_initializers: Vec<RenderSite>,
+  scoped_initializers: Vec<*const Stmt>,
 }
 
 struct RenderChoices<'a> {
@@ -29,7 +29,16 @@ struct RenderChoices<'a> {
 // The statement stays in the same lifted tree for all trials. Changing an
 // enclosing layout can change which other choices the renderer encounters.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RenderSite(*const Stmt);
+pub(crate) struct RenderSite(*const Stmt, LayoutChoice);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutChoice {
+  Receiver,
+  ReturningLoop,
+  ReuseLocals,
+  ShortcutAssignment,
+  ShortcutReturn,
+}
 
 pub(crate) struct RenderChoice {
   pub site: RenderSite,
@@ -128,7 +137,7 @@ fn loop_scopes(mut body: &[Stmt], outer: Registers) -> Vec<(Registers, &[Stmt])>
 fn first_initializers(
   body: &[Stmt],
   slots: Registers,
-) -> impl Iterator<Item = (RenderSite, Registers)> + '_ {
+) -> impl Iterator<Item = (*const Stmt, Registers)> + '_ {
   body
     .iter()
     .scan(slots, |unseen, stmt| {
@@ -136,7 +145,7 @@ fn first_initializers(
         .local_initializer()
         .filter(|targets| *targets & !*unseen == Registers::EMPTY);
       *unseen &= !stmt.free_registers();
-      Some(initialized.map(|slots| (RenderSite(stmt), slots)))
+      Some(initialized.map(|slots| (std::ptr::from_ref(stmt), slots)))
     })
     .flatten()
 }
@@ -145,7 +154,7 @@ fn reused_locals(
   stmt: &Stmt,
   following: &[Stmt],
   needed: Registers,
-) -> Option<(Registers, Vec<RenderSite>)> {
+) -> Option<(Registers, Vec<*const Stmt>)> {
   if needed == Registers::EMPTY {
     return None;
   }
@@ -222,6 +231,69 @@ fn branch_arms(stmt: &Stmt) -> (Vec<(&Expr, &[Stmt])>, &[Stmt]) {
   }
 }
 
+fn logical_terms<'a>(value: &'a Expr, operator: &str, out: &mut Vec<&'a Expr>) {
+  if let Expr::Binary(op, left, right, _) = value {
+    if *op == operator {
+      logical_terms(left, operator, out);
+      logical_terms(right, operator, out);
+      return;
+    }
+  }
+  out.push(value);
+}
+
+fn shared_branch_value(stmt: &Stmt) -> Option<(usize, Expr)> {
+  fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
+    let [Stmt::Set(targets, values)] = arm else {
+      return None;
+    };
+    let ([Expr::Reg(dst) | Expr::RetainedLocal(dst)], [value]) =
+      (targets.as_slice(), values.as_slice())
+    else {
+      return None;
+    };
+    Some((*dst, value))
+  }
+  let Stmt::If(test, yes, no) = stmt else {
+    return None;
+  };
+  let (dst, yes) = assignment(yes)?;
+  let (other, no) = assignment(no)?;
+  if dst != other {
+    return None;
+  }
+  // A shared fallback can be reached directly or after evaluating a
+  // prefix of the other arm. Keep that prefix short-circuited by the test.
+  for (positive, extended, shared) in [(true, yes, no), (false, no, yes)] {
+    let Expr::Binary(operator @ ("or" | "and"), ..) = extended else {
+      continue;
+    };
+    let mut whole = Vec::new();
+    let mut suffix = Vec::new();
+    logical_terms(extended, operator, &mut whole);
+    logical_terms(shared, operator, &mut suffix);
+    if let Some((head, rest)) = whole
+      .strip_suffix(suffix.as_slice())
+      .and_then(<[_]>::split_first)
+    {
+      let prefix = rest.iter().fold((*head).clone(), |left, right| {
+        binary(operator, left, (*right).clone())
+      });
+      let gate = if (*operator == "or") == positive {
+        test.clone()
+      } else {
+        negate(test.clone())
+      };
+      let op = if *operator == "or" { "and" } else { "or" };
+      return Some((
+        dst,
+        binary(operator, binary(op, gate, prefix), shared.clone()),
+      ));
+    }
+  }
+  None
+}
+
 fn iterator_roles(n: &Node, iter: &[Expr]) -> &'static [&'static str] {
   let [Expr::Spread(call)] = iter else {
     return &[];
@@ -254,15 +326,15 @@ fn id_for(parent: &str, i: usize) -> String {
   format!("{parent}.{i}")
 }
 impl Render<'_> {
-  fn choose(&mut self, stmt: &Stmt, id: &str) -> Option<(usize, bool)> {
+  fn choose(&mut self, stmt: &Stmt, layout: LayoutChoice, id: &str) -> Option<usize> {
     let choices = self.choices.as_mut()?;
-    let site = RenderSite(stmt);
+    let site = RenderSite(stmt, layout);
     let index = choices.sites.len();
     choices.sites.push(RenderChoice {
       site,
       prototype: id.to_owned(),
     });
-    Some((index, choices.selected.contains(&site)))
+    choices.selected.contains(&site).then_some(index)
   }
 
   fn scope(&self, node: &Node, up: Vec<Binding>) -> Scope {
@@ -599,11 +671,14 @@ impl Render<'_> {
           break;
         }
       }
+      if self.shortcut_return(&body[index..], declared | n.captured, n, s, id, level)? {
+        break;
+      }
       let mut needed = stmt.free_registers() & !declared;
       let checkpoint = self.scoped_initializers.len();
       if self.choices.is_some() {
         if let Some((slots, initializers)) = reused_locals(stmt, &body[index + 1..], needed) {
-          if self.choose(stmt, id).is_some_and(|(_, selected)| selected) {
+          if self.choose(stmt, LayoutChoice::ReuseLocals, id).is_some() {
             needed &= !slots;
             self.scoped_initializers.extend(initializers);
           }
@@ -618,6 +693,37 @@ impl Render<'_> {
       self.scoped_initializers.truncate(checkpoint);
     }
     Ok(())
+  }
+  fn shortcut_return(
+    &mut self,
+    tail: &[Stmt],
+    occupied: Registers,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let [branch @ Stmt::If(..), Stmt::Return { values, .. }] = tail else {
+      return Ok(false);
+    };
+    let [Expr::Reg(ret) | Expr::RetainedLocal(ret)] = values.as_slice() else {
+      return Ok(false);
+    };
+    if self.choices.is_none() || occupied.contains(*ret) {
+      return Ok(false);
+    }
+    if let Some((dst, value)) = shared_branch_value(branch) {
+      if dst == *ret
+        && self
+          .choose(branch, LayoutChoice::ShortcutReturn, id)
+          .is_some()
+      {
+        let value = self.expr(&value, n, s, id, level)?;
+        self.line(level, &format!("return {value}"));
+        return Ok(true);
+      }
+    }
+    Ok(false)
   }
   fn returning_loop(
     &mut self,
@@ -654,9 +760,9 @@ impl Render<'_> {
       }
     }
     if pending != Registers::EMPTY
-      || !self
-        .choose(repeat, id)
-        .is_some_and(|(_, selected)| selected)
+      || self
+        .choose(repeat, LayoutChoice::ReturningLoop, id)
+        .is_none()
     {
       return Ok(false);
     }
@@ -869,18 +975,8 @@ impl Render<'_> {
     let Expr::Binary(op @ ("and" | "or"), _, _, _) = e else {
       return self.expr(e, n, s, id, d);
     };
-    fn terms<'a>(e: &'a Expr, op: &str, out: &mut Vec<&'a Expr>) {
-      if let Expr::Binary(inner, a, b, _) = e {
-        if *inner == op {
-          terms(a, op, out);
-          terms(b, op, out);
-          return;
-        }
-      }
-      out.push(e);
-    }
     let mut operands = Vec::new();
-    terms(e, op, &mut operands);
+    logical_terms(e, op, &mut operands);
     let last = operands.len() - 1;
     let parts = operands
       .into_iter()
@@ -920,10 +1016,10 @@ impl Render<'_> {
     use Expr::*;
     let text = match stmt {
       Stmt::Set(lhs, rhs) => {
-        let local = local || self.scoped_initializers.contains(&RenderSite(stmt));
+        let local = local || self.scoped_initializers.contains(&std::ptr::from_ref(stmt));
         if let ([Field(receiver, key)], [_]) = (lhs.as_slice(), rhs.as_slice()) {
           if matches!(receiver.as_ref(), Call(..) | Method(..) | Table { .. }) {
-            if let Some((index, true)) = self.choose(stmt, id) {
+            if let Some(index) = self.choose(stmt, LayoutChoice::Receiver, id) {
               let mut used = reserved_names(n);
               used.extend(s.regs.iter().chain(s.cells.values()).cloned());
               used.extend(s.up.iter().map(|b| b.name().to_owned()));
@@ -1022,6 +1118,19 @@ impl Render<'_> {
         )
       }
       Stmt::If(..) | Stmt::ElseIf(..) => {
+        if self.choices.is_some() {
+          if let Some((dst, value)) = shared_branch_value(stmt) {
+            if self
+              .choose(stmt, LayoutChoice::ShortcutAssignment, id)
+              .is_some()
+            {
+              let value = self.expr(&value, n, s, id, d)?;
+              let target = s.register(dst)?.read();
+              self.line(d, &format!("{target} = {value}"));
+              return Ok(());
+            }
+          }
+        }
         let (arms, tail) = branch_arms(stmt);
         for (index, (test, branch)) in arms.into_iter().enumerate() {
           let keyword = if index == 0 { "if" } else { "elseif" };

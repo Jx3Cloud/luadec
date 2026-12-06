@@ -4688,6 +4688,117 @@ fn retains_nil_groups_before_guards_and_mixed_call_results_in_loops() -> Result<
 }
 
 #[test]
+fn preserves_late_table_keys_and_early_snapshots() -> Result<()> {
+  let sample = r#"
+    local target
+    function Bind(value) target = value end
+
+    function Write(key, replacement, value)
+      local function update()
+        target = replacement
+        key = "changed"
+        return 17
+      end
+      target[key] = value or update()
+      return key
+    end
+
+    function WriteSnapshot(key, replacement)
+      local receiver, saved = target, key
+      local function update()
+        target = replacement
+        key = "changed"
+        return 23
+      end
+      receiver[saved] = update()
+      return key
+    end
+
+    function Prepare(object)
+      if not object.initialized and object.Init then
+        local ok = pcall(function() object:Init() end)
+        local ready = ok and object.point ~= nil
+        object.initialized = ready
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local before, after = {}, {}
+      Bind(before)
+      assert(Write("initial", after, false) == "changed")
+      assert(before.changed == 17 and before.initial == nil and next(after) == nil)
+      assert(Write("direct", before, 13) == "direct" and after.direct == 13)
+      Bind(before)
+      assert(WriteSnapshot("saved", after) == "changed")
+      assert(before.saved == 23 and before.changed == 17 and after.saved == nil)
+      local object = {Init = function(self) self.point = true end}
+      Prepare(object)
+      assert(object.initialized == true)
+      local broken = {Init = function() error("stopped") end}
+      Prepare(broken)
+      assert(broken.initialized == false)
+      return "ok"
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn solves_shared_short_circuit_fallbacks_and_retains_concat_operands() -> Result<()> {
+  let sample = r#"
+    local limit
+    function SetLimit(value) limit = value end
+
+    function Label(value, position)
+      return limit and (position or 0) < limit and "[" .. Format(value) .. "]" or ""
+    end
+
+    function Normalize(value)
+      return type(value) == "number" and Encode(limit and Special(value) or Default(value))
+        or type(value) ~= "string" and Format(value) or Quote(value)
+    end
+
+    function Join(prefix, value)
+      local ok, message = pcall(PrepareValue, value)
+      local fragment = ok and "(" .. message .. ")"
+      return prefix .. (fragment or Missing(value))
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    function Format(value) events[#events + 1] = "format"; return tostring(value) end
+    function Quote(value) events[#events + 1] = "quote"; return "'" .. value .. "'" end
+    function Special(value) events[#events + 1] = "special"; return value == 2 and "two" end
+    function Default(value) events[#events + 1] = "default"; return tostring(value) end
+    function Encode(value) events[#events + 1] = "encode"; return value ~= "two" and value end
+    function PrepareValue(value) events[#events + 1] = "prepare"; return assert(value) end
+    function Missing() events[#events + 1] = "missing"; return "missing" end
+    SetLimit(nil)
+    assert(Label("any") == "")
+    SetLimit(1)
+    assert(Label("yes") == "[yes]" and Label("no", 1) == "")
+    assert(Normalize(2) == "2" and Normalize(3) == "3")
+    assert(Normalize("text") == "'text'" and Normalize(true) == "true")
+    assert(Join("tag:", "value") == "tag:(value)" and Join("tag:", false) == "tag:missing")
+    return table.concat(events, ",")
+  "#;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let result = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(result.source)?;
+  assert!(result.solved, "{source}");
+  compare_executable(&chunk.main, &result.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn solves_branch_and_loop_locals_reused_by_later_bindings() -> Result<()> {
   let sample = r#"
     function Build(mode, load)
