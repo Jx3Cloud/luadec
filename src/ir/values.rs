@@ -2,7 +2,7 @@
 use super::guards::invert_guard;
 use super::{
   binary, boolean, entry_method_setup, negate, regs, retain_local_operand, Expr, Lift,
-  OptimizationLevel, Stmt,
+  LocalScopeEnd, OptimizationLevel, Stmt,
 };
 use crate::func::boolean::literal_boolean_tail;
 use crate::registers::{range, slot, Registers};
@@ -29,6 +29,76 @@ fn truthy_result_is_true(value: &Expr) -> bool {
 }
 
 impl Lift<'_> {
+  pub(super) fn scoped_field_assignment(
+    &self,
+    pc: usize,
+    end: usize,
+    first: usize,
+    last: usize,
+  ) -> Option<(usize, [Stmt; 2])> {
+    let count = last.checked_sub(first)? + 1;
+    let receiver = last + 1;
+    let limit = usize::from(self.f.signature[3]);
+    let (op, loaded, index, _, constant) = self.ins(pc + 1)?;
+    let source = match op {
+      4 if index < usize::from(self.f.signature[0]) => Expr::Up(index),
+      5 if constant < self.f.constants.len() => Expr::Global(constant),
+      _ => return None,
+    };
+    let copies = pc + 2 + count;
+    let after = copies + count - 1;
+    if count < 2 || loaded != receiver || receiver + count > limit || after > end {
+      return None;
+    }
+
+    // Each field is evaluated into a temporary above the receiver, except
+    // the last field, which can write directly into its destination.
+    let values = (0..count)
+      .map(|offset| {
+        let (6, dst, table, key, _) = self.ins(pc + 2 + offset)? else {
+          return None;
+        };
+        let expected = if offset + 1 == count {
+          last
+        } else {
+          receiver + 1 + offset
+        };
+        let constant = key.checked_sub(256)?;
+        (dst == expected && table == receiver && constant < self.f.constants.len()).then(|| {
+          Expr::Field(
+            Box::new(Expr::RetainedLocal(receiver)),
+            Box::new(Expr::K(constant)),
+          )
+        })
+      })
+      .collect::<Option<Vec<_>>>()?;
+    if !(first..last).rev().enumerate().all(|(offset, dst)| {
+      matches!(self.ins(copies + offset), Some((0, to, from, ..))
+        if to == dst && from == receiver + 1 + dst - first)
+    }) || self.live_at(after).contains(receiver)
+      || self.captured_at(pc) & range(first, receiver + count) != Registers::EMPTY
+      || self.has_external_entry(pc, after)
+    {
+      return None;
+    }
+
+    let reserve = Stmt::Set(
+      regs(first, count),
+      vec![Expr::RetainedLiteral(Box::new(Expr::Nil))],
+    );
+    let statements = vec![
+      Stmt::Set(vec![Expr::Reg(receiver)], vec![source]),
+      Stmt::Set((first..=last).map(Expr::RetainedLocal).collect(), values),
+    ];
+    Some((
+      after,
+      [
+        reserve,
+        Stmt::Locals(slot(receiver), statements, LocalScopeEnd::BeforeReuse),
+      ],
+    ))
+  }
+
   pub(super) fn method_before_capture(
     &mut self,
     start: usize,

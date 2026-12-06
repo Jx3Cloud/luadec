@@ -1272,12 +1272,20 @@ fn prepare_adjacent_locals(
     parameters: Live::below(base),
     ..*settings
   };
+  let local_destination = |target: &Expr| match target {
+    Reg(reg) => *reg >= base,
+    Field(receiver, _) => {
+      matches!(receiver.as_ref(), Reg(reg) | RetainedLocal(reg)
+        if *reg >= base && !open.contains(*reg))
+    }
+    _ => false,
+  };
   let prepare = |end| {
     let start = prefix[..end]
       .iter()
       .rposition(|stmt| {
         !matches!(stmt, Stmt::Set(to, values)
-          if to.iter().all(|left| matches!(left, Reg(reg) if *reg >= base))
+          if to.iter().all(local_destination)
             && (operand_captures(values) == Live::EMPTY
               || settings.optimization == OptimizationLevel::Roundtrip
                 && matches!(values.as_slice(), [Closure { .. }])
@@ -1476,7 +1484,7 @@ fn remove_implicit_break_closes(body: &mut Vec<Stmt>, bindings: Live) {
   }
 }
 
-fn split_nil_initializer_at_close(body: &mut Vec<Stmt>, close: usize) -> Option<()> {
+fn split_nil_initializer_at_close(body: &mut Vec<Stmt>, close: usize) -> Option<(usize, Live)> {
   let (prefix, tail) = body.split_at_mut(close);
   let [Stmt::Close {
     base,
@@ -1517,9 +1525,10 @@ fn split_nil_initializer_at_close(body: &mut Vec<Stmt>, close: usize) -> Option<
   // Lua coalesces consecutive nil declarations even when the upper
   // bindings belong to the scope ended by this CLOSE.
   let inner = targets.split_off(base - first);
+  let bindings = range(base, base + inner.len());
   *value = RetainedLiteral(Box::new(Nil));
   body.insert(initializer + 1, Stmt::Set(inner, vec![Nil]));
-  Some(())
+  Some((initializer + 1, bindings))
 }
 
 // Explicit closes can belong to a local block whose enclosing arm or loop
@@ -1554,9 +1563,10 @@ fn scope_closes(
     {
       break;
     }
-    if settings.optimization == OptimizationLevel::Roundtrip
-      && split_nil_initializer_at_close(body, close).is_some()
-    {
+    let nil_prefix = (settings.optimization == OptimizationLevel::Roundtrip)
+      .then(|| split_nil_initializer_at_close(body, close))
+      .flatten();
+    if nil_prefix.is_some() {
       close += 1;
       next += 1;
     }
@@ -1619,9 +1629,7 @@ fn scope_closes(
         })
         .map(|index| (index, vec![slots]))
     };
-    let start = (!in_iteration || slots.contains(*base))
-      .then(single)
-      .flatten();
+    let start = slots.contains(*base).then(single).flatten();
     let start = start.or_else(|| {
       (matches!(position, ClosePosition::Function)
         && new_captures(&prefix[capture]) & slots == slots)
@@ -1642,9 +1650,17 @@ fn scope_closes(
         Some((start, Vec::new()))
       })
       .or_else(single);
-    let Some((start, declarations)) = start else {
+    let Some((mut start, declarations)) = start else {
       continue;
     };
+    // A coalesced nil write can declare an uncaptured local below the
+    // captured bindings. Its scope still starts at the original CLOSE base.
+    let leading = nil_prefix.filter(|&(index, bindings)| {
+      index + 1 == start && bindings & (slots | outside) == Live::EMPTY
+    });
+    if let Some((index, _)) = leading {
+      start = index;
+    }
     let leaves_scope = if in_iteration {
       let mut captured = Live::EMPTY;
       let occupied_at = |index| {
@@ -1667,8 +1683,17 @@ fn scope_closes(
       continue;
     }
     let mut local: Vec<_> = body.drain(start..close).collect();
-    let mut declarations: Vec<_> = declarations.into_iter().enumerate().collect();
-    let shares_close = in_iteration || prepared.is_some();
+    let mut declarations: Vec<_> = leading
+      .map(|(_, bindings)| (0, bindings))
+      .into_iter()
+      .chain(
+        declarations
+          .into_iter()
+          .enumerate()
+          .map(|(offset, bindings)| (offset + usize::from(leading.is_some()), bindings)),
+      )
+      .collect();
+    let shares_close = in_iteration || prepared.is_some() || leading.is_some();
     if let Some(groups) = prepared {
       let mut original = local.into_iter();
       let mut cursor = start;

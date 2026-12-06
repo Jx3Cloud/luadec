@@ -204,6 +204,13 @@ fn reused_locals(
   if needed == Registers::EMPTY {
     return None;
   }
+  if let Stmt::Locals(_, body, _) = stmt {
+    // Closing a captured scope can also release uncaptured locals.
+    // A later independent initializer can give their slots new bindings.
+    let rebound = first_initializers(following, needed)
+      .fold(Registers::EMPTY, |slots, (_, binding)| slots | binding);
+    return lifetime::scope_rebindings(body, rebound);
+  }
   let reads = |values: &[Expr]| {
     values
       .iter()
@@ -2245,6 +2252,7 @@ impl Render<'_> {
     &mut self,
     body: &[Stmt],
     guards: usize,
+    local_tail: &[Stmt],
     n: &Node,
     s: &Scope,
     id: &str,
@@ -2256,7 +2264,7 @@ impl Render<'_> {
     let scope = self.block_statements(prefix, n, s, id, level, true)?;
     if let Stmt::Locals(slots, nested, _) = last {
       let (inner, rest) = self.local_bindings(*slots, nested, n, &scope, id, level)?;
-      return self.write_continuation_setup(rest, guards, n, &inner, id, level);
+      return self.write_continuation_setup(rest, guards, local_tail, n, &inner, id, level);
     }
     for (test, branch) in branch_arms(last).0.into_iter().take(guards) {
       let condition = self.condition(test, n, &scope, id, level)?;
@@ -2264,7 +2272,7 @@ impl Render<'_> {
       self.write_exiting_branch(branch, n, &scope, id, level + 1, true)?;
       self.line(level, "end");
     }
-    Ok(())
+    self.branch(local_tail, n, &scope, id, level)
   }
 
   fn render_shared_continuation(
@@ -2278,7 +2286,7 @@ impl Render<'_> {
     let Some(shared) = continuation::find(stmt, n.captured) else {
       return Ok(false);
     };
-    if shared.local_guards == 1 {
+    if shared.local_guards == 1 && shared.local_tail.is_empty() {
       let (guard, setup) = shared.arms[shared.setup_arm];
       if let [nested] = setup {
         if let Some(&(test, branch)) = branch_arms(nested).0.first() {
@@ -2319,7 +2327,15 @@ impl Render<'_> {
       let condition = self.condition(test, n, s, id, inner)?;
       self.line(inner, &format!("if {condition} then"));
       if index == shared.setup_arm {
-        self.write_continuation_setup(branch, shared.local_guards, n, s, id, inner + 1)?;
+        self.write_continuation_setup(
+          branch,
+          shared.local_guards,
+          shared.local_tail,
+          n,
+          s,
+          id,
+          inner + 1,
+        )?;
       } else {
         self.write_exiting_branch(
           branch,

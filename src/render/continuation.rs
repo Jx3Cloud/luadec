@@ -9,6 +9,7 @@ pub(super) struct SharedContinuation<'a> {
   pub otherwise: &'a [Stmt],
   pub setup_arm: usize,
   pub local_guards: usize,
+  pub local_tail: &'a [Stmt],
 }
 
 pub(super) fn empty(body: &[Stmt]) -> bool {
@@ -50,8 +51,19 @@ pub(super) fn find(stmt: &Stmt, captured: Registers) -> Option<SharedContinuatio
     let Some(local) = inside.strip_suffix(shared) else {
       continue;
     };
+    let local_tail = if nested_tail == otherwise || empty(nested_tail) && empty(otherwise) {
+      &[][..]
+    } else if shared.is_empty() {
+      // The nested arm can do its own work before falling through to
+      // the shared tail, provided there are no intervening shared tests.
+      let Some(prefix) = nested_tail.strip_suffix(otherwise) else {
+        continue;
+      };
+      prefix
+    } else {
+      continue;
+    };
     if local.is_empty()
-      || (nested_tail != otherwise && !(empty(nested_tail) && empty(otherwise)))
       || shadowed & captured != Registers::EMPTY
       || has_free_break(std::slice::from_ref(stmt))
     {
@@ -73,6 +85,7 @@ pub(super) fn find(stmt: &Stmt, captured: Registers) -> Option<SharedContinuatio
         otherwise,
         setup_arm,
         local_guards: local.len(),
+        local_tail,
       });
     }
   }

@@ -395,6 +395,182 @@ fn solver_shares_nested_loop_breaks_after_setup() -> Result<()> {
 }
 
 #[test]
+fn scoped_field_assignments_release_receivers_and_keep_close_bases() -> Result<()> {
+  let sample = r#"
+    local backing = Fallback
+    function Recover()
+      Note("begin")
+      local first, second
+      do
+        local receiver = Primary
+        first, second = receiver.left, receiver.right
+      end
+      local third, fourth, fifth
+      do
+        local receiver = backing
+        third, fourth, fifth = receiver.left, receiver.middle, receiver.right
+      end
+      local output
+      do
+        local temporary
+        local base = {first, second, third, fourth, fifth}
+        temporary = Make(base, function() return base end)
+        base.owner = temporary
+        output = temporary
+      end
+      return {value = output, first = first}
+    end
+  "#;
+  let setup = r#"
+    trace = {}
+    function Note(event) trace[#trace + 1] = event end
+    local function source(prefix)
+      return setmetatable({}, {__index = function(_, key)
+        local value = prefix .. "." .. key
+        Note(value)
+        return value
+      end})
+    end
+    Primary = source("primary")
+    Fallback = source("fallback")
+    function Make(base, read)
+      assert(read() == base and #base == 5)
+      Note("construct")
+      return {read = read}
+    end
+  "#;
+  let exercise = r#"
+    local output = Recover()
+    local base = output.value.read()
+    assert(base.owner == output.value and base[1] == output.first)
+    assert(table.concat(base, ",") == "primary.left,primary.right,fallback.left,fallback.middle,fallback.right")
+    return table.concat(trace, ",")
+  "#;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let expected =
+    "begin,primary.left,primary.right,fallback.left,fallback.middle,fallback.right,construct";
+  for optimization in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+    let mut source = Vec::new();
+    reconstruct_with_optimization(&chunk, &mut source, optimization)?;
+    let vm = Lua::new();
+    vm.load(setup).exec()?;
+    vm.load(&source).exec()?;
+    assert_eq!(vm.load(exercise).eval::<String>()?, expected);
+  }
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn solver_reuses_a_continuation_after_branch_local_updates() -> Result<()> {
+  let sample = r#"
+    function Scan(source, skip, emit)
+      local pos = 0
+      for _, value in ipairs(source) do
+        local continued = false
+        repeat
+          pos = pos + 1
+          if skip then
+            if pos <= skip then
+              continued = true
+              break
+            end
+            skip = nil
+          end
+          if value == "stop" then
+            return "done"
+          end
+          emit(value)
+          continued = true
+        until true
+        if not continued then
+          break
+        end
+      end
+      return "end"
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function emit(value) trace[#trace + 1] = value end
+    assert(Scan({"stop", "discard", "kept", "stop", "unreachable"}, 2, emit) == "done")
+    assert(Scan({"first", "second"}, nil, emit) == "end")
+    assert(Scan({"unseen"}, 2, emit) == "end")
+    local result = table.concat(trace, ",")
+    assert(result == "kept,first,second")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
+  assert_eq!(run(source.as_bytes(), exercise)?, run(&original, exercise)?);
+  Ok(())
+}
+
+#[test]
+fn solver_rebinds_a_register_after_its_closure_scope_ends() -> Result<()> {
+  let sample = r#"
+    local read, write
+    do
+      local first = Open("first")
+      local second = Open("second")
+      read = function(key) return first[key], second[key] end
+      write = function(key, value) second[key] = value; return first[key] end
+      local function reset()
+        first.value, second.value = nil, nil
+      end
+      Register(reset)
+    end
+    local flags = { enabled = true }
+    local function format(value) return tostring(value) end
+    local current
+    function Exchange(key, value)
+      local previous = current
+      current = value
+      return flags.enabled, format(previous), write(key, value), read(key)
+    end
+  "#;
+  let setup = r#"
+    function Open(name)
+      return {value = name}
+    end
+    function Register(reset)
+      Reset = reset
+    end
+  "#;
+  let exercise = r#"
+    local active, previous, written, first, second = Exchange("value", "new")
+    assert(active and previous == "nil" and written == "first" and first == "first" and second == "new")
+    Reset()
+    active, previous, written, first, second = Exchange("value", "later")
+    assert(active and previous == "new" and written == nil and first == nil and second == "later")
+    return previous
+  "#;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
+  let vm = Lua::new();
+  vm.load(setup).exec()?;
+  vm.load(&source).exec()?;
+  assert_eq!(vm.load(exercise).eval::<String>()?, "new");
+  Ok(())
+}
+
+#[test]
 fn retains_captured_table_receiver_below_later_calls() -> Result<()> {
   let sample = r#"
     local styleState = {}

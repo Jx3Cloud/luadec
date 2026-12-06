@@ -2495,6 +2495,13 @@ impl<'a> Lift<'a> {
       if open.is_some() && !(matches!(op, 28..=30 | 34) && b == 0) {
         return None;
       }
+      if self.optimization == OptimizationLevel::Roundtrip && op == 3 && a < b {
+        if let Some((after, assignment)) = self.scoped_field_assignment(pc, end, a, b) {
+          body.extend(assignment);
+          pc = after;
+          continue;
+        }
+      }
       if self.optimization == OptimizationLevel::Roundtrip
         && op == 22
         && !loop_exit.is_some_and(|exit| self.target(pc).map(local_target) == Some(exit))
