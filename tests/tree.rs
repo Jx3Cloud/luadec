@@ -395,11 +395,17 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
       local result = Resolve(key)
       peer:Check(result)
     end
-    function Paired(receiver, peer, key)
+    function Interacting(receiver, peer, key)
       local first = receiver:Lookup('first')
       first.kind = key
+      do
+        local scoped = receiver:Lookup('scoped')
+        scoped.kind = key
+      end
       local second = receiver:Lookup('second')
       second.kind = key
+      local third = receiver:Lookup('third')
+      third.kind = key
       peer:Check(key)
     end
   "#,
@@ -446,6 +452,13 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
     .output()?;
   assert!(directory.status.success(), "{:?}", directory.stderr);
   assert_eq!(fs::read(output.join("receivers.luac"))?, source.stdout);
+  let rendered = std::str::from_utf8(&source.stdout)?;
+  let interacting = rendered.split("function Interacting").nth(1).unwrap();
+  assert_eq!(
+    interacting.matches("local receiver").count(),
+    3,
+    "{interacting}"
+  );
   let rebuilt = Chunk::decode(&lua.load(&source.stdout).into_function()?.dump(true))?;
   fn same_function(
     a: &luadec::func::Function,

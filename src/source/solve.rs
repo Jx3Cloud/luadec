@@ -3,7 +3,7 @@ use crate::func::{Chunk, Function};
 use crate::ir::Node;
 use crate::render::write_node;
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 const COMPILATION_BUDGET: usize = 32;
 
@@ -35,6 +35,21 @@ fn differing_functions(original: &Function, compiled: &Function) -> HashSet<Stri
   let mut differences = HashSet::new();
   visit(original, compiled, "0", &mut differences);
   differences
+}
+
+/// Enumerate assignments in order of increasing changes to the default layout.
+fn layouts(sites: usize) -> impl Iterator<Item = Vec<usize>> {
+  (1..=sites).flat_map(move |count| {
+    std::iter::successors(Some((0..count).collect::<Vec<_>>()), move |layout| {
+      let last = (0..count).rfind(|&index| layout[index] < sites - count + index)?;
+      let mut next = layout.clone();
+      let start = next[last] + 1;
+      for (position, slot) in next[last..].iter_mut().enumerate() {
+        *slot = start + position;
+      }
+      Some(next)
+    })
+  })
 }
 
 /// Search the renderer's declaration choices against an executable roundtrip.
@@ -92,32 +107,24 @@ pub fn solve_roundtrip(
       }
     }
   }
+  // A receiver declaration changes register allocation in its enclosing
+  // prototype. Combine the declarations within that prototype and retain
+  // choices only while all previously exact prototypes remain exact.
+  let mut groups = BTreeMap::<_, Vec<_>>::new();
+  for (index, prototype) in prototypes.iter().enumerate() {
+    if differences.contains(prototype) {
+      groups.entry(prototype).or_default().push(index);
+    }
+  }
   let mut selected = Vec::new();
-  while !differences.is_empty() && result.attempts < COMPILATION_BUDGET {
-    let eligible: Vec<_> = prototypes
-      .iter()
-      .enumerate()
-      .filter(|(index, path)| differences.contains(*path) && !selected.contains(index))
-      .map(|(index, _)| index)
-      .collect();
-    // Most sites can be decided individually. Try pairs in the same function
-    // too, since an earlier declaration can shift the later allocation.
-    let singles = eligible.iter().map(|&index| vec![index]);
-    let prototypes = &prototypes;
-    let pairs = eligible.iter().enumerate().flat_map(|(at, &first)| {
-      eligible[at + 1..]
-        .iter()
-        .copied()
-        .filter(move |&second| prototypes[first] == prototypes[second])
-        .map(move |second| vec![first, second])
-    });
+  for (prototype, sites) in groups {
+    if !differences.contains(prototype) {
+      continue;
+    }
     let mut improved = None;
-    for choices in singles
-      .chain(pairs)
-      .take(COMPILATION_BUDGET - result.attempts)
-    {
+    for choices in layouts(sites.len()).take(COMPILATION_BUDGET - result.attempts) {
       let mut trial = selected.clone();
-      trial.extend(choices);
+      trial.extend(choices.into_iter().map(|position| sites[position]));
       let mut source = Vec::new();
       write_node(original.layout, &root, &mut source, Some(&trial))?;
       result.attempts += 1;
@@ -136,13 +143,13 @@ pub fn solve_roundtrip(
           solved: true,
         });
       }
-      if next.len() < differences.len() && next.is_subset(&differences) {
+      if !next.contains(prototype) && next.is_subset(&differences) {
         improved = Some((trial, next));
         break;
       }
     }
     let Some((next_choices, next_differences)) = improved else {
-      break;
+      return Ok(result);
     };
     selected = next_choices;
     differences = next_differences;

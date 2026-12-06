@@ -43,7 +43,7 @@ Use `--roundtrip-details` to locate differences by prototype path. Paths such as
 
 Add `--compare-ir` to include an `ir` field with indexed and resolved comparisons of the renderer input. The resolved comparison looks up constants by value and skips stack ceilings and `CLOSE` instruction addresses. Both comparisons preserve register numbers, scopes and captures. `first_difference` gives the first prototype that differs in the resolved comparison.
 
-Add `--solve` at `-O0` to search layout choices with the selected compiler. The renderer can keep a computed field receiver in a local or combine staged stores into a parallel assignment before a return. The search uses up to 32 additional compilations per chunk. It emits a new source form only after an exact executable roundtrip, and uses ordinary reconstruction when the search finds no exact candidate. Roundtrip reports include the search attempt count and whether it found a new exact form.
+Add `--solve` at `-O0` to search layout choices with the selected compiler. The renderer can keep a computed field receiver in a local or combine staged stores into a parallel assignment before a return. It tries combinations of receiver declarations within each function, starting with the fewest changes. The search uses up to 32 additional compilations per chunk. It emits a new source form only after an exact executable roundtrip, and uses ordinary reconstruction when the search finds no exact candidate. Roundtrip reports include the search attempt count and whether it found a new exact form.
 
 ```sh
 target/release/luadec -O0 --source --solve \
