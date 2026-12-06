@@ -6,6 +6,7 @@ use anyhow::Result;
 use std::collections::{BTreeMap, HashSet};
 
 const COMPILATION_BUDGET: usize = 32;
+const RENDER_BUDGET: usize = 4 * COMPILATION_BUDGET;
 
 pub struct SolvedSource {
   pub source: Vec<u8>,
@@ -121,41 +122,52 @@ pub fn solve_roundtrip(
     }
   }
   let mut selected = Vec::new();
+  let mut renders = 0;
   for (prototype, sites) in groups {
-    if result.attempts == COMPILATION_BUDGET {
+    if result.attempts == COMPILATION_BUDGET || renders == RENDER_BUDGET {
       break;
     }
     if !differences.contains(prototype) {
       continue;
     }
+    // Several selections can render the same source when one choice hides
+    // another. Retry that source only if the acceptance target changes.
+    let mut seen = HashSet::new();
     let mut improved = None;
-    for choices in layouts(sites.len()).take(COMPILATION_BUDGET - result.attempts) {
+    for choices in layouts(sites.len()).take(RENDER_BUDGET - renders) {
+      if result.attempts == COMPILATION_BUDGET {
+        break;
+      }
+      renders += 1;
       let mut trial = selected.clone();
       trial.extend(choices.into_iter().map(|position| sites[position]));
       let mut source = Vec::new();
       write_node(original.layout, &root, &mut source, Some(&trial))?;
+      if source == result.source || seen.contains(&source) {
+        continue;
+      }
       result.attempts += 1;
-      let Ok(compiled) = compile(&source) else {
-        continue;
-      };
-      if number_model(original) != number_model(&compiled) {
-        continue;
+      if let Some(compiled) = compile(&source)
+        .ok()
+        .filter(|chunk| number_model(original) == number_model(chunk))
+      {
+        let next = differing_functions(&original.main, &compiled.main);
+        if next.is_empty() {
+          return Ok(SolvedSource {
+            source,
+            compiled,
+            attempts: result.attempts,
+            solved: true,
+          });
+        }
+        if !next.contains(prototype) && next.is_subset(&differences) {
+          result.source = source;
+          result.compiled = compiled;
+          improved = Some((trial, next));
+          break;
+        }
       }
-      let next = differing_functions(&original.main, &compiled.main);
-      if next.is_empty() {
-        return Ok(SolvedSource {
-          source,
-          compiled,
-          attempts: result.attempts,
-          solved: true,
-        });
-      }
-      if !next.contains(prototype) && next.is_subset(&differences) {
-        result.source = source;
-        result.compiled = compiled;
-        improved = Some((trial, next));
-        break;
-      }
+      seen.insert(source);
     }
     if let Some((next_choices, next_differences)) = improved {
       selected = next_choices;

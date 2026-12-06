@@ -291,6 +291,81 @@ fn solver_groups_boolean_guards_that_store_the_same_value() -> Result<()> {
 }
 
 #[test]
+fn solver_compiles_each_rendered_guard_once() -> Result<()> {
+  let lua = Lua::new();
+  let sample = r#"
+    function Select(source, text)
+      local result = false
+      if not source or not text or text == "" then
+        result = true
+      else
+        result = Lookup(source, text)
+      end
+      return result
+    end
+  "#;
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(true))?;
+  // Exhaust the layout choices even after finding the original guard.
+  chunk.main.children[0]
+    .constants
+    .push(Constant::String(b"unused constant".to_vec()));
+  let mut tried = std::collections::HashSet::new();
+  let result = solve_roundtrip(&chunk, |source| {
+    assert!(
+      tried.insert(source.to_vec()),
+      "{}",
+      String::from_utf8_lossy(source)
+    );
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  assert!(!result.solved);
+  assert!(result.attempts >= 2);
+  assert_eq!(tried.len(), result.attempts + 1);
+  Ok(())
+}
+
+#[test]
+fn solver_prepares_array_values_before_the_returned_constructor() -> Result<()> {
+  let sample = r#"
+    function Prepared(read, input)
+      local first = read("first")
+      local second = read("second")
+      local last = input + 1
+      return { first, second, last }
+    end
+
+    function Inline(read)
+      return { read("first"), read("second") }
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function read(name)
+      trace[#trace + 1] = name
+      if name == "first" then return nil, "discarded" end
+      return false, "extra"
+    end
+    local prepared = Prepared(read, 41)
+    assert(prepared[1] == nil and prepared[2] == false and prepared[3] == 42)
+    local inline = Inline(read)
+    assert(inline[1] == nil and inline[2] == false and inline[3] == "extra")
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let result = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(result.source)?;
+  assert!(result.solved, "{source}");
+  compare_executable(&chunk.main, &result.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn solver_shares_early_returns_across_nested_guards() -> Result<()> {
   let sample = r#"
     function Apply(record, mode)

@@ -51,6 +51,7 @@ enum LayoutChoice {
   MaterializeFallback(usize),
   Receiver,
   ReturnLocal,
+  ReturnedArray,
   ReturningLoop,
   RetainGuardOperand(usize, usize, bool, usize),
   ContinueGuard(bool, usize),
@@ -2448,6 +2449,49 @@ impl Render<'_> {
     Ok(())
   }
 
+  fn render_returned_array(
+    &mut self,
+    stmt: &Stmt,
+    dst: usize,
+    value: &Expr,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let Expr::Table { base, fields, .. } = value else {
+      return Ok(false);
+    };
+    if *base != dst || fields.is_empty() {
+      return Ok(false);
+    }
+    let Some(first) = operand::returned_array_base(&n.f.code, dst, fields.len()) else {
+      return Ok(false);
+    };
+    let locals = s.locals | n.cells;
+    let staged = range(first, dst);
+    if locals != Registers::below(first)
+      || n.captured & staged != Registers::EMPTY
+      || fields.iter().any(|(key, item)| {
+        key.is_some()
+          || matches!(item, Expr::Spread(_))
+          || item.reads() & !locals != Registers::EMPTY
+      })
+      || self.choose(stmt, LayoutChoice::ReturnedArray, id).is_none()
+    {
+      return Ok(false);
+    }
+    let mut names = Vec::with_capacity(fields.len());
+    for (slot, (_, item)) in (first..dst).zip(fields) {
+      let name = s.register(slot)?.read();
+      let initializer = self.expr(item, n, s, id, level)?;
+      self.line(level, &format!("local {name} = {initializer}"));
+      names.push(name);
+    }
+    self.line(level, &format!("return {{ {} }}", names.join(", ")));
+    Ok(true)
+  }
+
   fn render_fallback_consumer(
     &mut self,
     stmt: &Stmt,
@@ -2675,6 +2719,9 @@ impl Render<'_> {
         }
         if let (Some(dst), [value]) = (base, v.as_slice()) {
           if self.choices.is_some() {
+            if self.render_returned_array(stmt, *dst, value, n, s, id, d)? {
+              return Ok(());
+            }
             if let Some(coerced) = whole_boolean(
               value,
               *dst,

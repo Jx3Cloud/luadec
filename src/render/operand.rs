@@ -47,6 +47,23 @@ fn expression_base(value: &Expr) -> Option<usize> {
   }
 }
 
+pub(super) fn returned_array_base(code: &[u32], table: usize, count: usize) -> Option<usize> {
+  let first = table.checked_sub(count)?;
+  // A constructor that copies a contiguous block of older values into its
+  // list slots was evaluated after those values were prepared.
+  code
+    .windows(count + 3)
+    .any(|words| {
+      matches!(fields(words[0]), (10, dst, _, 0, _) if dst == table)
+        && matches!(fields(words[count + 1]), (34, dst, len, 1, _) if dst == table && len == count)
+        && matches!(fields(words[count + 2]), (30, dst, 2, ..) if dst == table)
+        && words[1..=count].iter().enumerate().all(|(index, &word)| {
+          matches!(fields(word), (0, dst, src, ..) if dst == table + 1 + index && src == first + index)
+        })
+    })
+    .then_some(first)
+}
+
 fn stores_value(word: u32, target: &Expr, source: usize) -> bool {
   match (fields(word), target) {
     ((0, a, b, ..), Expr::Reg(dst) | Expr::RetainedLocal(dst)) => a == *dst && b == source,
