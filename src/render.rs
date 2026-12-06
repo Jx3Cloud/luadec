@@ -1,5 +1,6 @@
 //! Render structured IR in lexical scopes. A prototype with unstructured
 //! edges shares upvalue cells with its surrounding lexical functions.
+mod continuation;
 mod fallback;
 mod operand;
 
@@ -50,6 +51,8 @@ enum LayoutChoice {
   RetainGuardOperand(usize, bool, usize),
   RetainOperand(usize),
   ReuseLocals,
+  SharedContinuation(bool),
+  SharedContinuationGuard,
   SharedGuard,
   SharedGuardSwapped,
   SharedTerminalElse,
@@ -1854,6 +1857,118 @@ impl Render<'_> {
     Ok(())
   }
 
+  fn write_exiting_branch(
+    &mut self,
+    branch: &[Stmt],
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+    exit: bool,
+  ) -> Result<()> {
+    self.branch(branch, n, s, id, level)?;
+    if exit && !continuation::terminal_return(branch) {
+      self.line(level, "break");
+    }
+    Ok(())
+  }
+
+  fn write_continuation_setup(
+    &mut self,
+    body: &[Stmt],
+    guards: usize,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<()> {
+    let (last, prefix) = body
+      .split_last()
+      .context("empty shared continuation setup")?;
+    let scope = self.block_statements(prefix, n, s, id, level, true)?;
+    if let Stmt::Locals(slots, nested, _) = last {
+      let (inner, rest) = self.local_bindings(*slots, nested, n, &scope, id, level)?;
+      return self.write_continuation_setup(rest, guards, n, &inner, id, level);
+    }
+    for (test, branch) in branch_arms(last).0.into_iter().take(guards) {
+      let condition = self.condition(test, n, &scope, id, level)?;
+      self.line(level, &format!("if {condition} then"));
+      self.write_exiting_branch(branch, n, &scope, id, level + 1, true)?;
+      self.line(level, "end");
+    }
+    Ok(())
+  }
+
+  fn render_shared_continuation(
+    &mut self,
+    stmt: &Stmt,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let Some(shared) = continuation::find(stmt, n.captured) else {
+      return Ok(false);
+    };
+    if shared.local_guards == 1 {
+      let (guard, setup) = shared.arms[shared.setup_arm];
+      if let [nested] = setup {
+        if let Some(&(test, branch)) = branch_arms(nested).0.first() {
+          if self
+            .choose(stmt, LayoutChoice::SharedContinuationGuard, id)
+            .is_some()
+          {
+            let condition = binary("and", guard.clone(), test.clone());
+            let arms = shared.arms.into_iter().enumerate().map(|(index, arm)| {
+              if index == shared.setup_arm {
+                (&condition, branch)
+              } else {
+                arm
+              }
+            });
+            self.write_if(arms, shared.otherwise, n, s, id, level)?;
+            return Ok(true);
+          }
+        }
+      }
+    }
+    let explicit_exit = self
+      .choose(stmt, LayoutChoice::SharedContinuation(true), id)
+      .is_some();
+    let implicit_exit = continuation::empty(shared.otherwise)
+      && self
+        .choose(stmt, LayoutChoice::SharedContinuation(false), id)
+        .is_some();
+    if !explicit_exit && !implicit_exit {
+      return Ok(false);
+    }
+    // Each successful arm skips the rest of the tests. Branch-local setup
+    // can still fall through to the single copy of the shared continuation.
+    self.line(level, "repeat");
+    let inner = level + 1;
+    let count = shared.arms.len();
+    for (index, (test, branch)) in shared.arms.into_iter().enumerate() {
+      let condition = self.condition(test, n, s, id, inner)?;
+      self.line(inner, &format!("if {condition} then"));
+      if index == shared.setup_arm {
+        self.write_continuation_setup(branch, shared.local_guards, n, s, id, inner + 1)?;
+      } else {
+        self.write_exiting_branch(
+          branch,
+          n,
+          s,
+          id,
+          inner + 1,
+          explicit_exit || index + 1 < count,
+        )?;
+      }
+      self.line(inner, "end");
+    }
+    self.branch(shared.otherwise, n, s, id, inner)?;
+    self.line(level, "until true");
+    Ok(true)
+  }
+
   fn render_retained_operand(
     &mut self,
     tail: &[Stmt],
@@ -2160,6 +2275,9 @@ impl Render<'_> {
       Stmt::If(..) | Stmt::ElseIf(..) => {
         if self.choices.is_some() {
           if self.render_guard_local(stmt, n, s, id, d)? {
+            return Ok(());
+          }
+          if self.render_shared_continuation(stmt, n, s, id, d)? {
             return Ok(());
           }
           if let Some((dst, value)) = shared_branch_value(stmt) {

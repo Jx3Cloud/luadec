@@ -5015,6 +5015,121 @@ fn solves_materialized_lookups_and_explicit_value_branches() -> Result<()> {
 }
 
 #[test]
+fn solves_shared_guard_continuations_once() -> Result<()> {
+  let sample = r#"
+    function Decide(config, probe, record)
+      local blocked = false
+      repeat
+        if probe("first") then
+          blocked = true
+          break
+        end
+        if probe("setup") then
+          local restricted = config.version == "locked" or config.version == "legacy"
+          local available = probe("available")
+          if restricted or not available then
+            blocked = true
+            break
+          end
+        end
+        if probe("shared") then
+          blocked = true
+          break
+        end
+        if probe("last") then
+          blocked = true
+          break
+        end
+        record("fallback")
+      until true
+      if blocked then record("blocked") end
+      return blocked
+    end
+
+    function Check(rule, observe)
+      local stopped = false
+      repeat
+        if rule("check setup") then
+          local restricted = rule("restricted")
+          local active = rule("active")
+          if restricted or not active then
+            stopped = true
+            break
+          end
+        end
+        if rule("check shared") then
+          stopped = true
+        end
+      until true
+      if not stopped then observe("clear") end
+      return stopped
+    end
+  "#;
+  let exercise = r#"
+    local function trace(settings, version, check)
+      local events = {}
+      local config = setmetatable({}, {
+        __index = function(_, key)
+          events[#events + 1] = key
+          return version
+        end,
+      })
+      local function probe(key)
+        events[#events + 1] = key
+        return settings[key]
+      end
+      local function record(event) events[#events + 1] = event end
+      local result
+      if check then
+        result = Check(probe, record)
+      else
+        result = Decide(config, probe, record)
+      end
+      return (result and "blocked:" or "open:") .. table.concat(events, ",")
+    end
+    local results = {
+      trace({first = true}, "open"),
+      trace({setup = true, available = true}, "locked"),
+      trace({setup = true, available = true, shared = true}, "open"),
+      trace({last = true}, "open"),
+      trace({setup = true, available = true}, "open"),
+      trace({["check setup"] = 0, active = true}, "open", true),
+      trace({["check setup"] = true, restricted = true, active = true}, "open", true),
+    }
+    assert(results[1] == "blocked:first,blocked")
+    assert(results[2] == "blocked:first,setup,version,available,blocked")
+    assert(results[3] == "blocked:first,setup,version,version,available,shared,blocked")
+    assert(results[4] == "blocked:first,setup,shared,last,blocked")
+    assert(results[5] == "open:first,setup,version,version,available,shared,last,fallback")
+    assert(results[6] == "open:check setup,restricted,active,check shared,clear")
+    assert(results[7] == "blocked:check setup,restricted,active")
+    return table.concat(results, "|")
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let foreign = Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..chunk.layout
+  };
+  let input = Chunk::decode(&chunk.encode(foreign)?)?;
+  let solved = solve_roundtrip(&input, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  assert_eq!(source.matches("\"shared\"").count(), 1, "{source}");
+  assert_eq!(source.matches("\"check shared\"").count(), 1, "{source}");
+  compare_executable(&input.main, &solved.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
 fn solves_locals_retained_across_adjacent_statements() -> Result<()> {
   let sample = r#"
     function BeforeCall(read, publish, key, enabled)
