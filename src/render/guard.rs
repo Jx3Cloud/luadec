@@ -1,10 +1,73 @@
 //! Match original guard operands to the instructions that allocate them.
 
-use super::{comparison_opcode, register_or_constant, Materialization};
+use super::{comparison_opcode, fits_expression, register_or_constant, Materialization};
 use crate::func::boolean::jump_target;
-use crate::ir::{binary, Expr, Node, UnaryOp};
+use crate::ir::{binary, invert_guard, Expr, Node, Stmt, UnaryOp};
 use crate::registers::{slot, Registers};
 use crate::source::fields;
+
+pub(super) fn shared_return(stmt: &Stmt) -> Option<(Expr, &[Stmt])> {
+  // Every branch either returns the same values, falls through, or tests
+  // another condition. Rebuild only paths that can test each operand once.
+  fn exit_condition(body: &[Stmt], exit: &[Stmt], depth: usize) -> Option<Expr> {
+    if depth == 0 {
+      return None;
+    }
+    let [Stmt::If(test, yes, no)] = body else {
+      return None;
+    };
+    let negate = || invert_guard(test.clone());
+    match (yes.as_slice(), no.as_slice()) {
+      (yes, []) if yes == exit => Some(test.clone()),
+      ([], no) if no == exit => Some(negate()),
+      (yes, []) => Some(binary(
+        "and",
+        test.clone(),
+        exit_condition(yes, exit, depth - 1)?,
+      )),
+      ([], no) => Some(binary(
+        "and",
+        negate(),
+        exit_condition(no, exit, depth - 1)?,
+      )),
+      (yes, no) if yes == exit => Some(binary(
+        "or",
+        test.clone(),
+        exit_condition(no, exit, depth - 1)?,
+      )),
+      (yes, no) if no == exit => Some(binary(
+        "or",
+        negate(),
+        exit_condition(yes, exit, depth - 1)?,
+      )),
+      _ => None,
+    }
+  }
+
+  let Stmt::If(test, yes, no) = stmt else {
+    return None;
+  };
+  let (prefix, nested, exit) = match (yes.as_slice(), no.as_slice()) {
+    (exit @ [Stmt::Return { .. }], [Stmt::If(..)]) => (test.clone(), no.as_slice(), exit),
+    ([Stmt::If(..)], exit @ [Stmt::Return { .. }]) => {
+      (invert_guard(test.clone()), yes.as_slice(), exit)
+    }
+    _ => return None,
+  };
+  let test = binary("or", prefix, exit_condition(nested, exit, 32)?);
+  fits_expression(&test).then_some((test, exit))
+}
+
+pub(super) fn break_condition(stmt: &Stmt) -> Option<Expr> {
+  let Stmt::If(test, yes, no) = stmt else {
+    return None;
+  };
+  match (yes.as_slice(), no.as_slice()) {
+    ([Stmt::Break], []) => Some(test.clone()),
+    ([], [Stmt::Break]) => Some(invert_guard(test.clone())),
+    _ => None,
+  }
+}
 
 fn guard_operand_write(code: &[u32], slot: usize, value: &Expr) -> bool {
   // Scan back over straight-line instructions that can prepare an operand.

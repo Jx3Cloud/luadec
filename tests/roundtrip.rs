@@ -291,6 +291,110 @@ fn solver_groups_boolean_guards_that_store_the_same_value() -> Result<()> {
 }
 
 #[test]
+fn solver_shares_early_returns_across_nested_guards() -> Result<()> {
+  let sample = r#"
+    function Apply(record, mode)
+      local now = Now()
+      if not mode or record.pending and now < (record.deadline or 0) then
+        return false
+      end
+      record.mode = mode
+      return true
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Now()
+      trace[#trace + 1] = "now"
+      return 20
+    end
+    local function source(pending, deadline)
+      return setmetatable({}, {
+        __index = function(_, key)
+          trace[#trace + 1] = key
+          if key == "pending" then return pending end
+          return deadline
+        end
+      })
+    end
+    assert(Apply(source(true, 50), false) == false)
+    local record = source(false, 50)
+    assert(Apply(record, 0) == true and record.mode == 0)
+    assert(Apply(source(true, 50), "later") == false)
+    assert(Apply(source(true, 10), "now") == true)
+    assert(Apply(source(true, nil), "default") == true)
+    local result = table.concat(trace, ",")
+    assert(result == "now,now,pending,now,pending,deadline,now,pending,deadline,now,pending,deadline")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
+  assert_eq!(run(source.as_bytes(), exercise)?, run(&original, exercise)?);
+  Ok(())
+}
+
+#[test]
+fn solver_shares_nested_loop_breaks_after_setup() -> Result<()> {
+  let sample = r#"
+    function Find(source, fallback)
+      local name
+      local index = 1
+      while true do
+        name = Entries.read(source, index)
+        if not name or name == "stop" then
+          break
+        end
+        index = index + 1
+      end
+      if name then
+        Entries.save(source, index, function() return fallback end)
+      end
+      return source
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    Entries = {
+      read = function(source, index)
+        trace[#trace + 1] = index
+        return source[index], "unused"
+      end,
+      save = function(source, index, read)
+        assert(source[index] == "stop" and read() == "saved")
+        trace[#trace + 1] = read()
+      end
+    }
+    local missing = {""}
+    local stopped = {"step", "stop", "unreachable"}
+    assert(Find(missing, "absent") == missing)
+    assert(Find(stopped, "saved") == stopped)
+    local result = table.concat(trace, ",")
+    assert(result == "1,2,1,2,saved")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
+  assert_eq!(run(source.as_bytes(), exercise)?, run(&original, exercise)?);
+  Ok(())
+}
+
+#[test]
 fn retains_captured_table_receiver_below_later_calls() -> Result<()> {
   let sample = r#"
     local styleState = {}

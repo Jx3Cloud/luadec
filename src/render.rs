@@ -66,6 +66,8 @@ enum LayoutChoice {
   SharedContinuationGuard,
   SharedGuard,
   SharedGuardSwapped,
+  SharedLoopBreak,
+  SharedReturn,
   SharedTerminalElse,
   ShortcutAssignment,
   ShortcutReturn,
@@ -2737,6 +2739,13 @@ impl Render<'_> {
               forward.then_some((test, yes, no))
             }
           });
+        let returned = self
+          .choices
+          .is_some()
+          .then(|| guard::shared_return(stmt))
+          .flatten()
+          .filter(|_| self.choose(stmt, LayoutChoice::SharedReturn, id).is_some());
+        let shared = returned.map(|(test, yes)| (test, yes, &[][..])).or(shared);
         let (arms, tail) = match &shared {
           Some((test, yes, no)) => (vec![(test, *yes)], *no),
           None => branch_arms(stmt),
@@ -2791,15 +2800,39 @@ impl Render<'_> {
         format!("until {}", self.captured_repeat(b, n, s, id, d + 1)?)
       }
       Stmt::While(setup, cond, b, ..) => {
-        let c = self.condition(cond, n, s, id, d + usize::from(!setup.is_empty()))?;
+        let mut body = b.as_slice();
         if setup.is_empty() {
-          self.line(d, &format!("while {c} do"))
+          let c = self.condition(cond, n, s, id, d)?;
+          self.line(d, &format!("while {c} do"));
         } else {
           self.line(d, "while true do");
           self.block(setup, n, s, id, d + 1)?;
-          self.line(d + 1, &format!("if not ({c}) then break end"))
+          let shared = body.split_first().and_then(|(first, rest)| {
+            if self.choices.is_none() {
+              return None;
+            }
+            let test = guard::break_condition(first)?;
+            // Keep the tests at the original point after the loop setup,
+            // with their accesses to the enclosing bindings intact.
+            let used = cond.reads() | test.reads();
+            let shared = binary("or", invert_guard(cond.clone()), test);
+            (used & !(s.locals | n.cells) == Registers::EMPTY
+              && fits_expression(&shared)
+              && self
+                .choose(stmt, LayoutChoice::SharedLoopBreak, id)
+                .is_some())
+            .then_some((shared, rest))
+          });
+          if let Some((test, rest)) = shared {
+            let test = self.condition(&test, n, s, id, d + 1)?;
+            self.line(d + 1, &format!("if {test} then break end"));
+            body = rest;
+          } else {
+            let c = self.condition(cond, n, s, id, d + 1)?;
+            self.line(d + 1, &format!("if not ({c}) then break end"));
+          }
         }
-        self.block(b, n, s, id, d + 1)?;
+        self.block(body, n, s, id, d + 1)?;
         "end".into()
       }
     };
