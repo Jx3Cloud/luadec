@@ -1848,6 +1848,47 @@ impl<'a> Lift<'a> {
     *from = values;
     Some(())
   }
+  fn skipped_arm_end(
+    &self,
+    jump: usize,
+    end: usize,
+    local_target: impl FnOnce(usize) -> usize,
+  ) -> Option<usize> {
+    let (22, ..) = self.ins(jump)? else {
+      return None;
+    };
+    let target = local_target(self.target(jump)?);
+    (jump + 1 < target && target <= end && !self.has_external_entry(jump, target)).then_some(target)
+  }
+
+  fn threaded_arm_join(&self, end: usize, loop_exit: Option<usize>) -> Option<usize> {
+    let (22, ..) = self.ins(end)? else {
+      return None;
+    };
+    let target = self.target(end)?;
+    (target > end
+      || loop_exit == Some(end + 1) && self.unconditional_back_edge(end) == Some(target))
+    .then_some(target)
+  }
+
+  // Lua interns truthy string tests even when the condition emits no code.
+  fn folded_string_condition(&self, arm: std::ops::Range<usize>) -> Option<Expr> {
+    let references = self.first_constant_references();
+    let first = references
+      .iter()
+      .position(|pc| arm.contains(pc))
+      .or_else(|| (arm.end == self.f.code.len()).then_some(references.len()))?;
+    let count = (0..first)
+      .rev()
+      .take_while(|&index| {
+        references[index] == usize::MAX && matches!(self.f.constants[index], Constant::String(_))
+      })
+      .count();
+    (first - count..first)
+      .map(Expr::K)
+      .reduce(|a, b| binary("and", a, b))
+  }
+
   fn else_region(
     &mut self,
     start: usize,
@@ -1859,31 +1900,11 @@ impl<'a> Lift<'a> {
       return self.region(start, join, depth, loop_exit);
     }
     let (body, next) = self.region_with_end(start, join, depth, loop_exit)?;
-    let skips_suffix = next + 1 < join
-      && self.ins(next).is_some_and(|i| i.0 == 22)
-      && self.target(next) == Some(join)
-      && !self.has_external_entry(next, join);
+    let skips_suffix = self.skipped_arm_end(next, join, |target| target) == Some(join);
     if !skips_suffix && next < join {
       return Some(body);
     }
-    // Truthy string conditions are interned before the arm even when
-    // the compiler emits no instructions for the test.
-    let references = self.first_constant_references();
-    let literal = references
-      .iter()
-      .position(|&pc| (start..next).contains(&pc))
-      .and_then(|first| {
-        let count = (0..first)
-          .rev()
-          .take_while(|&index| {
-            references[index] == usize::MAX
-              && matches!(self.f.constants[index], Constant::String(_))
-          })
-          .count();
-        (first - count..first)
-          .map(Expr::K)
-          .reduce(|a, b| binary("and", a, b))
-      });
+    let literal = self.folded_string_condition(start..next);
     if skips_suffix {
       // An elseif with an always-true condition still ends with a jump
       // over the subsequent arms, which Lua keeps in the prototype.
@@ -1921,17 +1942,33 @@ impl<'a> Lift<'a> {
     depth: usize,
     loop_exit: Option<usize>,
   ) {
-    let mut statements_end = end;
-    // Lua already emits these closing instructions when it leaves the
-    // enclosing source block, including after an unconditional return.
-    while statements_end > next && self.ins(statements_end - 1).is_some_and(|ins| ins.0 == 35) {
-      statements_end -= 1;
-    }
     if self.optimization == OptimizationLevel::Roundtrip
-      && next < statements_end
+      && next < end
       && matches!(body.last(), Some(Stmt::Return { .. } | Stmt::Break))
       && !self.has_edge((0..next).chain(end..self.f.code.len()), next..end)
     {
+      let threaded = self.threaded_arm_join(end, loop_exit);
+      let mut statements_end = end;
+      while statements_end > next && self.ins(statements_end - 1).is_some_and(|ins| ins.0 == 35) {
+        // The enclosing block will emit its own closes. A close skipped
+        // by a forward arm belongs to that arm and must be lifted with it.
+        let close = statements_end - 1;
+        let closes_skipped_arm = (next..close).any(|jump| {
+          self
+            .skipped_arm_end(jump, end, |target| {
+              if threaded == Some(target) {
+                end
+              } else {
+                target
+              }
+            })
+            .is_some_and(|target| target > close)
+        });
+        if closes_skipped_arm {
+          break;
+        }
+        statements_end -= 1;
+      }
       let budget = self.graph_budget;
       if let Some(suffix) = self.sequential_regions(next, statements_end, depth, loop_exit) {
         body.extend(suffix);
@@ -2100,6 +2137,7 @@ impl<'a> Lift<'a> {
       }
       target
     };
+    let threaded_arm_join = self.threaded_arm_join(end, loop_exit);
     // Identify the start of repeated condition evaluation, including its operands.
     let mut offsets = std::collections::BTreeMap::new();
     // Associate statement boundaries with their bytecode positions.
@@ -2202,6 +2240,53 @@ impl<'a> Lift<'a> {
       }
       if open.is_some() && !(matches!(op, 28..=30 | 34) && b == 0) {
         return None;
+      }
+      if self.optimization == OptimizationLevel::Roundtrip
+        && op == 22
+        && !loop_exit.is_some_and(|exit| self.target(pc).map(local_target) == Some(exit))
+      {
+        let arm_target = |target| {
+          if threaded_arm_join == Some(target) {
+            end
+          } else {
+            local_target(target)
+          }
+        };
+        if let Some(after) = self.skipped_arm_end(pc, end, arm_target).filter(|&after| {
+          (after == end || !self.ins(after).is_some_and(|i| i.0 == 33))
+            && !self.cuts_loop(pc, after)
+        }) {
+          // In a terminal suffix, Lua can thread a constant arm's skip
+          // through its enclosing branch join or loop latch.
+          let budget = self.graph_budget;
+          let prefix_condition = (start < pc
+            && (start..pc).all(|at| self.ins(at).is_some_and(|i| matches!(i.0, 0..=21 | 28)))
+            && !self.cuts_loop(start, pc))
+          .then(|| self.folded_string_condition(start..pc))
+          .flatten();
+          let arm = if prefix_condition.is_some() {
+            // The alternate arm can have a folded string test of its own.
+            self.else_region(pc + 1, after, depth + 1, loop_exit)
+          } else {
+            self.sequential_regions(pc + 1, after, depth + 1, loop_exit)
+          };
+          if let Some(arm) = arm.filter(|arm| {
+            // A lone loop exit can already belong to a preceding guard
+            // whose branches jump directly to the latch and exit.
+            !arm.is_empty() && !matches!(arm.as_slice(), [Stmt::Break] if !body.is_empty())
+          }) {
+            let (test, taken) = if let Some(condition) = prefix_condition {
+              (condition, std::mem::take(&mut body))
+            } else {
+              let condition = self.folded_string_condition(pc + 1..self.f.code.len());
+              (condition.unwrap_or(Expr::Bool(true)), Vec::new())
+            };
+            body.push(Stmt::If(test, taken, arm));
+            pc = after;
+            continue;
+          }
+          self.graph_budget = budget;
+        }
       }
       let mut values = |first: usize, count: usize| -> Option<Vec<Expr>> {
         if count != 0 {

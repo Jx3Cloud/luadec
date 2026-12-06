@@ -6310,6 +6310,71 @@ fn generated_terminal_loop_bodies_keep_compiler_emitted_code() -> Result<()> {
 }
 
 #[test]
+fn generated_terminal_regions_keep_skipped_branch_arms() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    function Record(value)
+      assert(value == "alternate", "executed a skipped branch")
+      trace[#trace + 1] = value
+    end
+    function Step() trace[#trace + 1] = "step"; return true end
+    function Choose() error("evaluated a skipped condition") end
+    function Done() error("evaluated an unreachable repeat test") end
+    function Values() error("initialized a skipped capture") end
+    for _, enabled in ipairs({true, false}) do
+      for _, guard in ipairs({true, false}) do
+        trace[#trace + 1] = tostring(Probe(enabled, guard).flag)
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  for (open, terminal, close) in [
+    ("", "do return {flag = guard} end", ""),
+    (
+      "if enabled then",
+      "do return {flag = guard} end",
+      "else Record('alternate') end",
+    ),
+    ("repeat", "do return {flag = guard} end", "until Done()"),
+    ("while Step() do", "do break end", "end"),
+    ("for i = 1, 2 do", "do return {flag = guard} end", "end"),
+    ("for _, i in ipairs({1, 2}) do", "do break end", "end"),
+  ] {
+    for gate in ["true", "'constant gate'"] {
+      for dead in [
+        format!("if {gate} then else return {{flag = enabled}} end"),
+        format!(
+          "if {gate} then Record('prefix') else
+             local count = Values(3)
+             Record(function() return count end)
+           end"
+        ),
+        format!(
+          "if {gate} then
+           elseif guard and Choose(enabled) then
+             if true then else Record('nested') end
+             Record('never')
+           end"
+        ),
+      ] {
+        let sample = format!(
+          "function Probe(enabled, guard)
+             {open}
+             {terminal}
+             {dead}
+             {close}
+             return {{flag = enabled}}
+           end"
+        );
+        check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+        check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())?;
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn generated_nested_loop_back_edges_preserve_their_register_boundaries() -> Result<()> {
   let exercise = r#"
     local trace = {}
