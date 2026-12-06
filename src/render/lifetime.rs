@@ -227,6 +227,28 @@ pub(super) fn deferred_initializer(body: &[Stmt], bindings: Registers, n: &Node)
     .then_some(first_use)
 }
 
+pub(super) fn earlier_nested_locals(
+  body: &[Stmt],
+  bindings: Registers,
+) -> Option<(Registers, &[Stmt], usize)> {
+  let [Stmt::Locals(earlier, nested, _)] = body else {
+    return None;
+  };
+  let first = (0..256).find(|&reg| bindings.contains(reg))?;
+  if *earlier & !Registers::below(first) != Registers::EMPTY
+    || nested.first()?.local_initializer() != Some(*earlier)
+  {
+    return None;
+  }
+  // The two scopes end together. The inner declaration can supply the
+  // lower slots before the outer binding is initialized or captured.
+  let start = nested
+    .iter()
+    .position(|stmt| stmt.free_registers() & bindings != Registers::EMPTY)?;
+  (start > 0 && nested[start].local_initializer() == Some(bindings))
+    .then_some((*earlier, nested, start))
+}
+
 pub(super) struct BranchRebinding {
   pub index: usize,
   pub slots: Registers,
@@ -289,7 +311,7 @@ pub(super) fn branch_rebindings(
     // A direct initializer introduces a local for the rest of the
     // enclosing block through the renderer's ordinary declaration path.
     if branch.local_initializer() == Some(binding) {
-      break;
+      return (!initializers.is_empty()).then_some((initializers, later));
     }
     let mut sites = Vec::new();
     if !branch_initializer_sites(branch, binding, &mut sites) {

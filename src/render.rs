@@ -49,6 +49,7 @@ enum LayoutChoice {
   GuardedAssignment,
   LogicalAssignmentSplit(usize),
   LogicalValueBranches(usize, bool),
+  LoopHeaderGuard,
   MaterializeFallback(usize),
   Receiver,
   ReturnLocal,
@@ -60,6 +61,7 @@ enum LayoutChoice {
   GuardFallback(usize, usize),
   InitializeGuardResult(bool, usize),
   IterationLocals,
+  NestedDeclarationOrder,
   RebindBranchLocal(usize),
   RetainOperand(usize),
   RetainStoredOperand(usize),
@@ -1390,6 +1392,19 @@ impl Render<'_> {
   fn block(&mut self, b: &[Stmt], n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
     if let [Stmt::Locals(slots, body, end)] = b {
       if self.choices.is_some() {
+        if let Some((earlier, nested, start)) = lifetime::earlier_nested_locals(body, *slots) {
+          if self
+            .choose(&b[0], LayoutChoice::NestedDeclarationOrder, id)
+            .is_some()
+          {
+            let (scope, prefix) =
+              self.local_bindings(earlier, &nested[..start], n, s, id, level)?;
+            let scope = self.block_statements(prefix, n, &scope, id, level, true)?;
+            let (scope, suffix) =
+              self.local_bindings(*slots, &nested[start..], n, &scope, id, level)?;
+            return self.branch(suffix, n, &scope, id, level);
+          }
+        }
         if let Some((first, rest)) = body.split_first() {
           let mut inner = s.clone();
           if self.render_initialized_guard(first, *slots, n, &mut inner, id, level)? {
@@ -2888,29 +2903,41 @@ impl Render<'_> {
       }
       Stmt::While(setup, cond, b, ..) => {
         let mut body = b.as_slice();
+        let combined = body.split_first().and_then(|(first, rest)| {
+          self.choices.as_ref()?;
+          let test = guard::break_condition(first)?;
+          let used = cond.reads() | test.reads();
+          let (condition, choice) = if setup.is_empty() {
+            (
+              binary("and", cond.clone(), invert_guard(test)),
+              LayoutChoice::LoopHeaderGuard,
+            )
+          } else {
+            (
+              binary("or", invert_guard(cond.clone()), test),
+              LayoutChoice::SharedLoopBreak,
+            )
+          };
+          // The leading break guard has no intervening statements or
+          // bindings. Both source forms short-circuit the same tests.
+          (used & !(s.locals | n.cells) == Registers::EMPTY
+            && fits_expression(&condition)
+            && self.choose(stmt, choice, id).is_some())
+          .then_some((condition, rest))
+        });
         if setup.is_empty() {
-          let c = self.condition(cond, n, s, id, d)?;
+          let condition = if let Some((condition, rest)) = &combined {
+            body = rest;
+            condition
+          } else {
+            cond
+          };
+          let c = self.condition(condition, n, s, id, d)?;
           self.line(d, &format!("while {c} do"));
         } else {
           self.line(d, "while true do");
           self.block(setup, n, s, id, d + 1)?;
-          let shared = body.split_first().and_then(|(first, rest)| {
-            if self.choices.is_none() {
-              return None;
-            }
-            let test = guard::break_condition(first)?;
-            // Keep the tests at the original point after the loop setup,
-            // with their accesses to the enclosing bindings intact.
-            let used = cond.reads() | test.reads();
-            let shared = binary("or", invert_guard(cond.clone()), test);
-            (used & !(s.locals | n.cells) == Registers::EMPTY
-              && fits_expression(&shared)
-              && self
-                .choose(stmt, LayoutChoice::SharedLoopBreak, id)
-                .is_some())
-            .then_some((shared, rest))
-          });
-          if let Some((test, rest)) = shared {
+          if let Some((test, rest)) = combined {
             let test = self.condition(&test, n, s, id, d + 1)?;
             self.line(d + 1, &format!("if {test} then break end"));
             body = rest;

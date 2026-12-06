@@ -470,6 +470,164 @@ fn solver_shares_nested_loop_breaks_after_setup() -> Result<()> {
 }
 
 #[test]
+fn solver_joins_a_leading_break_into_the_while_header() -> Result<()> {
+  let sample = r#"
+    function Merge(left, right)
+      local result = {}
+      local i = 1
+      local j = 1
+      while i <= #(left or {}) and j <= #(right or {}) do
+        local a = left[i]
+        local b = right[j]
+        local start = math.max(a.first, b.first)
+        local finish = math.min(a.last, b.last)
+        if start < finish then
+          result[#result + 1] = {first = start, last = finish, length = finish - start}
+        end
+        if a.last < b.last then i = i + 1 else j = j + 1 end
+      end
+      return result
+    end
+  "#;
+  let exercise = r#"
+    local reads = {}
+    local function interval(name, first, last)
+      return setmetatable({}, {__index = function(_, key)
+        reads[#reads + 1] = name .. ":" .. key
+        if key == "first" then return first end
+        assert(key == "last")
+        return last
+      end})
+    end
+    assert(#Merge(nil, 42) == 0)
+    local ranges = Merge({interval("a", 0, 4), interval("b", 5, 8)},
+      {interval("c", 2, 6), interval("d", 6, 9)})
+    assert(#ranges == 3)
+    assert(ranges[1].first == 2 and ranges[1].last == 4 and ranges[1].length == 2)
+    assert(ranges[2].first == 5 and ranges[2].last == 6 and ranges[2].length == 1)
+    assert(ranges[3].first == 6 and ranges[3].last == 8 and ranges[3].length == 2)
+    assert(#reads == 18)
+    return table.concat(reads, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let result = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(result.source)?;
+  assert!(result.solved, "{source}");
+  compare_executable(&chunk.main, &result.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
+fn solver_reuses_a_branch_slot_before_declaring_a_captured_local() -> Result<()> {
+  let sample = r#"
+    function Schedule(widget, mode, delay)
+      if mode == "long" then
+        local group = widget:Lookup(1)
+        local child = group:Lookup(2)
+        child:Show()
+        local shadow = widget:Lookup(2)
+        shadow:Hide()
+      end
+      Mark("scheduled")
+      local group = widget:Lookup(widget:GetRowCount() - 1)
+      local scale = widget.scale / 6
+      local current = group:Lookup(math.floor(scale))
+      Delay(delay, function() current:Show() end)
+    end
+
+    function ScheduleTip(widget, delay)
+      if widget.hasTip then
+        local group = widget:Lookup(widget:GetRowCount() - 1)
+        local tooltip = group:Lookup(7)
+        tooltip:Show()
+        Delay(delay, function() tooltip:Hide() end)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, pending = {}, {}
+    function Mark(name) trace[#trace + 1] = name end
+    local function widget(name)
+      return {
+        scale = 18, hasTip = true,
+        GetRowCount = function() Mark("count:" .. name); return 5 end,
+        Lookup = function(_, key)
+          Mark("lookup:" .. name .. ":" .. key)
+          return widget(name .. "." .. key)
+        end,
+        Show = function() Mark("show:" .. name) end,
+        Hide = function() Mark("hide:" .. name) end,
+      }
+    end
+    function Delay(millis, callback)
+      Mark("delay:" .. millis)
+      pending[#pending + 1] = callback
+    end
+    local root = widget("root")
+    Schedule(root, "long", 25)
+    ScheduleTip(root, 50)
+    pending[2]()
+    pending[1]()
+    local result = table.concat(trace, ",")
+    local expected = "hide:root.4.7,show:root.4.3"
+    assert(result:sub(-#expected) == expected)
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let result = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(result.source)?;
+  assert!(result.solved, "{source}");
+  compare_executable(&chunk.main, &result.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
+fn retains_unused_nil_declarations_at_the_start_of_an_iteration() -> Result<()> {
+  let sample = r#"
+    function Update(widget, entries, selectLabel)
+      for key, entry in pairs(entries) do
+        local reserved
+        if key == Modes.Active then
+          CurrentLabel = widget:Lookup("", entry[3])
+        else
+          CurrentLabel = widget:Lookup("", entry)
+        end
+        CurrentLabel:SetText(selectLabel(key))
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    Modes = {Active = 3}
+    local widget = {Lookup = function(_, scope, key)
+      assert(scope == "")
+      trace[#trace + 1] = key
+      return {SetText = function(_, name) trace[#trace + 1] = name end}
+    end}
+    local selectLabel = function(key) return "mode " .. key end
+    Update(widget, {[3] = {[3] = "active"}}, selectLabel)
+    Update(widget, {[5] = "inactive"}, selectLabel)
+    local result = table.concat(trace, ",")
+    assert(result == "active,mode 3,inactive,mode 5")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn scoped_field_assignments_release_receivers_and_keep_close_bases() -> Result<()> {
   let sample = r#"
     local backing = Fallback

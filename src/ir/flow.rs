@@ -511,6 +511,34 @@ impl Lift<'_> {
       && !self.has_external_entry(pc, test + 1)
   }
 
+  pub(super) fn iteration_reserves_nil(
+    &self,
+    start: usize,
+    latch: usize,
+    bindings: Registers,
+  ) -> Option<Registers> {
+    let (3, first, last, ..) = self.ins(start)? else {
+      return None;
+    };
+    let first_local = (0..256).rfind(|&register| bindings.contains(register))? + 1;
+    let reserved = range(first, last + 1);
+    // The next temporary starts immediately above these explicit nil
+    // slots. Nothing else in the iteration reads or reuses the slots.
+    (first == first_local
+      && reserved != Registers::EMPTY
+      && matches!(self.ins(start + 1), Some((0..=2 | 4..=6 | 10..=11, base, ..)) if base == last + 1)
+      && self.captured_at(start) & reserved == Registers::EMPTY
+      && self.live_at(latch) & reserved == Registers::EMPTY
+      && (start + 1..latch).all(|pc| {
+        self.instruction_flow(pc).is_some_and(|flow| {
+          flow.reads & reserved == Registers::EMPTY
+            && flow.successors.iter().flatten().all(|(_, writes)| *writes & reserved == Registers::EMPTY)
+        })
+      })
+      && !self.has_external_entry(start, latch))
+    .then_some(reserved)
+  }
+
   pub(super) fn call_reassigns_nil_group(
     &self,
     pc: usize,
