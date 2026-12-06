@@ -2287,6 +2287,8 @@ impl<'a> Lift<'a> {
     // SELF emits two statements, and an open call emits none yet.
     let mut assignment_origins = Vec::new();
     let mut assignment_end = (start, 0);
+    // An inner SETLIST ends assignment setup but leaves its outer table open.
+    let mut table_origins = std::collections::BTreeMap::new();
     while pc < end {
       if let Some(remaining) = &mut self.graph_budget {
         *remaining = remaining.checked_sub(1)?;
@@ -2379,10 +2381,11 @@ impl<'a> Lift<'a> {
       let statement_start = body.len();
       if assignment_end != (pc, statement_start) {
         assignment_origins.clear();
+        table_origins.clear();
       }
-      let assignment_instruction =
-        self.optimization == OptimizationLevel::Roundtrip && matches!(op, 0..=21 | 28 | 36 | 37);
-      if assignment_instruction
+      let operand_setup = matches!(op, 0..=21 | 28 | 36 | 37);
+      if self.optimization == OptimizationLevel::Roundtrip
+        && operand_setup
         && assignment_origins
           .last()
           .is_none_or(|&(index, _)| index != statement_start)
@@ -2604,6 +2607,9 @@ impl<'a> Lift<'a> {
             0 => c as u64,
             exponent => (1u64 << (exponent - 1)).saturating_mul((8 + (c & 7)) as u64),
           };
+          if self.all_captures & !Registers::below(a) != Registers::EMPTY {
+            table_origins.insert(a, (statement_start, pc));
+          }
           assign(Expr::Table {
             base: a,
             fields: Vec::new(),
@@ -3035,7 +3041,7 @@ impl<'a> Lift<'a> {
           } else {
             c
           };
-          Stmt::List(
+          let list = Stmt::List(
             a,
             block.checked_sub(1)?.checked_mul(FIELDS_PER_SETLIST)?,
             if b == 0 {
@@ -3043,7 +3049,30 @@ impl<'a> Lift<'a> {
             } else {
               regs(a + 1, b)
             },
-          )
+          );
+          // A sibling scope can capture these registers without exposing
+          // their contents while this constructor is being evaluated.
+          // Finish the frame before the enclosing scope combines its captures.
+          let candidate = table_origins.get(&a).and_then(|&(index, first)| {
+            if next > end || b > FIELDS_PER_SETLIST || body.get(index)?.table_destination()? != a {
+              return None;
+            }
+            let constructor = crate::simplify::constructor_frame(
+              a,
+              &body[index..],
+              &list,
+              self.live_at(next),
+              self.captured_at(first) | self.captured_at(pc),
+              &self.f.constants,
+            )?;
+            (!self.has_external_entry(first, next)).then_some((index, first, constructor))
+          });
+          candidate.map_or(list, |(index, first, constructor)| {
+            body.truncate(index);
+            offsets.retain(|&head, _| head <= first);
+            table_origins.retain(|_, (at, _)| *at <= index);
+            constructor
+          })
         }
         35 => {
           let closes = self.all_captures & !Registers::below(a);
@@ -3139,11 +3168,13 @@ impl<'a> Lift<'a> {
           .is_some()
         {
           assignment_origins.clear();
+          table_origins.retain(|_, (at, _)| *at < body.len());
         }
       }
       let returns = matches!(stmt, Stmt::Return { .. });
       let terminates = returns || matches!(stmt, Stmt::Break);
-      let raw_assignment = assignment_instruction && matches!(stmt, Stmt::Set(..));
+      let raw_setup = operand_setup && matches!(stmt, Stmt::Set(..));
+      let raw_assignment = self.optimization == OptimizationLevel::Roundtrip && raw_setup;
       self.push_statement(&mut body, stmt, next, end);
       if raw_assignment && matches!(op, 0 | 7..=9) && next < end {
         if let Some(base) = self.assignment_reuse_base(next, end) {
@@ -3199,6 +3230,7 @@ impl<'a> Lift<'a> {
                   .extend((first..next).filter(|&at| self.f.code[at] & 63 == 3));
                 body.truncate(start);
                 body.push(assignment);
+                table_origins.retain(|_, (at, _)| *at < start);
                 if first == 0 {
                   self.entry_assignment_base = Some(base);
                 }
@@ -3210,6 +3242,9 @@ impl<'a> Lift<'a> {
       }
       if !raw_assignment {
         assignment_origins.clear();
+      }
+      if !raw_setup && op != 34 {
+        table_origins.clear();
       }
       assignment_end = (next, body.len());
       pc = next;

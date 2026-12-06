@@ -11820,6 +11820,58 @@ fn finishes_callback_lists_before_reused_slots_are_captured() -> Result<()> {
 }
 
 #[test]
+fn reconstructs_nested_list_fields_in_slots_captured_by_a_sibling_arm() -> Result<()> {
+  let sample = r#"
+    function Build(enabled, key, mark)
+      if enabled then
+        return {
+          {mark("first"), mark("second")},
+          [1] = mark("overwrite"),
+          name = mark("record"),
+          {callback = function() return key end},
+          mark("last"),
+        }
+      else
+        local first, second, third = 1, 2, 3
+        Send(function() return first, second, third, key end)
+      end
+      return key
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, callback = {}
+      local function mark(label)
+        trace[#trace + 1] = label
+        return label, "extra"
+      end
+      function Send(fn) callback = fn end
+      assert(Build(false, "sibling", mark) == "sibling")
+      local entry = Build(true, "key", mark)
+      assert(table.concat(entry[1], ",") == "first,second,extra")
+      assert(entry.name == "record" and entry[2].callback() == "key")
+      assert(entry[3] == "last" and entry[4] == "extra")
+      assert(table.concat({callback()}, ",") == "1,2,3,sibling")
+      local calls = table.concat(trace, ",")
+      assert(calls == "first,second,overwrite,record,last")
+      return calls
+    "#,
+    &[],
+  )?;
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  for level in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+    let mut source = Vec::new();
+    reconstruct_with_optimization(&chunk, &mut source, level)?;
+    let source = String::from_utf8(source)?;
+    assert!(!source.contains("__lua_setlist"), "{source}");
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_captured_vararg_table_in_its_branch_before_return() -> Result<()> {
   let sample = r#"
     local current

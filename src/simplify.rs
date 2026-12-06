@@ -715,6 +715,51 @@ fn staged_constructor(
   Some(after)
 }
 
+pub(super) fn constructor_frame(
+  owner: usize,
+  setup: &[Stmt],
+  list: &Stmt,
+  live: Live,
+  captured: Live,
+  constants: &[Constant],
+) -> Option<Stmt> {
+  let mut frame = Vec::with_capacity(setup.len() + 1);
+  for (index, stmt) in setup.iter().chain(std::iter::once(list)).enumerate() {
+    frame.push(match stmt {
+      Stmt::Set(to, from)
+        if to.iter().all(|target| match target {
+          Reg(slot) => *slot > owner || *slot == owner && index == 0,
+          Field(table, _) => matches!(table.as_ref(), Reg(slot) if *slot >= owner),
+          _ => false,
+        }) =>
+      {
+        Stmt::Set(to.clone(), from.clone())
+      }
+      Stmt::List(slot, offset, values) if *slot >= owner => {
+        Stmt::List(*slot, *offset, values.clone())
+      }
+      _ => return None,
+    });
+  }
+  let captured = captured | captures(&frame);
+  if captured.contains(owner) {
+    return None;
+  }
+  let settings = Simplification::new(
+    constants,
+    captured,
+    Live::EMPTY,
+    OptimizationLevel::Roundtrip,
+  );
+  simplify(&mut frame, live, Live::EMPTY, captured, &settings);
+  let [Stmt::Set(to, from)] = frame.as_slice() else {
+    return None;
+  };
+  (matches!((to.as_slice(), from.as_slice()), ([Reg(slot)], [Table { .. }]) if *slot == owner)
+    && reads(from) & !Live::below(owner) == Live::EMPTY)
+    .then(|| frame.pop().unwrap())
+}
+
 fn expression_captures(value: &Expr) -> Live {
   match value {
     Closure { .. } => value.reads(),
