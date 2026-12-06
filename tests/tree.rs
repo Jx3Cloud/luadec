@@ -395,6 +395,13 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
       local result = Resolve(key)
       peer:Check(result)
     end
+    function Paired(receiver, peer, key)
+      local first = receiver:Lookup('first')
+      first.kind = key
+      local second = receiver:Lookup('second')
+      second.kind = key
+      peer:Check(key)
+    end
   "#,
     )
     .into_function()?
@@ -427,6 +434,7 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
   assert!(verified.status.success(), "{:?}", verified.stderr);
   let row: serde_json::Value = serde_json::from_slice(&verified.stdout)?;
   assert_eq!(row["solver"]["solved"], true);
+  assert!(row["solver"]["attempts"].as_u64().unwrap() > 1);
   assert_eq!(row["ir"]["indexed_match"], true);
 
   let source = run(&["--source", "--solve"])?;
