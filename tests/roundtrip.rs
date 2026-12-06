@@ -14558,6 +14558,125 @@ fn keeps_explicit_guard_returns_followed_by_boolean_expressions() -> Result<()> 
 }
 
 #[test]
+fn keeps_materialized_comparisons_before_a_truth_test() -> Result<()> {
+  let sample = r#"
+    function Discount(row, item)
+      local price = item.price
+      if row.editing then
+        local old = row.editing.item
+        local changed = old.id ~= item.id
+        if not changed then
+          price = 0
+        end
+      elseif IsFree(item) then
+        price = 0
+      end
+      return price
+    end
+
+    function Choose(row, previous, key, expected)
+      local matching = previous == nil or row.id == previous and row.name == expected
+      if matching and row.key == key then
+        Emit(row)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local events, fields = {}, {id = 12, name = 'blue', key = 'chosen'}
+    local function record(event) events[#events + 1] = event end
+    local row = setmetatable({}, {__index = function(_, key)
+      record(key)
+      return fields[key]
+    end})
+    local identity = {__eq = function(left, right)
+      record('eq')
+      return left.value == right.value
+    end}
+    local item = {price = 8, id = setmetatable({value = 5}, identity)}
+    fields.editing = {item = {id = setmetatable({value = 5}, identity)}}
+    function IsFree(value) assert(value == item); record('free'); return true end
+    assert(Discount(row, item) == 0)
+    fields.editing.item.id.value = 6
+    assert(Discount(row, item) == 8)
+    fields.editing = nil
+    assert(Discount(row, item) == 0)
+    function Emit(value) assert(value == row); record('emit') end
+    Choose(row, nil, 'chosen', 'wrong')
+    Choose(row, 3, 'chosen', 'blue')
+    Choose(row, 12, 'chosen', 'wrong')
+    Choose(row, 12, 'other', 'blue')
+    Choose(row, 12, 'chosen', 'blue')
+    local actual = table.concat(events, ',')
+    assert(actual == 'editing,editing,eq,editing,editing,eq,editing,free,key,emit,id,id,name,id,name,key,id,name,key,emit')
+    return actual
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_staged_constants_in_guards_and_field_stores() -> Result<()> {
+  let sample = r#"
+    function SetState(row, mode)
+      if row.state == 1 then
+        if mode == 1 then
+          local next_state = 0
+          row.state = next_state
+        end
+        if mode >= 2 then
+          local next_state = 1
+          row.state = next_state
+          return
+        end
+      end
+      if row.state ~= 1 then
+        GetNext(row)
+        local next_state = 1
+        row.state = next_state
+      end
+    end
+
+    function Select(row, previous, success)
+      if success then
+        local special = 'named'
+        if previous == special then
+          Emit(row)
+        end
+      end
+    end
+  "#;
+  let exercise = r#"
+    local state, events = 1, {}
+    local function record(event) events[#events + 1] = event end
+    local row = setmetatable({}, {
+      __index = function(_, key)
+        assert(key == 'state')
+        record('read')
+        return state
+      end,
+      __newindex = function(_, key, value)
+        assert(key == 'state')
+        state = value
+        record('write=' .. value)
+      end,
+    })
+    function GetNext(value) assert(value == row); record('get') end
+    SetState(row, 1)
+    assert(state == 1)
+    SetState(row, 2)
+    function Emit(value) assert(value == row); record('emit') end
+    Select(row, 'named', false)
+    Select(row, 'other', true)
+    Select(row, 'named', true)
+    local actual = table.concat(events, ',')
+    assert(actual == 'read,write=0,read,get,write=1,read,write=1,emit')
+    return actual
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_local_through_consecutive_bare_return_guards() -> Result<()> {
   let sample = r#"
     function Visit(enabled, ready)

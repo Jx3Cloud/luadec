@@ -4211,22 +4211,25 @@ fn staged_field_assignment(
   Some((start, Stmt::Set(targets, values), base))
 }
 
+fn first_test(mut expression: &Expr) -> &Expr {
+  while let Binary("and" | "or", first, _, _)
+  | Unary(UnaryOp::Not | UnaryOp::MaterializedNot, first) = expression
+  {
+    expression = first;
+  }
+  expression
+}
+
 // Look for the register in the first test of the choice. A register used
 // inside an operand's computation does not get its own slot for the test.
-fn choice_tests_register(mut expression: &Expr, register: usize) -> bool {
-  loop {
-    match expression {
-      Binary("and" | "or", first, _, _) | Unary(UnaryOp::Not | UnaryOp::MaterializedNot, first) => {
-        expression = first
-      }
-      Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) => {
-        return [left.as_ref(), right.as_ref()]
-          .into_iter()
-          .any(|operand| matches!(operand, Reg(r) | RetainedLocal(r) if *r == register));
-      }
-      Reg(r) | RetainedLocal(r) => return *r == register,
-      _ => return false,
+fn choice_tests_register(expression: &Expr, register: usize) -> bool {
+  let reads_register =
+    |operand: &Expr| matches!(operand, Reg(r) | RetainedLocal(r) if *r == register);
+  match first_test(expression) {
+    Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) => {
+      reads_register(left) || reads_register(right)
     }
+    operand => reads_register(operand),
   }
 }
 
@@ -5237,16 +5240,27 @@ fn simplify_with_prepared_suffix(
                     && matches!(key.as_ref(), K(_) | Reg(_) | RetainedLocal(_))),
                 _ => false,
               };
-              // A short-circuit value has already met at its result slot.
-              // Folding its following test into the expression would turn
-              // the value-producing edges into direct branches.
+              // A boolean or short-circuit value has already met at its
+              // result slot. Inlining the next truth test, including the
+              // first term of a compound guard, would remove that join.
               let before_stored_guard = keep_unused_initializers
-                && matches!(value, Binary("and" | "or", ..))
+                && matches!(
+                  value,
+                  Binary("and" | "or" | "==" | "~=" | "<" | "<=" | ">" | ">=", ..)
+                )
+                && matches!(&*next, Stmt::If(test, ..)
+                  if matches!(first_test(test), Reg(tested) | RetainedLocal(tested) if tested == r));
+              // Before the constant pool fills, the compiler can encode a
+              // literal directly here. A separate load preserves its slot.
+              let before_rk_operand = keep_unused_initializers
+                && constants.len() <= 256
+                && matches!(value, K(_))
                 && match &*next {
-                  Stmt::If(Reg(tested), ..) => tested == r,
-                  Stmt::If(Unary(UnaryOp::Not | UnaryOp::MaterializedNot, operand), ..) => {
-                    matches!(&**operand, Reg(tested) if tested == r)
-                  }
+                  Stmt::Set(to, from) => matches!((to.as_slice(), from.as_slice()),
+                    ([Field(..)], [Reg(source)]) if source == r),
+                  Stmt::If(test, ..) => matches!(first_test(test),
+                    Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _)
+                      if [left, right].iter().any(|value| matches!(value.as_ref(), Reg(slot) if slot == r))),
                   _ => false,
                 };
               // A branch can reuse a temporary above the guard's local
@@ -5458,6 +5472,7 @@ fn simplify_with_prepared_suffix(
                 && !before_choice_return
                 && !before_constructor
                 && !before_stored_guard
+                && !before_rk_operand
                 && !before_branch_slot
                 && !before_following_slot
                 && !before_branch_call
