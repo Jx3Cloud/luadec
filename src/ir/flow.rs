@@ -350,6 +350,71 @@ impl Lift<'_> {
       .unwrap_or(Registers::ALL)
   }
 
+  pub(super) fn private_frame_start(
+    &self,
+    start: usize,
+    exit: usize,
+    base: usize,
+    first_reference: Option<usize>,
+  ) -> Option<usize> {
+    let frame = !Registers::below(base);
+    if (self.live_at(exit) | self.captured_at(exit)) & frame != Registers::EMPTY {
+      return None;
+    }
+    let mut first = start;
+    let mut before_reference = start;
+    let mut pc = start;
+    while pc < exit {
+      let flow = self.instruction_flow(pc)?;
+      let instruction = self.ins(pc)?;
+      if first_reference.is_some_and(|at| pc <= at) && self.live_at(pc) & frame == Registers::EMPTY
+      {
+        before_reference = pc;
+      }
+      let next = pc
+        + match instruction {
+          (34, _, _, 0, _) => 2,
+          (36, _, _, _, child) => 1 + usize::from(self.f.children[child].signature[0]),
+          _ => 1,
+        };
+      // A lower write finishes work in the enclosing frame. A void call
+      // uses its temporaries too. A copy out of the temporary frame
+      // assigns to an existing lower local, so it can stay in the arm.
+      let assigns_existing = matches!(instruction, (0, dst, src, ..) if dst < base && src >= base);
+      if !assigns_existing
+        && (flow
+          .successors
+          .into_iter()
+          .flatten()
+          .any(|(_, writes)| writes & !frame != Registers::EMPTY)
+          || matches!(instruction, (28 | 35, slot, ..) if slot < base))
+      {
+        first = next;
+      }
+      pc = next;
+    }
+    // Keep one-time work before the enclosing loop's entry outside the arm.
+    if let Some((&head, _)) = self
+      .loop_headers()
+      .range(start..exit)
+      .rev()
+      .find(|(_, latch)| **latch >= exit)
+    {
+      first = first.max(head);
+    }
+    let fits = |first| {
+      first < exit
+        && self.live_at(first) & frame == Registers::EMPTY
+        && !self.has_external_entry(first, exit + 1)
+        && !self.cuts_loop(first, exit)
+        && (first == start || !self.cuts_loop(start, first))
+    };
+    if before_reference > first && fits(before_reference) {
+      first = before_reference;
+    }
+    (pc == exit && fits(first)).then_some(first)
+  }
+
   // A discarded local can occupy the slot immediately before a new
   // expression needs it as scratch space. Lua allocates these operands
   // above the active locals, so keeping the old declaration in scope

@@ -6310,6 +6310,82 @@ fn generated_terminal_loop_bodies_keep_compiler_emitted_code() -> Result<()> {
 }
 
 #[test]
+fn generated_taken_arms_release_only_their_own_register_frame() -> Result<()> {
+  let exercise = r#"
+    local trace, saved = {}, {}
+    local steps = 0
+    function Values(value)
+      trace[#trace + 1] = "value:" .. value
+      return value, value + 1
+    end
+    function Record(...)
+      for n = 1, select('#', ...) do
+        local value = select(n, ...)
+        if type(value) == "function" then
+          saved[#saved + 1] = value
+        else
+          assert(value ~= "alternate")
+          trace[#trace + 1] = tostring(value)
+        end
+      end
+    end
+    function Done() steps = steps + 1; return steps % 2 == 0 end
+    function Finish() return true end
+    for _, enabled in ipairs({true, false}) do
+      for _, guard in ipairs({true, false}) do
+        trace[#trace + 1] = tostring(Probe(enabled, guard).flag)
+      end
+    end
+    for _, callback in ipairs(saved) do
+      trace[#trace + 1] = "capture:" .. callback()
+    end
+    return table.concat(trace, ",")
+  "#;
+  for (open, close) in [
+    ("", ""),
+    ("if enabled then", "end"),
+    ("for _, i in ipairs({1, 2}) do", "end"),
+    ("repeat", "until Finish()"),
+  ] {
+    for (before, update) in [
+      ("local outer = Values(13)", ""),
+      (
+        "local outer = Values(13)\nRecord(outer)",
+        "outer = Values(15)",
+      ),
+    ] {
+      for gate in ["true", "'frame gate'"] {
+        for taken in [
+          "local payload, other = Values(17)\nRecord(payload, other)",
+          "local payload = Values(17)\nRecord(function() return payload end)",
+          "repeat Record('loop') until Done()",
+        ] {
+          let sample = format!(
+            r#"
+            function Probe(enabled, guard)
+              {before}
+              {open}
+                if {gate} then
+                  {update}
+                  {taken}
+                else
+                  if guard then Record("alternate") else return {{flag = false}} end
+                end
+              {close}
+              return {{flag = outer}}
+            end
+            "#,
+          );
+          check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+          check(&sample, exercise, &["function Probe("]).with_context(|| sample.clone())?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn generated_terminal_regions_keep_skipped_branch_arms() -> Result<()> {
   let exercise = r#"
     local trace = {}

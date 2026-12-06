@@ -592,7 +592,7 @@ impl Lift<'_> {
     None
   }
 
-  fn prepared_value_base(&self, start: usize, end: usize) -> Option<usize> {
+  pub(super) fn prepared_value_base(&self, start: usize, end: usize) -> Option<usize> {
     let (first, base, ..) = self.ins(start)?;
     if !super::values::value_instruction(self.f.code[start]) {
       return None;

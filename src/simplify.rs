@@ -1079,7 +1079,7 @@ fn scope_iteration(
 enum ClosePosition<'a> {
   BeforeEnd,
   Iteration(IterationScope, &'a Simplification<'a>),
-  BranchEnd,
+  BranchEnd(&'a Simplification<'a>),
   Function,
 }
 
@@ -1166,7 +1166,7 @@ struct PreparedDeclarations {
   setup: Vec<Stmt>,
 }
 
-fn prepare_iteration_declarations(
+fn prepare_close_declarations(
   prefix: &[Stmt],
   base: usize,
   slots: Live,
@@ -1301,7 +1301,8 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
     ClosePosition::Iteration(scope, _) => scope.on_break,
     _ => Live::ALL,
   };
-  let mut next = if matches!(position, ClosePosition::BranchEnd) {
+  let branch_end = matches!(position, ClosePosition::BranchEnd(_));
+  let mut next = if branch_end {
     body.len().saturating_sub(1)
   } else {
     0
@@ -1359,6 +1360,15 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
       initializers
         .iter()
         .rposition(|stmt| stmt.local_initializer() == Some(slots))
+        .filter(|&start| {
+          !branch_end
+            || prefix[start].table_destination().is_some_and(|slot| slots == bit(slot))
+            // A discarded call can prepare operands in the slot that
+            // the branch subsequently declares as a captured local.
+            || start.checked_sub(1).is_some_and(|prior| {
+              matches!(&prefix[prior], Stmt::Call { base, .. } if slots == bit(*base))
+            })
+        })
         .map(|index| (index, vec![slots]))
     };
     let start = (!in_iteration || slots.contains(*base))
@@ -1374,11 +1384,17 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
     let mut prepared = None;
     let start = start
       .or_else(|| {
-        let ClosePosition::Iteration(_, settings) = position else {
-          return None;
+        let settings = match position {
+          ClosePosition::Iteration(_, settings) => settings,
+          ClosePosition::BranchEnd(settings)
+            if settings.optimization == OptimizationLevel::Roundtrip =>
+          {
+            settings
+          }
+          _ => return None,
         };
         let groups =
-          prepare_iteration_declarations(prefix, *base, slots, outside, open, on_break, settings)?;
+          prepare_close_declarations(prefix, *base, slots, outside, open, on_break, settings)?;
         let start = groups.first()?.start;
         prepared = Some(groups);
         Some((start, Vec::new()))
@@ -1387,19 +1403,6 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
     let Some((start, declarations)) = start else {
       continue;
     };
-    if matches!(position, ClosePosition::BranchEnd) {
-      let starts_table = prefix[start]
-        .table_destination()
-        .is_some_and(|slot| slots == bit(slot));
-      // A call that discards its results can prepare its operands in the
-      // same slot before the branch declares the captured binding there.
-      let after_call = start.checked_sub(1).is_some_and(
-        |prior| matches!(&prefix[prior], Stmt::Call { base, .. } if slots == bit(*base)),
-      );
-      if !starts_table && !after_call {
-        continue;
-      }
-    }
     let leaves_scope = if in_iteration {
       let mut captured = Live::EMPTY;
       iteration_breaks_match(&prefix[start..], slots, &mut captured)
@@ -1411,6 +1414,7 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
     }
     let mut local: Vec<_> = body.drain(start..close).collect();
     let mut declarations: Vec<_> = declarations.into_iter().enumerate().collect();
+    let shares_close = in_iteration || prepared.is_some();
     if let Some(groups) = prepared {
       let mut original = local.into_iter();
       let mut cursor = start;
@@ -1437,7 +1441,7 @@ fn scope_closes(body: &mut Vec<Stmt>, open: Live, after: Live, position: ClosePo
     }
     for (index, &(offset, bindings)) in declarations.iter().enumerate().rev() {
       let suffix = local.split_off(offset);
-      let end = if in_iteration && index + 1 < declarations.len() {
+      let end = if shares_close && index + 1 < declarations.len() {
         LocalScopeEnd::Shared
       } else {
         LocalScopeEnd::Inferred
@@ -1465,7 +1469,7 @@ fn scope_branch(
     );
   } else {
     scope_closes(body, open, after, ClosePosition::BeforeEnd);
-    scope_closes(body, open, after, ClosePosition::BranchEnd);
+    scope_closes(body, open, after, ClosePosition::BranchEnd(settings));
   }
   let Some((Stmt::Close { slots, .. }, prefix)) = body.split_last() else {
     return;

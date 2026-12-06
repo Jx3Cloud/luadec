@@ -1889,6 +1889,18 @@ impl<'a> Lift<'a> {
       .reduce(|a, b| binary("and", a, b))
   }
 
+  fn folded_string_anchor(&self, arm: std::ops::Range<usize>) -> Option<usize> {
+    self
+      .first_constant_references()
+      .windows(2)
+      .zip(&self.f.constants)
+      .filter_map(|(pcs, constant)| {
+        (pcs[0] == usize::MAX && matches!(constant, Constant::String(_)) && arm.contains(&pcs[1]))
+          .then_some(pcs[1])
+      })
+      .max()
+  }
+
   fn else_region(
     &mut self,
     start: usize,
@@ -2259,11 +2271,36 @@ impl<'a> Lift<'a> {
           // In a terminal suffix, Lua can thread a constant arm's skip
           // through its enclosing branch join or loop latch.
           let budget = self.graph_budget;
-          let prefix_condition = (start < pc
-            && (start..pc).all(|at| self.ins(at).is_some_and(|i| matches!(i.0, 0..=21 | 28)))
-            && !self.cuts_loop(start, pc))
-          .then(|| self.folded_string_condition(start..pc))
-          .flatten();
+          let frame_start = self
+            .prepared_value_base(pc + 1, after)
+            .or_else(|| {
+              let test = self.next_guard_test(pc + 1, after)?;
+              self.branch_value_base(test)
+            })
+            .and_then(|base| {
+              let reference = self.folded_string_anchor(start..pc);
+              self.private_frame_start(start, pc, base, reference)
+            });
+          let split = frame_start.filter(|&at| at > start).and_then(|at| {
+            let (outer, split) = self.region_with_end(start, at, depth + 1, loop_exit)?;
+            if split != at {
+              return None;
+            }
+            let (taken, finish) = self.region_with_end(at, pc, depth + 1, loop_exit)?;
+            (finish == pc && !taken.is_empty()).then_some((at, outer, taken))
+          });
+          if split.is_none() {
+            self.graph_budget = budget;
+          }
+          let owns_prefix = frame_start == Some(start) || split.is_some();
+          let taken_start = split.as_ref().map_or(start, |(at, ..)| *at);
+          let literal_prefix = taken_start < pc
+            && (owns_prefix
+              || (start..pc).all(|at| self.ins(at).is_some_and(|i| matches!(i.0, 0..=21 | 28)))
+                && !self.cuts_loop(start, pc));
+          let prefix_condition = literal_prefix
+            .then(|| self.folded_string_condition(taken_start..pc))
+            .flatten();
           let arm = if prefix_condition.is_some() {
             // The alternate arm can have a folded string test of its own.
             self.else_region(pc + 1, after, depth + 1, loop_exit)
@@ -2275,8 +2312,18 @@ impl<'a> Lift<'a> {
             // whose branches jump directly to the latch and exit.
             !arm.is_empty() && !matches!(arm.as_slice(), [Stmt::Break] if !body.is_empty())
           }) {
-            let (test, taken) = if let Some(condition) = prefix_condition {
-              (condition, std::mem::take(&mut body))
+            let (test, taken) = if let Some((at, outer, taken)) = split {
+              body = outer;
+              offsets.retain(|&head, _| head <= at);
+              if let Some(index) = offsets.get_mut(&at) {
+                *index = body.len();
+              }
+              (prefix_condition.unwrap_or(Expr::Bool(true)), taken)
+            } else if owns_prefix || prefix_condition.is_some() {
+              (
+                prefix_condition.unwrap_or(Expr::Bool(true)),
+                std::mem::take(&mut body),
+              )
             } else {
               let condition = self.folded_string_condition(pc + 1..self.f.code.len());
               (condition.unwrap_or(Expr::Bool(true)), Vec::new())
