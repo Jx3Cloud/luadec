@@ -1,7 +1,7 @@
 //! Render structured IR in lexical scopes. A prototype with unstructured
 //! edges shares upvalue cells with its surrounding lexical functions.
 use crate::func::{Chunk, Constant, Layout};
-use crate::ir::{global_name, Capture, Expr, Node, Stmt};
+use crate::ir::{global_name, Capture, Expr, Node, Stmt, UnaryOp};
 use crate::registers::Registers;
 use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
 use anyhow::{Context, Result};
@@ -312,12 +312,12 @@ impl Render {
       SingleResult(v) => format!("({})", sub(v)?),
       Unary(op, v) => {
         let rhs = operand(v, sub(v)?, 7, false);
-        let space = if *op == "not" || (*op == "-" && rhs.starts_with('-')) {
-          " "
-        } else {
-          ""
-        };
-        format!("{op}{space}{rhs}")
+        match op {
+          UnaryOp::Minus if rhs.starts_with('-') => format!("- {rhs}"),
+          UnaryOp::Minus => format!("-{rhs}"),
+          UnaryOp::Not | UnaryOp::MaterializedNot => format!("not {rhs}"),
+          UnaryOp::Length => format!("#{rhs}"),
+        }
       }
       Binary(op, l, r, _) => {
         let prec = precedence(e);
@@ -614,6 +614,29 @@ impl Render {
     }
   }
   fn condition(&mut self, e: &Expr, n: &Node, s: &Scope, id: &str, d: usize) -> Result<String> {
+    self.condition_with_jump(e, n, s, id, d, false)
+  }
+  fn condition_with_jump(
+    &mut self,
+    e: &Expr,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    d: usize,
+    jump_on_truth: bool,
+  ) -> Result<String> {
+    if let Expr::Unary(UnaryOp::MaterializedNot, value) = e {
+      // Lua's conditional emitter absorbs the last NOT into TEST. Give it
+      // a second NOT, then invert the test's jump list with a neutral operand
+      // so the expression still has the truth value of the original NOT.
+      let value = operand(value, self.expr(value, n, s, id, d)?, 7, false);
+      let neutral = if jump_on_truth {
+        "and true"
+      } else {
+        "or false"
+      };
+      return Ok(format!("not (not not {value} {neutral})"));
+    }
     let Expr::Binary(op @ ("and" | "or"), _, _, _) = e else {
       return self.expr(e, n, s, id, d);
     };
@@ -629,12 +652,19 @@ impl Render {
     }
     let mut operands = Vec::new();
     terms(e, op, &mut operands);
+    let last = operands.len() - 1;
     let parts = operands
       .into_iter()
-      .map(|term| {
+      .enumerate()
+      .map(|(index, term)| {
+        let jump = if index == last {
+          jump_on_truth
+        } else {
+          *op == "or"
+        };
         Ok(operand(
           term,
-          self.condition(term, n, s, id, d + 2)?,
+          self.condition_with_jump(term, n, s, id, d + 2, jump)?,
           precedence(e),
           false,
         ))

@@ -10730,7 +10730,7 @@ fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()
       "if arg1 then\n    return arg1\n  end\n  return arg2",
       "return arg1 < arg2 and arg2 < arg3",
       "return not not (arg1.entry or arg2 < arg3)",
-      "if arg1() and arg2(not not arg1()) then",
+      "if not not arg1() and arg2(not not arg1()) then",
     ],
   )?;
   let lua = Lua::new();
@@ -10738,19 +10738,60 @@ fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()
   strip_debug(&mut original.main);
   let mut readable = Vec::new();
   reconstruct_with_optimization(&original, &mut readable, OptimizationLevel::Readable)?;
-  assert!(String::from_utf8(readable)?.contains("return arg1 or arg2"));
-  let mut recovered = Vec::new();
-  reconstruct(&original, &mut recovered)?;
-  let compiled = Chunk::decode(&lua.load(&recovered).into_function()?.dump(false))?;
-  for index in [0, original.main.children.len() - 1] {
-    let (before, after) = (
-      &original.main.children[index],
-      &compiled.main.children[index],
+  let readable = String::from_utf8(readable)?;
+  assert!(readable.contains("return arg1 or arg2"));
+  assert!(readable.contains("if arg1() and arg2(not not arg1()) then"));
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn materialized_negations_preserve_short_circuit_tests() -> Result<()> {
+  let exercise = r#"
+    local output = {}
+    for mask = 0, 15 do
+      local trace = {}
+      function Probe(index)
+        trace[#trace + 1] = index
+        if math.floor(mask / 2^(index - 1)) % 2 == 1 then return 0, true end
+        if mask % 3 == 0 then return false end
+      end
+      function Emit(mark) trace[#trace + 1] = mark end
+      local row = setmetatable({}, {__index = function() return Probe(3) end})
+      Visit(Probe(3), row)
+      output[#output + 1] = table.concat(trace, ",")
+    end
+    return table.concat(output, "/")
+  "#;
+  for operand in ["value", "Probe(3)", "row.enabled"] {
+    for (op, neutral) in [("and", "or false"), ("or", "and true")] {
+      for test in [
+        format!("not not {operand}"),
+        format!("not not not {operand}"),
+        format!("not (not not {operand} {neutral})"),
+      ] {
+        let sample = format!(
+          "function Visit(value, row)\n\
+           if Probe(1) {op} {test} {op} Probe(2) then Emit(7) else Emit(9) end\n\
+           end"
+        );
+        check_executable_roundtrip(&sample)?;
+        check(&sample, exercise, &[])?;
+      }
+    }
+    let nested = format!(
+      "function Visit(value, row)\n\
+       if not (Probe(1) or not not not not {operand}) and Probe(2) then Emit(7) end\n\
+       end"
     );
-    assert_eq!(before.signature, after.signature);
-    assert_eq!(before.code, after.code);
+    check_executable_roundtrip(&nested)?;
+    check(&nested, exercise, &[])?;
   }
-  Ok(())
+  let stored = "function Visit(value)\n\
+                local flag = not value\n\
+                if flag then Emit(7) end\n\
+                end";
+  check_executable_roundtrip(stored)?;
+  check(stored, exercise, &[" = not "])
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use crate::func::Constant;
 use crate::ir::{
   binary, boolean, invert_guard, negate, Capture, CloseKind, Expr, IterationCaptures,
-  LocalScopeEnd, Stmt,
+  LocalScopeEnd, Stmt, UnaryOp,
 };
 use crate::registers::{range, slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
@@ -12,7 +12,7 @@ use Expr::*;
 impl Expr {
   fn can_invert_without_not(&self) -> bool {
     match self {
-      Unary("not", _) | Binary("==" | "~=", _, _, _) => true,
+      Unary(UnaryOp::Not, _) | Binary("==" | "~=", _, _, _) => true,
       Binary("and" | "or", a, b, _) => a.can_invert_without_not() && b.can_invert_without_not(),
       _ => false,
     }
@@ -418,12 +418,12 @@ pub(super) fn simplify_expr(e: &mut Expr, pins: Live, constants: &[Constant]) ->
       return true;
     }
   }
-  if let Unary("not", inner) = e {
+  if let Unary(UnaryOp::Not, inner) = e {
     if matches!(**inner, Binary("and" | "or", _, _, _)) && inner.can_invert_without_not() {
       *e = boolean(invert_guard(std::mem::replace(&mut **inner, Nil)));
       return true;
     }
-    if let Unary("not", value) = &mut **inner {
+    if let Unary(UnaryOp::Not, value) = &mut **inner {
       if value.is_boolean() {
         *e = std::mem::replace(&mut **value, Nil);
         return true;
@@ -2696,7 +2696,7 @@ fn retained_value(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
   // TESTSET can copy the tested register into the result on one edge.
   // A Lua short-circuit expression returns that exact value on the same edge.
   let (tested, truthy, falsy) = match test {
-    Unary("not", e) => (&**e, no, yes),
+    Unary(UnaryOp::Not, e) => (&**e, no, yes),
     _ => (test, yes, no),
   };
   let is_tested = |value: &Expr| match (value, tested) {
@@ -2747,8 +2747,8 @@ fn returned_value(arm: &[Stmt]) -> Option<&Expr> {
 // the operand's actual type, so stop there.
 fn simplify_test(test: &mut Expr) {
   match test {
-    Unary("not", inner) => {
-      if let Unary("not", value) = &mut **inner {
+    Unary(UnaryOp::Not, inner) => {
+      if let Unary(UnaryOp::Not, value) = &mut **inner {
         *test = std::mem::replace(&mut **value, Nil);
         simplify_test(test);
       } else {
@@ -3882,7 +3882,9 @@ fn staged_field_assignment(
 fn choice_tests_register(mut expression: &Expr, register: usize) -> bool {
   loop {
     match expression {
-      Binary("and" | "or", first, _, _) | Unary("not", first) => expression = first,
+      Binary("and" | "or", first, _, _) | Unary(UnaryOp::Not | UnaryOp::MaterializedNot, first) => {
+        expression = first
+      }
       Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) => {
         return [left.as_ref(), right.as_ref()]
           .into_iter()
@@ -3903,7 +3905,7 @@ fn guard_call_at(test: &Expr, slot: usize) -> bool {
     _ => false,
   };
   match test {
-    Unary("not", test) => guard_call_at(test, slot),
+    Unary(UnaryOp::Not | UnaryOp::MaterializedNot, test) => guard_call_at(test, slot),
     Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) => {
       (call(left) && existing(right)) || (existing(left) && call(right))
     }
@@ -4186,7 +4188,7 @@ fn simplify_with_prepared_suffix(
         }
       }
       let tested = match test {
-        Some(Unary("not", operand)) => Some(operand.as_ref()),
+        Some(Unary(UnaryOp::Not | UnaryOp::MaterializedNot, operand)) => Some(operand.as_ref()),
         test => test,
       };
       let branch_inputs = if keep_unused_initializers {
@@ -4287,7 +4289,7 @@ fn simplify_with_prepared_suffix(
         };
         if keep_unused_initializers && base.is_none() {
           let mut operand = &value;
-          while let Unary("not", inner) = operand {
+          while let Unary(UnaryOp::Not | UnaryOp::MaterializedNot, inner) = operand {
             operand = inner;
           }
           if let Call(_, _, call_base) | Method(_, _, _, call_base) = operand {
@@ -4876,7 +4878,7 @@ fn simplify_with_prepared_suffix(
                 && matches!(value, Binary("and" | "or", ..))
                 && match &*next {
                   Stmt::If(Reg(tested), ..) => tested == r,
-                  Stmt::If(Unary("not", operand), ..) => {
+                  Stmt::If(Unary(UnaryOp::Not | UnaryOp::MaterializedNot, operand), ..) => {
                     matches!(&**operand, Reg(tested) if tested == r)
                   }
                   _ => false,

@@ -19,6 +19,15 @@ pub(crate) enum Capture {
   Up(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnaryOp {
+  Minus,
+  Not,
+  Length,
+  // A NOT instruction negates a value. Its result can feed a separate test.
+  MaterializedNot,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
   Reg(usize),
@@ -34,7 +43,7 @@ pub(crate) enum Expr {
   // The following computation allocates its operands above this original write.
   RetainedLiteral(Box<Expr>),
   Field(Box<Expr>, Box<Expr>),
-  Unary(&'static str, Box<Expr>),
+  Unary(UnaryOp, Box<Expr>),
   // A field update can retain the first slot of its prepared operands.
   Binary(&'static str, Box<Expr>, Box<Expr>, Option<usize>),
   // The original call base remains available after folding its operands.
@@ -203,7 +212,9 @@ pub(super) fn bindings_reach_repeat_test(
 fn retained_repeat_test_base(test: &Expr) -> Option<usize> {
   match test {
     Expr::RetainedLocal(slot) => Some(slot + 1),
-    Expr::Unary("not", operand) => retained_repeat_test_base(operand),
+    Expr::Unary(UnaryOp::Not | UnaryOp::MaterializedNot, operand) => {
+      retained_repeat_test_base(operand)
+    }
     _ => None,
   }
 }
@@ -992,17 +1003,17 @@ fn field(t: Expr, k: Expr) -> Expr {
 }
 pub(crate) fn negate(e: Expr) -> Expr {
   match e {
-    Expr::Unary("not", x) => *x,
+    Expr::Unary(UnaryOp::Not, x) => *x,
     Expr::Binary("==", a, b, _) => Expr::Binary("~=", a, b, None),
     Expr::Binary("~=", a, b, _) => Expr::Binary("==", a, b, None),
-    e => Expr::Unary("not", Box::new(e)),
+    e => Expr::Unary(UnaryOp::Not, Box::new(e)),
   }
 }
 impl Expr {
   pub(super) fn is_boolean(&self) -> bool {
     match self {
       Expr::Bool(_)
-      | Expr::Unary("not", _)
+      | Expr::Unary(UnaryOp::Not | UnaryOp::MaterializedNot, _)
       | Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", _, _, _) => true,
       Expr::Binary("and" | "or", left, right, _) => left.is_boolean() && right.is_boolean(),
       _ => false,
@@ -1013,7 +1024,10 @@ pub(super) fn boolean(e: Expr) -> Expr {
   if e.is_boolean() {
     e
   } else {
-    Expr::Unary("not", Box::new(Expr::Unary("not", Box::new(e))))
+    Expr::Unary(
+      UnaryOp::Not,
+      Box::new(Expr::Unary(UnaryOp::Not, Box::new(e))),
+    )
   }
 }
 // A backwards branch can wrap statements already lifted in the outer loop.
@@ -2519,10 +2533,13 @@ impl<'a> Lift<'a> {
             matches!(layout, Some(FieldArithmetic::Temporaries)).then_some(a),
           ))
         }
-        18..=20 => assign(Expr::Unary(
-          ["-", "not", "#"][op - 18],
-          Box::new(retain_local_operand(b, a)),
-        )),
+        18..=20 => {
+          let mut operator = [UnaryOp::Minus, UnaryOp::Not, UnaryOp::Length][op - 18];
+          if operator == UnaryOp::Not && self.optimization == OptimizationLevel::Roundtrip {
+            operator = UnaryOp::MaterializedNot;
+          }
+          assign(Expr::Unary(operator, Box::new(retain_local_operand(b, a))))
+        }
         21 if c > b => {
           let mut e = Reg(c);
           for i in (b..c).rev() {
