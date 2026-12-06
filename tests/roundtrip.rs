@@ -14405,6 +14405,82 @@ fn keeps_a_short_circuit_operand_in_a_parallel_upvalue_assignment() -> Result<()
 }
 
 #[test]
+fn recovers_multi_result_initializers_around_returned_closures() -> Result<()> {
+  let sample = r#"
+    function OpenAny(mode)
+      local succeeded, primary = Try(Open, "primary", mode)
+      if succeeded and primary.read and primary.options.clock then
+        local clock = primary.options.clock.id
+        local function adjust(value)
+          return value * 2
+        end
+        return "primary", adjust(primary.read(clock)), function()
+          return adjust(primary.read(clock))
+        end
+      end
+      local found, alternate = Try(Open, "alternate", mode)
+      if found and alternate.read then
+        return "alternate", 1, function()
+          return alternate.read()
+        end
+      end
+      if succeeded and primary.reset then
+        local function adjust(value)
+          return value + 3
+        end
+        return "reset", 2, function()
+          return adjust(primary.reset())
+        end
+      end
+      if found and alternate.reset then
+        return "reset_alternate", 3, alternate.reset
+      end
+      local available, last = Try(Open, "last", mode)
+      if available then
+        return "last", 4, last.read
+      end
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    function Try(callback, name, mode)
+      events[#events + 1] = name
+      return pcall(callback, name, mode)
+    end
+    function Open(name, mode)
+      if name == "primary" and mode == "primary" then
+        return {read = function(clock) return clock + 5 end, options = {clock = {id = 7}}}
+      elseif name == "alternate" and mode == "alternate" then
+        return {read = function() return 31 end}
+      elseif name == "primary" and mode == "reset" then
+        return {reset = function() return 34 end}
+      elseif name == "alternate" and mode == "reset_alternate" then
+        return {reset = function() return 43 end}
+      elseif name == "last" and mode == "last" then
+        return {read = function() return 51 end}
+      end
+      error("unavailable")
+    end
+    for _, case in ipairs({
+      {"primary", 24, 24, "primary"},
+      {"alternate", 1, 31, "primary,alternate"},
+      {"reset", 2, 37, "primary,alternate"},
+      {"reset_alternate", 3, 43, "primary,alternate"},
+      {"last", 4, 51, "primary,alternate,last"},
+    }) do
+      events = {}
+      local name, value, callback = OpenAny(case[1])
+      assert(name == case[1] and value == case[2] and callback() == case[3])
+      assert(table.concat(events, ",") == case[4])
+    end
+    assert(OpenAny("none") == nil)
+    return "checked"
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_parallel_assignments_to_upvalues_and_globals_in_store_order() -> Result<()> {
   let sample = r#"
     local cached = 7

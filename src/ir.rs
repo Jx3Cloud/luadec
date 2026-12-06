@@ -2228,6 +2228,17 @@ impl<'a> Lift<'a> {
         // The enclosing block will emit its own closes. A close skipped
         // by a forward arm belongs to that arm and must be lifted with it.
         let close = statements_end - 1;
+        if close == next && statements_end == end {
+          let base = self.ins(close).unwrap().1;
+          if matches!(body.last(), Some(Stmt::Return { .. }))
+            && crate::simplify::captures(body).contains(base)
+            && !self.live_at(end).contains(base)
+          {
+            // Keep the scope boundary when the return captures a local
+            // whose register is available again at the branch join.
+            break;
+          }
+        }
         let closes_skipped_arm = (next..close).any(|jump| {
           self
             .skipped_arm_end(jump, end, |target| {
@@ -3196,7 +3207,43 @@ impl<'a> Lift<'a> {
           }
         }
         28 | 29 => {
-          let call = Expr::Call(Box::new(Reg(a)), values(a + 1, b)?, a);
+          let mut call = Expr::Call(Box::new(Reg(a)), values(a + 1, b)?, a);
+          let frame = range(a, a + b);
+          if self.optimization == OptimizationLevel::Roundtrip
+            && op == 28
+            && c > 2
+            && b > 1
+            && frame & self.all_captures != Registers::EMPTY
+            && self.live_at(next) & frame & !range(a, a + c - 1) == Registers::EMPTY
+          {
+            if let (Some(first), Some(index)) = (pc.checked_sub(b), body.len().checked_sub(b)) {
+              // Preserve the call frame before a following branch captures
+              // its results or reuses one of its argument slots.
+              let setup = &body[index..];
+              let staged = setup.iter().zip(a..a + b).all(|(stmt, slot)| {
+                matches!(stmt, Stmt::Set(to, from)
+                  if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [_]) if *dst == slot))
+              });
+              if staged
+                && assignment_origins
+                  .binary_search_by_key(&index, |&(at, _)| at)
+                  .is_ok_and(|origin| assignment_origins[origin].1 == first)
+                && frame & self.captured_at(first) == Registers::EMPTY
+                && !self.has_external_entry(first, next)
+              {
+                if let Some((value, written)) = self.inline_operand(first, pc, call.clone(), depth)
+                {
+                  if written == frame {
+                    call = value;
+                    body.truncate(index);
+                    offsets.retain(|&head, _| head <= first);
+                    table_origins.retain(|_, (at, _)| *at < index);
+                    assignment_origins.retain(|&(at, _)| at <= index);
+                  }
+                }
+              }
+            }
+          }
           if op == 29 {
             if self.ins(next).is_some_and(|i| i.0 == 30 && i.2 == 0) && next < end {
               next += 1
