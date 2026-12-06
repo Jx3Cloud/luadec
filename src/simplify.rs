@@ -3618,9 +3618,12 @@ pub(super) fn parallel_assignment(
     }
     let start = assignment_setup_start(body, base);
     let setup = &body[start..];
+    // An operand can use several instructions in its own slot before the
+    // assignment stores it, for example when reading a chain of fields.
     if !setup.iter().any(|stmt| {
       matches!(stmt, Stmt::Set(_, values)
-      if matches!(values.as_slice(), [Call(..) | Method(..)]))
+      if reads(values) & scratch != Live::EMPTY
+        || matches!(values.as_slice(), [Call(..) | Method(..)]))
     }) {
       return None;
     }

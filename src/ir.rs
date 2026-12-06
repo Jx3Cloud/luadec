@@ -1559,7 +1559,12 @@ impl<'a> Lift<'a> {
   fn target(&self, pc: usize) -> Option<usize> {
     (pc + 1).checked_add_signed(self.ins(pc)?.4 as isize - 131071)
   }
-  fn assignment_reuse_base(&self, pc: usize, end: usize) -> Option<usize> {
+  fn assignment_reuse_base(
+    &self,
+    pc: usize,
+    end: usize,
+    include_field_receiver: bool,
+  ) -> Option<usize> {
     let (op, base, _, skip, _) = self.ins(pc)?;
     match op {
       10 | 11 => Some(base),
@@ -1568,12 +1573,13 @@ impl<'a> Lift<'a> {
         matches!(self.ins(pc + 1), Some((30, returned, 2, ..)) if returned == base).then_some(base)
       }
       0 | 4..=6 => {
-        // A load can also assign to a local directly. Look for its use
-        // as a callee, or a return that packs its values into temporaries.
+        // A load can also assign to a local directly. Look for a consumer
+        // that uses the loaded slot as the base of its operand frame.
         for at in pc + 1..end {
           match self.ins(at)? {
             (28 | 29, callee, ..) if callee == base => return Some(base),
             (30, returned, count, ..) if returned == base && count > 2 => return Some(base),
+            (9, receiver, ..) if include_field_receiver && receiver == base => return Some(base),
             (6, dst, receiver, ..) if dst == base && receiver == base => {}
             (0 | 1 | 3..=6 | 10..=21 | 28, dst, ..) if dst > base => {}
             (2, dst, _, 0, _) if dst > base => {}
@@ -1585,6 +1591,36 @@ impl<'a> Lift<'a> {
       }
       _ => None,
     }
+  }
+  fn terminal_assignment_base(&self, pc: usize, next: usize) -> Option<usize> {
+    let base = match self.ins(pc)? {
+      (9, _, _, source, _) if source < 256 => source,
+      (7 | 8, source, ..) => source,
+      _ => return None,
+    };
+    match self.ins(next)? {
+      (30, _, 1, ..) => Some(base),
+      (30, returned, 2, ..) if returned < base => Some(base),
+      _ => None,
+    }
+  }
+  fn reversed_assignment_keys(&self, start: usize, end: usize, references: &[usize]) -> bool {
+    // Lua interns the indexed targets from left to right and writes them
+    // from right to left. Fresh keys record that order even at a return.
+    let mut previous = None;
+    for pc in start..end {
+      let Some((9, _, key @ 256.., _, _)) = self.ins(pc) else {
+        continue;
+      };
+      let index = key - 256;
+      if references.get(index) == Some(&pc) {
+        if previous.is_some_and(|higher| higher > index) {
+          return true;
+        }
+        previous = Some(index);
+      }
+    }
+    false
   }
   fn preserve_guard_bindings(
     &self,
@@ -1599,12 +1635,12 @@ impl<'a> Lift<'a> {
     if next >= end {
       return;
     }
-    let allocation = self.assignment_reuse_base(next, end).or_else(|| {
+    let allocation = self.assignment_reuse_base(next, end, false).or_else(|| {
       // A following simple guard can return or call on its fallthrough.
       // Its test does not release any of the active locals.
       let (op, ..) = self.ins(next)?;
       (matches!(op, 23..=26) && next + 2 < end && self.ins(next + 1)?.0 == 22)
-        .then(|| self.assignment_reuse_base(next + 2, end))
+        .then(|| self.assignment_reuse_base(next + 2, end, false))
         .flatten()
     });
     let Some(allocation) = allocation else {
@@ -2320,7 +2356,8 @@ impl<'a> Lift<'a> {
           let repeated = if self.unconditional_back_edge(latch) == Some(pc) {
             let mut inner = self.region(pc, latch, depth + 1, Some(latch + 1))?;
             let scope = self.conditional_scope(&mut inner, pc, latch, latch + 1);
-            let has_entry_break = scope.as_ref().is_some_and(|scope| scope.closes_after_test)
+            let has_entry_break = (self.optimization == OptimizationLevel::Roundtrip
+              || scope.as_ref().is_some_and(|scope| scope.closes_after_test))
               && self.next_guard_test(pc, latch).is_some_and(|test| {
                 self.target(test + 1) == Some(test + 3)
                   && self.ins(test + 2).is_some_and(|ins| ins.0 == 22)
@@ -3203,8 +3240,16 @@ impl<'a> Lift<'a> {
       let raw_assignment = self.optimization == OptimizationLevel::Roundtrip && raw_setup;
       self.push_statement(&mut body, stmt, next, end);
       if raw_assignment && matches!(op, 0 | 7..=9) && next < end {
-        if let Some(base) = self.assignment_reuse_base(next, end) {
-          if let Some((start, stores)) = crate::simplify::retained_staged_stores(&body, base) {
+        let reused = self.assignment_reuse_base(next, end, false);
+        let ordered_stores = || {
+          self
+            .terminal_assignment_base(pc, next)
+            .or_else(|| self.assignment_reuse_base(next, end, true))
+        };
+        if let Some(base) = reused.or_else(ordered_stores) {
+          if let Some((start, stores)) =
+            reused.and_then(|base| crate::simplify::retained_staged_stores(&body, base))
+          {
             if let Ok(origin) = assignment_origins.binary_search_by_key(&start, |&(index, _)| index)
             {
               if !self.has_external_entry(assignment_origins[origin].1, next) {
@@ -3237,15 +3282,16 @@ impl<'a> Lift<'a> {
                 && match &assignment {
                   Stmt::Set(targets, values) => {
                     let references = self.first_constant_references();
-                    crate::simplify::assignment_constants_in_order(
-                      &body[..start],
-                      targets,
-                      values,
-                      &self.f.constants,
-                      |index| references.get(index).is_some_and(|&pc| pc < first),
-                    )
+                    (reused.is_some() || self.reversed_assignment_keys(first, next, references))
+                      && crate::simplify::assignment_constants_in_order(
+                        &body[..start],
+                        targets,
+                        values,
+                        &self.f.constants,
+                        |index| references.get(index).is_some_and(|&pc| pc < first),
+                      )
                   }
-                  Stmt::Locals(..) => true,
+                  Stmt::Locals(..) => reused.is_some(),
                   _ => unreachable!(),
                 }
               {

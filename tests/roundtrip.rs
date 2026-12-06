@@ -7896,6 +7896,101 @@ fn generated_parallel_nil_assignments_preserve_staging_and_store_order() -> Resu
 }
 
 #[test]
+fn recovers_parallel_fields_when_the_next_statement_hides_the_temporary_base() -> Result<()> {
+  let sample = r#"
+    function Clear(state)
+      Inspect(state)
+      state.first, state.second, state.third = nil, nil, nil
+    end
+
+    function Fill(target, a, b, c)
+      local view = target.data
+      view[2], view[6], view[10] = a, b, c
+      return a
+    end
+
+    function Layout(widget)
+      widget.view.x, widget.view.y = 0, 0
+      widget.view.w, widget.view.h = 0, 0
+      widget.view.ready = true
+    end
+
+    function Copy(dst, src)
+      dst.result.w, dst.result.h = src.bounds.w, src.bounds.h
+      dst:Refresh()
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function record(value) trace[#trace + 1] = value end
+    local sink = setmetatable({}, {
+      __newindex = function(_, key, value) record(key .. "=" .. tostring(value)) end,
+    })
+    local target = setmetatable({}, {
+      __index = function(_, key)
+        record("read:" .. key)
+        if key == "Refresh" then return function() record("refresh") end end
+        return sink
+      end,
+    })
+    local src = setmetatable({}, {
+      __index = function(_, key)
+        record("source:" .. key)
+        return {w = 9, h = 7}
+      end,
+    })
+    function Inspect(value) assert(value == sink); record("inspect") end
+    Clear(sink)
+    assert(Fill(target, 2, 6, 10) == 2)
+    Layout(target)
+    Copy(target, src)
+    local result = table.concat(trace, ",")
+    assert(result == "inspect,third=nil,second=nil,first=nil,read:data,10=10,6=6,2=2,"
+      .. "read:view,read:view,y=0,x=0,read:view,read:view,h=0,w=0,read:view,ready=true,"
+      .. "read:result,read:result,source:bounds,source:bounds,h=7,w=9,read:Refresh,refresh")
+    return result
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
+fn preserves_a_loop_entry_break_before_the_body() -> Result<()> {
+  let sample = r#"
+    function Drain(state, messages, count)
+      local size = messages:GetSize()
+      while true do
+        if count + size <= state.limit then break end
+        messages:Remove()
+        size = messages:GetSize()
+      end
+      return size
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local size = 5
+    local messages = {}
+    function messages:GetSize() trace[#trace + 1] = "size"; return size end
+    function messages:Remove() trace[#trace + 1] = "remove"; size = size - 1 end
+    local state = setmetatable({}, {
+      __index = function(_, key)
+        assert(key == "limit")
+        trace[#trace + 1] = "limit"
+        return 5
+      end,
+    })
+    assert(Drain(state, messages, 2) == 3)
+    assert(Drain(state, messages, 2) == 3)
+    local result = table.concat(trace, ",")
+    assert(result == "size,limit,remove,size,limit,remove,size,limit,size,limit")
+    return result
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &["while true do", "break"])
+}
+
+#[test]
 fn generated_parallel_assignments_preserve_call_and_vararg_arity() -> Result<()> {
   let exercise = r##"
     local trace = {}
