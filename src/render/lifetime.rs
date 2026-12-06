@@ -227,6 +227,25 @@ pub(super) fn deferred_initializer(body: &[Stmt], bindings: Registers, n: &Node)
     .then_some(first_use)
 }
 
+pub(super) fn sequential_call_initializers(body: &[Stmt], bindings: Registers) -> Option<&[Stmt]> {
+  let count = bindings.count();
+  if count < 2 {
+    return None;
+  }
+  let initializers = body.get(..count)?;
+  let first = (0..256).find(|&slot| bindings.contains(slot))?;
+  // Each call uses the next free slot as its result and only reads
+  // bindings already available when that declaration begins.
+  (bindings == range(first, first + count)
+    && initializers.iter().zip(first..first + count).all(|(stmt, slot)| {
+      matches!(stmt, Stmt::Set(to, from)
+        if to.as_slice() == [Expr::Reg(slot)]
+          && matches!(from.as_slice(), [value @ (Expr::Call(_, _, base) | Expr::Method(_, _, _, base))]
+            if *base == slot && value.reads() & !Registers::below(slot) == Registers::EMPTY))
+    }))
+  .then_some(initializers)
+}
+
 pub(super) fn earlier_nested_locals(
   body: &[Stmt],
   bindings: Registers,

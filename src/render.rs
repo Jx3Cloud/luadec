@@ -69,6 +69,7 @@ enum LayoutChoice {
   RetainStoredOperand(usize),
   RetainTableStore,
   ReuseLocals,
+  SequentialCallInitializers,
   SharedContinuation(bool),
   SharedContinuationGuard,
   SharedGuard,
@@ -1428,6 +1429,19 @@ impl Render<'_> {
       if first.local_initializer() == Some(slots) {
         self.statement(first, n, &inner, id, level, true)?;
         return Ok((inner, rest));
+      }
+      if self.choices.is_some() {
+        if let Some(initializers) = lifetime::sequential_call_initializers(body, slots) {
+          if self
+            .choose(first, LayoutChoice::SequentialCallInitializers, id)
+            .is_some()
+          {
+            for stmt in initializers {
+              self.statement(stmt, n, &inner, id, level, true)?;
+            }
+            return Ok((inner, &body[initializers.len()..]));
+          }
+        }
       }
     }
     if !names.is_empty() {

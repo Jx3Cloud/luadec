@@ -591,6 +591,41 @@ impl Lift<'_> {
       })
   }
 
+  pub(super) fn lower_guard_reserves_slot(&self, pc: usize, end: usize, register: usize) -> bool {
+    let test = pc + 1;
+    let fall = test + 2;
+    if !matches!(self.ins(test), Some((23..=26, ..)))
+      || !matches!(self.ins(test + 1), Some((22, ..)))
+      || (self.captured_at(pc) | self.live_at(test)).contains(register)
+    {
+      return false;
+    }
+    let Some(join) = self
+      .target(test + 1)
+      .filter(|&join| (fall + 1..end).contains(&join))
+    else {
+      return false;
+    };
+    // A direct test and its assignments can use only pre-existing locals.
+    // The first allocation at the join then shows the reserved slot.
+    let lower = Registers::below(register);
+    self
+      .ins(join)
+      .is_some_and(|(_, dst, ..)| dst == register + 1)
+      && super::values::value_instruction(self.f.code[join])
+      && self
+        .instruction_flow(test)
+        .is_some_and(|flow| flow.reads & !lower == Registers::EMPTY)
+      && (fall..join).all(|at| {
+        self.instruction_flow(at).is_some_and(|flow| {
+          flow.reads & !lower == Registers::EMPTY
+            && matches!(flow.successors, [Some((next, writes)), None]
+              if next == at + 1 && writes & !lower == Registers::EMPTY)
+        })
+      })
+      && !self.has_external_entry(pc, join)
+  }
+
   pub(super) fn iteration_reserves_nil(
     &self,
     start: usize,

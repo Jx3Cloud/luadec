@@ -3458,6 +3458,102 @@ fn keeps_a_terminal_store_separate_from_a_later_capture() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_nil_declaration_before_a_guard_using_lower_locals() -> Result<()> {
+  let sample = r#"
+    function UpdateMode(mode, count)
+      local label = mode
+      local line
+      if label == "left" then label = "right" end
+      local remaining = count
+      local steps = 0
+      while remaining > 0 do
+        remaining = remaining - 1
+        steps = steps + 1
+      end
+      if count > 0 then
+        line = Format(label, count, steps)
+        Display(line)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Format(label, count, steps)
+      assert(count == steps)
+      trace[#trace + 1] = "format"
+      return label .. ":" .. count
+    end
+    function Display(line) trace[#trace + 1] = line end
+    UpdateMode("left", 0)
+    UpdateMode("left", 3)
+    UpdateMode("stay", 2)
+    local result = table.concat(trace, ",")
+    assert(result == "format,right:3,format,stay:2")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn solver_declares_captured_call_results_in_register_order() -> Result<()> {
+  let sample = r#"
+    local visible, sent = true, true
+    function QueueWork(view, mode)
+      if not view or not mode then return end
+      if not view.locked then
+        local left = view:Lookup("left")
+        local right = view:Lookup("right")
+        local first = view:Lookup("first")
+        local second = view:Lookup("second")
+        visible = false
+        sent = false
+        Queue(left, function() return left.name end, false)
+        Queue(right, function() return right.name end, false)
+        local function reset()
+          return first.name, second.name
+        end
+        Defer(reset)
+      end
+      view.active = false
+    end
+  "#;
+  let exercise = r#"
+    local trace, callbacks = {}, {}
+    local function mark(event) trace[#trace + 1] = event end
+    local view = {active = true}
+    function view:Lookup(name)
+      assert(self == view)
+      mark(name)
+      return {name = name}, "extra result"
+    end
+    function Queue(item, callback, flag)
+      assert(flag == false)
+      mark("queue:" .. item.name)
+      callbacks[#callbacks + 1] = callback
+    end
+    function Defer(callback)
+      mark("defer")
+      callbacks[#callbacks + 1] = callback
+    end
+    QueueWork(nil, true)
+    QueueWork(view, false)
+    assert(view.active and #trace == 0)
+    QueueWork(view, true)
+    assert(not view.active and #callbacks == 3)
+    view.locked = true
+    QueueWork(view, true)
+    local first, second = callbacks[3]()
+    assert(first == "first" and second == "second")
+    assert(callbacks[2]() == "right" and callbacks[1]() == "left")
+    local result = table.concat(trace, ",")
+    assert(result == "left,right,first,second,queue:left,queue:right,defer")
+    return result
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
 fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
   let sample = r#"
     function Arrive(world, guest)
