@@ -3036,6 +3036,84 @@ fn keeps_guard_locals_across_tests_of_lower_registers() -> Result<()> {
 }
 
 #[test]
+fn guard_continuations_recover_the_original_local_frame() -> Result<()> {
+  let exercise = r#"
+    local trace, ready = {}, nil
+    local function record(value) trace[#trace + 1] = value end
+    local row = setmetatable({}, {__index = function(_, key)
+      record(key)
+      if key == "ready" then return ready end
+      return "value"
+    end})
+    function Observe(value) record(value) end
+    for _, event in ipairs({"ignore", "open", "close", "other"}) do
+      for option = 0, 3 do
+        ready = ({false, 0, ""})[option]
+        Notify(event, row)
+        record("done")
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  for (prepare, test) in [("local ready = row.ready", "ready"), ("", "row.ready")] {
+    let dispatch = r#"
+      if event == "ignore" then
+      elseif event == "open" or event == "close" then Observe(row.value) end
+    "#;
+    for guard in [
+      format!("if not {test} then return end\n{dispatch}"),
+      format!("if not {test} then return else\n{dispatch}\nend"),
+      format!("if {test} then\n{dispatch}\nend"),
+    ] {
+      let source = format!("function Notify(event, row)\n{prepare}\n{guard}\nend");
+      check_executable_roundtrip(&source).with_context(|| source.clone())?;
+      check(&source, exercise, &[]).with_context(|| source.clone())?;
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn writes_above_an_existing_local_preserve_its_result_slot() -> Result<()> {
+  let exercise = r##"
+    local trace, initial, saved = {}, nil, nil
+    local function record(value) trace[#trace + 1] = value end
+    local function show(value) return type(value) .. "/" .. tostring(value) end
+    Other = setmetatable({}, {__index = function(_, key)
+      record("lookup:" .. key)
+      return 7
+    end})
+    function Read() record("read"); return initial, "discarded" end
+    function Key() record("key"); return "value", "discarded" end
+    function Observe(value) record(show(value)) end
+    function Save(callback) saved = callback end
+    local function returned(...)
+      assert(select("#", ...) == 1)
+      record(show((...)))
+    end
+    for option = 0, 3 do
+      initial, saved = ({false, 0, ""})[option], nil
+      returned(Select(Other))
+      if saved then record("captured:" .. show(saved())) end
+    end
+    return table.concat(trace, ",")
+  "##;
+  for body in [
+    "local result = Read(); result = Other[Key()]; return result",
+    "local result = Read(); result = target.value; return result",
+    "local result = Read(); if not result then result = Other[Key()] end; return result",
+    "local result = Read(); Save(function() return result end); if not result then result = Other.value end; return result",
+    "do local discarded = Read(); Observe(discarded) end; return Other.value",
+    "return Read() or Other[Key()]",
+  ] {
+    let source = format!("function Select(target)\n{body}\nend");
+    check_executable_roundtrip(&source).with_context(|| source.clone())?;
+    check(&source, exercise, &[]).with_context(|| source.clone())?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_guard_local_when_the_next_guard_uses_a_higher_slot() -> Result<()> {
   let sample = r#"
     function LocalGuard(read)

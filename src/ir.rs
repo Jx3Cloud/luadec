@@ -2910,21 +2910,13 @@ impl<'a> Lift<'a> {
           }
         }
         30 => {
-          // A concatenation or copied call result can update an existing
-          // local. Returning the expression inline would reuse the temporary.
+          // Keep an assignment that used higher operands before writing a
+          // local. An inline return would release that local's slot.
           let updated_local = self.optimization == OptimizationLevel::Roundtrip
             && b == 2
             && pc
               .checked_sub(1)
-              .and_then(|prev| self.ins(prev))
-              .is_some_and(|(op, dest, source, _, _)| {
-                dest == a
-                  && source > a
-                  && (op == 21
-                    || op == 0
-                      && pc >= 2
-                      && matches!(self.ins(pc - 2), Some((28, call, _, 2, _)) if call == source))
-              });
+              .is_some_and(|prev| self.write_inputs_above(prev, a) != Registers::EMPTY);
           let entry_local = b == 2
             && entry_local_slots(self.f, self.optimization).contains(a)
             && match body.last() {
@@ -2937,13 +2929,7 @@ impl<'a> Lift<'a> {
             };
           Stmt::Return {
             base: Some(a),
-            values: if updated_local
-              || entry_local
-              || pc
-                .checked_sub(4)
-                .and_then(|test| self.returned_field_fallback(test))
-                == Some(a)
-            {
+            values: if updated_local || entry_local {
               vec![Expr::RetainedLocal(a)]
             } else {
               values(a, b)?

@@ -350,6 +350,17 @@ impl Lift<'_> {
       .unwrap_or(Registers::ALL)
   }
 
+  // Lua can prepare operands above an active local, then patch the
+  // expression's destination to that local when it emits the assignment.
+  pub(super) fn write_inputs_above(&self, pc: usize, dest: usize) -> Registers {
+    if !matches!(self.ins(pc), Some((0 | 6 | 12..=21, slot, ..)) if slot == dest) {
+      return Registers::EMPTY;
+    }
+    self.instruction_flow(pc).map_or(Registers::EMPTY, |flow| {
+      flow.reads & !Registers::below(dest + 1)
+    })
+  }
+
   pub(super) fn private_frame_start(
     &self,
     start: usize,

@@ -1737,6 +1737,10 @@ fn scope_before_slot_reuse(body: &mut Vec<Stmt>, occupied: Live) {
     next_base = match stmt {
       Stmt::Call { base, .. } => Some(*base),
       Stmt::For(first, ..) | Stmt::Each(first, ..) => first.checked_sub(3),
+      Stmt::Return {
+        base: Some(base),
+        values,
+      } if !values.is_empty() && !reads(values).contains(*base) => Some(*base),
       Stmt::Set(_, values) => match values.as_slice() {
         [Call(_, _, base) | Method(_, _, _, base) | Table { base, .. }] => Some(*base),
         _ => None,
@@ -4851,6 +4855,15 @@ fn simplify_with_prepared_suffix(
               let returned_early = returns_slot(next)
                 && matches!(remaining.last(), Some(Stmt::If(_, yes, no))
                   if [yes, no].into_iter().any(|arm| matches!(arm.as_slice(), [stmt] if returns_slot(stmt))));
+              // A completed call result takes this slot. The next write can
+              // replace it directly before the return reads the same slot.
+              let overwrites_call_result = keep_unused_initializers
+                && returns_slot(next)
+                && !value.reads().contains(*r)
+                && matches!(remaining.last(), Some(Stmt::Set(to, from))
+                  if matches!((to.as_slice(), from.as_slice()),
+                    ([Reg(dst)], [Call(_, _, base) | Method(_, _, _, base)])
+                      if dst == r && base == r));
               // A call can overwrite a local just before returning it.
               // Keep that assignment so the compiler reserves the original slot.
               let outer_slot = loop_outer_slots.contains(*r);
@@ -5097,6 +5110,7 @@ fn simplify_with_prepared_suffix(
               if !assigns_call_result
                 && !returned_early
                 && !returns_reassigned_local
+                && !overwrites_call_result
                 && !before_choice
                 && !before_call_choice_reassignment
                 && !before_choice_return

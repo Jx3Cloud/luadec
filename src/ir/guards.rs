@@ -3,6 +3,7 @@
 //! temporary writes cannot be observed after either edge.
 use super::{binary, negate, rk, Constant, Expr, Lift, OptimizationLevel, Stmt};
 use crate::registers::{slot, Registers};
+use std::collections::BTreeSet;
 
 const MAX_GUARD_TERMS: usize = 64;
 const MAX_GUARD_SETUP: usize = 32;
@@ -67,28 +68,90 @@ impl Lift<'_> {
 
   pub(super) fn branch_predicate(&self, pc: usize) -> Option<Expr> {
     let base = self
-      .branch_value_base(pc)
-      .or_else(|| self.returned_field_fallback(pc).map(|slot| slot + 1));
+      .fallback_updates_local(pc)
+      .map(|slot| slot + 1)
+      .or_else(|| self.branch_value_base(pc))
+      .or_else(|| self.frame_after_control_flow(pc));
     self.predicate_with_base(pc, base.unwrap_or(0))
   }
 
-  pub(super) fn returned_field_fallback(&self, test: usize) -> Option<usize> {
+  fn fallback_updates_local(&self, test: usize) -> Option<usize> {
     if self.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
-    let (26, slot, ..) = self.ins(test)? else {
+    let (26, dest, ..) = self.ins(test)? else {
       return None;
     };
-    // The fallback loads its table above the tested local and overwrites
-    // that local before returning it. An inline choice reuses the slot.
-    (matches!(self.ins(test.checked_sub(1)?), Some((28, base, _, 2, _)) if base == slot)
-      && self.ins(test + 1)?.0 == 22
-      && self.target(test + 1)? == test + 4
-      && matches!(self.ins(test + 2), Some((4 | 5, temp, ..)) if temp == slot + 1)
-      && matches!(self.ins(test + 3), Some((6, dst, table, key, _))
-        if dst == slot && table == slot + 1 && key >= 256)
-      && matches!(self.ins(test + 4), Some((30, base, 2, _, _)) if base == slot))
-    .then_some(slot)
+    if self.ins(test + 1)?.0 != 22 {
+      return None;
+    }
+    let start = test + 2;
+    let last = self.target(test + 1)?.checked_sub(1)?;
+    if last <= start || last - start >= MAX_GUARD_SETUP {
+      return None;
+    }
+    let inputs = self.write_inputs_above(last, dest);
+    if inputs == Registers::EMPTY {
+      return None;
+    }
+    // The fallback prepares operands above the tested slot, then writes
+    // the result back into that slot while the old value is still a local.
+    let mut prepared = Registers::EMPTY;
+    for &word in self.f.code.get(start..last)? {
+      let (_, result, ..) = crate::source::fields(word);
+      if result <= dest || !super::values::value_instruction(word) {
+        return None;
+      }
+      prepared |= slot(result);
+    }
+    (inputs & prepared != Registers::EMPTY).then_some(dest)
+  }
+
+  fn frame_after_control_flow(&self, test: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (26, tested, ..) = self.ins(test)? else {
+      return None;
+    };
+    let jump = self.target(test + 1)?;
+    if self.ins(test + 1)?.0 != 22 || jump < test + 2 {
+      return None;
+    }
+    // A path through tests of existing values allocates no operand slots.
+    // Follow it to the first allocation while checking all sibling paths.
+    let native = |r| r < tested || r >= 256;
+    let mut pending = BTreeSet::from([test + 2, jump]);
+    let mut frame = None;
+    for _ in 0..MAX_GUARD_TERMS {
+      let Some(pc) = pending.pop_first() else {
+        return frame;
+      };
+      match self.ins(pc)? {
+        (30, _, 1, ..) => {}
+        (30, slot, 2, ..) if slot <= tested => {}
+        (22, ..) => {
+          pending.insert(self.target(pc).filter(|&target| target > pc)?);
+        }
+        (op @ 23..=26, a, b, c, _)
+          if (op == 26 && a < tested) || (op != 26 && native(b) && native(c)) =>
+        {
+          if self.ins(pc + 1)?.0 != 22 {
+            return None;
+          }
+          pending.insert(self.target(pc + 1).filter(|&target| target > pc + 1)?);
+          pending.insert(pc + 2);
+        }
+        _ => {
+          let base = self.prepared_value_base(pc, self.f.code.len())?;
+          if base <= tested {
+            return None;
+          }
+          frame = Some(frame.map_or(base, |prior: usize| prior.min(base)));
+        }
+      }
+    }
+    None
   }
 
   // Expressions prepared for a call, return or store use free slots. If

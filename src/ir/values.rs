@@ -418,8 +418,7 @@ impl Lift<'_> {
       return None;
     }
     if keeps_old_value
-      && matches!(self.ins(fallback_end - 1), Some((0, local, source, ..))
-        if local == dst && source > dst && writes.contains(source))
+      && self.write_inputs_above(fallback_end - 1, dst) & writes != Registers::EMPTY
     {
       // The fallback was evaluated above the slot that holds the old
       // value. Keep its conditional update separate from that initializer.
