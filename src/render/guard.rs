@@ -138,6 +138,12 @@ impl<'a> Operand<'a> {
     self.writes(code).any(|(_, slot)| slot == dst)
   }
 
+  pub(super) fn prepared_slots(&self, code: &[u32]) -> Registers {
+    self
+      .writes(code)
+      .fold(Registers::EMPTY, |found, (_, dst)| found | slot(dst))
+  }
+
   pub(super) fn retained_slots(&self, code: &[u32], excluded: Registers) -> Registers {
     self
       .writes(code)

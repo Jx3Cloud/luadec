@@ -1,0 +1,229 @@
+//! Plan lexical scope exits where the bytecode reuses the released slots.
+
+use super::{guard, loop_scopes, register_or_constant};
+use crate::ir::{Expr, Node, Stmt};
+use crate::registers::{slot, Registers};
+use crate::source::fields;
+use std::ops::Range;
+
+pub(super) struct Step<'a> {
+  pub bindings: Registers,
+  pub statement: Option<&'a Stmt>,
+}
+
+pub(super) fn prototype_steps(body: &[Stmt], entry: Registers, outer: Registers) -> Vec<Step<'_>> {
+  let mut bound = outer | entry;
+  let entry = (entry != Registers::EMPTY).then_some(Step {
+    bindings: entry,
+    statement: None,
+  });
+  entry
+    .into_iter()
+    .chain(body.iter().map(|stmt| {
+      let bindings = stmt.free_registers() & !bound;
+      bound |= bindings;
+      Step {
+        bindings,
+        statement: Some(stmt),
+      }
+    }))
+    .collect()
+}
+
+pub(super) fn block_steps(body: &[Stmt], outer: Registers) -> Vec<Step<'_>> {
+  let mut steps = Vec::new();
+  for (slots, mut body) in loop_scopes(body, outer) {
+    if slots != Registers::EMPTY {
+      let mut statement = None;
+      if let Some((first, rest)) = body.split_first() {
+        if first.local_initializer() == Some(slots) {
+          statement = Some(first);
+          body = rest;
+        }
+      }
+      steps.push(Step {
+        bindings: slots,
+        statement,
+      });
+    }
+    steps.extend(body.iter().map(|stmt| Step {
+      bindings: Registers::EMPTY,
+      statement: Some(stmt),
+    }));
+  }
+  steps
+}
+
+pub(super) struct Exit {
+  pub body: Range<usize>,
+  pub released: Registers,
+  pub base: usize,
+}
+
+fn allocation(stmt: &Stmt) -> Option<usize> {
+  match stmt {
+    Stmt::Call { base, .. } => Some(*base),
+    Stmt::For(first, ..) | Stmt::Each(first, ..) => first.checked_sub(3),
+    Stmt::Set(to, from) => {
+      if !matches!(
+        to.as_slice(),
+        [Expr::Reg(_)] | [Expr::Up(_)] | [Expr::Global(_)]
+      ) {
+        return None;
+      }
+      match from.as_slice() {
+        [Expr::Call(_, _, base) | Expr::Method(_, _, _, base) | Expr::Table { base, .. }] => {
+          Some(*base)
+        }
+        _ => None,
+      }
+    }
+    Stmt::Return {
+      base: Some(base),
+      values,
+    } if values.len() > 1 || matches!(values.as_slice(), [Expr::Spread(_)]) => Some(*base),
+    _ => None,
+  }
+}
+
+fn prepared_test(mut test: &Expr, n: &Node) -> Registers {
+  while let Expr::Binary("and" | "or", first, ..) = test {
+    test = first;
+  }
+  guard::Operand::from_test(test, false, n).map_or(Registers::EMPTY, |operand| {
+    operand.prepared_slots(&n.f.code)
+  })
+}
+
+fn loaded_from(word: u32, value: &Expr) -> Option<usize> {
+  match (fields(word), value) {
+    ((4, dst, b, ..), Expr::Up(up)) if b == *up => Some(dst),
+    ((5, dst, _, _, k), Expr::Global(global)) if k == *global => Some(dst),
+    _ => None,
+  }
+}
+
+fn store_allocations(target: &Expr, value: &Expr, code: &[u32]) -> Registers {
+  let Expr::Field(receiver, key) = target else {
+    return Registers::EMPTY;
+  };
+  let Some(key) = register_or_constant(key) else {
+    return Registers::EMPTY;
+  };
+  // The compiler loads a field store's receiver before its closure, and
+  // closure capture descriptors appear between CLOSURE and SETTABLE.
+  match (receiver.as_ref(), value) {
+    (Expr::Reg(receiver), Expr::Up(_) | Expr::Global(_)) => code
+      .windows(2)
+      .filter_map(|pair| {
+        let dst = loaded_from(pair[0], value)?;
+        matches!(fields(pair[1]), (9, a, b, c, _) if a == *receiver && b == key && c == dst)
+          .then_some(dst)
+      })
+      .fold(Registers::EMPTY, |found, dst| found | slot(dst)),
+    (
+      Expr::Up(_) | Expr::Global(_),
+      Expr::Closure {
+        prototype,
+        captures,
+        ..
+      },
+    ) => code
+      .windows(captures.len() + 3)
+      .filter_map(|words| {
+        let dst = loaded_from(words[0], receiver)?;
+        (matches!(fields(words[1]), (36, a, _, _, bx) if a == dst + 1 && bx == *prototype)
+          && matches!(fields(words[words.len() - 1]), (9, a, b, c, _) if a == dst && b == key && c == dst + 1))
+          .then_some(dst)
+      })
+      .fold(Registers::EMPTY, |found, dst| found | slot(dst)),
+    _ => Registers::EMPTY,
+  }
+}
+
+fn allocations(stmt: &Stmt, n: &Node) -> Registers {
+  if let Some(base) = allocation(stmt) {
+    return slot(base);
+  }
+  match stmt {
+    Stmt::If(test, ..) => prepared_test(test, n),
+    Stmt::Set(to, from) => match (to.as_slice(), from.as_slice()) {
+      ([Expr::Reg(_) | Expr::Up(_) | Expr::Global(_)], [test @ Expr::Binary("and" | "or", ..)]) => {
+        prepared_test(test, n)
+      }
+      ([target], [value]) => store_allocations(target, value, &n.f.code),
+      _ => Registers::EMPTY,
+    },
+    _ => Registers::EMPTY,
+  }
+}
+
+fn rebound_before_read(body: &[Step<'_>], mut released: Registers) -> bool {
+  for step in body {
+    released &= !step.bindings;
+    let Some(stmt) = step.statement else { continue };
+    let used = stmt.free_registers() & released;
+    if used != Registers::EMPTY {
+      // A fresh declaration can reuse a released slot. Only an entire
+      // initializer can become local, since Lua cannot declare part of
+      // a parallel assignment.
+      if step.bindings != Registers::EMPTY || stmt.local_initializer() != Some(used) {
+        return false;
+      }
+      released &= !used;
+    }
+    if released == Registers::EMPTY {
+      break;
+    }
+  }
+  true
+}
+
+pub(super) fn exits<'a>(
+  steps: &'a [Step<'_>],
+  outer: Registers,
+  n: &'a Node<'_>,
+) -> impl Iterator<Item = Exit> + 'a {
+  let mut bound = outer;
+  let mut last_declaration = 0;
+  steps.iter().enumerate().flat_map(move |(end, step)| {
+    let before = bound;
+    bound |= step.bindings;
+    if step.bindings != Registers::EMPTY {
+      last_declaration = end + 1;
+    }
+    let candidates = step
+      .statement
+      .filter(|_| before & !outer != Registers::EMPTY)
+      .map_or(Registers::EMPTY, |stmt| allocations(stmt, n) & before);
+    let latest = last_declaration.min(end);
+    (0..usize::from(n.f.signature[3])).filter_map(move |base| {
+      if !candidates.contains(base) {
+        return None;
+      }
+      let released = before & !Registers::below(base);
+      if released & outer != Registers::EMPTY {
+        return None;
+      }
+      let start = steps[..latest]
+        .iter()
+        .position(|step| step.bindings & released != Registers::EMPTY)?;
+      if steps[start..end].iter().any(|step| {
+        step.bindings & !released != Registers::EMPTY
+          || step.statement.is_some_and(|stmt| {
+            // A new binding may reuse a slot that a later closure captures.
+            // Only captures made during this binding's lifetime keep it live.
+            crate::simplify::captures(std::slice::from_ref(stmt)) & released != Registers::EMPTY
+          })
+      }) || !rebound_before_read(&steps[end..], released)
+      {
+        return None;
+      }
+      Some(Exit {
+        body: start..end,
+        released,
+        base,
+      })
+    })
+  })
+}

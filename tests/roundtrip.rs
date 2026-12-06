@@ -5107,6 +5107,169 @@ fn solves_guard_locals_across_writes_later_arms_and_returns() -> Result<()> {
 }
 
 #[test]
+fn solves_locals_that_end_before_register_reuse() -> Result<()> {
+  let cases = [
+    (
+      r#"
+        function Adjust(anchor, position)
+          if anchor then
+            do
+              local first, second = anchor, anchor
+              local x = position.x
+              second.y = position.y
+              first.x = x
+            end
+            Notify("moved")
+          end
+        end
+      "#,
+      r#"
+        function Notify(message) assert(message == "moved") end
+        local anchor = {}
+        Adjust(nil, {})
+        Adjust(anchor, {x = 4, y = 7})
+        assert(anchor.x == 4 and anchor.y == 7)
+        return "moved"
+      "#,
+      "",
+    ),
+    (
+      r#"
+        function TakeShot(enabled)
+          do
+            local previous
+            shot_state = previous
+          end
+          CloseShot("closed")
+          local previous = shot_uid
+          shot_uid = nil
+          if enabled and previous then Notify(previous) end
+          local delay = shot_delay
+          local function report() return previous, delay end
+          return report
+        end
+      "#,
+      r#"
+        shot_state, shot_uid, shot_delay = true, 17, 5
+        function CloseShot(message) assert(shot_state == nil and message == "closed") end
+        function Notify(id) assert(id == 17 and shot_uid == nil) end
+        local first, next = TakeShot(true), TakeShot(false)
+        assert(first() == 17 and next() == nil and select(2, first()) == 5)
+        return "closed"
+      "#,
+      "",
+    ),
+    (
+      r#"
+        local on_click = click_handler
+        function Configure(widget, opts)
+          local style = opts.style
+          do
+            local id = opts.id
+            widget.style = style
+            widget.id = id
+          end
+          widget.OnClick = on_click
+        end
+      "#,
+      r#"
+        local widget = {}
+        Configure(widget, {style = "bold", id = 3})
+        assert(widget.style == "bold" and widget.id == 3)
+        return widget.OnClick()
+      "#,
+      r#"function click_handler() return "clicked" end"#,
+    ),
+    (
+      r#"
+        local selected
+        local relative = lookup_name
+        local initial
+        do
+          local alias = Resolve(relative)
+          if alias and FileExists(alias) then
+            initial = Read(alias)
+          else
+            initial = Read(relative)
+          end
+        end
+        Widget.Resolve = function() return initial, selected end
+        local code = 2
+        function Later() return code end
+      "#,
+      r#"
+        assert(Widget.Resolve() == "resolved" and select(2, Widget.Resolve()) == nil)
+        assert(Later() == 2)
+        return "resolved"
+      "#,
+      r#"
+        lookup_name, Widget = "relative", {}
+        function Resolve(name) assert(name == "relative"); return "alias" end
+        function FileExists(name) return name == "alias" end
+        function Read(name) assert(name == "alias"); return "resolved" end
+      "#,
+    ),
+    (
+      r#"
+        function Discount(first, second)
+          local checked, fallback = first, second
+          local result = 0
+          do
+            local code, amount = Amount()
+            checked, fallback = code, amount
+          end
+          result = Panel.enabled and checked and fallback or first
+          Record(result)
+          return result
+        end
+      "#,
+      r#"
+        Panel = {}
+        local last
+        function Amount() return true, 3 end
+        function Record(value) last = value end
+        assert(Discount(7, 8) == 7 and last == 7)
+        Panel.enabled = true
+        assert(Discount(7, 8) == 3 and last == 3)
+        return "discount"
+      "#,
+      "",
+    ),
+  ];
+  for (sample, exercise, setup) in cases {
+    let lua = Lua::new();
+    let original = lua.load(sample).into_function()?.dump(true);
+    let chunk = Chunk::decode(&original)?;
+    let foreign = Layout {
+      little_endian: !chunk.layout.little_endian,
+      int: 2,
+      size_t: 4,
+      instruction: 8,
+      ..chunk.layout
+    };
+    let input = Chunk::decode(&chunk.encode(foreign)?)?;
+    let solved = solve_roundtrip(&input, |source| {
+      Chunk::decode(&lua.load(source).into_function()?.dump(true))
+    })?;
+    let source = String::from_utf8(solved.source)?;
+    assert!(solved.solved, "{source}");
+    compare_executable(&input.main, &solved.compiled.main, &source);
+    let execute = |code: &[u8]| -> Result<String> {
+      let lua = Lua::new();
+      lua.load(setup).exec()?;
+      lua.load(code).exec()?;
+      Ok(lua.load(exercise).eval()?)
+    };
+    let expected = execute(&original)?;
+    assert_eq!(execute(source.as_bytes())?, expected);
+    let mut readable = Vec::new();
+    reconstruct_with_optimization(&input, &mut readable, OptimizationLevel::Readable)?;
+    assert_eq!(execute(&readable)?, expected);
+  }
+  Ok(())
+}
+
+#[test]
 fn solves_shared_guard_continuations_once() -> Result<()> {
   let sample = r#"
     function Decide(config, probe, record)

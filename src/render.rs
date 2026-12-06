@@ -3,6 +3,7 @@
 mod continuation;
 mod fallback;
 mod guard;
+mod lifetime;
 mod operand;
 
 use crate::func::{Chunk, Constant, Function, Layout};
@@ -63,6 +64,7 @@ enum LayoutChoice {
   ShortcutReturn,
   StagedArithmetic,
   StoreGuardField(usize, usize, bool, usize),
+  ShortenScope(usize),
 }
 
 struct Materialization<'a> {
@@ -948,6 +950,20 @@ impl Render<'_> {
       })
       .collect()
   }
+  fn declare_locals(&mut self, s: &Scope, slots: Registers, level: usize) {
+    if slots == Registers::EMPTY {
+      return;
+    }
+    let vars = s
+      .regs
+      .iter()
+      .enumerate()
+      .filter(|(i, _)| slots.contains(*i))
+      .map(|(_, v)| v.as_str())
+      .collect::<Vec<_>>();
+    self.line(level, &format!("local {}", vars.join(", ")));
+  }
+
   fn body(&mut self, n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
     let body = n.body.as_ref().context("missing structured body")?;
     let mut scope = s.clone();
@@ -961,19 +977,13 @@ impl Render<'_> {
         self.line(level, &format!("local {cell} = {{{initial}}}"));
       }
     }
-    let declare = |render: &mut Self, slots: Registers| {
-      if slots != Registers::EMPTY {
-        let vars = s
-          .regs
-          .iter()
-          .enumerate()
-          .filter(|(i, _)| slots.contains(*i))
-          .map(|(_, v)| v.as_str())
-          .collect::<Vec<_>>();
-        render.line(level, &format!("local {}", vars.join(", ")));
+    if self.choices.is_some() {
+      let steps = lifetime::prototype_steps(body, n.entry_locals, s.locals | n.cells);
+      if self.render_scope_exits(&steps, n, s, id, level)? {
+        return Ok(());
       }
-    };
-    declare(self, n.entry_locals);
+    }
+    self.declare_locals(s, n.entry_locals, level);
     scope.locals |= n.entry_locals;
     let mut statements = body.iter().enumerate();
     while let Some((index, stmt)) = statements.next() {
@@ -1038,7 +1048,7 @@ impl Render<'_> {
       }
       let inline = n.can_initialize(stmt, needed);
       if !inline {
-        declare(self, needed);
+        self.declare_locals(&scope, needed, level);
         scope.locals |= needed;
       }
       self.statement_in_block(stmt, n, &scope, id, level, inline, index + 1 < body.len())?;
@@ -1214,6 +1224,12 @@ impl Render<'_> {
   }
   fn block(&mut self, b: &[Stmt], n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
     if let [Stmt::Locals(slots, body, end)] = b {
+      if self.choices.is_some() {
+        let steps = lifetime::block_steps(b, s.locals | n.cells | n.captured);
+        if self.render_scope_exits(&steps, n, s, id, level)? {
+          return Ok(());
+        }
+      }
       let (inner, rest) = self.local_bindings(*slots, body, n, s, id, level)?;
       if rest.len() != body.len() {
         // Suffix locals share the same end unless the original compiler
@@ -1233,6 +1249,112 @@ impl Render<'_> {
     self.block_statements(b, n, s, id, level, false)?;
     Ok(())
   }
+  fn render_scope_exits(
+    &mut self,
+    steps: &[lifetime::Step<'_>],
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<bool> {
+    let mut exits = Vec::new();
+    let mut last_end = 0;
+    for exit in lifetime::exits(steps, s.locals | n.cells, n) {
+      let anchor = steps[exit.body.end]
+        .statement
+        .context("scope exit without a following statement")?;
+      if self
+        .choose(anchor, LayoutChoice::ShortenScope(exit.base), id)
+        .is_some()
+        && last_end <= exit.body.start
+      {
+        last_end = exit.body.end;
+        exits.push(exit);
+      }
+    }
+    if exits.is_empty() {
+      return Ok(false);
+    }
+    let mut scope = s.clone();
+    let mut retired = Registers::EMPTY;
+    let mut start = 0;
+    for exit in exits {
+      self.write_scope_steps(
+        &steps[start..exit.body.start],
+        n,
+        &mut scope,
+        &mut retired,
+        id,
+        level,
+        true,
+      )?;
+      self.line(level, "do");
+      let mut inner = scope.clone();
+      let mut inner_retired = retired;
+      self.write_scope_steps(
+        &steps[exit.body.clone()],
+        n,
+        &mut inner,
+        &mut inner_retired,
+        id,
+        level + 1,
+        false,
+      )?;
+      self.line(level, "end");
+      start = exit.body.end;
+      retired |= exit.released;
+    }
+    self.write_scope_steps(
+      &steps[start..],
+      n,
+      &mut scope,
+      &mut retired,
+      id,
+      level,
+      false,
+    )?;
+    Ok(true)
+  }
+
+  fn write_scope_steps(
+    &mut self,
+    steps: &[lifetime::Step<'_>],
+    n: &Node,
+    s: &mut Scope,
+    retired: &mut Registers,
+    id: &str,
+    level: usize,
+    following: bool,
+  ) -> Result<()> {
+    for (index, step) in steps.iter().enumerate() {
+      let bindings = step.bindings
+        | step
+          .statement
+          .map_or(Registers::EMPTY, |stmt| stmt.free_registers() & *retired);
+      let inline = step
+        .statement
+        .is_some_and(|stmt| n.can_initialize(stmt, bindings));
+      if !inline {
+        self.declare_locals(s, bindings, level);
+        s.locals |= bindings;
+      }
+      if let Some(stmt) = step.statement {
+        self.statement_in_block(
+          stmt,
+          n,
+          s,
+          id,
+          level,
+          inline,
+          following || index + 1 < steps.len(),
+        )?;
+      }
+      s.locals |= bindings;
+      *retired &= !bindings;
+    }
+    Ok(())
+  }
+
   fn block_statements(
     &mut self,
     body: &[Stmt],
