@@ -2414,6 +2414,40 @@ fn global_field_closure_start(body: &[Stmt], capture: usize, pins: Live) -> Opti
   .then_some(start)
 }
 
+fn arithmetic_closure_start(body: &[Stmt], capture: usize, pins: Live) -> Option<usize> {
+  let (
+    Reg(closure),
+    Closure {
+      base: allocation, ..
+    },
+  ) = single_store(body.get(capture)?)?
+  else {
+    return None;
+  };
+  let (Reg(base), Binary("+" | "-" | "*" | "/" | "%" | "^", left, right, _)) =
+    single_store(body.get(capture + 1)?)?
+  else {
+    return None;
+  };
+  let (Field(table, key), Reg(stored)) = single_store(body.get(capture + 2)?)? else {
+    return None;
+  };
+  if base != stored
+    || closure != allocation
+    || *closure != *base + 1
+    || !matches!(&**left, Reg(r) if r == base)
+    || !matches!(&**right, Reg(r) if r == closure)
+    || !matches!(&**table, Reg(r) | RetainedLocal(r) if r < base)
+    || !matches!(&**key, K(_))
+    || pins & !Live::below(*base) != Live::EMPTY
+  {
+    return None;
+  }
+  // The closure consumes the slot immediately above the arithmetic
+  // operand. Keep the two operands together across the new capture.
+  Some(assignment_setup_start(&body[..capture], *base))
+}
+
 fn capture_setup_start(
   body: &[Stmt],
   capture: usize,
@@ -2426,6 +2460,9 @@ fn capture_setup_start(
     return capture + 1;
   }
   if let Some(start) = global_field_closure_start(body, capture, pins) {
+    return start;
+  }
+  if let Some(start) = arithmetic_closure_start(body, capture, pins) {
     return start;
   }
   let Some(start) = capture.checked_sub(1) else {

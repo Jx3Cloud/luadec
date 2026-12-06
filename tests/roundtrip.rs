@@ -95,6 +95,108 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn keeps_arithmetic_operands_together_across_a_new_capture() -> Result<()> {
+  let sample = r#"
+    local output = {}
+    local prefix = Seed() + 1
+    output.compute = Factory("make") * (Other() / Convert()) / function(input)
+      return prefix, input
+    end
+    local metadata = { ready = true }
+    local function reader()
+      return output, metadata
+    end
+    CheckResult = reader
+  "#;
+  let exercise = r#"
+    local output, metadata = CheckResult()
+    local prefix, input = output.compute("argument")
+    assert(prefix == 12 and input == "argument" and metadata.ready)
+    return table.concat(trace, ",")
+  "#;
+  let setup = r#"
+    trace = {}
+    local function note(event) trace[#trace + 1] = event end
+    local ops = {}
+    local function operand() return setmetatable({}, ops) end
+    function ops.__mul() note("multiply"); return operand() end
+    function ops.__div(_, right) note("divide"); return right end
+    function Seed() note("seed"); return 11 end
+    function Factory(key) note(key); return operand() end
+    function Other() note("other"); return operand() end
+    function Convert() note("convert"); return operand() end
+  "#;
+  let execute = |code: &[u8]| {
+    let lua = Lua::new();
+    lua.load(setup).exec()?;
+    lua.load(code).exec()?;
+    lua.load(exercise).eval::<String>()
+  };
+  let lua = Lua::new();
+  let mut original = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut original.main);
+  let expected = "seed,make,other,convert,divide,multiply,divide";
+  assert_eq!(execute(&original.encode(original.layout)?)?, expected);
+  for optimization in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+    let mut source = Vec::new();
+    reconstruct_with_optimization(&original, &mut source, optimization)?;
+    assert_eq!(execute(&source)?, expected);
+    assert!(String::from_utf8_lossy(&source).contains(".compute = Factory("));
+  }
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn solver_places_nil_locals_before_guarded_returns() -> Result<()> {
+  let sample = r#"
+    function Adjust(t, base, change, duration, first, second)
+      local tail
+      if t == 0 then return base end
+      t = t / duration
+      if t == 1 then return base + change end
+      first, second, tail = Prepare(first, second, base, duration)
+      return first + second + tail
+    end
+
+    function AdjustLater(t, base, change, duration, first, second)
+      if t == 0 then return base end
+      t = t / duration
+      if t == 1 then return base + change end
+      local tail
+      first, second, tail = Prepare(first, second, base, duration)
+      return first + second + tail
+    end
+  "#;
+  let exercise = r#"
+    local calls = 0
+    function Prepare(first, second, base, duration)
+      calls = calls + 1
+      assert(first == 5 and second == 6 and base == 2 and duration == 4)
+      return first + second, base, duration
+    end
+    for _, adjust in ipairs({Adjust, AdjustLater}) do
+      assert(adjust(0, 2, 3, 4, 5, 6) == 2)
+      assert(adjust(4, 2, 3, 4, 5, 6) == 5)
+      assert(adjust(2, 2, 3, 4, 5, 6) == 17)
+    end
+    assert(calls == 2)
+    return tostring(calls)
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
+  assert_eq!(run(source.as_bytes(), exercise)?, run(&original, exercise)?);
+  Ok(())
+}
+
+#[test]
 fn retains_captured_table_receiver_below_later_calls() -> Result<()> {
   let sample = r#"
     local styleState = {}

@@ -41,6 +41,7 @@ pub(crate) struct RenderSite(*const Stmt, LayoutChoice);
 enum LayoutChoice {
   ArithmeticPrefix(usize),
   BranchLocals,
+  EntryReturnLocals,
   FieldResult(usize),
   GuardedAssignment,
   LogicalAssignmentSplit(usize),
@@ -994,14 +995,23 @@ impl Render<'_> {
         self.line(level, &format!("local {cell} = {{{initial}}}"));
       }
     }
+    let mut entry = n.entry_locals;
     if self.choices.is_some() {
-      let steps = lifetime::prototype_steps(body, n.entry_locals, s.locals | n.cells);
+      if let Some(slots) = lifetime::entry_return_locals(body, n, s.locals | entry) {
+        if self
+          .choose(&body[0], LayoutChoice::EntryReturnLocals, id)
+          .is_some()
+        {
+          entry |= slots;
+        }
+      }
+      let steps = lifetime::prototype_steps(body, entry, s.locals | n.cells);
       if self.render_scope_exits(&steps, n, s, id, level)? {
         return Ok(());
       }
     }
-    self.declare_locals(s, n.entry_locals, level);
-    scope.locals |= n.entry_locals;
+    self.declare_locals(s, entry, level);
+    scope.locals |= entry;
     let mut rebindings = Vec::<lifetime::BranchRebinding>::new();
     let mut statements = body.iter().enumerate();
     while let Some((index, stmt)) = statements.next() {

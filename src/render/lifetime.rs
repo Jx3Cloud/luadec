@@ -2,13 +2,67 @@
 
 use super::{branch_arms, guard, loop_scopes, register_or_constant};
 use crate::ir::{Expr, Node, Stmt};
-use crate::registers::{slot, Registers};
+use crate::registers::{range, slot, Registers};
 use crate::source::fields;
 use std::ops::Range;
 
 pub(super) struct Step<'a> {
   pub bindings: Registers,
   pub statement: Option<&'a Stmt>,
+}
+
+pub(super) fn entry_return_locals(
+  body: &[Stmt],
+  n: &Node,
+  declared: Registers,
+) -> Option<Registers> {
+  let first_free = declared.count();
+  if n.f.signature[2] != 0
+    || n.cells != Registers::EMPTY
+    || declared != Registers::below(first_free)
+    || !matches!(body.first(), Some(Stmt::If(..)))
+  {
+    return None;
+  }
+
+  let base = body
+    .iter()
+    .take_while(|stmt| stmt.free_registers() & !declared == Registers::EMPTY)
+    .find_map(|stmt| {
+      let Stmt::If(_, yes, no) = stmt else {
+        return None;
+      };
+      [(yes, no), (no, yes)].into_iter().find_map(|(arm, other)| {
+        let [Stmt::Return {
+          base: Some(base),
+          values,
+        }] = arm.as_slice()
+        else {
+          return None;
+        };
+        (other.is_empty()
+          && matches!(
+            values.as_slice(),
+            [Expr::Binary("+" | "-" | "*" | "/" | "%" | "^", ..)]
+          ))
+        .then_some(*base)
+      })
+    })?;
+  let slots = range(first_free, base);
+  if slots == Registers::EMPTY || slots & n.captured != Registers::EMPTY {
+    return None;
+  }
+  let first_use = body
+    .iter()
+    .find(|stmt| stmt.free_registers() & !declared != Registers::EMPTY)?;
+  let needed = first_use.free_registers() & !declared;
+  // The guarded return already computes into a higher temporary. A later
+  // assignment into both existing and new locals would otherwise trigger
+  // a nil declaration at that point, after the original slot reservation.
+  matches!(first_use, Stmt::Set(targets, _)
+    if slots == needed && targets.iter().any(|target| matches!(target,
+      Expr::Reg(r) | Expr::RetainedLocal(r) if declared.contains(*r))))
+  .then_some(slots)
 }
 
 pub(super) fn prototype_steps(body: &[Stmt], entry: Registers, outer: Registers) -> Vec<Step<'_>> {
