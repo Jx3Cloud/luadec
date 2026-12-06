@@ -101,6 +101,17 @@ impl Lift<'_> {
       else {
         break;
       };
+      // A call or vararg with open results supplies the tail of the
+      // immediately following open argument list. Its exact result
+      // count is dynamic, but the producer owns that operand window.
+      let writes = match (self.ins(at), self.ins(next)) {
+        (Some((28, producer, _, 0, _) | (37, producer, 0, _, _)), Some((28, callee, 0, ..)))
+          if producer > callee =>
+        {
+          range(producer, 256)
+        }
+        _ => writes,
+      };
       if next != at + 1 || needed & writes == Registers::EMPTY {
         break;
       }

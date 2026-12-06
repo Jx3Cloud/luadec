@@ -14021,6 +14021,75 @@ fn keeps_a_concatenated_value_before_its_first_field_store() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_staged_concatenation_with_open_call_arguments() -> Result<()> {
+  let sample = r#"
+    function Render(row, suffix, count, decorate)
+      local text = decorate(Format(Collect(count))) .. suffix
+      row.tooltip = text
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    local function record(event) events[#events + 1] = event end
+    function Collect(count)
+      record("collect" .. count)
+      if count == 1 then return nil end
+      if count == 3 then return 7, nil, false end
+    end
+    function Format(...)
+      local count = select('#', ...)
+      assert(count ~= 1 or (...) == nil)
+      if count == 3 then
+        local first, middle, last = ...
+        assert(first == 7 and middle == nil and last == false)
+      end
+      record("format" .. count)
+      return "[" .. count .. "]", "extra"
+    end
+    local function decorate(text, extra, ...)
+      assert(extra == "extra" and select('#', ...) == 0)
+      record("decorate")
+      return "<" .. text .. ">", "discarded"
+    end
+    local row = setmetatable({}, {__newindex = function(_, key, value)
+      record(key .. "=" .. value)
+    end})
+    Render(row, "!", 0, decorate)
+    Render(row, "?", 1, decorate)
+    Render(row, ".", 3, decorate)
+    local trace = table.concat(events, ",")
+    assert(trace == "collect0,format0,decorate,tooltip=<[0]>!,collect1,format1,decorate,tooltip=<[1]>?,collect3,format3,decorate,tooltip=<[3]>.")
+    return trace
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_staged_concatenation_with_open_varargs() -> Result<()> {
+  let sample = r#"
+    function RenderValues(row, suffix, ...)
+      local text = Format(...) .. suffix
+      row.tooltip = text
+    end
+  "#;
+  let exercise = r#"
+    local row = {}
+    function Format(...)
+      local first, middle, last = ...
+      return table.concat({select('#', ...), tostring(first), tostring(middle), tostring(last)}, "-")
+    end
+    RenderValues(row, "!")
+    assert(row.tooltip == "0-nil-nil-nil!")
+    RenderValues(row, "?", false, nil, 7)
+    assert(row.tooltip == "3-false-nil-7?")
+    return row.tooltip
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn mixed_assignments_read_the_table_before_the_call() -> Result<()> {
   let sample = r#"
     local selected = 7
