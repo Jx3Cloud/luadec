@@ -4020,7 +4020,7 @@ fn locals_below_test_call(test: &Expr, preceding: Option<&Stmt>) -> Live {
   }
 }
 
-fn guard_keeps_initializer(following: &[(Stmt, Live)], slot: usize) -> bool {
+fn guard_keeps_initializer(following: &[(Stmt, Live)], slot: usize, cells: Live) -> bool {
   let Some(((Stmt::If(test, yes, no), _), after)) = following.split_last() else {
     return false;
   };
@@ -4030,6 +4030,13 @@ fn guard_keeps_initializer(following: &[(Stmt, Live)], slot: usize) -> bool {
   // A branch writing a field back into the local leaves it reserved for
   // the first call after the join.
   guard_call_at(test, slot + 1)
+    // A loop's hidden controls start above all enclosing locals. Lower
+    // writes before the loop leave that frame intact.
+    || [yes, no].into_iter().any(|arm| {
+      let setup = arm.iter().find(|stmt| !uses_only_lower_registers(stmt, slot, cells));
+      matches!(setup, Some(Stmt::For(first, ..) | Stmt::Each(first, ..))
+        if first.checked_sub(3) == Some(slot + 1))
+    })
     || matches!(after.last(), Some((Stmt::Call { base, .. }, _)) if *base == slot + 1)
       && [(yes, no), (no, yes)].iter().any(|(arm, other)| {
         other.is_empty()
@@ -4494,6 +4501,12 @@ fn simplify_with_prepared_suffix(
                 .iter()
                 .all(|slot| matches!(slot, Reg(r) if !inputs.contains(*r)))
             }
+            Stmt::ElseIf(arms, _) => arms.first().is_some_and(|(test, _)| {
+              let inputs = test.reads();
+              slots
+                .iter()
+                .all(|slot| matches!(slot, Reg(r) if !inputs.contains(*r)))
+            }),
             Stmt::Set(to, from) => {
               let used = next.free_registers();
               let initial_values_unused = slots
@@ -4814,8 +4827,9 @@ fn simplify_with_prepared_suffix(
                   }
                   _ => false,
                 };
-              let reserved_across_guard =
-                keep_unused_initializers && preserve_slot && guard_keeps_initializer(&rev, *r);
+              let reserved_across_guard = keep_unused_initializers
+                && preserve_slot
+                && guard_keeps_initializer(&rev, *r, cells);
               // The constructor and guarded call both start above this
               // captured value, even though neither reads it.
               let reserved_before_guarded_call = keep_unused_initializers

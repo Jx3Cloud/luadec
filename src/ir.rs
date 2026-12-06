@@ -603,9 +603,21 @@ impl<'a> Node<'a> {
         None
       }
     });
-    let Some(end) = entry else {
+    let Some(mut end) = entry else {
       return Registers::EMPTY;
     };
+    if let [Stmt::Return {
+      base: Some(base),
+      values,
+    }, ..] = body
+    {
+      // Lua returns multiple values from the first temporary slot. At
+      // entry, leading nil operands need no instruction to clear them.
+      // Their registers precede the first write without reserving locals.
+      if values.len() > 1 && matches!(values.first(), Some(Expr::Nil)) {
+        end = end.min(*base);
+      }
+    }
     let parameters = self.f.signature[1] as usize;
     // Lua 5.1 can reserve the compatibility `arg` slot even when `...`
     // disables the argument table. The compiler supplies that unused slot

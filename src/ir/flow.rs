@@ -518,7 +518,6 @@ impl Lift<'_> {
     first: usize,
     last: usize,
   ) -> bool {
-    let count = last - first + 1;
     let base = last + 1;
     let start = pc + 1;
     if !matches!(self.ins(start), Some((0 | 4..=6 | 11, dst, ..)) if dst == base) {
@@ -529,12 +528,23 @@ impl Lift<'_> {
     let Some(call) = call else {
       return false;
     };
-    matches!(self.ins(call), Some((28, dst, _, results, _)) if dst == base && results == count + 1)
-      && call + 1 + count <= end
-      && (0..count).all(|index| {
-        matches!(self.ins(call + 1 + index), Some((0, dst, src, ..))
-          if dst == last - index && src == base + count - 1 - index)
-      })
+    let Some((28, dest, _, result_count, _)) = self.ins(call) else {
+      return false;
+    };
+    let count = result_count.saturating_sub(1);
+    if dest != base || count < base - first || call + 1 + count > end {
+      return false;
+    }
+    // One parallel assignment can update older locals alongside the nil
+    // group. The result slots still start just above the whole group.
+    let mut pending = range(first, base);
+    (0..count).all(|index| match self.ins(call + 1 + index) {
+      Some((0, dst, src, ..)) if dst < base && src == base + count - 1 - index => {
+        pending &= !slot(dst);
+        true
+      }
+      _ => false,
+    }) && pending == Registers::EMPTY
   }
 
   // Solve liveness once per prototype. A later read can reach its producer

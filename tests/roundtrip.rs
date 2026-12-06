@@ -4580,6 +4580,155 @@ fn keeps_return_values_in_their_original_scope() -> Result<()> {
 }
 
 #[test]
+fn entry_return_uses_nil_temporaries_without_declaring_extra_locals() -> Result<()> {
+  let sample = r#"
+    local function Measure(text)
+      return #text, "discarded"
+    end
+
+    function Direct(text, label)
+      return nil, Measure(text) + 1, "label: " .. label
+    end
+
+    function WithLocal(text)
+      local reserved
+      return nil, nil, text, Measure(text)
+    end
+
+    function RetainLocal(text)
+      local reserved
+      return reserved, text, Measure(text)
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local function inspect(count, first, ...)
+        assert(count == 1 + select('#', ...) and first == nil)
+        return ...
+      end
+      local length, label = inspect(3, Direct("abc", "input"))
+      assert(length == 4 and label == "label: input")
+      local empty, text, len, tag = inspect(5, WithLocal("long"))
+      assert(empty == nil and text == "long" and len == 4 and tag == "discarded")
+      text, len, tag = inspect(4, RetainLocal("hi"))
+      assert(text == "hi" and len == 2 and tag == "discarded")
+      return "ok"
+    "#,
+    &["return nil, nil,"],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_nil_groups_before_guards_and_mixed_call_results_in_loops() -> Result<()> {
+  let sample = r#"
+    function ReadValues(packet, cursor, emit)
+      while true do
+        local token
+        cursor, token = Scan(packet, cursor)
+        if token == 0 then
+          return cursor
+        elseif not cursor then
+          return Invalid(packet)
+        end
+        local value, problem
+        value, cursor, problem = Read(packet, cursor)
+        if problem then return nil, cursor, problem end
+        emit(value)
+      end
+    end
+
+    function ReadKeys(packet, cursor, emit)
+      while true do
+        local token
+        cursor, token = Scan(packet, cursor)
+        local key, problem
+        if token == 1 then
+          key, cursor, problem = Read(packet, cursor)
+        elseif token == 0 then
+          return cursor
+        elseif not cursor then
+          return Invalid(packet)
+        else
+          return nil, cursor, "invalid key"
+        end
+        if problem then return nil, cursor, problem end
+        emit(key)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events = {}
+      function Scan(packet, at)
+        events[#events + 1] = "scan" .. at
+        if packet[at] == nil then return nil end
+        return at + 1, packet[at]
+      end
+      function Read(packet, at)
+        events[#events + 1] = "read" .. at
+        if packet[at] == false then return nil, at, "bad operand" end
+        return packet[at], at + 1
+      end
+      function Invalid() return nil, nil, "missing token" end
+      local function emit(key) events[#events + 1] = key end
+      assert(ReadValues({1, "value", 0}, 1, emit) == 4)
+      assert(ReadKeys({1, "key", 0}, 1, emit) == 4)
+      local result, at, message = ReadKeys({1, false}, 1, emit)
+      assert(result == nil and at == 2 and message == "bad operand")
+      result, at, message = ReadValues({}, 1, emit)
+      assert(result == nil and at == nil and message == "missing token")
+      return table.concat(events, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_a_nil_slot_below_guarded_loop_controls() -> Result<()> {
+  let sample = r#"
+    function Collect(items, emit, forward, total)
+      local problem
+      if forward then
+        total = total + 1
+        for i = 1, #items do
+          total, problem = emit(total, items[i])
+          if not total then return nil, problem end
+        end
+      else
+        for _, item in ipairs(items) do
+          total, problem = emit(total, item)
+          if not total then return nil, problem end
+        end
+      end
+      return total
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local events = {}
+      local function emit(total, item)
+        events[#events + 1] = total .. ":" .. item
+        if item == 0 then return nil, "zero" end
+        return total + item
+      end
+      assert(Collect({2, 3}, emit, false, 5) == 10)
+      assert(Collect({2, 3}, emit, true, 5) == 11)
+      local total, problem = Collect({2, 0, 3}, emit, true, 5)
+      assert(total == nil and problem == "zero")
+      assert(Collect({}, emit, false, 5) == 5)
+      return table.concat(events, ",")
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_nil_locals_below_an_adjacent_field() -> Result<()> {
   let sample = r#"
     function ReportCoordinates(point)
