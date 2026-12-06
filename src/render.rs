@@ -33,6 +33,7 @@ pub(crate) struct RenderSite(*const Stmt, LayoutChoice);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayoutChoice {
+  BranchLocals,
   Receiver,
   ReturningLoop,
   ReuseLocals,
@@ -192,7 +193,37 @@ fn reused_locals(
   let available = needed & !(header | crate::simplify::captures(std::slice::from_ref(stmt)));
   let rebound = first_initializers(following, available)
     .fold(Registers::EMPTY, |rebound, (_, slots)| rebound | slots);
-  if rebound == Registers::EMPTY {
+  scoped_initializers(blocks, rebound)
+}
+
+fn branch_locals(
+  stmt: &Stmt,
+  following: &[Stmt],
+  needed: Registers,
+) -> Option<(Registers, Vec<*const Stmt>)> {
+  if needed == Registers::EMPTY || !matches!(stmt, Stmt::If(..) | Stmt::ElseIf(..)) {
+    return None;
+  }
+  let (arms, tail) = branch_arms(stmt);
+  let used_outside = following.iter().fold(Registers::EMPTY, |slots, stmt| {
+    slots | stmt.free_registers()
+  });
+  let used_outside = arms
+    .iter()
+    .fold(used_outside, |slots, (test, _)| slots | test.reads());
+  // A capture also belongs to the branch when its slot is initialized
+  // there and has no binding in the conditions or following statements.
+  scoped_initializers(
+    arms.into_iter().map(|(_, arm)| arm).chain([tail]),
+    needed & !used_outside,
+  )
+}
+
+fn scoped_initializers<'a>(
+  blocks: impl IntoIterator<Item = &'a [Stmt]>,
+  slots: Registers,
+) -> Option<(Registers, Vec<*const Stmt>)> {
+  if slots == Registers::EMPTY {
     return None;
   }
   let mut placed = Vec::new();
@@ -200,7 +231,7 @@ fn reused_locals(
     let used = block
       .iter()
       .fold(Registers::EMPTY, |used, stmt| used | stmt.free_registers())
-      & rebound;
+      & slots;
     let mut initialized = Registers::EMPTY;
     for (site, slots) in first_initializers(block, used) {
       initialized |= slots;
@@ -210,7 +241,7 @@ fn reused_locals(
       return None;
     }
   }
-  (!placed.is_empty()).then_some((rebound, placed))
+  (!placed.is_empty()).then_some((slots, placed))
 }
 
 fn branch_arms(stmt: &Stmt) -> (Vec<(&Expr, &[Stmt])>, &[Stmt]) {
@@ -679,6 +710,12 @@ impl Render<'_> {
       if self.choices.is_some() {
         if let Some((slots, initializers)) = reused_locals(stmt, &body[index + 1..], needed) {
           if self.choose(stmt, LayoutChoice::ReuseLocals, id).is_some() {
+            needed &= !slots;
+            self.scoped_initializers.extend(initializers);
+          }
+        }
+        if let Some((slots, initializers)) = branch_locals(stmt, &body[index + 1..], needed) {
+          if self.choose(stmt, LayoutChoice::BranchLocals, id).is_some() {
             needed &= !slots;
             self.scoped_initializers.extend(initializers);
           }

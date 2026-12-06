@@ -11868,6 +11868,12 @@ fn reconstructs_nested_list_fields_in_slots_captured_by_a_sibling_arm() -> Resul
     let source = String::from_utf8(source)?;
     assert!(!source.contains("__lua_setlist"), "{source}");
   }
+  let solved = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(solved.source)?;
+  assert!(solved.solved, "{source}");
+  compare_executable(&chunk.main, &solved.compiled.main, &source);
   Ok(())
 }
 
