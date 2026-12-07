@@ -396,6 +396,104 @@ fn ends_a_literal_scope_before_a_named_closure_reuses_its_slots() -> Result<()> 
 }
 
 #[test]
+fn keeps_literal_locals_allocated_before_list_construction() -> Result<()> {
+  let sample = r#"
+    function Box(enabled)
+      if enabled then
+        local x, y = GetPosition()
+        local width, height = 40, 40
+        local box = { x, y, width, height }
+        Show(box)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function GetPosition()
+      trace[#trace + 1] = "position"
+      return 8, 12, "unused"
+    end
+    function Show(box)
+      assert(#box == 4)
+      trace[#trace + 1] = table.concat(box, ",")
+    end
+    Box(false)
+    Box(true)
+    return table.concat(trace, ":")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_nil_padding_of_a_short_circuit_result() -> Result<()> {
+  let sample = r#"
+    function Show(object, view)
+      local x, y, z
+      if view then
+        x, y, z = object and object.GetPosition()
+      end
+      Notify(object, x, y, z)
+    end
+  "#;
+  let exercise = r##"
+    local trace = {}
+    local object = {
+      GetPosition = function()
+        trace[#trace + 1] = "call"
+        return 4, 5, 6
+      end
+    }
+    function Notify(object, ...)
+      assert(select("#", ...) == 3)
+      local x, y, z = ...
+      trace[#trace + 1] = tostring(x) .. "," .. tostring(y) .. "," .. tostring(z)
+    end
+    Show(object, false)
+    Show(object, true)
+    Show(false, true)
+    Show(nil, true)
+    return table.concat(trace, ":")
+  "##;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_call_result_reserved_below_later_arithmetic_operands() -> Result<()> {
+  let sample = r#"
+    function Summarize(object, first, second, total)
+      local value = Adjust(object, first)
+      total = total + value
+      first = first + Panel.count
+      second = second + #Panel.items
+      local delta = first - second
+      object:SetText(delta .. "/" .. first)
+      return total
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local object = {}
+    function object:SetText(text) trace[#trace + 1] = text end
+    function Adjust(receiver, first)
+      assert(receiver == object)
+      trace[#trace + 1] = "adjust:" .. first
+      return first * 2, "unused"
+    end
+    Panel = setmetatable({}, { __index = function(_, key)
+      trace[#trace + 1] = key
+      if key == "count" then return 3 end
+      return { "entry" }
+    end })
+    trace[#trace + 1] = tostring(Summarize(object, 7, 4, 20))
+    return table.concat(trace, ":")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_while_branches_that_jump_back_to_the_same_test() -> Result<()> {
   let exercise = r#"
     local trace = {}
@@ -1027,7 +1125,7 @@ fn solver_compiles_each_rendered_guard_once() -> Result<()> {
 }
 
 #[test]
-fn solver_prepares_array_values_before_the_returned_constructor() -> Result<()> {
+fn prepares_array_values_before_the_returned_constructor() -> Result<()> {
   let sample = r#"
     function Prepared(read, input)
       local first = read("first")
@@ -1054,17 +1152,7 @@ fn solver_prepares_array_values_before_the_returned_constructor() -> Result<()> 
     return table.concat(trace, ",")
   "#;
   check(sample, exercise, &[])?;
-  let lua = Lua::new();
-  let original = lua.load(sample).into_function()?.dump(true);
-  let chunk = Chunk::decode(&original)?;
-  let result = solve_roundtrip(&chunk, |source| {
-    Chunk::decode(&lua.load(source).into_function()?.dump(true))
-  })?;
-  let source = String::from_utf8(result.source)?;
-  assert!(result.solved, "{source}");
-  compare_executable(&chunk.main, &result.compiled.main, &source);
-  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
-  Ok(())
+  check_executable_roundtrip(sample)
 }
 
 #[test]

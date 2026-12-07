@@ -176,6 +176,9 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   }
   let before_copies = &body[..body.len() - copied];
   if copied > 1 {
+    if let Some((start, values)) = staged_nil_padding(before_copies, *base, copied, temps) {
+      return Some((start, Stmt::Set(targets, values)));
+    }
     if let Some(values) = before_copies
       .last()
       .and_then(|stmt| copied_results(stmt, *base, copied))
@@ -212,6 +215,28 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   targets.push(target.clone());
   values.push(value.clone());
   Some((start, Stmt::Set(targets, values)))
+}
+
+fn staged_nil_padding(
+  producers: &[Stmt],
+  base: usize,
+  count: usize,
+  frame: Live,
+) -> Option<(usize, Vec<Expr>)> {
+  let Stmt::Set(_, final_values) = producers.last()? else {
+    return None;
+  };
+  if !matches!(final_values.as_slice(), [Nil])
+    && !matches!(final_values.as_slice(), [RetainedLiteral(value)] if matches!(value.as_ref(), Nil))
+  {
+    return None;
+  }
+  let (start, mut values) = staged_assignment_values(producers, base, count, false, None)?;
+  if reads(&values) & frame != Live::EMPTY {
+    return None;
+  }
+  use_assignment_padding(&mut values, count);
+  Some((start, values))
 }
 
 // These statements can use Lua's existing registers and RK operands.
@@ -766,17 +791,10 @@ pub(crate) fn parallel_assignment(
   };
   let before_stores = &body[..body.len() - staged_count];
   let staged = operands(before_stores, targets.last().copied(), Live::EMPTY);
-  let (producer, mut values) = if let Some((producer, mut values)) = staged {
+  let (producer, values) = if let Some((producer, mut values)) = staged {
     // The compiler stores the padded values from registers. Supplying
     // an explicit last nil could instead make the final SETTABLE use RK.
-    while values.len() > 1 && matches!(values.last(), Some(Nil)) {
-      values.pop();
-    }
-    if values.len() < staged_count {
-      if let Some(last @ (Call(..) | Method(..) | Varargs)) = values.last_mut() {
-        *last = SingleResult(Box::new(std::mem::replace(last, Nil)));
-      }
-    }
+    use_assignment_padding(&mut values, staged_count);
     (producer, values)
   } else {
     let (last, before_last) = before_stores.split_last()?;
@@ -833,10 +851,21 @@ pub(crate) fn parallel_assignment(
       *target = RetainedLocal(*slot);
     }
   }
-  if matches!(values.as_slice(), [Nil]) {
+  Some((setup_start, Stmt::Set(targets, values)))
+}
+
+fn use_assignment_padding(values: &mut Vec<Expr>, count: usize) {
+  while values.len() > 1 && matches!(values.last(), Some(Nil)) {
+    values.pop();
+  }
+  if values.len() < count {
+    if let Some(last @ (Call(..) | Method(..) | Varargs)) = values.last_mut() {
+      *last = SingleResult(Box::new(std::mem::replace(last, Nil)));
+    }
+  }
+  if matches!(values.as_slice(), [Nil]) && count > 1 {
     values[0] = PaddedNil;
   }
-  Some((setup_start, Stmt::Set(targets, values)))
 }
 
 fn staged_indexed_assignment(

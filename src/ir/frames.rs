@@ -204,6 +204,7 @@ fn first_frame(
         let base = lift
           .prepared_value_base(pc, end)
           .or_else(|| lift.assignment_reuse_base(pc, end, false))
+          .or_else(|| AnalyzeArithmeticOperandFrame { end }.analyze((lift, pc)))
           .or_else(|| {
             // A branch entered with no live higher operands can begin
             // with a plain value load, before a call or an indexed store.
@@ -223,4 +224,49 @@ fn first_frame(
     }
   }
   None
+}
+
+struct AnalyzeArithmeticOperandFrame {
+  end: usize,
+}
+
+impl Analyze<(&Lift<'_>, usize)> for AnalyzeArithmeticOperandFrame {
+  type Facts = Option<usize>;
+
+  fn analyze(&self, (lift, start): (&Lift<'_>, usize)) -> Self::Facts {
+    let Operation::Load {
+      destination: base, ..
+    } = lift.graph.lift(start).ok()?.operation
+    else {
+      return None;
+    };
+    let frame = !Registers::below(base);
+    if (lift.live_at(start) | lift.captured_at(start)) & frame != Registers::EMPTY {
+      return None;
+    }
+    let mut prepared = Registers::below(base);
+    let mut pc = start;
+    while pc < self.end.min(start + super::guards::MAX_GUARD_SETUP) {
+      let instruction = lift.graph.lift(pc).ok()?;
+      let Operation::Load { destination, value } = instruction.operation else {
+        return None;
+      };
+      let reads = lift.graph.at(pc)?.flow.reads;
+      if instruction.exit != Exit::Next || reads & !prepared != Registers::EMPTY {
+        return None;
+      }
+      if destination < base {
+        // The expression is staged above the active locals, then
+        // consumed by arithmetic that writes directly to one of them.
+        return (matches!(value, RegisterValue::Arithmetic { .. })
+          && reads.contains(base)
+          && lift.live_at(instruction.end) & frame == Registers::EMPTY
+          && !lift.enters_span_after_start(start, instruction.end))
+        .then_some(base);
+      }
+      prepared |= crate::registers::slot(destination);
+      pc = instruction.end;
+    }
+    None
+  }
 }

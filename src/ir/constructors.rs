@@ -143,7 +143,7 @@ impl Plan<ListBatchInput<'_, '_>> for PlanListBatch {
 }
 
 impl Lift<'_> {
-  pub(super) fn copy_feeds_list_batch(&self, pc: usize, destination: usize) -> bool {
+  pub(super) fn list_batch_for_copy(&self, pc: usize, destination: usize) -> Option<ListBatch> {
     // An unbroken run of MOVE instructions prepares the list registers.
     // Keep these copies available to the constructor pass.
     for at in pc + 1..=pc + FIELDS_PER_SETLIST {
@@ -157,11 +157,13 @@ impl Lift<'_> {
           value: RegisterValue::Copy(_),
           ..
         }) => {}
-        Some(Operation::List(batch)) => return batch.reads_fixed_operand(destination),
-        _ => return false,
+        Some(Operation::List(batch)) => {
+          return batch.reads_fixed_operand(destination).then_some(batch)
+        }
+        _ => return None,
       }
     }
-    false
+    None
   }
 
   pub(super) fn retains_constructor_receiver(

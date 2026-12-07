@@ -30,8 +30,15 @@ impl Lift<'_> {
   ) -> Option<Stmt> {
     let value = match value {
       RegisterValue::Copy(source) => {
-        // A local copy still has to be available when SETLIST folds its operands.
-        if source < destination && self.copy_feeds_list_batch(pc, destination) {
+        // The constructor allocates its table before evaluating list
+        // fields. A copy from below that slot reads an enclosing local.
+        let list_temporary = source < destination
+          && self
+            .list_batch_for_copy(pc, destination)
+            .is_some_and(|batch| {
+              self.optimization != OptimizationLevel::Roundtrip || source >= batch.table
+            });
+        if list_temporary {
           Reg(source)
         } else {
           retain_local_operand(source, destination)
