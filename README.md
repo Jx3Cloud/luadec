@@ -8,6 +8,8 @@ cargo run -p luadec -- --source script.luac > recovered.lua
 
 Omit `--source` for the instruction listing. The reader takes endianness, integer widths, instruction width and number format from each chunk header. The decompiler lifts functions into an intermediate representation, follows register uses and renders structured Lua. A function with unrecognized control flow uses explicit basic blocks. Its neighbors can still use ordinary Lua syntax.
 
+The [analysis and transform inventory](PASSES.md) describes the rules used during lifting, simplification and source layout, with their code entry points.
+
 The default, `-O0`, favors bytecode roundtrips. It preserves explicit return branches, recoverable unreachable regions after an early return, and some unused initial values whose declarations affect Lua 5.1 register allocation. Add `-O3` to fold equivalent return branches and remove dead scalar initializers for readability. The cleanup checks liveness and captures before removing an assignment. Both levels apply to single files, directory reconstruction and `--roundtrip`.
 
 Printable UTF-8 appears directly in string literals. For GB18030, the renderer keeps the original byte escapes and adds a readable comment. When a byte sequence is valid in both encodings, the renderer uses the other strings in the chunk as evidence.
