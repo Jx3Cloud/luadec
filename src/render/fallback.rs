@@ -5,7 +5,7 @@ use super::{
 };
 use crate::bytecode::fields;
 use crate::bytecode::jump_target;
-use crate::ir::Expr;
+use crate::ir::{Expr, Node, Stmt};
 use crate::registers::Registers;
 
 fn matches_test(word: u32, opcode: usize, slot: usize, operator: &str) -> bool {
@@ -177,4 +177,24 @@ pub(super) fn materialize<'a>(
     }
   }
   None
+}
+
+pub(super) fn for_consumer<'a>(
+  statement: &Stmt,
+  value: &'a Expr,
+  target: Option<&Expr>,
+  node: &Node,
+  locals: Registers,
+) -> Option<Materialization<'a>> {
+  let occupied = locals | node.cells | node.captured | statement.free_registers();
+  let private = locals & !(node.cells | node.captured);
+  if let Some(Expr::Field(receiver, key)) = target {
+    // The staged initializer runs before the store's receiver and key reads.
+    if !matches!(receiver.as_ref(), Expr::Reg(r) | Expr::RetainedLocal(r) if private.contains(*r))
+      || !register_or_constant(key).is_some_and(|key| key >= 256 || private.contains(key))
+    {
+      return None;
+    }
+  }
+  materialize(value, &node.f.code, private, occupied)
 }

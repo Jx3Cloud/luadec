@@ -1,5 +1,6 @@
 //! Render structured IR in lexical scopes. A prototype with unstructured
 //! edges shares upvalue cells with its surrounding lexical functions.
+mod assignment;
 mod continuation;
 mod fallback;
 mod guard;
@@ -7,7 +8,7 @@ mod lifetime;
 mod operand;
 
 use crate::bytecode::fields;
-use crate::func::{Chunk, Constant, Function, Layout};
+use crate::func::{Chunk, Constant, Layout};
 use crate::ir::{binary, global_name, invert_guard, negate, Capture, Expr, Node, Stmt, UnaryOp};
 use crate::registers::{range, slot, Registers};
 use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
@@ -132,6 +133,13 @@ impl Binding {
   }
 }
 impl Scope {
+  fn cell_registers(&self) -> Registers {
+    self
+      .cells
+      .keys()
+      .fold(Registers::EMPTY, |cells, &register| cells | slot(register))
+  }
+
   fn initializes_here(&self, stmt: &Stmt) -> bool {
     self
       .planned_initializers
@@ -335,33 +343,6 @@ fn guarded_assignment(stmt: &Stmt) -> Option<(usize, &'static str, &Expr, bool)>
   }
 }
 
-fn has_logical_initializer_boundary(code: &[u32], dst: usize, op: &str) -> bool {
-  use crate::bytecode::fields;
-  use crate::bytecode::jump_target;
-  // The first test's jump stops at another test of the same register.
-  // An initialized local can hold the first value across that boundary.
-  let test = |word| matches!(fields(word), (26, slot, _, sense, _) if slot == dst && (sense != 0) == (op == "or"));
-  code.windows(2).enumerate().any(|(pc, pair)| {
-    test(pair[0])
-      && pair[1] & 63 == 22
-      && jump_target(code, pc + 1).is_some_and(|next| {
-        next > pc + 2
-          && code.get(next).copied().is_some_and(test)
-          && code.get(next + 1).is_some_and(|word| word & 63 == 22)
-      })
-  })
-}
-
-fn has_field_assignment_boundary(code: &[u32], dst: usize, op: &str) -> bool {
-  use crate::bytecode::fields;
-  // The lookup already writes the destination before Lua tests it.
-  code.windows(3).any(|words| {
-    matches!(fields(words[0]), (6, slot, ..) if slot == dst)
-      && matches!(fields(words[1]), (26, slot, _, sense, _) if slot == dst && (sense != 0) == (op == "or"))
-      && words[2] & 63 == 22
-  })
-}
-
 fn return_local_write(code: &[u32], dst: usize, value: &Expr) -> bool {
   if matches!(value, Expr::Binary(..)) && value.is_boolean() {
     return code.windows(3).any(|words| {
@@ -446,89 +427,6 @@ fn first_call_slot(body: &[Stmt]) -> Option<usize> {
     }
   }
   None
-}
-
-fn logical_value_branches(value: &Expr, f: &Function, dst: usize) -> Vec<(Expr, Expr, Expr)> {
-  use crate::bytecode::fields;
-  use Expr::{Binary, Bool, Closure, Table};
-  let Binary(op @ ("and" | "or"), left, right, _) = value else {
-    return Vec::new();
-  };
-  if *op == "or" {
-    if let Binary("and", test, yes, _) = left.as_ref() {
-      // A constructor or closure is always truthy, so the other arm
-      // cannot run after evaluating it.
-      let copied = || {
-        f.code.windows(2).any(|words| {
-          matches!(fields(words[0]), (0, to, from, ..) if to == dst && from > dst)
-            && words[1] & 63 == 22
-        })
-      };
-      let stored = match yes.as_ref() {
-        Table { .. } => copied(),
-        Closure {
-          prototype,
-          captures,
-          ..
-        } => {
-          // CLOSURE can write the destination directly. Its upvalue
-          // binding words precede the jump over the fallback.
-          f.code.iter().enumerate().any(|(pc, &word)| {
-            matches!(fields(word), (36, slot, _, _, child) if slot == dst && child == *prototype)
-              && f
-                .code
-                .get(pc + 1 + captures.len())
-                .is_some_and(|word| word & 63 == 22)
-          }) || copied()
-        }
-        _ => false,
-      };
-      if stored {
-        return vec![(
-          test.as_ref().clone(),
-          yes.as_ref().clone(),
-          right.as_ref().clone(),
-        )];
-      }
-    }
-  }
-  let truth = *op == "or";
-  if !f.code.iter().any(|&word| {
-    matches!(fields(word), (2, slot, literal, 0, _) if slot == dst && literal == usize::from(truth))
-  }) {
-    return Vec::new();
-  }
-  let mut terms = Vec::new();
-  logical_terms(value, op, &mut terms);
-  let prefix = terms[..terms.len() - 1]
-    .iter()
-    .take_while(|term| term.is_boolean())
-    .count();
-  let counts: &[usize] = match prefix {
-    0 => return Vec::new(),
-    1 => &[1],
-    _ => &[1, prefix],
-  };
-  let combine = |parts: &[&Expr]| {
-    parts[1..].iter().fold(parts[0].clone(), |left, right| {
-      binary(op, left, (*right).clone())
-    })
-  };
-  // Every operand in the prefix short-circuits with the same Boolean
-  // value. Lua can use one literal store for all of them.
-  counts
-    .iter()
-    .map(|&count| {
-      let (tests, tail) = terms.split_at(count);
-      let test = combine(tests);
-      let fallback = combine(tail);
-      if truth {
-        (test, Bool(true), fallback)
-      } else {
-        (test, fallback, Bool(false))
-      }
-    })
-    .collect()
 }
 
 fn shared_guard(stmt: &Stmt) -> Option<(Expr, &[Stmt], &[Stmt])> {
@@ -1071,14 +969,21 @@ impl Render<'_> {
           if declared.contains(*dst)
             && !n.captured.contains(*dst)
             && stmt.free_registers() & !declared == Registers::EMPTY
-            && self.render_logical_value_branches(stmt, *dst, value, n, s, id, level, false)?
+            && self.choices.is_some()
           {
-            let ret = Stmt::Return {
-              base: Some(*dst),
-              values: vec![Expr::Reg(*dst)],
-            };
-            self.statement_in_block(&ret, n, s, id, level, false, index + 1 < body.len())?;
-            continue;
+            if let Some(branch) =
+              assignment::logical_branch(*dst, value, n.f, s.cell_registers(), |choice| {
+                self.choose(stmt, choice, id)
+              })
+            {
+              self.write_value_branch(*dst, &branch, n, s, id, level, false)?;
+              let ret = Stmt::Return {
+                base: Some(*dst),
+                values: vec![Expr::Reg(*dst)],
+              };
+              self.statement_in_block(&ret, n, s, id, level, false, index + 1 < body.len())?;
+              continue;
+            }
           }
         }
       }
@@ -1708,259 +1613,29 @@ impl Render<'_> {
     };
     Ok(parts.join(&separator))
   }
-  fn render_guarded_negation(
+  fn write_value_branch(
     &mut self,
-    stmt: &Stmt,
-    dst: usize,
-    operator: &'static str,
-    terms: &[&Expr],
-    n: &Node,
-    s: &Scope,
-    id: &str,
-    level: usize,
-  ) -> Result<bool> {
-    let scratch = dst + 1;
-    if scratch >= s.regs.len() || (s.locals | n.cells).contains(scratch) {
-      return Ok(false);
-    }
-    let Some((cut, guard::GuardedNegation { negation, update })) =
-      (1..terms.len()).find_map(|cut| {
-        let candidate = guard::guarded_negation(operator, &terms[cut..], dst, &n.f.code)?;
-        self
-          .choose(stmt, LayoutChoice::StageGuardNegation(cut), id)
-          .map(|_| (cut, candidate))
-      })
-    else {
-      return Ok(false);
-    };
-    let name = s.register(dst)?.read();
-    let temporary = s.register(scratch)?.read();
-    let initial = terms[1..cut].iter().fold(terms[0].clone(), |left, right| {
-      binary(operator, left, (*right).clone())
-    });
-    let initial = self.expr(&initial, n, s, id, level)?;
-    self.line(level, &format!("local {name} = {initial}"));
-    let test = if operator == "and" {
-      name.clone()
-    } else {
-      format!("not {name}")
-    };
-    self.line(level, &format!("if {test} then"));
-    let negation = self.expr(negation, n, s, id, level + 1)?;
-    self.line(level + 1, &format!("local {temporary} = {negation}"));
-    let update = self.expr(&update, n, s, id, level + 1)?;
-    self.line(level + 1, &format!("{name} = {update}"));
-    self.line(level, "end");
-    Ok(true)
-  }
-
-  fn render_logical_value_branches(
-    &mut self,
-    stmt: &Stmt,
-    dst: usize,
-    value: &Expr,
+    target: usize,
+    value: &assignment::ValueBranch,
     n: &Node,
     s: &Scope,
     id: &str,
     level: usize,
     local: bool,
-  ) -> Result<bool> {
-    if self.choices.is_none() || s.cells.contains_key(&dst) {
-      return Ok(false);
-    }
-    let mut selected = None;
-    for (index, (test, yes, no)) in logical_value_branches(value, n.f, dst)
-      .into_iter()
-      .enumerate()
-    {
-      let forward = self
-        .choose(stmt, LayoutChoice::LogicalValueBranches(index, false), id)
-        .is_some();
-      let swapped = self
-        .choose(stmt, LayoutChoice::LogicalValueBranches(index, true), id)
-        .is_some();
-      if forward || swapped {
-        selected = Some(if swapped {
-          (invert_guard(test), no, yes)
-        } else {
-          (test, yes, no)
-        });
-      }
-    }
-    let Some((test, yes, no)) = selected else {
-      return Ok(false);
-    };
+  ) -> Result<()> {
     if local {
-      // Branches that write a fresh local share a declaration outside
-      // the condition. Each arm still assigns the selected value once.
-      self.declare_locals(s, slot(dst), level);
+      self.declare_locals(s, slot(target), level);
     }
-    let name = s.register(dst)?.read();
-    let test = self.condition(&test, n, s, id, level)?;
+    let name = s.register(target)?.read();
+    let test = self.condition(&value.condition, n, s, id, level)?;
     self.line(level, &format!("if {test} then"));
-    let yes = self.expr(&yes, n, s, id, level + 1)?;
+    let yes = self.expr(&value.yes, n, s, id, level + 1)?;
     self.line(level + 1, &format!("{name} = {yes}"));
     self.line(level, "else");
-    let no = self.expr(&no, n, s, id, level + 1)?;
+    let no = self.expr(&value.no, n, s, id, level + 1)?;
     self.line(level + 1, &format!("{name} = {no}"));
     self.line(level, "end");
-    Ok(true)
-  }
-
-  fn render_arithmetic_assignment(
-    &mut self,
-    stmt: &Stmt,
-    targets: &[Expr],
-    value: &Expr,
-    n: &Node,
-    s: &Scope,
-    id: &str,
-    level: usize,
-    local: bool,
-  ) -> Result<bool> {
-    use Expr::*;
-    let Binary(operator, left, right, _) = value else {
-      return Ok(false);
-    };
-    let Some(opcode) = arithmetic_opcode(operator) else {
-      return Ok(false);
-    };
-    let private_locals = s.locals & !n.captured & !n.cells;
-    if local {
-      let ([Reg(dst)], Some(input @ 0..=255), Some(other)) = (
-        targets,
-        register_or_constant(left),
-        register_or_constant(right),
-      ) else {
-        return Ok(false);
-      };
-      // Lua can snapshot a local before using it as the left arithmetic
-      // operand. With both inputs already available, this adds no reads
-      // between the snapshot and the original operation.
-      if !n.captured.contains(*dst)
-        && n.f.code.windows(2).any(|pair| {
-          matches!(fields(pair[0]), (0, a, b, ..) if a == *dst && b == input)
-            && matches!(fields(pair[1]), (op, a, b, c, _) if op == opcode && a == *dst && b == *dst && c == other)
-        })
-        && self.choose(stmt, LayoutChoice::StageArithmeticLocal, id).is_some()
-      {
-        let name = s.register(*dst)?.read();
-        let initial = self.expr(left, n, s, id, level)?;
-        let arithmetic = binary(operator, Reg(*dst), right.as_ref().clone());
-        let value = self.expr(&arithmetic, n, s, id, level)?;
-        self.line(level, &format!("local {name} = {initial}"));
-        self.line(level, &format!("{name} = {value}"));
-        return Ok(true);
-      }
-      return Ok(false);
-    }
-    match targets {
-      [Field(table, key)] => {
-        let (Reg(receiver), Some(key)) = (table.as_ref(), register_or_constant(key)) else {
-          return Ok(false);
-        };
-        if !private_locals.contains(*receiver) || (key < 256 && !private_locals.contains(key)) {
-          return Ok(false);
-        }
-        let mut seen = Registers::EMPTY;
-        // The final arithmetic instruction can write the local that SETTABLE reads.
-        for words in n.f.code.windows(2) {
-          let (op, dst, ..) = fields(words[0]);
-          if op != opcode
-            || !private_locals.contains(dst)
-            || dst == *receiver
-            || dst == key
-            || seen.contains(dst)
-            || !matches!(fields(words[1]), (9, a, b, c, _) if a == *receiver && b == key && c == dst)
-          {
-            continue;
-          }
-          seen |= slot(dst);
-          if self
-            .choose(stmt, LayoutChoice::FieldResult(dst), id)
-            .is_none()
-          {
-            continue;
-          }
-          let name = s.register(dst)?.read();
-          let rhs = self.expr(value, n, s, id, level)?;
-          let lhs = self.expr(&targets[0], n, s, id, level)?;
-          self.line(level, &format!("{name} = {rhs}"));
-          self.line(level, &format!("{lhs} = {name}"));
-          return Ok(true);
-        }
-      }
-      [Reg(target)] if private_locals.contains(*target) => {
-        // A block-local result releases its slot before the following statement.
-        if let Some(temporary) = n.f.code.windows(2).find_map(|words| {
-          let (op, temporary, ..) = fields(words[0]);
-          (op == opcode
-            && temporary > *target
-            && temporary < s.regs.len()
-            && !s.locals.contains(temporary)
-            && matches!(fields(words[1]), (0, dst, src, ..) if dst == *target && src == temporary))
-          .then_some(temporary)
-        }) {
-          if self
-            .choose(stmt, LayoutChoice::StagedArithmetic, id)
-            .is_some()
-          {
-            let rhs = self.expr(value, n, s, id, level + 1)?;
-            let name = &s.regs[temporary];
-            let target = s.register(*target)?.read();
-            self.line(level, "do");
-            self.line(level + 1, &format!("local {name} = {rhs}"));
-            self.line(level + 1, &format!("{target} = {name}"));
-            self.line(level, "end");
-            return Ok(true);
-          }
-        }
-        if let Binary(prefix, ..) = left.as_ref() {
-          if let Some(prefix) = arithmetic_opcode(prefix) {
-            let mut seen = Registers::EMPTY;
-            // A left subexpression may write its result into an existing local
-            // before the right operand allocates any temporaries.
-            for (pc, word) in n.f.code.iter().copied().enumerate() {
-              let (op, dst, intermediate, operand, _) = fields(word);
-              if op != opcode
-                || dst != *target
-                || !private_locals.contains(intermediate)
-                || seen.contains(intermediate)
-                || right.reads().contains(intermediate)
-                || register_or_constant(right).is_some_and(|rk| rk != operand)
-                || !n.f.code[..pc]
-                  .iter()
-                  .rev()
-                  .copied()
-                  .map(fields)
-                  .take_while(|(op, ..)| (12..=17).contains(op))
-                  .find(|(_, a, ..)| *a == intermediate)
-                  .is_some_and(|(op, ..)| op == prefix)
-              {
-                continue;
-              }
-              seen |= slot(intermediate);
-              if self
-                .choose(stmt, LayoutChoice::ArithmeticPrefix(intermediate), id)
-                .is_none()
-              {
-                continue;
-              }
-              let name = s.register(intermediate)?.read();
-              let initial = self.expr(left, n, s, id, level)?;
-              let remaining = binary(operator, Reg(intermediate), right.as_ref().clone());
-              let final_value = self.expr(&remaining, n, s, id, level)?;
-              let target = s.register(*target)?.read();
-              self.line(level, &format!("{name} = {initial}"));
-              self.line(level, &format!("{target} = {final_value}"));
-              return Ok(true);
-            }
-          }
-        }
-      }
-      _ => {}
-    }
-    Ok(false)
+    Ok(())
   }
 
   fn render_guard_local(
@@ -2467,18 +2142,7 @@ impl Render<'_> {
     id: &str,
     level: usize,
   ) -> Result<bool> {
-    let occupied = s.locals | n.cells | n.captured | stmt.free_registers();
-    let private = s.locals & !(n.cells | n.captured);
-    if let Some(Expr::Field(receiver, key)) = target {
-      // Materialization precedes the store. Its receiver and key must
-      // still have the values that would have been read before the RHS.
-      if !matches!(receiver.as_ref(), Expr::Reg(r) | Expr::RetainedLocal(r) if private.contains(*r))
-        || !register_or_constant(key).is_some_and(|key| key >= 256 || private.contains(key))
-      {
-        return Ok(false);
-      }
-    }
-    let Some(prepared) = fallback::materialize(value, &n.f.code, private, occupied) else {
+    let Some(prepared) = fallback::for_consumer(stmt, value, target, n, s.locals) else {
       return Ok(false);
     };
     if self
@@ -2487,12 +2151,25 @@ impl Render<'_> {
     {
       return Ok(false);
     }
+    self.write_materialized_consumer(&prepared, target, n, s, id, level)?;
+    Ok(true)
+  }
+
+  fn write_materialized_consumer(
+    &mut self,
+    prepared: &Materialization<'_>,
+    target: Option<&Expr>,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<()> {
     let block = prepared.local && target.is_some();
     let inner = level + usize::from(block);
     if block {
       self.line(level, "do");
     }
-    self.write_materialized_value(&prepared, n, s, id, inner)?;
+    self.write_materialized_value(prepared, n, s, id, inner)?;
     let value = self.expr(&prepared.result, n, s, id, inner)?;
     if let Some(target) = target {
       let target = self.expr(target, n, s, id, inner)?;
@@ -2503,7 +2180,94 @@ impl Render<'_> {
     if block {
       self.line(level, "end");
     }
-    Ok(true)
+    Ok(())
+  }
+
+  fn write_assignment_plan(
+    &mut self,
+    plan: assignment::Plan<'_>,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+    local: bool,
+  ) -> Result<()> {
+    use assignment::Plan;
+    match plan {
+      Plan::Writes(writes) => {
+        for write in writes {
+          self.write_planned_assignment(&write, n, s, id, level)?;
+        }
+      }
+      Plan::ScopedTemporary {
+        temporary,
+        target,
+        value,
+      } => {
+        let value = self.expr(value, n, s, id, level + 1)?;
+        let name = &s.regs[temporary];
+        let target = s.register(target)?.read();
+        self.line(level, "do");
+        self.line(level + 1, &format!("local {name} = {value}"));
+        self.line(level + 1, &format!("{target} = {name}"));
+        self.line(level, "end");
+      }
+      Plan::Guarded {
+        initial,
+        condition,
+        body,
+      } => {
+        self.write_planned_assignment(&initial, n, s, id, level)?;
+        let test = self.expr(&condition, n, s, id, level)?;
+        self.line(level, &format!("if {test} then"));
+        for write in body {
+          self.write_planned_assignment(&write, n, s, id, level + 1)?;
+        }
+        self.line(level, "end");
+      }
+      Plan::Branch { target, value } => {
+        self.write_value_branch(target, &value, n, s, id, level, local)?
+      }
+      Plan::Materialized { target, operand } => {
+        self.write_materialized_consumer(&operand, Some(target), n, s, id, level)?;
+      }
+      Plan::Receiver {
+        index,
+        receiver,
+        key,
+        value,
+      } => {
+        let mut used = reserved_names(n);
+        used.extend(s.regs.iter().chain(s.cells.values()).cloned());
+        used.extend(s.up.iter().map(|binding| binding.name().to_owned()));
+        let name = allocate(format!("receiver{}", index + 1), &mut used);
+        let receiver = self.expr(receiver, n, s, id, level)?;
+        self.line(level, &format!("local {name} = {receiver}"));
+        let field = if let Some(field) = self::key(n, key) {
+          format!(".{field}")
+        } else {
+          format!("[{}]", self.expr(key, n, s, id, level)?)
+        };
+        let value = self.expr(value, n, s, id, level)?;
+        self.line(level, &format!("{name}{field} = {value}"));
+      }
+    }
+    Ok(())
+  }
+
+  fn write_planned_assignment(
+    &mut self,
+    write: &assignment::Write<'_>,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<()> {
+    let declaration = if write.local { "local " } else { "" };
+    let value = self.expr(&write.value, n, s, id, level)?;
+    let target = self.expr(&write.target, n, s, id, level)?;
+    self.line(level, &format!("{declaration}{target} = {value}"));
+    Ok(())
   }
 
   fn false_fallback_values(&mut self, stmt: &Stmt, values: &[Expr], id: &str) -> Option<Vec<Expr>> {
@@ -2536,91 +2300,15 @@ impl Render<'_> {
       Stmt::Set(lhs, rhs) => {
         let local = local || s.initializes_here(stmt);
         if self.choices.is_some() {
-          if let ([target @ (Reg(_) | Up(_) | Global(_) | Field(..))], [value]) =
-            (lhs.as_slice(), rhs.as_slice())
-          {
-            if !local && self.render_fallback_consumer(stmt, value, Some(target), n, s, id, d)? {
-              return Ok(());
-            }
-          }
-          if let [value] = rhs.as_slice() {
-            if self.render_arithmetic_assignment(stmt, lhs, value, n, s, id, d, local)? {
-              return Ok(());
-            }
-          }
-          if let ([Reg(dst)], [value @ Binary(op @ ("or" | "and"), ..)]) =
-            (lhs.as_slice(), rhs.as_slice())
-          {
-            let mut terms = Vec::new();
-            logical_terms(value, op, &mut terms);
-            if local && self.render_guarded_negation(stmt, *dst, op, &terms, n, s, id, d)? {
-              return Ok(());
-            }
-            let cuts = if local
-              && terms.len() > 2
-              && has_logical_initializer_boundary(&n.f.code, *dst, op)
-            {
-              2..terms.len()
-            } else if !local
-              && matches!(terms.first(), Some(Field(..)))
-              && !n.captured.contains(*dst)
-              && !s.cells.contains_key(dst)
-              && terms[1..].iter().all(|term| !term.reads().contains(*dst))
-              && has_field_assignment_boundary(&n.f.code, *dst, op)
-            {
-              1..2
-            } else {
-              0..0
-            };
-            let cuts: Vec<_> = cuts
-              .filter(|&cut| {
-                self
-                  .choose(stmt, LayoutChoice::LogicalAssignmentSplit(cut), id)
-                  .is_some()
-              })
-              .collect();
-            if !cuts.is_empty() {
-              let name = s.register(*dst)?.read();
-              let mut first = 0;
-              for end in cuts.into_iter().chain([terms.len()]) {
-                let (initial, rest) = if first == 0 {
-                  (terms[0].clone(), &terms[1..end])
-                } else {
-                  (Reg(*dst), &terms[first..end])
-                };
-                let value = rest
-                  .iter()
-                  .fold(initial, |left, right| binary(op, left, (*right).clone()));
-                let value = self.expr(&value, n, s, id, d)?;
-                let declaration = if first == 0 && local { "local " } else { "" };
-                self.line(d, &format!("{declaration}{name} = {value}"));
-                first = end;
-              }
-              return Ok(());
-            }
-            if self.render_logical_value_branches(stmt, *dst, value, n, s, id, d, local)? {
-              return Ok(());
-            }
-          }
-        }
-        if let ([Field(receiver, key)], [_]) = (lhs.as_slice(), rhs.as_slice()) {
-          if matches!(receiver.as_ref(), Call(..) | Method(..) | Table { .. }) {
-            if let Some(index) = self.choose(stmt, LayoutChoice::Receiver, id) {
-              let mut used = reserved_names(n);
-              used.extend(s.regs.iter().chain(s.cells.values()).cloned());
-              used.extend(s.up.iter().map(|b| b.name().to_owned()));
-              let name = allocate(format!("receiver{}", index + 1), &mut used);
-              let receiver = self.expr(receiver, n, s, id, d)?;
-              self.line(d, &format!("local {name} = {receiver}"));
-              let field = if let Some(name) = self::key(n, key) {
-                format!(".{name}")
-              } else {
-                format!("[{}]", self.expr(key, n, s, id, d)?)
-              };
-              let value = self.expr(&rhs[0], n, s, id, d)?;
-              self.line(d, &format!("{name}{field} = {value}"));
-              return Ok(());
-            }
+          let frame = assignment::Frame {
+            locals: s.locals,
+            cells: s.cell_registers(),
+            register_count: s.regs.len(),
+          };
+          if let Some(plan) = assignment::plan(stmt, lhs, rhs, n, &frame, local, |choice| {
+            self.choose(stmt, choice, id)
+          }) {
+            return self.write_assignment_plan(plan, n, s, id, d, local);
           }
         }
         // Lua 5.1 coalesces consecutive ascending local clears into LOADNIL.
