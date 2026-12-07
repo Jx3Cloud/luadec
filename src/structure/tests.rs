@@ -1,4 +1,4 @@
-use super::{loops::LoopAnalysis, repeat, while_loop, RepeatRegion};
+use super::{loops::LoopAnalysis, repeat, while_loop, GuardExpr, RepeatRegion};
 use crate::bytecode::InstructionGraph;
 use crate::func::Chunk;
 use anyhow::{Context, Result};
@@ -24,6 +24,16 @@ const WHILE_EARLY_EXIT: &[u8] = br#"
     Record(value)
   end
   return steps
+"#;
+
+const WHILE_COMPOUND_TEST: &[u8] = br#"
+  local step = 0
+  while (A(step) and not B(step)) or (C(step) and D(step)) do
+    step = step + 1
+    if Stop(step) then break end
+    Record(step)
+  end
+  return step
 "#;
 
 fn compile(source: &[u8]) -> Result<Chunk> {
@@ -145,7 +155,7 @@ fn finds_the_pre_test_and_early_exit_from_blocks_alone() -> Result<()> {
   let header = cfg.block_at(region.entry).unwrap();
   let body = cfg.block_at(region.body).unwrap();
   let continuation = cfg.block_at(region.continuation).unwrap();
-  assert_eq!(cfg.blocks[header].terminator, region.condition);
+  assert_eq!(cfg.blocks[header].terminator, region.condition.first_test());
   assert_eq!(cfg.blocks[header].successors, [Some(body - 1), Some(body)]);
   assert_eq!(cfg.blocks[body - 1].successors, [Some(continuation), None]);
   assert_eq!(cfg.blocks[continuation].predecessors.len(), 2);
@@ -170,9 +180,105 @@ fn rejects_a_while_body_with_a_second_entry() -> Result<()> {
 fn rejects_an_entry_test_with_a_conditional_register_write() -> Result<()> {
   let mut chunk = compile(WHILE_EARLY_EXIT)?;
   let analysis = analyze(&chunk)?;
-  let test = while_loop::recover(&analysis).next().unwrap().condition;
+  let test = while_loop::recover(&analysis)
+    .next()
+    .unwrap()
+    .condition
+    .first_test();
   chunk.main.code[test] = 27 | (1 << 6) | (2 << 23);
   assert_eq!(while_loop::recover(&analyze(&chunk)?).count(), 0);
+  Ok(())
+}
+
+#[test]
+fn finds_the_compound_while_condition_without_the_body_break() -> Result<()> {
+  fn tests(guard: &GuardExpr, pcs: &mut Vec<usize>) {
+    match guard {
+      GuardExpr::Test { test, .. } => pcs.push(*test),
+      GuardExpr::Join(_, left, right) => {
+        tests(left, pcs);
+        tests(right, pcs);
+      }
+    }
+  }
+
+  let mut chunk = compile(WHILE_COMPOUND_TEST)?;
+  let analysis = analyze(&chunk)?;
+  let region = while_loop::recover(&analysis)
+    .next()
+    .context("missing while region")?;
+  let mut operands = Vec::new();
+  tests(&region.condition, &mut operands);
+  assert_eq!(operands.len(), 4);
+  assert!(operands.windows(2).all(|pair| pair[0] < pair[1]));
+  assert_eq!(operands[3] + 2, region.body);
+  let cfg = &analysis.graph;
+  let exit = &cfg.blocks[cfg.block_at(region.continuation).unwrap()];
+  assert!(exit
+    .predecessors
+    .iter()
+    .any(|&pred| cfg.blocks[pred].words.start >= region.body));
+
+  // Disallow reducing the prefix to a complete guard when its last edge
+  // writes a register and earlier tests can skip it to enter the body.
+  chunk.main.code[operands[3]] = 27 | (1 << 6) | (2 << 23);
+  assert_eq!(while_loop::recover(&analyze(&chunk)?).count(), 0);
+  Ok(())
+}
+
+#[test]
+fn compound_while_preserves_short_circuit_and_break_traces() -> Result<()> {
+  use crate::source::{reconstruct_with_optimization, OptimizationLevel};
+  use mlua::Function;
+
+  let chunk = compile(WHILE_COMPOUND_TEST)?;
+  let lua = Lua::new();
+  let exercise: Function = lua
+    .load(
+      r#"
+    return function(loop, a, b, c, d)
+      local trace = {}
+      local function probe(name, step, value)
+        trace[#trace + 1] = name .. step
+        return value
+      end
+      function A(step) return probe("A", step, a) end
+      function B(step) return probe("B", step, b) end
+      function C(step) return probe("C", step, c) end
+      function D(step) return probe("D", step, d) end
+      function Stop(step) return probe("stop", step, step == 2) end
+      function Record(step) probe("record", step) end
+      local steps = loop()
+      return steps, table.concat(trace, ":")
+    end
+  "#,
+    )
+    .eval()?;
+  let original = lua.load(WHILE_COMPOUND_TEST).into_function()?;
+  for mode in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+    let mut recovered = Vec::new();
+    reconstruct_with_optimization(&chunk, &mut recovered, mode)?;
+    let source = String::from_utf8(recovered)?;
+    assert!(
+      source.contains("while") && source.contains(" and ") && source.contains(" or "),
+      "{source}"
+    );
+    let reconstructed = lua.load(&source).into_function()?;
+    for mask in 0..16 {
+      let run = |f| {
+        exercise.call::<_, (usize, String)>((
+          f,
+          mask & 1 != 0,
+          mask & 2 != 0,
+          mask & 4 != 0,
+          mask & 8 != 0,
+        ))
+      };
+      let expected = run(original.clone())?;
+      let actual = run(reconstructed.clone())?;
+      assert_eq!(actual, expected, "mask {mask}\n{source}");
+    }
+  }
   Ok(())
 }
 

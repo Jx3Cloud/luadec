@@ -3,9 +3,9 @@
 //! temporary writes cannot be observed after either edge.
 use super::{binary, negate, rk, Constant, Expr, Lift, OptimizationLevel, Stmt};
 use crate::registers::{range, slot, Registers};
+use crate::structure::short_circuit::{GuardReducer, ShortCircuit, MAX_GUARD_TERMS};
 use std::collections::BTreeSet;
 
-const MAX_GUARD_TERMS: usize = 64;
 const MAX_GUARD_SETUP: usize = 32;
 
 impl Lift<'_> {
@@ -956,10 +956,8 @@ impl Lift<'_> {
     if first_jump <= first + 2 || first_jump > last_target {
       return None;
     }
-    let mut groups = vec![Guard {
-      condition: first_condition,
-      jump: first_jump,
-    }];
+    let mut groups = GuardReducer::new();
+    groups.push(first + 2, first_jump, first_condition, join_predicates);
     let mut start = first + 2;
     let mut best = None;
     // Long dispatch conditions can share one arm across dozens of tests.
@@ -973,24 +971,13 @@ impl Lift<'_> {
       if jump <= fallthrough || jump > last_target || self.crosses_loop_header(first, fallthrough) {
         break;
       }
-      let Some(mut condition) = operand(self, start, test) else {
+      let Some(condition) = operand(self, start, test) else {
         break;
       };
-      while let Some(left) = groups.last() {
-        if left.jump != fallthrough && left.jump != jump {
-          break;
-        }
-        let left = groups.pop().unwrap();
-        condition = if left.jump == jump {
-          binary("and", left.condition, condition)
-        } else {
-          binary("or", invert_guard(left.condition), condition)
-        };
-      }
-      if groups.is_empty() {
+      groups.push(fallthrough, jump, condition, join_predicates);
+      if let Some((_, condition)) = groups.reduced() {
         best = Some((test, condition.clone()));
       }
-      groups.push(Guard { condition, jump });
       start = fallthrough;
     }
     best
@@ -1236,7 +1223,7 @@ impl Lift<'_> {
       .map(|(condition, _)| condition)
   }
 
-  fn inline_guard_operand(
+  pub(super) fn inline_guard_operand(
     &mut self,
     start: usize,
     test: usize,
@@ -1289,9 +1276,11 @@ impl Lift<'_> {
   }
 }
 
-struct Guard {
-  condition: Expr,
-  jump: usize,
+pub(super) fn join_predicates(op: ShortCircuit, left: Expr, right: Expr) -> Expr {
+  match op {
+    ShortCircuit::And => binary("and", left, right),
+    ShortCircuit::Or => binary("or", invert_guard(left), right),
+  }
 }
 
 // Temps in each condition term start above the same locals. Folding a

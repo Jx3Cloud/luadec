@@ -1,6 +1,7 @@
 //! Raise recovered loop regions into statements.
-use super::{has_free_break, retained_repeat_test_base, Lift, Stmt};
-use crate::structure::{LoopRegion, RepeatRegion, WhileRegion};
+use super::guards::join_predicates;
+use super::{has_free_break, retained_repeat_test_base, Expr, Lift, Stmt};
+use crate::structure::{GuardExpr, LoopRegion, RepeatRegion, WhileRegion};
 
 impl Lift<'_> {
   pub(super) fn raise_loop(&mut self, region: LoopRegion, depth: usize) -> Option<Stmt> {
@@ -36,9 +37,13 @@ impl Lift<'_> {
   }
 
   fn raise_while(&mut self, region: WhileRegion, depth: usize) -> Option<Stmt> {
-    let condition = self.predicate(region.condition)?;
-    let setup =
-      self.complete_loop_range(region.entry, region.condition, depth, region.continuation)?;
+    let first = region.condition.first_test();
+    let initial = match region.condition {
+      GuardExpr::Test { .. } => self.predicate(first)?,
+      GuardExpr::Join(..) => self.branch_predicate(first)?,
+    };
+    let condition = self.raise_guard(&region.condition, (first, &initial), depth)?;
+    let setup = self.complete_loop_range(region.entry, first, depth, region.continuation)?;
     if has_free_break(&setup) {
       return None;
     }
@@ -46,6 +51,25 @@ impl Lift<'_> {
       self.complete_loop_range(region.body, region.latch, depth, region.continuation)?;
     let scope = self.conditional_scope(&mut body, region.entry, region.latch, region.continuation);
     Some(Stmt::While(setup, condition, body, scope))
+  }
+
+  fn raise_guard(
+    &mut self,
+    guard: &GuardExpr,
+    first: (usize, &Expr),
+    depth: usize,
+  ) -> Option<Expr> {
+    match guard {
+      GuardExpr::Test { test, .. } if *test == first.0 => Some(first.1.clone()),
+      GuardExpr::Test { start, test } => self
+        .inline_guard_operand(*start, *test, depth)
+        .map(|(condition, _)| condition),
+      GuardExpr::Join(op, left, right) => {
+        let left = self.raise_guard(left, first, depth)?;
+        let right = self.raise_guard(right, first, depth)?;
+        Some(join_predicates(*op, left, right))
+      }
+    }
   }
 
   fn complete_loop_range(
@@ -86,7 +110,7 @@ mod tests {
       .dump(true);
     let chunk = Chunk::decode(&bytes)?;
     let mut lift = Lift::new(&chunk.main, OptimizationLevel::Roundtrip);
-    let plan = recover_loop_regions(&lift.graph)[&0];
+    let plan = recover_loop_regions(&lift.graph).remove(&0).unwrap();
     assert!(lift.loop_regions.is_empty());
     let recovered = lift.raise_loop(plan, 0);
     assert!(matches!(recovered, Some(Stmt::Repeat(..))), "{recovered:?}");
@@ -101,11 +125,28 @@ mod tests {
       .dump(true);
     let chunk = Chunk::decode(&bytes)?;
     let mut lift = Lift::new(&chunk.main, OptimizationLevel::Roundtrip);
-    let plan = recover_loop_regions(&lift.graph)[&0];
+    let plan = recover_loop_regions(&lift.graph).remove(&0).unwrap();
     let recovered = lift.raise_loop(plan, 0);
     assert!(
       matches!(&recovered, Some(Stmt::While(setup, _, body, _))
         if !setup.is_empty() && !body.is_empty()),
+      "{recovered:?}"
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn raises_the_planned_compound_test_as_one_while_condition() -> Result<()> {
+    let bytes = Lua::new()
+      .load("while A() and B() or C() do Emit() end")
+      .into_function()?
+      .dump(true);
+    let chunk = Chunk::decode(&bytes)?;
+    let mut lift = Lift::new(&chunk.main, OptimizationLevel::Roundtrip);
+    let plan = recover_loop_regions(&lift.graph).remove(&0).unwrap();
+    let recovered = lift.raise_loop(plan, 0);
+    assert!(
+      matches!(&recovered, Some(Stmt::While(_, Expr::Binary("or", ..), body, _)) if body.len() == 2),
       "{recovered:?}"
     );
     Ok(())

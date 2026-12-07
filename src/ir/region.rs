@@ -125,12 +125,13 @@ impl Lift<'_> {
       if let Some(plan) = self
         .loop_regions
         .get(&pc)
-        .copied()
         .filter(|plan| open.is_none() && plan.continuation() <= end)
+        .cloned()
       {
+        let continuation = plan.continuation();
         if let Some(stmt) = self.raise_loop(plan, depth + 1) {
           body.push(stmt);
-          pc = plan.continuation();
+          pc = continuation;
           continue;
         }
       }
