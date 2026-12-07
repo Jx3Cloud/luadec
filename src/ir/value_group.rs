@@ -121,6 +121,7 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
           && matches!(lift.ins(join), Some((36, base, ..)) if base == dst + 1));
     if dst >= lift.f.signature[3] as usize
       || lift.crosses_loop_header(first, join)
+      || (!argument && lift.discarded_guard_result(&region, end))
       || (!region.has_boolean_tail
         && single_test_in_place
         && !stored_test
@@ -256,6 +257,26 @@ impl ValueGroupContext<'_> {
 }
 
 impl Lift<'_> {
+  fn discarded_guard_result(&self, region: &ValueRegion, end: usize) -> bool {
+    let dst = region.result;
+    let join = region.continuation;
+    // A sequence of tests can use the same scratch slot without
+    // producing a local. Keep these paths as a guard when the next
+    // operand frame starts at that slot and the result is dead.
+    !region.has_boolean_tail
+      && region.terms.len() > 1
+      && join < end
+      && region.terms.iter().all(|term| {
+        matches!(term.test, ValueTest::Register {
+          source, on_jump_copy: None, ..
+        } if source == dst)
+      })
+      && !self.live_at(join).contains(dst)
+      && !self.captured_at(join).contains(dst)
+      && (self.prepared_value_base(join, end) == Some(dst)
+        || self.assignment_reuse_base(join, end, false) == Some(dst))
+  }
+
   fn value_test_operand(
     &self,
     term: &ValueTerm,

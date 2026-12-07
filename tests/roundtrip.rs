@@ -9695,6 +9695,91 @@ fn retains_call_results_when_argument_constants_precede_the_store_key() -> Resul
 }
 
 #[test]
+fn retains_a_stored_result_below_the_next_operand_frame() -> Result<()> {
+  let sample = r#"
+    local state = {}
+
+    function BindCallback(target, key, label)
+      local callback = function() return label end
+      target[key] = callback
+      state.ready = true
+      return target
+    end
+
+    function SaveValue(target, key, producer, expected)
+      local value = producer()
+      target[key] = value
+      if expected == state then
+        return state.ready
+      end
+      return false
+    end
+
+    function CurrentState()
+      return state
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local state = CurrentState()
+      local target = setmetatable({}, {__newindex = function(_, key, value)
+        trace[#trace + 1] = key .. '=' .. tostring(type(value) == 'function' and value() or value)
+      end})
+      setmetatable(state, {__newindex = function(t, key, value)
+        assert(key == 'ready')
+        trace[#trace + 1] = 'ready'
+        rawset(t, key, value)
+      end})
+      assert(BindCallback(target, 'callback', 'captured') == target)
+      assert(SaveValue(target, 'result', function() return false, 99 end, state))
+      assert(not SaveValue(target, 'result', function() return nil end, {}))
+      local result = table.concat(trace, ',')
+      assert(result == 'callback=captured,ready,result=false,result=nil')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn discarded_guard_result_releases_its_frame_before_the_next_test() -> Result<()> {
+  let sample = r#"
+    function Visit(allow, deny, action, nextTest, finish)
+      if allow() and not deny() then
+        local ignored = action()
+      end
+      if nextTest() then
+        finish()
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function probe(label, value)
+        return function()
+          trace[#trace + 1] = label
+          return value
+        end
+      end
+      for _, values in ipairs({{false, true, false}, {true, true, true}, {true, false, true}}) do
+        Visit(probe('allow', values[1]), probe('deny', values[2]), probe('action', 'value'),
+              probe('next', values[3]), probe('finish'))
+      end
+      local result = table.concat(trace, ',')
+      assert(result == 'allow,next,allow,deny,next,finish,allow,deny,action,next,finish')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_guard_local_before_parallel_field_assignments() -> Result<()> {
   let sample = r#"
     function Press(button)

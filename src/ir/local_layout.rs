@@ -1,6 +1,6 @@
 //! Preserve local allocation evidence carried by literal initializers.
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
-use crate::bytecode::{BlockInstruction, Exit, Operation, RegisterValue, Test};
+use crate::bytecode::{BlockInstruction, Exit, Operand, Operation, RegisterValue, Store, Test};
 use crate::pass::{Analyze, Transform};
 use crate::registers::{slot, Registers};
 use crate::source::OptimizationLevel;
@@ -11,6 +11,50 @@ enum InitializerLayout {
   Ordinary,
   RetainValue,
   EndBeforeReuse(usize),
+}
+
+pub(super) struct AnalyzeStoredBinding {
+  pub pc: usize,
+  pub end: usize,
+}
+
+impl Analyze<(&Lift<'_>, Store, &[Stmt])> for AnalyzeStoredBinding {
+  type Facts = Option<usize>;
+
+  fn analyze(&self, (lift, store, prefix): (&Lift<'_>, Store, &[Stmt])) -> Self::Facts {
+    if lift.optimization != OptimizationLevel::Roundtrip || self.pc + 1 >= self.end {
+      return None;
+    }
+    let source = match store {
+      Store::Global { source, .. } | Store::Upvalue { source, .. } => source,
+      Store::Field {
+        table,
+        key,
+        value: Operand::Register(source),
+      } if table < source && !matches!(key, Operand::Register(key) if key >= source) => source,
+      _ => return None,
+    };
+    let Some(Stmt::Set(targets, values)) = prefix.last() else {
+      return None;
+    };
+    if !matches!((targets.as_slice(), values.as_slice()),
+      ([Expr::Reg(target)], [Expr::Call(..) | Expr::Method(..) | Expr::Closure { .. }])
+        if *target == source)
+    {
+      return None;
+    }
+    // The store is the local's last bytecode read. A subsequent operand
+    // frame above it is evidence that the source slot remains allocated.
+    let (next, _, _) = lift.assignment_successor(self.pc + 1, self.end);
+    if next >= self.end || lift.live_at(self.pc + 1).contains(source) {
+      return None;
+    }
+    let base = source + 1;
+    (lift.graph.value_destination(next) == Some(base)
+      && (lift.prepared_value_base(next, self.end) == Some(base)
+        || lift.assignment_reuse_base(next, self.end, false) == Some(base)))
+    .then_some(source)
+  }
 }
 
 pub(super) struct AnalyzeIteratorLocals;

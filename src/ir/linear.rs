@@ -1,8 +1,10 @@
 //! Lift instructions that compute values or write to a destination.
+use super::local_layout::AnalyzeStoredBinding;
 use super::lowering::RegionBounds;
 use super::{binary, retain_local_operand, Expr, Lift, Stmt, UnaryOp};
 use crate::bytecode::{Arithmetic, Operand, RegisterValue, Store, Unary};
 use crate::func::Constant;
+use crate::pass::Analyze;
 use crate::source::OptimizationLevel;
 use Expr::{Reg, K};
 
@@ -96,12 +98,14 @@ impl Lift<'_> {
     body: &[Stmt],
   ) -> Stmt {
     let RegionBounds { start, end, .. } = *bounds;
+    let stored_binding = AnalyzeStoredBinding { pc, end }.analyze((self, store, body));
     match store {
       Store::Global {
         name: bx,
         source: a,
       } => {
-        let value = if self.assigned_call_result_before_store(pc) == Some(a)
+        let value = if stored_binding == Some(a)
+          || self.assigned_call_result_before_store(pc) == Some(a)
           || self.retain_call_before_global_store(pc, a, bx)
         {
           Expr::RetainedLocal(a)
@@ -114,7 +118,8 @@ impl Lift<'_> {
         index: b,
         source: a,
       } => {
-        let value = if self.assigned_call_result_before_store(pc) == Some(a)
+        let value = if stored_binding == Some(a)
+          || self.assigned_call_result_before_store(pc) == Some(a)
           || self.staged_store_operand(pc, start, a)
         {
           Expr::RetainedLocal(a)
@@ -175,6 +180,7 @@ impl Lift<'_> {
           && matches!(self.ins(pc + 2), Some((22, ..)))
           && self.branch_value_base(pc + 1) == Some(c + 1);
         let value = if table_after_close
+          || stored_binding == Some(c)
           || assigned_call == Some(c)
           || self.staged_store_operand(pc, start, c)
           || self.retain_call_before_direct_field_store(pc, a, b, c)

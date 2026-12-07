@@ -28,6 +28,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Guard paths | The order and grouping of tests whose true and false edges combine as `and` or `or`. | [Guard reducer](src/structure/short_circuit.rs#L36) |
 | Short-circuit value regions | Operand setup ranges, jump senses, fallback range, result register, and join. | [AnalyzeValueRegion](src/structure/values.rs#L35) |
 | Short-circuit binding evidence | A `TESTSET` copy into a separate result slot can preserve the tested local before a store, return, list write, or concatenation. | [AnalyzeTestSetBinding](src/ir/value_group.rs#L13) |
+| Stored result lifetime | A store reads the result of a call or closure, and the next operand frame starts above that result slot. Lowering keeps the local through its last read. | [AnalyzeStoredBinding](src/ir/local_layout.rs) |
 | Bytecode liveness | Registers that may still be read from an instruction or outgoing edge. Used to check whether lifting can absorb a write into an expression. | [AnalyzeRegisterLiveness](src/ir/flow.rs#L16) |
 | Open captures | Locals that an existing closure can observe at a bytecode position. | [Capture data flow](src/ir/flow.rs#L255) |
 | Statement origins | Bytecode ranges behind pending call operands, assignment setup, and unfinished table constructors. | [Statement origins](src/ir/origins.rs#L10) |
@@ -46,7 +47,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Explicit nil assignment | Lift a `LOADNIL` register range into a nil assignment. Roundtrip lifting can keep a nil operand separate when a following store reuses its slot. | [LiftNilAssignment](src/ir/assignments.rs#L7) |
 | Branch statements | Lift branch arms to `If` or `ElseIf` and resume at the branch continuation. | [LiftBranchRegion](src/ir/branches.rs#L619) |
 | Compound guards | Lift related tests into a lazy predicate with the test order and grouping recovered from their edges. | [Compound guard lifting](src/ir/guards.rs#L940) |
-| Short-circuit values | Lift tested operands and fallback setup into a value-producing expression. Preserve the selected operand, capture visibility, and the result register. | [PlanValueGroup](src/ir/value_group.rs#L10) · [LiftValueGroup](src/ir/value_group.rs#L24) |
+| Short-circuit values | Lift tested operands and fallback setup into a value-producing expression. Preserve the selected operand, capture visibility, and the result register. Keep repeated tests as a guard when their scratch result is dead and the next operand frame reuses its slot. | [PlanValueGroup](src/ir/value_group.rs#L10) · [LiftValueGroup](src/ir/value_group.rs#L24) |
 | Boolean materialization | Lift branches and literal boolean loads into a boolean-producing expression where their join and result agree. | [Boolean value lifting](src/ir/values.rs#L121) |
 | `TESTSET` with an explicit branch | Represent the copy on the proper branch when it remains a separate statement. | [Edge-copy lifting](src/ir/branches.rs#L525) |
 | Loop statements | Lift a loop candidate into `While`, `Repeat`, `For`, or `Each`, retaining iteration-local capture boundaries. | [AnalyzeLoopRegions](src/structure.rs#L49) · [LiftLoopRegion](src/ir/loops.rs#L80) |
