@@ -11,6 +11,7 @@ mod nodes;
 mod origins;
 mod prototype;
 mod region;
+mod stack;
 mod values;
 
 pub(crate) use crate::bytecode::Capture;

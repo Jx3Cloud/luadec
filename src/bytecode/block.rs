@@ -1,5 +1,6 @@
 //! Ordered operations and exits that can be read without recovering Lua regions.
 use super::{fields, InstructionGraph};
+use crate::func::Function;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +183,37 @@ pub(crate) struct BlockInstruction<'a> {
   pub operands: (usize, usize, usize, usize, usize),
   pub operation: Operation<'a>,
   pub exit: Exit,
+}
+
+impl BlockInstruction<'_> {
+  pub fn has_structured_operands(&self, function: &Function) -> bool {
+    let (op, a, b, c, bx) = self.operands;
+    let register = |slot| slot < usize::from(function.signature[3]);
+    let constant = |index| index < function.constants.len();
+    let operand = |rk| {
+      if rk < 256 {
+        register(rk)
+      } else {
+        constant(rk - 256)
+      }
+    };
+    match op {
+      0 | 18..=20 => register(a) && register(b),
+      1 | 5 | 7 => register(a) && constant(bx),
+      2 | 10 | 26 | 35 | 36 => register(a),
+      3 | 21 => register(a) && register(b) && (op != 21 || register(c)),
+      4 | 8 => register(a) && b < usize::from(function.signature[0]),
+      6 | 11 => register(a) && register(b) && operand(c) && (op != 11 || register(a + 1)),
+      9 | 12..=17 => register(a) && operand(b) && operand(c),
+      23..=25 => operand(b) && operand(c),
+      27 => register(a) && register(b),
+      28 | 29 => register(a) && (b == 0 || register(a + b - 1)) && (c < 2 || register(a + c - 2)),
+      30 | 37 => (b == 1 || register(a)) && (b < 2 || register(a + b - 2)),
+      34 => register(a) && register(a + b),
+      22 => true,
+      _ => false,
+    }
+  }
 }
 
 impl<'a> InstructionGraph<'a> {
