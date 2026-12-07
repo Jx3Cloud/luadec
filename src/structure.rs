@@ -25,7 +25,7 @@ pub(crate) use cfg::ControlFlowGraph;
 pub(crate) use iterators::{IteratorKind, IteratorRegion};
 pub(crate) use repeat::{RepeatExit, RepeatRegion};
 pub(crate) use short_circuit::GuardExpr;
-pub(crate) use values::{recover_value_region, ValueTerm, ValueTest};
+pub(crate) use values::{AnalyzeValueRegion, ValueRegion, ValueTerm, ValueTest};
 pub(crate) use while_loop::WhileRegion;
 
 #[derive(Clone, Debug)]

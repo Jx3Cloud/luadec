@@ -39,36 +39,48 @@ pub(super) use scopes::{
 
 use crate::func::Constant;
 use crate::ir::{Expr, Stmt};
+use crate::pass::Transform;
 use crate::registers::{slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
 use Expr::*;
+
 /// A leading SETUPVAL or RETURN can read a fresh slot without any preceding
 /// LOADNIL. Propagate its initial value until a statement could change it.
-pub(super) fn initial_nil(body: &mut [Stmt], mut fresh: Live) {
-  for stmt in body {
-    if fresh == Live::EMPTY {
-      break;
-    }
-    if let Stmt::Set(_, values) | Stmt::Return { values, .. } = stmt {
-      for v in values {
-        if matches!(v, Reg(r) if fresh.contains(*r)) {
-          *v = Nil;
-        }
+pub(super) struct PropagateInitialNil {
+  pub fresh: Live,
+}
+
+impl Transform<&mut [Stmt]> for PropagateInitialNil {
+  type Output = ();
+
+  fn apply(&self, body: &mut [Stmt]) {
+    let mut fresh = self.fresh;
+    for stmt in body {
+      if fresh == Live::EMPTY {
+        break;
       }
-    }
-    match stmt {
-      Stmt::Set(to, _) => {
-        for dst in to {
-          if let Reg(r) | RetainedLocal(r) = dst {
-            fresh &= !bit(*r);
+      if let Stmt::Set(_, values) | Stmt::Return { values, .. } = stmt {
+        for v in values {
+          if matches!(v, Reg(r) if fresh.contains(*r)) {
+            *v = Nil;
           }
         }
       }
-      // At a branch or loop, either path might have assigned the slot.
-      _ => fresh &= !stmt.free_registers(),
+      match stmt {
+        Stmt::Set(to, _) => {
+          for dst in to {
+            if let Reg(r) | RetainedLocal(r) = dst {
+              fresh &= !bit(*r);
+            }
+          }
+        }
+        // At a branch or loop, either path might have assigned the slot.
+        _ => fresh &= !stmt.free_registers(),
+      }
     }
   }
 }
+
 struct Simplification<'a> {
   constants: &'a [Constant],
   cells: Live,

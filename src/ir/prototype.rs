@@ -3,7 +3,9 @@
 use super::{closed_slots, global_name, names, Expr, Lift, Node, Stmt};
 use crate::bytecode::{fields, InstructionGraph, Operation, RegisterValue, Store};
 use crate::func::Function;
+use crate::pass::Transform;
 use crate::registers::{range, slot, Registers};
+use crate::simplify::PropagateInitialNil;
 use crate::source::OptimizationLevel;
 use crate::structure::{recover_loop_regions, ControlFlowGraph};
 use std::collections::HashSet;
@@ -347,10 +349,10 @@ impl PrototypeLayout {
     crate::simplify::restore_literal_initializers(body);
     // At entry Lua clears every non-argument stack slot. A captured slot
     // can be changed indirectly and the legacy vararg table is an input.
-    crate::simplify::initial_nil(
-      body,
-      range(incoming, f.signature[3] as usize) & !lift.all_captures,
-    );
+    PropagateInitialNil {
+      fresh: range(incoming, f.signature[3] as usize) & !lift.all_captures,
+    }
+    .apply(body);
     let outer =
       Registers::below(incoming) | (unscoped_captures & !branch_captures) | cells | returned_local;
     reservations::recover(lift, body, incoming, outer);

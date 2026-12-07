@@ -1,6 +1,7 @@
 use super::tests::{blocks, compile};
-use super::{recover_value_region, ValueTest};
+use super::{AnalyzeValueRegion, ValueTest};
 use crate::bytecode::{InstructionGraph, Operation, RegisterCopy, Test};
+use crate::pass::Analyze;
 use anyhow::{Context, Result};
 
 #[test]
@@ -12,7 +13,8 @@ fn value_region_records_the_selected_register_and_the_lazy_fallback() -> Result<
     .iter()
     .find_map(|(pc, _)| graph.test_set(pc).map(|_| pc))
     .context("missing TESTSET")?;
-  let plan = recover_value_region(&graph, Some(&blocks), test, chunk.main.code.len())
+  let plan = AnalyzeValueRegion::new(&graph, Some(&blocks))
+    .analyze(test..chunk.main.code.len())
     .context("missing short-circuit region")?;
   assert_eq!(plan.terms.len(), 1);
   let term = &plan.terms[0];
@@ -36,7 +38,8 @@ fn value_setup_owns_a_closures_binding_words() -> Result<()> {
     .iter()
     .find_map(|(pc, _)| graph.test_set(pc).map(|_| pc))
     .context("missing TESTSET")?;
-  let plan = recover_value_region(&graph, Some(&blocks), test, chunk.main.code.len())
+  let plan = AnalyzeValueRegion::new(&graph, Some(&blocks))
+    .analyze(test..chunk.main.code.len())
     .context("missing closure-valued fallback")?;
   let producer = graph
     .lift(plan.fallback.start)
@@ -64,7 +67,8 @@ fn value_region_identifies_a_boolean_load_alongside_register_values() -> Result<
     })
     .context("missing TEST")?
     .0;
-  let plan = recover_value_region(&graph, Some(&blocks), first, chunk.main.code.len())
+  let plan = AnalyzeValueRegion::new(&graph, Some(&blocks))
+    .analyze(first..chunk.main.code.len())
     .context("missing value choice with a boolean tail")?;
   assert!(plan.has_boolean_tail);
   let [left, comparison] = plan.terms.as_slice() else {
@@ -93,6 +97,8 @@ fn value_region_declines_an_entry_that_skips_the_test_set_copy() -> Result<()> {
     .splice(0..0, [26, 22 | ((131_071 + paired - 2) << 14)]);
   let graph = InstructionGraph::new(&chunk.main);
   let blocks = blocks(&chunk)?;
-  assert!(recover_value_region(&graph, Some(&blocks), test + 2, chunk.main.code.len()).is_none());
+  assert!(AnalyzeValueRegion::new(&graph, Some(&blocks))
+    .analyze(test + 2..chunk.main.code.len())
+    .is_none());
   Ok(())
 }

@@ -1,12 +1,14 @@
 //! Lift a single-entry bytecode region into structured statements.
 
+use super::assignments::{LiftNilAssignment, NilAssignment};
 use super::branches::{BranchOutput, JumpStep};
 use super::linear::field;
 use super::loops::LoopEntry;
 use super::origins::StatementOrigins;
 use super::stack::{OpenValues, StackOutput};
-use super::{regs, retain_local_operand, rk, Capture, Expr, Lift, Stmt};
+use super::{retain_local_operand, rk, Capture, Expr, Lift, Stmt};
 use crate::bytecode::{Exit, Operation, RegisterValue};
+use crate::pass::Transform;
 use crate::source::OptimizationLevel;
 use Expr::Reg;
 
@@ -146,26 +148,27 @@ impl Lift<'_> {
           self.lift_register_load(destination, value, pc, &bounds)?
         }
         Operation::Clear { first, last } => {
-          let count = last.checked_sub(first)? + 1;
-          if count > 1 && self.optimization == OptimizationLevel::Roundtrip {
-            if let Some((after, assignment)) = self.scoped_field_assignment(pc, end, first, last) {
-              body.extend(assignment);
-              pc = after;
+          match (LiftNilAssignment {
+            lift: self,
+            pc,
+            end,
+          })
+          .apply((first, last))?
+          {
+            NilAssignment::Assignment(statement) => statement,
+            NilAssignment::Split { prefix, operand } => {
+              body.push(prefix);
+              origins.restart_operands(body.len(), pc);
+              operand
+            }
+            NilAssignment::Scoped {
+              statements,
+              continuation,
+            } => {
+              body.extend(statements);
+              pc = continuation;
               continue;
             }
-            if self.nil_store_reuses_top_slot(pc, end, last) {
-              // The last slot supplies the next store's nil.
-              body.push(Stmt::Set(
-                regs(first, count - 1),
-                vec![Expr::RetainedLiteral(Box::new(Expr::Nil))],
-              ));
-              origins.restart_operands(body.len(), pc);
-              Stmt::Set(vec![Reg(last)], vec![Expr::Nil])
-            } else {
-              Stmt::Set(regs(first, count), vec![Expr::Nil])
-            }
-          } else {
-            Stmt::Set(regs(first, count), vec![Expr::Nil])
           }
         }
         Operation::Store(store) => self.lift_store(store, pc, &bounds, &body),
@@ -230,6 +233,16 @@ impl Lift<'_> {
                 origins.materialized_operand(pc, continuation, body.len());
               }
               body.push(statement);
+            }
+            BranchOutput::GroupedValue(group) => {
+              if self.optimization == OptimizationLevel::Roundtrip {
+                origins.materialized_operand(
+                  group.instructions.start,
+                  group.instructions.end,
+                  body.len(),
+                );
+              }
+              body.push(group.statement);
             }
             BranchOutput::Pair(statements) => body.extend(statements),
           }

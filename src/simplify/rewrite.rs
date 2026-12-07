@@ -1,10 +1,11 @@
 //! Schedule local rewrites over a block with an analyzed suffix.
 
 use super::assignments::{recover_final_field_assignment, recover_staged_assignment};
-use super::bindings::{BindingWindow, NilGroupChange, ScalarChange};
+use super::bindings::{BindingWindow, NilGroupChange, ScalarChange, TrimNilGroup};
 use super::constructors::{fold_adjacent_fields, fold_list_literals, staged_constructor};
 use super::{iterator_setup, live_in, operands, simplify_expr, Simplification};
 use crate::ir::Stmt;
+use crate::pass::Transform;
 use crate::registers::Registers as Live;
 
 const MAX_SWEEPS: usize = 12;
@@ -123,7 +124,7 @@ impl Sweep<'_, '_> {
       pins: self.suffix.pins,
       settings: self.settings,
     };
-    let nil_group = window.trim_nil_group(statement, &mut self.suffix.entries);
+    let nil_group = TrimNilGroup { window: &window }.apply((statement, &mut self.suffix.entries));
     if !matches!(nil_group, NilGroupChange::Unchanged) {
       self.changed = true;
       self.suffix.refresh_entry();

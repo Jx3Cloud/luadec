@@ -2,6 +2,7 @@
 use super::binding_layout::{keeps_consumed_binding, keeps_nil_group, keeps_unread_binding};
 use super::{store_field_function, substitute, substitute_with_cells, through, Simplification};
 use crate::ir::{Expr, Stmt};
+use crate::pass::Transform;
 use crate::registers::Registers as Live;
 use crate::source::OptimizationLevel;
 use Expr::*;
@@ -26,12 +27,15 @@ pub(super) struct BindingWindow<'a> {
   pub settings: &'a Simplification<'a>,
 }
 
-impl BindingWindow<'_> {
-  pub fn trim_nil_group(
-    &self,
-    statement: &mut Stmt,
-    suffix: &mut [(Stmt, Live)],
-  ) -> NilGroupChange {
+pub(super) struct TrimNilGroup<'window, 'settings> {
+  pub window: &'window BindingWindow<'settings>,
+}
+
+impl Transform<(&mut Stmt, &mut [(Stmt, Live)])> for TrimNilGroup<'_, '_> {
+  type Output = NilGroupChange;
+
+  fn apply(&self, (statement, suffix): (&mut Stmt, &mut [(Stmt, Live)])) -> Self::Output {
+    let window = self.window;
     let Stmt::Set(targets, values) = statement else {
       return NilGroupChange::Unchanged;
     };
@@ -41,18 +45,20 @@ impl BindingWindow<'_> {
     let Some(((consumer, after), later)) = suffix.split_last_mut() else {
       return NilGroupChange::Unchanged;
     };
-    if self.settings.optimization == OptimizationLevel::Roundtrip
-      && (keeps_nil_group(targets, consumer, later, self.live, self.settings.cells)
+    if window.settings.optimization == OptimizationLevel::Roundtrip
+      && (keeps_nil_group(targets, consumer, later, window.live, window.settings.cells)
         || overwritten_by_scalars(targets, consumer, later))
     {
       return NilGroupChange::Unchanged;
     }
-    let across = through(consumer, *after, self.on_break) | self.pins | self.settings.parameters;
+    let across =
+      through(consumer, *after, window.on_break) | window.pins | window.settings.parameters;
     let count = targets.len();
     targets.retain(|target| match target {
       Reg(register) => {
         across.contains(*register)
-          || (self.live.contains(*register) && !substitute(consumer, *register, &Nil, self.pins))
+          || (window.live.contains(*register)
+            && !substitute(consumer, *register, &Nil, window.pins))
       }
       _ => true,
     });
@@ -64,7 +70,9 @@ impl BindingWindow<'_> {
       NilGroupChange::Unchanged
     }
   }
+}
 
+impl BindingWindow<'_> {
   pub fn rewrite_scalar(&self, statement: &Stmt, suffix: &mut [(Stmt, Live)]) -> ScalarChange {
     let Stmt::Set(targets, values) = statement else {
       return ScalarChange::Unchanged;

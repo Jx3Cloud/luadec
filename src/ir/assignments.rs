@@ -1,7 +1,59 @@
 //! Recover assignment windows from their operand origins and register uses.
 use super::origins::{StatementOrigin, StatementOrigins};
-use super::{Expr, Lift, Stmt};
+use super::{regs, Expr, Lift, OptimizationLevel, Stmt};
+use crate::pass::Transform;
 use crate::registers::{range, slot, Registers};
+
+pub(super) struct LiftNilAssignment<'lift, 'code> {
+  pub lift: &'lift Lift<'code>,
+  pub pc: usize,
+  pub end: usize,
+}
+
+pub(super) enum NilAssignment {
+  Assignment(Stmt),
+  Split {
+    prefix: Stmt,
+    operand: Stmt,
+  },
+  Scoped {
+    statements: [Stmt; 2],
+    continuation: usize,
+  },
+}
+
+impl Transform<(usize, usize)> for LiftNilAssignment<'_, '_> {
+  type Output = Option<NilAssignment>;
+
+  fn apply(&self, (first, last): (usize, usize)) -> Self::Output {
+    let count = last.checked_sub(first)? + 1;
+    if count > 1 && self.lift.optimization == OptimizationLevel::Roundtrip {
+      if let Some((continuation, statements)) = self
+        .lift
+        .scoped_field_assignment(self.pc, self.end, first, last)
+      {
+        return Some(NilAssignment::Scoped {
+          statements,
+          continuation,
+        });
+      }
+      if self.lift.nil_store_reuses_top_slot(self.pc, self.end, last) {
+        // The last slot supplies the next store's nil.
+        return Some(NilAssignment::Split {
+          prefix: Stmt::Set(
+            regs(first, count - 1),
+            vec![Expr::RetainedLiteral(Box::new(Expr::Nil))],
+          ),
+          operand: Stmt::Set(vec![Expr::Reg(last)], vec![Expr::Nil]),
+        });
+      }
+    }
+    Some(NilAssignment::Assignment(Stmt::Set(
+      regs(first, count),
+      vec![Expr::Nil],
+    )))
+  }
+}
 
 struct AssignmentFrame {
   base: usize,

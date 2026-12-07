@@ -4,6 +4,7 @@ pub mod exports;
 pub mod func;
 mod ir;
 pub mod listing;
+mod pass;
 mod registers;
 mod render;
 mod simplify;

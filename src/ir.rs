@@ -15,9 +15,11 @@ mod origins;
 mod prototype;
 mod region;
 mod stack;
+mod value_group;
 mod values;
 
 pub(crate) use crate::bytecode::Capture;
+use flow::RegisterLiveness;
 pub(crate) use guards::invert_guard;
 pub(super) use nodes::bindings_reach_repeat_test;
 use nodes::retained_repeat_test_base;
@@ -195,7 +197,7 @@ struct Lift<'a> {
   loop_headers: std::cell::OnceCell<std::collections::BTreeMap<usize, usize>>,
   loop_regions: std::collections::BTreeMap<usize, Vec<LoopRegion>>,
   next_control: std::cell::OnceCell<Vec<usize>>,
-  live_before: std::cell::OnceCell<Vec<Registers>>,
+  register_liveness: std::cell::OnceCell<RegisterLiveness>,
   first_references: std::cell::OnceCell<FirstReferences>,
   assignment_nils: HashSet<usize>,
   entry_assignment_base: Option<usize>,
@@ -214,7 +216,7 @@ impl<'a> Lift<'a> {
       loop_headers: std::cell::OnceCell::new(),
       loop_regions: std::collections::BTreeMap::new(),
       next_control: std::cell::OnceCell::new(),
-      live_before: std::cell::OnceCell::new(),
+      register_liveness: std::cell::OnceCell::new(),
       first_references: std::cell::OnceCell::new(),
       assignment_nils: HashSet::new(),
       entry_assignment_base: None,

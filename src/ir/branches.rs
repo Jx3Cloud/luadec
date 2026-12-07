@@ -1,10 +1,12 @@
 //! Lift verified branch boundaries while preserving lexical arm scopes.
 use super::region::RegionBounds;
+use super::value_group::{LiftValueGroup, LiftedValueGroup, PlanValueGroup, ValueGroupInput};
 use super::{binary, has_free_break, negate, retained_repeat_test_base, Expr, Lift, Stmt};
 use crate::bytecode::{BlockInstruction, Comparison, Operation, RegisterCopy, Test, TestSet};
 use crate::func::Constant;
+use crate::pass::{Analyze, Plan, Transform};
 use crate::source::OptimizationLevel;
-use crate::structure::{BranchElse, BranchRegion};
+use crate::structure::{AnalyzeValueRegion, BranchElse, BranchRegion};
 use std::collections::BTreeMap;
 
 pub(super) struct BranchStep {
@@ -16,6 +18,7 @@ pub(super) enum BranchOutput {
   Statement(Stmt),
   Scoped(Stmt),
   OperandValue(Stmt),
+  GroupedValue(LiftedValueGroup),
   Pair([Stmt; 2]),
 }
 
@@ -221,8 +224,20 @@ impl Lift<'_> {
         return Some(BranchStep::plain(join, chain));
       }
     }
-    if let Some((join, value)) = self.logical_value(first, end, depth) {
-      return Some(BranchStep::value(join, value));
+    let region = AnalyzeValueRegion::new(&self.graph, self.blocks.as_ref()).analyze(first..end);
+    if let Some(plan) = region.and_then(|region| {
+      PlanValueGroup.plan(ValueGroupInput {
+        lift: self,
+        region,
+        end,
+        depth,
+      })
+    }) {
+      let group = LiftValueGroup.apply(plan);
+      return Some(BranchStep {
+        continuation: group.instructions.end,
+        output: BranchOutput::GroupedValue(group),
+      });
     }
     if is_test_set {
       let (statement, continuation) =

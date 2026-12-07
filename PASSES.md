@@ -1,6 +1,8 @@
 # Decompiler analyses and transforms
 
-[`Node::lift`](src/ir/prototype.rs#L21) lifts child prototypes first, builds the current function's instruction graph, and recovers its statement body. Capture scope recovery precedes the main simplifier. Entry nil propagation and declaration recovery follow it. The renderer selects source layouts while walking the finished body. Each entry below identifies one behavior and the code responsible for it. Several of these behaviors share a traversal.
+[`Node::lift`](src/ir/prototype.rs#L23) lifts child prototypes first, builds the current function's instruction graph, and recovers its statement body. Capture scope recovery precedes the main simplifier. Entry nil propagation and declaration recovery follow it. The renderer selects source layouts while walking the finished body. Each entry below identifies one behavior and the code responsible for it. Several of these behaviors share a traversal.
+
+The [pass traits](src/pass.rs) give analysis, planning, and transformation distinct typed results. For short-circuit values, the analysis identifies operand ranges and edges. The planner groups operands in execution order and carries forward any live register writes the new expression would hide. The transform returns the statement with its original instruction span, which the walker uses for subsequent operand and assignment recovery. During simplification, nil trimming returns a change to the scheduler, which refreshes the suffix's liveness before the scalar rewrite reads it.
 
 ## Analyses
 
@@ -15,11 +17,11 @@
 | Pre-test loop recognition | `while` candidates with a condition at entry and a back edge from the body. | [While analysis](src/structure/while_loop.rs#L15) |
 | Post-test loop recognition | `repeat` candidates with a condition at the latch and paths that end each iteration. | [Repeat analysis](src/structure/repeat.rs#L32) |
 | Guard paths | The order and grouping of tests whose true and false edges combine as `and` or `or`. | [Guard reducer](src/structure/short_circuit.rs#L36) |
-| Short-circuit value regions | Operand setup ranges, jump senses, fallback range, result register, and join. | [Value region recovery](src/structure/values.rs#L39) |
-| Bytecode liveness | Registers that may still be read from an instruction or outgoing edge. Used to check whether lifting can absorb a write into an expression. | [Live registers and edge checks](src/ir/flow.rs#L290) |
-| Open captures | Locals that an existing closure can observe at a bytecode position. | [Capture data flow](src/ir/flow.rs#L244) |
+| Short-circuit value regions | Operand setup ranges, jump senses, fallback range, result register, and join. | [AnalyzeValueRegion](src/structure/values.rs#L35) |
+| Bytecode liveness | Registers that may still be read from an instruction or outgoing edge. Used to check whether lifting can absorb a write into an expression. | [AnalyzeRegisterLiveness](src/ir/flow.rs#L16) |
+| Open captures | Locals that an existing closure can observe at a bytecode position. | [Capture data flow](src/ir/flow.rs#L255) |
 | Statement origins | Bytecode ranges behind pending call operands, assignment setup, and unfinished table constructors. | [Statement origins](src/ir/origins.rs#L10) |
-| Structured liveness | Live registers at a statement boundary, including loop back edges and `break` continuations. The rewrite sweep maintains these facts for its suffix. | [Structured liveness](src/simplify/liveness.rs#L32) · [Suffix facts](src/simplify/rewrite.rs#L150) |
+| Structured liveness | Live registers at a statement boundary, including loop back edges and `break` continuations. The rewrite sweep maintains these facts for its suffix. | [Structured liveness](src/simplify/liveness.rs#L32) · [Suffix facts](src/simplify/rewrite.rs#L152) |
 | Capture windows | Block cuts and protected slots for simplifying regions with different sets of open captures. | [Window analysis](src/simplify/windows.rs#L28) |
 | Local allocation evidence | Whether a literal or nil initializer reserves space that a later call, guard, closure, or assignment expects. | [Lift-time initializer analysis](src/ir/local_layout.rs) · [Binding layout](src/simplify/binding_layout.rs) |
 | Nil and copied-result reservations | Enclosing slots reserved by nil clears and temporary groups fed by fixed call or vararg results. Used during declaration recovery. | [Prototype reservations](src/ir/prototype/reservations.rs) |
@@ -29,30 +31,30 @@
 | Transform | Input and result | Implementation |
 | --- | --- | --- |
 | Register loads and stores | Lift moves, constants, fields, globals, upvalues, and arithmetic into assignments and expressions. | [Linear instructions](src/ir/linear.rs#L19) |
-| Explicit nil assignment | Lift a `LOADNIL` register range into a nil assignment. Roundtrip lifting can keep a nil operand separate when a following store reuses its slot. | [Register clear](src/ir/region.rs#L148) |
-| Branch statements | Lift branch arms to `If` or `ElseIf` and resume at the branch continuation. | [Conditional lifting](src/ir/branches.rs#L196) |
+| Explicit nil assignment | Lift a `LOADNIL` register range into a nil assignment. Roundtrip lifting can keep a nil operand separate when a following store reuses its slot. | [LiftNilAssignment](src/ir/assignments.rs#L7) |
+| Branch statements | Lift branch arms to `If` or `ElseIf` and resume at the branch continuation. | [Conditional lifting](src/ir/branches.rs#L199) |
 | Compound guards | Lift related tests into a lazy predicate with the test order and grouping recovered from their edges. | [Compound guard lifting](src/ir/guards.rs#L940) |
-| Short-circuit values | Lift tested operands and fallback setup into a value-producing expression. Preserve the selected operand, capture visibility, and the result register. | [Logical value lifting](src/ir/values.rs#L361) |
-| Boolean materialization | Lift branches and literal boolean loads into a boolean-producing expression where their join and result agree. | [Boolean value lifting](src/ir/values.rs#L210) |
-| `TESTSET` with an explicit branch | Represent the copy on the proper branch when it remains a separate statement. | [Edge-copy lifting](src/ir/branches.rs#L510) |
+| Short-circuit values | Lift tested operands and fallback setup into a value-producing expression. Preserve the selected operand, capture visibility, and the result register. | [PlanValueGroup](src/ir/value_group.rs#L10) · [LiftValueGroup](src/ir/value_group.rs#L24) |
+| Boolean materialization | Lift branches and literal boolean loads into a boolean-producing expression where their join and result agree. | [Boolean value lifting](src/ir/values.rs#L209) |
+| `TESTSET` with an explicit branch | Represent the copy on the proper branch when it remains a separate statement. | [Edge-copy lifting](src/ir/branches.rs#L525) |
 | Loop statements | Lift a loop candidate into `While`, `Repeat`, `For`, or `Each`, retaining iteration-local capture boundaries. | [Loop lifting](src/ir/loops.rs#L187) |
-| Loop exits | Lift jumps targeting the enclosing loop's exit into `break`, including conditional exits. | [Jump lifting](src/ir/branches.rs#L81) · [Conditional break](src/ir/branches.rs#L317) |
+| Loop exits | Lift jumps targeting the enclosing loop's exit into `break`, including conditional exits. | [Jump lifting](src/ir/branches.rs#L84) · [Conditional break](src/ir/branches.rs#L332) |
 | Call operand folding | Fold a prepared callee and its arguments into a call, consuming the corresponding setup only when admissible. | [Call lifting](src/ir/stack.rs#L105) |
 | Fixed and open result handling | Keep a call or `...` with open results pending until an open-arity consumer consumes it. Lift a tail call into a return of its results. | [Stack lifting](src/ir/stack.rs#L21) |
 | Table allocation and list batches | Lift `NEWTABLE` and `SETLIST`. Fold a list batch into its originating table when the setup and register effects permit it. | [Constructor lifting](src/ir/constructors.rs#L18) |
-| Closure binding | Lift a closure with its child prototype index and ordered local or enclosing upvalue bindings. | [Closure lifting](src/ir/region.rs#L271) |
+| Closure binding | Lift a closure with its child prototype index and ordered local or enclosing upvalue bindings. | [Closure lifting](src/ir/region.rs#L284) |
 | Close boundaries | Represent a `CLOSE` with the affected local bindings and lifetime information for later scope recovery. | [Local close lifting](src/ir/local_layout.rs#L88) |
-| Parallel assignment recovery | Replace staged register moves and stores with a parallel assignment while instruction origins and evaluation order are available. | [Lift-time assignment recovery](src/ir/assignments.rs#L18) |
+| Parallel assignment recovery | Replace staged register moves and stores with a parallel assignment while instruction origins and evaluation order are available. | [Lift-time assignment recovery](src/ir/assignments.rs#L70) |
 | Initializer layout preservation | Keep a literal explicit or end its scope before reuse when `-O0` finds evidence of the original allocation. | [Initializer layout](src/ir/local_layout.rs#L14) |
 | Unreachable suffix recovery | At `-O0`, recover suitable regions after a terminal statement when incoming edges and the enclosing region allow it. | [Dead blocks and function suffixes](src/ir.rs#L883) |
 
 ## Scope recovery and IR rewrites
 
-[`simplify::block`](src/simplify.rs#L109) prepares capture windows, simplifies their child blocks, and schedules bounded backward sweeps. [`rewrite::block`](src/simplify/rewrite.rs#L12) coordinates the local rewrites and refreshes suffix liveness when a rewrite changes it. Prototype-level passes also run before and after those sweeps.
+[`simplify::block`](src/simplify.rs#L121) prepares capture windows, simplifies their child blocks, and schedules bounded backward sweeps. [`rewrite::block`](src/simplify/rewrite.rs#L13) coordinates the local rewrites and refreshes suffix liveness when a rewrite changes it. Prototype-level passes also run before and after those sweeps.
 
 | Transform | Input and result | Implementation |
 | --- | --- | --- |
-| Capture scope recovery | Group local declarations and their closing boundaries into lexical scopes. Carry a cell for bindings that require shared mutation across paths. | [Capture preparation](src/ir/prototype.rs#L239) · [Close scope recovery](src/simplify/scopes.rs#L243) |
+| Capture scope recovery | Group local declarations and their closing boundaries into lexical scopes. Carry a cell for bindings that require shared mutation across paths. | [Capture preparation](src/ir/prototype.rs#L241) · [Close scope recovery](src/simplify/scopes.rs#L243) |
 | Captured call setup | Fold a prepared call in the window where its new capture and the operands that create it can be handled together. | [Captured calls](src/simplify/capture_setup.rs#L293) |
 | Staged assignment folding | Recover parallel field, indexed, or other staged stores in structured IR using live slots and operand order. | [Staged assignments](src/simplify/assignments.rs#L18) |
 | Record and list constructor folding | Merge compatible field stores and list batches into a table expression while preserving field order and captured reads. | [Constructor rewrites](src/simplify/constructors.rs#L11) |
@@ -64,7 +66,7 @@
 | Branch assignments to values | Replace eligible arms writing the same slot with a short-circuit or boolean expression that yields the same value on each path. | [Value choice](src/simplify/choices.rs#L8) |
 | Truthiness-only test cleanup | Remove double negation in positions that inspect only truthiness. Value-producing uses can still need boolean coercion. | [Test and return cleanup](src/simplify/choices.rs#L139) |
 | Terminal return folding | At `-O3`, fold eligible single-result return arms into one lazy expression when it yields the same selected value. | [Return folding](src/simplify/choices.rs#L139) |
-| Implicit nil propagation | Replace reads of still-fresh non-argument registers in assignments or returns with `nil`, including an upvalue write with no preceding `LOADNIL`. | [Initial nil](src/simplify.rs#L47) |
+| Implicit nil propagation | Replace reads of still-fresh non-argument registers in assignments or returns with `nil`, including an upvalue write with no preceding `LOADNIL`. | [PropagateInitialNil](src/simplify.rs#L49) |
 | Lexical initializer recovery | Turn first writes to private registers into local declarations, using nil and result reservations to protect enclosing slots. | [Initializer scoping](src/simplify/initializers.rs#L70) |
 | Redundant close removal | Prune close markers whose effects are already accounted for by the recovered scopes and cells. | [Close cleanup](src/simplify/scopes.rs#L1336) |
 
@@ -84,5 +86,5 @@
 ## Regression examples
 
 - **Nil assignment.** The [initial nil fixture](tests/fixtures/initial_nil.lua) exercises omitted `LOADNIL`, captured slots, and multiple results. [Generated nil declarations](tests/roundtrip.rs#L2423) exercise explicit groups and register reuse.
-- **Short-circuiting.** The [grouped guards fixture](tests/fixtures/grouped_guards.lua) checks evaluation order in truth tests. The [value choices fixture](tests/fixtures/value_choices.lua) checks which operand is returned and how many values reach the caller.
+- **Short-circuiting.** The [grouped guards fixture](tests/fixtures/grouped_guards.lua) checks evaluation order in truth tests. The [value choices fixture](tests/fixtures/value_choices.lua) checks which operand is returned and how many values reach the caller. The [group liveness regression](src/ir/value_group.rs#L339) checks that a live slot from an earlier operand prevents the larger rewrite.
 - **Parallel assignment.** [Generated indexed assignments](tests/roundtrip.rs#L1781) check conflicting receiver and key operands. [Generated call and vararg assignments](tests/roundtrip.rs#L10446) check result arity.

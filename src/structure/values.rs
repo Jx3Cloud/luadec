@@ -1,6 +1,7 @@
 //! Recover short-circuit paths that deliver a value to a common register.
 use super::ControlFlowGraph;
 use crate::bytecode::{Arity, Exit, InstructionGraph, Operation, RegisterCopy, Test};
+use crate::pass::Analyze;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,26 +32,28 @@ pub(crate) struct ValueRegion {
   pub has_boolean_tail: bool,
 }
 
-struct ValueGraph<'graph, 'code> {
+pub(crate) struct AnalyzeValueRegion<'graph, 'code> {
   instructions: &'graph InstructionGraph<'code>,
   blocks: Option<&'graph ControlFlowGraph>,
 }
 
-pub(crate) fn recover_value_region(
-  instructions: &InstructionGraph<'_>,
-  blocks: Option<&ControlFlowGraph>,
-  first: usize,
-  end: usize,
-) -> Option<ValueRegion> {
-  ValueGraph {
-    instructions,
-    blocks,
+impl<'graph, 'code> AnalyzeValueRegion<'graph, 'code> {
+  pub fn new(
+    instructions: &'graph InstructionGraph<'code>,
+    blocks: Option<&'graph ControlFlowGraph>,
+  ) -> Self {
+    Self {
+      instructions,
+      blocks,
+    }
   }
-  .recover(first, end)
 }
 
-impl ValueGraph<'_, '_> {
-  fn recover(&self, first: usize, end: usize) -> Option<ValueRegion> {
+impl Analyze<Range<usize>> for AnalyzeValueRegion<'_, '_> {
+  type Facts = Option<ValueRegion>;
+
+  fn analyze(&self, requested: Range<usize>) -> Self::Facts {
+    let Range { start: first, end } = requested;
     let mut terms = Vec::new();
     let (mut start, mut test_pc, mut join) = (first, first, first);
     let tail = loop {
@@ -112,7 +115,9 @@ impl ValueGraph<'_, '_> {
       has_boolean_tail: tail.is_some(),
     })
   }
+}
 
+impl AnalyzeValueRegion<'_, '_> {
   fn test_edges(&self, pc: usize) -> Option<(ValueTest, usize, usize)> {
     let instruction = self.instructions.lift(pc).ok()?;
     let test = match instruction.operation {

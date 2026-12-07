@@ -1,0 +1,387 @@
+//! Plan short-circuit value groups in instruction order and preserve live outputs.
+use super::{
+  binary, invert_guard, negate, retain_local_operand, Expr, Lift, OptimizationLevel, Stmt,
+};
+use crate::pass::{Plan, Transform};
+use crate::registers::{slot, Registers};
+use crate::structure::{ValueRegion, ValueTerm, ValueTest};
+use std::ops::Range;
+
+pub(super) struct PlanValueGroup;
+
+pub(super) struct ValueGroupInput<'lift, 'code> {
+  pub lift: &'lift mut Lift<'code>,
+  pub region: ValueRegion,
+  pub end: usize,
+  pub depth: usize,
+}
+
+pub(super) struct ValueGroupPlan {
+  result: usize,
+  group: ValueGroup,
+}
+
+pub(super) struct LiftValueGroup;
+
+pub(super) struct LiftedValueGroup {
+  pub instructions: Range<usize>,
+  pub statement: Stmt,
+}
+
+impl Transform<ValueGroupPlan> for LiftValueGroup {
+  type Output = LiftedValueGroup;
+
+  fn apply(&self, plan: ValueGroupPlan) -> Self::Output {
+    LiftedValueGroup {
+      instructions: plan.group.instructions,
+      statement: Stmt::Set(vec![Expr::Reg(plan.result)], vec![plan.group.value]),
+    }
+  }
+}
+
+impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
+  type Edit = ValueGroupPlan;
+
+  fn plan(&self, input: ValueGroupInput<'_, '_>) -> Option<Self::Edit> {
+    let ValueGroupInput {
+      lift,
+      region,
+      end,
+      depth,
+    } = input;
+    let first = region.terms.first()?.setup.start;
+    let dst = region.result;
+    let join = region.continuation;
+    let stored_test = matches!(lift.ins(join), Some((26, test, ..)) if test == dst);
+    let argument = matches!(lift.ins(join), Some((28 | 29, base, count, ..))
+      if base < dst && dst < base + count);
+    let single_test_in_place = matches!(
+      region.terms.as_slice(),
+      [ValueTerm {
+        test: ValueTest::Register {
+          on_jump_copy: None,
+          ..
+        },
+        ..
+      }]
+    );
+    // The next operand frame can show that an unread fallback result
+    // still reserves a local.
+    let reserved_result = single_test_in_place
+      && !stored_test
+      && lift.optimization == OptimizationLevel::Roundtrip
+      && join < end
+      && (!lift.live_at(join).contains(dst) && lift.fallback_reserves_slot(join, end, dst)
+        || lift.all_captures.contains(dst)
+          && matches!(lift.ins(join), Some((36, base, ..)) if base == dst + 1));
+    if dst >= lift.f.signature[3] as usize
+      || lift.crosses_loop_header(first, join)
+      || (!region.has_boolean_tail
+        && single_test_in_place
+        && !stored_test
+        && !reserved_result
+        && !argument)
+      || ((region.has_boolean_tail || single_test_in_place) && lift.has_external_entry(first, join))
+    {
+      return None;
+    }
+    let retained = lift.retained_testset_source(first, join);
+    let keeps_old_value = region.terms.iter().any(|term| {
+      term.taken == join
+        && matches!(term.test,
+          ValueTest::Register { source, on_jump_copy: None, .. } if source == dst)
+    });
+    let context = ValueGroupContext {
+      dst,
+      join,
+      captured: lift.captured_at(first),
+      depth,
+      fallback: &region.fallback,
+    };
+    let mut groups = Vec::new();
+    for term in &region.terms {
+      let retained = retained.filter(|_| term.setup.end == first);
+      context
+        .plan_operand(lift, term, retained)?
+        .merge(&mut groups);
+    }
+    context
+      .plan_fallback(lift, keeps_old_value)?
+      .merge(&mut groups);
+    let group = groups.pop()?;
+    if !groups.is_empty()
+      || group.yes != join
+      || group.no != join
+      || group.live_hidden_writes != Registers::EMPTY
+    {
+      return None;
+    }
+    Some(ValueGroupPlan { result: dst, group })
+  }
+}
+
+struct ValueGroupContext<'a> {
+  dst: usize,
+  join: usize,
+  captured: Registers,
+  depth: usize,
+  fallback: &'a Range<usize>,
+}
+
+impl ValueGroupContext<'_> {
+  fn plan_operand(
+    &self,
+    lift: &mut Lift<'_>,
+    term: &ValueTerm,
+    retained: Option<usize>,
+  ) -> Option<ValueGroup> {
+    let Self {
+      dst,
+      join,
+      captured,
+      depth,
+      fallback,
+    } = *self;
+    let (operand, jump_on_true) = lift.value_test_operand(term, dst, fallback, join, retained)?;
+    let (value, writes) = lift.inline_operand(term.setup.start, term.setup.end, operand, depth)?;
+    let copied = match term.test {
+      ValueTest::Register {
+        on_jump_copy: Some(copy),
+        ..
+      } => slot(copy.destination),
+      _ => Registers::EMPTY,
+    };
+    let on_jump = writes | copied;
+    if on_jump & captured != Registers::EMPTY {
+      return None;
+    }
+    let hidden_on_jump = if term.taken == join {
+      on_jump & !slot(dst)
+    } else {
+      on_jump
+    };
+    let live_hidden_writes =
+      lift.live_subset(term.skipped, writes) | lift.live_subset(term.taken, hidden_on_jump);
+    let target = if term.literal_on_jump.is_some() {
+      join
+    } else {
+      term.taken
+    };
+    let (yes, no) = if jump_on_true {
+      (target, term.skipped)
+    } else {
+      (term.skipped, target)
+    };
+    Some(ValueGroup {
+      instructions: term.setup.start..term.skipped,
+      yes,
+      no,
+      value,
+      live_hidden_writes,
+    })
+  }
+
+  fn plan_fallback(&self, lift: &mut Lift<'_>, keeps_old_value: bool) -> Option<ValueGroup> {
+    let dst = self.dst;
+    let join = self.join;
+    let result = slot(dst);
+    let (start, fallback_end) = (self.fallback.start, self.fallback.end);
+    let (value, writes) = lift.inline_operand(start, fallback_end, Expr::Reg(dst), self.depth)?;
+    if writes & result == Registers::EMPTY || writes & self.captured != Registers::EMPTY {
+      return None;
+    }
+    if keeps_old_value
+      && lift.write_inputs_above(fallback_end - 1, dst) & writes != Registers::EMPTY
+      && !matches!(value, Expr::Call(..) | Expr::Method(..)
+        if matches!(lift.ins(start), Some((0 | 4..=6 | 11, callee, ..)) if callee == dst)
+          && matches!(lift.ins(fallback_end - 1), Some((28, callee, _, 2, _)) if callee == dst))
+    {
+      // Keep updates distinct when the fallback uses temporaries above
+      // the slot holding the selected value.
+      return None;
+    }
+    Some(ValueGroup {
+      instructions: start..join,
+      yes: join,
+      no: join,
+      value,
+      live_hidden_writes: lift.live_subset(join, writes & !result),
+    })
+  }
+}
+
+impl Lift<'_> {
+  fn value_test_operand(
+    &self,
+    term: &ValueTerm,
+    dst: usize,
+    fallback: &std::ops::Range<usize>,
+    join: usize,
+    retained: Option<usize>,
+  ) -> Option<(Expr, bool)> {
+    let test = term.setup.end;
+    let literal = term.literal_on_jump;
+    match term.test {
+      ValueTest::Register {
+        source,
+        on_jump_copy,
+        jump_on_truthy,
+      } => {
+        let assigned = on_jump_copy.map_or(source, |copy| copy.destination);
+        let slots = usize::from(self.f.signature[3]);
+        if literal.is_some_and(|value| on_jump_copy.is_some() || value == jump_on_truthy)
+          || term.taken == join && assigned != dst
+          || source >= slots
+          || assigned >= slots
+        {
+          return None;
+        }
+        if let Some(value) = literal {
+          // A negated operand uses TEST with the opposite sense and
+          // reaches a boolean load to supply its value.
+          return Some((negate(retain_local_operand(source, dst)), value));
+        }
+        let operand = if retained == Some(source) {
+          Expr::RetainedLocal(source)
+        } else {
+          Expr::Reg(source)
+        };
+        Some((operand, jump_on_truthy))
+      }
+      ValueTest::Comparison => {
+        let base = if fallback.end != join && self.optimization == OptimizationLevel::Roundtrip {
+          dst
+        } else {
+          0
+        };
+        let predicate = self.predicate_with_base(test, base)?;
+        match literal {
+          Some(true) => Some((invert_guard(predicate), true)),
+          Some(false) => Some((predicate, false)),
+          None if term.taken < fallback.end => Some((predicate, false)),
+          None => None,
+        }
+      }
+    }
+  }
+
+  fn fallback_reserves_slot(&self, join: usize, end: usize, dst: usize) -> bool {
+    let base = dst + 1;
+    let (start, _, _) = self.assignment_successor(join, end);
+    if start >= end {
+      return false;
+    }
+    if self.assignment_reuse_base(start, end, false) == Some(base)
+      || self.prepared_value_base(start, end) == Some(base)
+    {
+      return true;
+    }
+    // A numeric for also reserves its three hidden registers immediately
+    // above the locals. Its control values can require operand setup.
+    matches!(self.ins(start), Some((0..=2 | 4..=6 | 11..=21, first, ..)) if first == base)
+      && (start + 1..end.min(start + 32))
+        .find(|&pc| {
+          self
+            .graph
+            .value_destination(pc)
+            .is_none_or(|slot| slot < base)
+        })
+        .is_some_and(|prep| {
+          matches!(self.ins(prep), Some((32, first, ..)) if first == base)
+            && self.target(prep).is_some_and(|latch| {
+              (prep + 1..end).contains(&latch)
+                && matches!(self.ins(latch), Some((31, first, ..)) if first == base)
+                && self.target(latch) == Some(prep + 1)
+            })
+        })
+  }
+}
+
+struct ValueGroup {
+  instructions: Range<usize>,
+  yes: usize,
+  no: usize,
+  value: Expr,
+  // Keep reads of hidden writes even when merging turns an operand's exit
+  // into an internal edge of the larger group.
+  live_hidden_writes: Registers,
+}
+impl ValueGroup {
+  fn merge(mut self, groups: &mut Vec<Self>) {
+    while let Some(left) = groups.last() {
+      let op = if left.yes == self.instructions.start && left.no == self.no {
+        "and"
+      } else if left.no == self.instructions.start && left.yes == self.yes {
+        "or"
+      } else {
+        break;
+      };
+      let left = groups.pop().unwrap();
+      self.instructions.start = left.instructions.start;
+      self.live_hidden_writes |= left.live_hidden_writes;
+      self.value = binary(op, left.value, self.value);
+    }
+    groups.push(self);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::bytecode::{Arity, Operation};
+  use crate::func::Chunk;
+  use crate::pass::Analyze;
+  use crate::structure::{AnalyzeValueRegion, ControlFlowGraph};
+  use anyhow::{Context, Result};
+  use mlua::Lua;
+
+  #[test]
+  fn larger_group_keeps_liveness_at_an_earlier_operand_exit() -> Result<()> {
+    let lua = Lua::new();
+    let bytes = lua
+      .load("return function(enabled, primary, fallback) return enabled and primary('arg') or fallback() end")
+      .into_function()?
+      .dump(true);
+    let mut chunk = Chunk::decode(&bytes)?;
+    let function = &mut chunk.main.children[0];
+    let group = lift_test_group(function)?.context("expected the original short-circuit group")?;
+    assert_eq!(group.instructions.start, 0);
+    let join = group.instructions.end;
+    let lift = Lift::new(function, OptimizationLevel::Roundtrip);
+    let Operation::Return(returned) = lift.graph.lift(join).map_err(anyhow::Error::msg)?.operation
+    else {
+      anyhow::bail!("the group should end at its return");
+    };
+    assert_eq!(returned.count, Arity::Fixed(1));
+    let argument = returned.first + 1;
+    assert!(argument < usize::from(function.signature[3]));
+    assert!(!lift.live_at(join).contains(argument));
+
+    // Also return the earlier call's argument slot, making an otherwise
+    // hidden write observable on the path from primary() to the join.
+    function.code[join] += 1 << 23;
+    let lift = Lift::new(function, OptimizationLevel::Roundtrip);
+    assert!(lift.live_at(join).contains(argument));
+    assert!(lift_test_group(function)?.is_none());
+    Ok(())
+  }
+
+  fn lift_test_group(function: &crate::func::Function) -> Result<Option<LiftedValueGroup>> {
+    let mut lift = Lift::new(function, OptimizationLevel::Roundtrip);
+    lift.blocks = ControlFlowGraph::for_regions(&lift.graph);
+    let end = function.code.len();
+    let region = AnalyzeValueRegion::new(&lift.graph, lift.blocks.as_ref())
+      .analyze(0..end)
+      .context("expected a graph region with a common result")?;
+    Ok(
+      PlanValueGroup
+        .plan(ValueGroupInput {
+          lift: &mut lift,
+          region,
+          end,
+          depth: 0,
+        })
+        .map(|plan| LiftValueGroup.apply(plan)),
+    )
+  }
+}

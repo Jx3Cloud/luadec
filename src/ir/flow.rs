@@ -1,8 +1,19 @@
 //! Register capture and liveness along Lua 5.1 control-flow edges.
 use super::Lift;
 use crate::bytecode::{fields, InstructionFlow};
+use crate::pass::Analyze;
 use crate::registers::{range, slot, Registers};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) struct RegisterLiveness(Vec<Registers>);
+
+impl RegisterLiveness {
+  pub fn at(&self, pc: usize) -> Registers {
+    self.0.get(pc).copied().unwrap_or(Registers::ALL)
+  }
+}
+
+struct AnalyzeRegisterLiveness;
 
 impl Lift<'_> {
   pub(super) fn staged_store_operand(&self, pc: usize, start: usize, base: usize) -> bool {
@@ -301,21 +312,20 @@ impl Lift<'_> {
   }
 
   pub(super) fn dead_from(&self, edges: Vec<(usize, Registers)>) -> bool {
-    edges.into_iter().all(|(pc, slots)| {
-      slots == Registers::EMPTY
-        || self
-          .live_before()
-          .get(pc)
-          .is_some_and(|live| *live & slots == Registers::EMPTY)
-    })
+    edges
+      .into_iter()
+      .all(|(pc, slots)| self.live_subset(pc, slots) == Registers::EMPTY)
   }
 
   pub(super) fn live_at(&self, pc: usize) -> Registers {
-    self
-      .live_before()
-      .get(pc)
-      .copied()
-      .unwrap_or(Registers::ALL)
+    self.register_liveness().at(pc)
+  }
+
+  pub(super) fn live_subset(&self, pc: usize, slots: Registers) -> Registers {
+    if slots == Registers::EMPTY {
+      return Registers::EMPTY;
+    }
+    self.live_at(pc) & slots
   }
 
   // Lua can prepare operands above an active local, then patch the
@@ -783,65 +793,10 @@ impl Lift<'_> {
     false
   }
 
-  // Solve liveness once per prototype. A later read can reach its producer
-  // through arbitrarily many branches or loop visits. Only overwrites on the
-  // traversed edge stop propagation.
-  fn live_before(&self) -> &[Registers] {
-    self.live_before.get_or_init(|| {
-      let n = self.f.code.len();
-      let mut live = vec![Registers::EMPTY; n];
-      let mut predecessors = vec![Vec::new(); n];
-      for (pc, here) in live.iter_mut().enumerate() {
-        let Some(flow) = self.instruction_flow(pc) else {
-          *here = Registers::ALL;
-          continue;
-        };
-        *here = flow.reads;
-        for (next, writes) in flow.successors.into_iter().flatten() {
-          if let Some(pred) = predecessors.get_mut(next) {
-            pred.push((pc, writes));
-          } else {
-            *here |= !writes;
-          }
-        }
-      }
-      for (pc, incoming) in predecessors.iter().enumerate() {
-        // An open consumer gets the upper part of its input from the
-        // preceding call or vararg. Those inputs do not read older slot
-        // values. At a shared entry, keep the conservative read set.
-        let [(previous, _)] = incoming.as_slice() else {
-          continue;
-        };
-        if *previous + 1 != pc {
-          continue;
-        }
-        let Some(consumer) = self.graph.open_input(pc) else {
-          continue;
-        };
-        let Some(producer) = self.graph.open_result(*previous) else {
-          continue;
-        };
-        if producer >= consumer {
-          live[pc] &= Registers::below(producer);
-        }
-      }
-      let mut work: Vec<_> = (0..n).collect();
-      let mut queued = vec![true; n];
-      while let Some(pc) = work.pop() {
-        queued[pc] = false;
-        for &(pred, writes) in &predecessors[pc] {
-          let arriving = live[pc] & !writes & !live[pred];
-          if arriving != Registers::EMPTY {
-            live[pred] |= arriving;
-            if !queued[pred] {
-              work.push(pred);
-              queued[pred] = true;
-            }
-          }
-        }
-      }
-      live
-    })
+  fn register_liveness(&self) -> &RegisterLiveness {
+    self
+      .register_liveness
+      .get_or_init(|| AnalyzeRegisterLiveness.analyze(self))
   }
 
   fn instruction_flow(&self, pc: usize) -> Option<InstructionFlow> {
@@ -851,5 +806,68 @@ impl Lift<'_> {
       flow.reads |= self.captured_at(pc) & range(base, 256);
     }
     Some(flow)
+  }
+}
+
+impl Analyze<&Lift<'_>> for AnalyzeRegisterLiveness {
+  type Facts = RegisterLiveness;
+
+  // Solve liveness once per prototype. A later read can reach its producer
+  // through arbitrarily many branches or loop visits. Only overwrites on the
+  // traversed edge stop propagation.
+  fn analyze(&self, lift: &Lift<'_>) -> Self::Facts {
+    let n = lift.f.code.len();
+    let mut live = vec![Registers::EMPTY; n];
+    let mut predecessors = vec![Vec::new(); n];
+    for (pc, here) in live.iter_mut().enumerate() {
+      let Some(flow) = lift.instruction_flow(pc) else {
+        *here = Registers::ALL;
+        continue;
+      };
+      *here = flow.reads;
+      for (next, writes) in flow.successors.into_iter().flatten() {
+        if let Some(pred) = predecessors.get_mut(next) {
+          pred.push((pc, writes));
+        } else {
+          *here |= !writes;
+        }
+      }
+    }
+    for (pc, incoming) in predecessors.iter().enumerate() {
+      // An open consumer gets the upper part of its input from the
+      // preceding call or vararg. Those inputs do not read older slot
+      // values. At a shared entry, keep the conservative read set.
+      let [(previous, _)] = incoming.as_slice() else {
+        continue;
+      };
+      if *previous + 1 != pc {
+        continue;
+      }
+      let Some(consumer) = lift.graph.open_input(pc) else {
+        continue;
+      };
+      let Some(producer) = lift.graph.open_result(*previous) else {
+        continue;
+      };
+      if producer >= consumer {
+        live[pc] &= Registers::below(producer);
+      }
+    }
+    let mut work: Vec<_> = (0..n).collect();
+    let mut queued = vec![true; n];
+    while let Some(pc) = work.pop() {
+      queued[pc] = false;
+      for &(pred, writes) in &predecessors[pc] {
+        let arriving = live[pc] & !writes & !live[pred];
+        if arriving != Registers::EMPTY {
+          live[pred] |= arriving;
+          if !queued[pred] {
+            work.push(pred);
+            queued[pred] = true;
+          }
+        }
+      }
+    }
+    RegisterLiveness(live)
   }
 }
