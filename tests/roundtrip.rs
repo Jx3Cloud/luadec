@@ -69,6 +69,15 @@ fn check_solved_roundtrip(sample: &str, exercise: &str) -> Result<()> {
 // Compile the sample with the bundled Lua 5.1 compiler. Exercise original
 // bytecode and reconstructed source in separate VMs so globals cannot leak.
 fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
+  check_with_runner(sample, exercise, readable, run)
+}
+
+fn check_with_runner(
+  sample: &str,
+  exercise: &str,
+  readable: &[&str],
+  run: fn(&[u8], &str) -> Result<String>,
+) -> Result<()> {
   let lua = Lua::new();
   let original = lua.load(sample).into_function()?.dump(false);
   let expected = run(&original, exercise)?;

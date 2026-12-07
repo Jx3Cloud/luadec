@@ -1,9 +1,12 @@
-use super::{check, compare_executable, run};
+use super::{check_with_runner, compare_executable, run};
 use anyhow::{Context, Result};
 use luadec::func::{Chunk, Function};
 use luadec::source::{render_source, solve_roundtrip, OptimizationLevel};
 use mlua::Lua;
 use std::collections::BTreeMap;
+
+#[path = "operand_frame_replay.rs"]
+mod replay;
 
 const ASSIGNMENT_EXERCISE: &str = include_str!("../fixtures/assignment_operand_windows.lua");
 const BRANCH_EXERCISE: &str = include_str!("../fixtures/branch_operand_frames.lua");
@@ -22,9 +25,11 @@ struct FixtureChecks {
 }
 
 type Fixtures = BTreeMap<String, FixtureChecks>;
+type FixtureRunner = fn(&[u8], &str) -> Result<String>;
 
 #[derive(Default)]
 struct BytecodeTotals {
+  fixtures: usize,
   plain: usize,
   solved: usize,
 }
@@ -41,7 +46,12 @@ fn executable_matches(original: &Function, rebuilt: &Function) -> bool {
       .all(|(a, b)| executable_matches(a, b))
 }
 
-fn check_bytecode(sample: &str, exercise: &str, checks: &FixtureChecks) -> Result<(bool, bool)> {
+fn check_bytecode(
+  sample: &str,
+  exercise: &str,
+  checks: &FixtureChecks,
+  run: FixtureRunner,
+) -> Result<(bool, bool)> {
   let lua = Lua::new();
   let original_bytes = lua.load(sample).into_function()?.dump(true);
   let original = Chunk::decode(&original_bytes)?;
@@ -75,21 +85,28 @@ fn check_bytecode(sample: &str, exercise: &str, checks: &FixtureChecks) -> Resul
   Ok((plain_exact, solved_exact))
 }
 
-fn check_fixtures(name: &str, fixtures: Fixtures, exercise: &str) -> Result<()> {
-  let total = fixtures.len();
-  let mut counts = BytecodeTotals::default();
+fn check_fixtures(
+  name: &str,
+  fixtures: Fixtures,
+  exercise: &str,
+  run: FixtureRunner,
+) -> Result<BytecodeTotals> {
+  let mut counts = BytecodeTotals {
+    fixtures: fixtures.len(),
+    ..BytecodeTotals::default()
+  };
   for (sample, checks) in fixtures {
-    check(&sample, exercise, &[]).with_context(|| sample.clone())?;
+    check_with_runner(&sample, exercise, &[], run).with_context(|| sample.clone())?;
     let (plain, solved) =
-      check_bytecode(&sample, exercise, &checks).with_context(|| sample.clone())?;
+      check_bytecode(&sample, exercise, &checks, run).with_context(|| sample.clone())?;
     counts.plain += usize::from(plain);
     counts.solved += usize::from(solved);
   }
   println!(
-    "{name} checked {total} fixtures with {} exact at -O0 and {} exact with --solve.",
-    counts.plain, counts.solved
+    "{name} checked {} fixtures with {} exact at -O0 and {} exact with --solve.",
+    counts.fixtures, counts.plain, counts.solved
   );
-  Ok(())
+  Ok(counts)
 }
 
 fn assignment_sample(assignment: &str, lower_write: &str, continuation: &str) -> String {
@@ -268,11 +285,29 @@ fn branch_fixtures() -> Fixtures {
 
 #[test]
 fn generated_operand_frames_check_runtime_and_bytecode() -> Result<()> {
-  check_fixtures(
+  let assignments = check_fixtures(
     "Assignment operand windows",
     assignment_fixtures(),
     ASSIGNMENT_EXERCISE,
+    run,
   )?;
-  check_fixtures("Branch operand frames", branch_fixtures(), BRANCH_EXERCISE)?;
+  let branches = check_fixtures(
+    "Branch operand frames",
+    branch_fixtures(),
+    BRANCH_EXERCISE,
+    run,
+  )?;
+  let replay = check_fixtures(
+    "Operand frame replay",
+    replay::fixtures()?,
+    replay::EXERCISE,
+    replay::run,
+  )?;
+  println!(
+    "Combined operand suite checked {} fixtures with {} exact at -O0 and {} exact with --solve.",
+    assignments.fixtures + branches.fixtures + replay.fixtures,
+    assignments.plain + branches.plain + replay.plain,
+    assignments.solved + branches.solved + replay.solved
+  );
   Ok(())
 }
