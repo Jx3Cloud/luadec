@@ -1,6 +1,8 @@
 //! Lift instructions that compute values or write to a destination.
 use super::assignments::AnalyzeStoredValueOrder;
-use super::local_layout::{AnalyzeFieldReceiver, AnalyzeStoredBinding};
+use super::local_layout::{
+  AnalyzeArithmeticCallBinding, AnalyzeFieldReceiver, AnalyzeStoredBinding,
+};
 use super::lowering::RegionBounds;
 use super::{binary, retain_local_operand, Expr, Lift, Stmt, UnaryOp};
 use crate::bytecode::{Arithmetic, Operand, RegisterValue, Store, Unary};
@@ -239,9 +241,11 @@ impl Lift<'_> {
       }
       _ => None,
     };
+    let call_binding = AnalyzeArithmeticCallBinding { start, pc, end };
     let operand = |slot| {
       if ((initializes_result || matches!(layout, Some(FieldArithmetic::ResultLocal))) && slot == a)
         || reassigned == Some(slot)
+        || call_binding.analyze((self, a, slot))
       {
         Expr::RetainedLocal(slot)
       } else {

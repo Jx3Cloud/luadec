@@ -5563,6 +5563,102 @@ fn keeps_explicit_table_choices_and_short_circuit_expressions() -> Result<()> {
 }
 
 #[test]
+fn keeps_call_bindings_when_arithmetic_finishes_below_the_next_frame() -> Result<()> {
+  let sample = r#"
+    function Layout(list, frame)
+      local width, height = list:MeasureEntries()
+      list:SetHeight(height)
+      local y = list:GetRelativeY()
+      height = y + height
+      frame:SetHeight(height)
+      y = frame:GetRelativeY()
+      height = y + height + 10
+      return height
+    end
+
+    function Scale(read, finish, low, high)
+      local total = low
+      local scale = read()
+      total = scale * (high - low)
+      finish(total)
+      return total
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(value) trace[#trace + 1] = tostring(value) end
+    local list = {
+      MeasureEntries = function() note('size'); return 9, 12 end,
+      GetRelativeY = function() note('list y'); return 2 end,
+      SetHeight = function(_, height) note('list:' .. height) end,
+    }
+    local frame = {
+      GetRelativeY = function() note('frame y'); return 5 end,
+      SetHeight = function(_, height) note('frame:' .. height) end,
+    }
+    note(Layout(list, frame))
+    note(Scale(function() note('scale'); return 3 end, note, 2, 9))
+    return table.concat(trace, ',')
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
+fn keeps_unread_scalar_slots_across_direct_guards() -> Result<()> {
+  let sample = r#"
+    function Describe(widget)
+      local data = widget.data
+      local reserved = ''
+      if not data then return end
+      local detail = data.detail
+      local text = Format(detail.name)
+      Send(text)
+    end
+
+    function Bound(count, cap, encode, suffix)
+      local text = ''
+      if not cap then cap = 20 end
+      if count < 0 then
+        count = 0
+      elseif count > cap then
+        count = cap
+      end
+      text = encode(count) .. suffix(count)
+      return text
+    end
+
+    function Collect(row)
+      local score, reserved = 0, 0
+      if row then score = row.points / 2 end
+      local variant = 0
+      local a, b, c, d = Pick(row)
+      if c == 0 then variant = 1 end
+      Write(score, variant, a, b, d)
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(value) trace[#trace + 1] = value end
+    function Format(text) return 'format:' .. text end
+    Send = note
+    Describe({})
+    Describe({data = {detail = {name = 'name'}}})
+    local function encode(count) note('encode:' .. count); return tostring(count) end
+    local function suffix(count) note('suffix:' .. count); return '!' end
+    note(Bound(-2, nil, encode, suffix))
+    note(Bound(11, 3, encode, suffix))
+    function Pick(row) return 4, 7, row and 0 or 1, 9 end
+    function Write(...) note(table.concat({...}, ':')) end
+    Collect({points = 14})
+    Collect(nil)
+    return table.concat(trace, ',')
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
 fn retains_unread_local_initializers_across_guards() -> Result<()> {
   let sample = r#"
     local values = { active = "ready" }

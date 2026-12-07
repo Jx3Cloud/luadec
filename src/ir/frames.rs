@@ -1,7 +1,7 @@
 //! Find the first operand frame reached along forward control-flow paths.
 
 use super::Lift;
-use crate::bytecode::{Arity, Exit, Operation, RegisterValue};
+use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, RegisterValue};
 use crate::pass::Analyze;
 use crate::registers::Registers;
 use crate::source::OptimizationLevel;
@@ -14,6 +14,58 @@ pub(super) struct AnalyzeFrameFrontier {
 
 pub(super) struct AnalyzeInitializerFrame {
   pub end: usize,
+}
+
+pub(super) struct AnalyzeGuardedScalarFrame {
+  pub end: usize,
+}
+
+impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeGuardedScalarFrame {
+  type Facts = bool;
+
+  fn analyze(&self, (lift, literal, register): (&Lift<'_>, BlockInstruction<'_>, usize)) -> bool {
+    if (lift.live_at(literal.end) | lift.captured_at(literal.pc)).contains(register) {
+      return false;
+    }
+    let mut top = register;
+    let mut next = literal.end;
+    while next < self.end {
+      let Ok(instruction) = lift.graph.lift(next) else {
+        return false;
+      };
+      match (instruction.operation, instruction.exit) {
+        (
+          Operation::Load {
+            destination,
+            value: RegisterValue::Constant(_) | RegisterValue::Boolean(_),
+          },
+          Exit::Next,
+        ) if destination == top + 1 => {
+          top = destination;
+          next = instruction.end;
+        }
+        (Operation::Test(_), Exit::Branch { .. }) => {
+          if lift
+            .graph
+            .at(next)
+            .is_none_or(|test| test.flow.reads & !Registers::below(register) != Registers::EMPTY)
+          {
+            return false;
+          }
+          // A direct guard uses existing registers. The next allocation
+          // along its continuing edges can reveal the whole reserved group.
+          let frontier = AnalyzeFrameFrontier {
+            reserved: top,
+            end: self.end,
+          };
+          return frontier.first_frame(lift, &[next], Some(register)) == Some(top + 1)
+            && !lift.enters_span_after_start(literal.pc, next);
+        }
+        _ => return false,
+      }
+    }
+    false
+  }
 }
 
 impl Analyze<(&Lift<'_>, usize)> for AnalyzeInitializerFrame {
@@ -77,10 +129,22 @@ impl Analyze<(&Lift<'_>, &[usize])> for AnalyzeFrameFrontier {
   type Facts = Option<usize>;
 
   fn analyze(&self, (lift, entries): (&Lift<'_>, &[usize])) -> Self::Facts {
+    self.first_frame(lift, entries, None)
+  }
+}
+
+impl AnalyzeFrameFrontier {
+  fn first_frame(
+    &self,
+    lift: &Lift<'_>,
+    entries: &[usize],
+    guarded_base: Option<usize>,
+  ) -> Option<usize> {
     if lift.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
     let reserved = self.reserved;
+    let writes_below = guarded_base.unwrap_or(reserved);
     let higher = !Registers::below(reserved + 1);
     let mut pending: BTreeSet<_> = entries.iter().copied().collect();
     let mut lowest: Option<usize> = None;
@@ -110,14 +174,25 @@ impl Analyze<(&Lift<'_>, &[usize])> for AnalyzeFrameFrontier {
           pending.insert(instruction.end);
         }
         (Operation::Load { destination, .. }, Exit::Next)
-          if destination < reserved && flow.reads & higher == Registers::EMPTY =>
+          if destination < writes_below && flow.reads & higher == Registers::EMPTY =>
         {
           pending.insert(instruction.end);
         }
         _ => {
           let base = lift
             .prepared_value_base(pc, self.end)
-            .or_else(|| lift.assignment_reuse_base(pc, self.end, false))?;
+            .or_else(|| lift.assignment_reuse_base(pc, self.end, false))
+            .or_else(|| {
+              // A branch entered with no live higher operands can begin
+              // with a plain value load, before a call or an indexed store.
+              let (Operation::Load { destination, .. }, Exit::Next) =
+                (instruction.operation, instruction.exit)
+              else {
+                return None;
+              };
+              (guarded_base.is_some() && lift.live_at(pc) & higher == Registers::EMPTY)
+                .then_some(destination)
+            })?;
           if base <= reserved {
             return None;
           }

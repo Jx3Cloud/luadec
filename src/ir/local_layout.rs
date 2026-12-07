@@ -1,5 +1,5 @@
 //! Preserve bindings whose register slots affect subsequent allocations.
-use super::frames::AnalyzeFrameFrontier;
+use super::frames::{AnalyzeFrameFrontier, AnalyzeGuardedScalarFrame};
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
 use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, RegisterValue, Test};
 use crate::pass::{Analyze, Transform};
@@ -56,6 +56,59 @@ impl Analyze<(&Lift<'_>, &[Stmt])> for AnalyzeStoredBinding {
       end: self.end,
     };
     (frontier.analyze((lift, &[self.pc + 1])) == Some(source + 1)).then_some(source)
+  }
+}
+
+pub(super) struct AnalyzeArithmeticCallBinding {
+  pub start: usize,
+  pub pc: usize,
+  pub end: usize,
+}
+
+impl Analyze<(&Lift<'_>, usize, usize)> for AnalyzeArithmeticCallBinding {
+  type Facts = bool;
+
+  fn analyze(&self, (lift, target, operand): (&Lift<'_>, usize, usize)) -> bool {
+    let next = self.pc + 1;
+    if lift.optimization != OptimizationLevel::Roundtrip
+      || operand <= target
+      || operand >= usize::from(lift.f.signature[3])
+      || next >= self.end
+    {
+      return false;
+    }
+    let frame = !Registers::below(operand);
+    if lift.live_at(next) & frame != Registers::EMPTY {
+      return false;
+    }
+    for producer in (self.start.max(self.pc.saturating_sub(16))..self.pc).rev() {
+      let Ok(instruction) = lift.graph.lift(producer) else {
+        return false;
+      };
+      if matches!(instruction.operation, Operation::Call { callee, results: Arity::Fixed(1), .. }
+        if callee == operand)
+      {
+        // The arithmetic reads the result for the last time. A new call
+        // frame above that slot shows that the binding is still active.
+        return (AnalyzeFrameFrontier {
+          reserved: operand,
+          end: self.end,
+        })
+        .analyze((lift, &[next]))
+          == Some(operand + 1)
+          && !lift.enters_span_after_start(producer, next);
+      }
+      if instruction.exit != Exit::Next
+        || !matches!(instruction.operation, Operation::Load { destination, .. } if destination > operand)
+        || lift
+          .graph
+          .at(producer)
+          .is_none_or(|step| step.flow.reads.contains(operand))
+      {
+        break;
+      }
+    }
+    false
   }
 }
 
@@ -312,7 +365,9 @@ impl Lift<'_> {
       if self.releases_literal_slot(pc, end, base) {
         return InitializerLayout::EndBeforeReuse(base);
       }
-      if self.scalar_initializer_reserves_slot(pc, end, base) {
+      if self.scalar_initializer_reserves_slot(pc, end, base)
+        || (AnalyzeGuardedScalarFrame { end }).analyze((self, *instruction, base))
+      {
         return InitializerLayout::RetainValue;
       }
     }
