@@ -487,6 +487,7 @@ fn ir_comparison_resolves_constant_values() -> Result<()> {
   let mut reordered = Chunk::decode(&bytes)?;
   reordered.main.constants.swap(0, 1);
   assert!(!compare_ir(&original, &reordered, OptimizationLevel::Roundtrip).resolved_match);
+  assert!(!original.matches_after_resolving_references(&reordered));
   for instruction in &mut reordered.main.code {
     if *instruction & 63 == 1 {
       *instruction ^= 1 << 14;
@@ -496,6 +497,65 @@ fn ir_comparison_resolves_constant_values() -> Result<()> {
   assert!(!comparison.indexed_match);
   assert!(comparison.resolved_match);
   assert_eq!(comparison.first_difference, None);
+  assert!(original.matches_after_resolving_references(&reordered));
+  let dir = tempfile::tempdir()?;
+  let path = dir.path().join("reordered.luac");
+  fs::write(&path, reordered.encode(reordered.layout)?)?;
+  let output = Command::new(env!("CARGO_BIN_EXE_luadec"))
+    .args(["--roundtrip", "--require-identical"])
+    .arg(path)
+    .output()?;
+  assert!(!output.status.success());
+  let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+  assert_eq!(report["status"], "different");
+  assert_eq!(report["reference_layout_only"], true);
+
+  // A test uses the next word as a jump offset. A LOADK there is
+  // malformed, and resolving its constant must never hide a changed edge.
+  let mut malformed = original;
+  malformed.main.code.insert(0, 26);
+  reordered.main.code.insert(0, 26);
+  assert!(!malformed.matches_after_resolving_references(&reordered));
+  Ok(())
+}
+
+#[test]
+fn compares_upvalue_slots_through_nested_closure_bindings() -> Result<()> {
+  let lua = Lua::new();
+  let compile = |assignment| {
+    lua
+      .load(format!(
+        "return function(left, right)
+           local function make()
+             return function() {assignment} end
+           end
+           local function read() return right end
+           return make, read
+         end"
+      ))
+      .into_function()
+      .and_then(|function| Chunk::decode(&function.dump(true)).map_err(mlua::Error::external))
+  };
+  let original = compile("local selected = left or right; right = selected")?;
+  let reordered = compile("right = left or right")?;
+  let changed = compile("right = right or left")?;
+  assert_ne!(
+    original.main.children[0].code,
+    reordered.main.children[0].code
+  );
+  assert!(original.matches_after_resolving_references(&reordered));
+  assert!(reordered.matches_after_resolving_references(&original));
+  assert!(!original.matches_after_resolving_references(&changed));
+  for chunk in [&original, &reordered] {
+    let setup: mlua::Function = lua.load(chunk.encode(chunk.layout)?).eval()?;
+    let (make, read): (mlua::Function, mlua::Function) = setup.call(("replacement", "initial"))?;
+    let write: mlua::Function = make.call(())?;
+    write.call::<_, ()>(())?;
+    assert_eq!(read.call::<_, String>(())?, "replacement");
+  }
+  let mut other_number_model = reordered;
+  other_number_model.layout.integral = !other_number_model.layout.integral;
+  assert!(!original.matches_after_resolving_references(&other_number_model));
   Ok(())
 }
 

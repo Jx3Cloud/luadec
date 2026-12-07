@@ -214,6 +214,7 @@ fn compare(
       && original.main.differs_only_after_last_reachable_instruction(&recompiled.main),
     "boolean_coercion_only": diff.boolean_coercions != 0 && diff.boolean_coercions == diff.code
       && diff.signature == 0 && diff.constants == 0 && diff.children == 0,
+    "reference_layout_only": !diff.is_empty() && original.matches_after_resolving_references(&recompiled),
     "status": if !same_number_model {
       "different_number_model"
     } else if diff.is_empty() {

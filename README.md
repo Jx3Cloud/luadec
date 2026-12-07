@@ -41,6 +41,8 @@ target/release/luadec -O0 --roundtrip --roundtrip-details \
 
 The `boolean_coercion_only` field identifies chunks whose differing instructions normalize to the same boolean conversion and matching branch destinations. This comparison covers the literal truthiness sequences emitted by both compiler releases and the corresponding `NOT` sequences. With `--roundtrip-details`, the same field identifies individual prototypes. These results still have status `different` and fail `--require-identical`.
 
+The `reference_layout_only` field identifies chunks whose instructions agree after resolving constant operands by value and matching upvalue slots through their closure bindings. Register operands, instruction boundaries, jump targets, prototype order, and the number model must agree. Debug metadata and unreferenced constants are outside this comparison. These chunks retain status `different` for `--require-identical`.
+
 Use `--roundtrip-details` to locate differences by prototype path. Paths such as `main.0.2` use zero-based child indices, as in the disassembly. Each entry gives the first differing instruction word or constant index, both sizes, and both signatures in the order upvalues, parameters, vararg flags, and stack slots. A change in the number of child functions appears on their parent.
 
 Add `--compare-ir` to include an `ir` field with indexed and resolved comparisons of the renderer input. The resolved comparison looks up constants by value and skips stack ceilings and `CLOSE` instruction addresses. Both comparisons preserve register numbers, scopes and captures. `first_difference` gives the first prototype that differs in the resolved comparison.

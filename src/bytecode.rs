@@ -7,8 +7,8 @@ use std::ops::Range;
 mod block;
 mod effects;
 pub(crate) use block::{
-  Arithmetic, Arity, BlockInstruction, Capture, Comparison, Exit, ListBatch, Operand, Operation,
-  RegisterCopy, RegisterValue, Store, Test, TestSet, Unary, Values,
+  Arithmetic, Arity, BlockInstruction, Capture, ClosureBindings, Comparison, Exit, ListBatch,
+  Operand, Operation, RegisterCopy, RegisterValue, Store, Test, TestSet, Unary, Values,
 };
 
 pub(crate) const FIELDS_PER_SETLIST: usize = 50;
