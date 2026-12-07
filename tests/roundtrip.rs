@@ -4471,6 +4471,53 @@ fn closes_a_call_result_and_preceding_locals_after_their_first_capture() -> Resu
 }
 
 #[test]
+fn retains_a_negation_that_is_tested_before_its_slot_is_updated() -> Result<()> {
+  let sample = r#"
+    function ChooseAnd(value, fallback, observe)
+      local selected = not value
+      selected = selected and fallback
+      observe(selected)
+      return selected
+    end
+
+    function ChooseOr(value, fallback, observe)
+      local selected = not value
+      selected = selected or fallback
+      observe(selected)
+      return selected
+    end
+
+    function Inline(value, fallback, observe)
+      local selected = not value and fallback
+      observe(selected)
+      return selected
+    end
+  "#;
+  let exercise = r#"
+    local marker = {}
+    local calls = 0
+    local function check_choice(choose, value, fallback, expected)
+      local result = choose(value, fallback, function(...)
+        assert(select('#', ...) == 1 and (...) == expected)
+        calls = calls + 1
+      end)
+      assert(result == expected)
+    end
+    for _, choose in ipairs({ChooseAnd, Inline}) do
+      check_choice(choose, nil, marker, marker)
+      check_choice(choose, false, nil, nil)
+      check_choice(choose, 0, marker, false)
+    end
+    check_choice(ChooseOr, false, marker, true)
+    check_choice(ChooseOr, marker, marker, marker)
+    check_choice(ChooseOr, marker, false, false)
+    return tostring(calls)
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_a_literal_true_choice_with_a_single_result_fallback() -> Result<()> {
   let lua = Lua::new();
   let sample = "function Choose(flag, fallback) return flag and true or fallback() end";

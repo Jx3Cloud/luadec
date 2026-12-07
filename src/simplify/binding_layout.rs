@@ -5,7 +5,7 @@ use super::allocation::{
   guard_keeps_initializer, locals_below_test_call, lower_rk, uses_only_lower_registers,
 };
 use super::{closure_destination, is_staged_result, live_in, reads, single_store, Simplification};
-use crate::ir::{Expr, Stmt};
+use crate::ir::{Expr, Stmt, UnaryOp};
 use crate::registers::{slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
 use Expr::*;
@@ -698,8 +698,17 @@ fn keeps_expression_setup(
         ([Reg(dst)], [Binary("or" | "and", left, right, _)])
           if dst == r && matches!(&**left, Call(..) | Method(..))
             && matches!(&**right, Reg(fallback) if fallback == r)));
+  // Reusing the slot tests the value written by an actual NOT instruction.
+  // Inline syntax lets Lua absorb that instruction into the truth test.
+  let before_negated_choice_reassignment = keep_unused_initializers
+    && matches!(value, Unary(UnaryOp::MaterializedNot, _))
+    && matches!(next, Stmt::Set(to, from)
+      if matches!((to.as_slice(), from.as_slice()),
+        ([Reg(dst)], [choice @ Binary("and" | "or", ..)])
+          if dst == r && matches!(first_test(choice), Reg(tested) | RetainedLocal(tested) if tested == r)));
   before_choice
     || before_call_choice_reassignment
+    || before_negated_choice_reassignment
     || before_constructor
     || before_stored_guard
     || before_rk_operand
