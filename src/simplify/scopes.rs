@@ -1,15 +1,16 @@
 //! Recover lexical scopes and local declarations from captures and register reuse.
 
 mod capture_prefix;
+mod declaration_setup;
 
 use super::allocation::{choice_tests_register, operand_frame_base};
 use super::{
   before, block, captures, expression_captures, fold_captured_calls, live_in, new_captures,
-  operand_captures, simplify, Simplification,
+  simplify, Simplification,
 };
 use crate::func::Constant;
 use crate::ir::{CloseKind, Expr, IterationCaptures, LocalScopeEnd, Stmt};
-use crate::pass::{Plan, Transform};
+use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{range, slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
 use Expr::*;
@@ -188,7 +189,7 @@ fn scope_terminal_arm(
         | scope_terminal_arm(no, incoming, constants, optimization, true);
     }
   }
-  let captured = captures(arm);
+  let captured = capture_prefix::AnalyzeTerminalCaptures.analyze(arm.as_slice());
   if captured == Live::EMPTY {
     return Live::EMPTY;
   }
@@ -650,33 +651,13 @@ fn prepare_adjacent_locals(
     parameters: Live::below(base),
     ..*settings
   };
-  let local_destination = |target: &Expr| match target {
-    Reg(reg) => *reg >= base,
-    Field(receiver, _) => {
-      matches!(receiver.as_ref(), Reg(reg) | RetainedLocal(reg)
-        if *reg >= base && !open.contains(*reg))
-    }
-    _ => false,
+  let plan_setup = declaration_setup::PlanDeclarationSetup {
+    frame,
+    open,
+    try_capture_scopes: settings.try_capture_scopes,
   };
   let prepare = |end| {
-    let start = prefix[..end]
-      .iter()
-      .rposition(|stmt| {
-        !matches!(stmt, Stmt::Set(to, values)
-          if to.iter().all(local_destination)
-            && (operand_captures(values) == Live::EMPTY
-              || (matches!(values.as_slice(), [Closure { .. }])
-                  || settings.try_capture_scopes && matches!(values.as_slice(), [Call(..) | Method(..)]))
-                && operand_captures(values) & !(open | Live::below(base)) == Live::EMPTY))
-      })
-      .map_or(0, |last| last + 1);
-    let mut setup = prefix[start..end]
-      .iter()
-      .map(|stmt| match stmt {
-        Stmt::Set(to, values) => Stmt::Set(to.clone(), values.clone()),
-        _ => unreachable!(),
-      })
-      .collect::<Vec<_>>();
+    let (start, mut setup) = plan_setup.plan(&prefix[..end])?;
     // Earlier initializer operands can reuse the registers where later
     // declarations will live. Check their completed writes after folding.
     simplify(

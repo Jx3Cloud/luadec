@@ -5610,6 +5610,112 @@ fn keeps_fixed_method_results_together_before_capturing_them() -> Result<()> {
 }
 
 #[test]
+fn recovers_capture_declarations_with_a_guarded_initializer() -> Result<()> {
+  let sample = r#"
+    function RegisterRows(rows, labels, register, strings)
+      for _, item in ipairs(rows) do
+        if item.name and item.name ~= "" then
+          local name = item.name
+          local key = name:upper()
+          local title = labels[key] or "MSG_" .. key
+          local update = "UPDATE_" .. key
+          register(update, function()
+            return key, name, item, title
+          end)
+          local notice = "MAX_" .. key .. "_NOTIFY"
+          if #notice <= 31 then
+            local description = strings["STR_CURRENT_" .. key] or item.description or name
+            register(notice, function()
+              return title, description
+            end)
+          end
+        end
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, callbacks = {}, {}
+    local function record(value) trace[#trace + 1] = value end
+    local function row(name, description)
+      return setmetatable({}, {__index = function(_, key)
+        record(name .. ":" .. key)
+        if key == "name" then return name end
+        if key == "description" then return description end
+      end})
+    end
+    local longName = string.rep("x", 32)
+    local rows = {row("", ""), row("medium", "Medium points"), row("large"), row(longName)}
+    local labels = setmetatable({LARGE = "Largest"}, {__index = function(_, key) record(key) end})
+    RegisterRows(rows, labels, function(event, callback)
+      record(event)
+      assert(not callbacks[event])
+      callbacks[event] = callback
+    end, {STR_CURRENT_LARGE = "Large"})
+    local key, name, item, label = callbacks.UPDATE_MEDIUM()
+    assert(key == "MEDIUM" and name == "medium" and item == rows[2] and label == "MSG_MEDIUM")
+    local medium, description = callbacks.MAX_MEDIUM_NOTIFY()
+    assert(medium == "MSG_MEDIUM" and description == "Medium points")
+    local large, goldName = callbacks.MAX_LARGE_NOTIFY()
+    assert(large == "Largest" and goldName == "Large")
+    assert(not callbacks.UPDATE_ and not callbacks["MAX_" .. longName:upper() .. "_NOTIFY"])
+    return table.concat(trace, ",")
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
+fn distinguishes_a_branch_capture_from_its_guard_temporary() -> Result<()> {
+  let sample = r#"
+    local maximum = 10
+    function Pick(key, window, register)
+      if key == "save" then
+        local root = window:GetRoot()
+        if #Presets and #Presets < maximum then
+          local index = #Presets + 1 or 1
+          local function callback() root.index = index end
+          register(index, nil, nil, callback)
+        end
+      end
+    end
+
+    function KeepGuard(window, register)
+      local root = window:GetRoot()
+      local index = #Presets
+      if index and index < maximum then
+        index = index + 1
+        local function callback() root.index = index end
+        register(index, nil, nil, callback)
+      end
+      return index
+    end
+  "#;
+  let exercise = r#"
+    local root, queued = {}, nil
+    local window = {GetRoot = function() return root end}
+    local function register(index, first, second, callback)
+      assert(index == 3 and first == nil and second == nil)
+      queued = callback
+    end
+    Presets = {"first", "second"}
+    Pick("close", window, function() error("unexpected registration") end)
+    Pick("save", window, register)
+    assert(root.index == nil and queued)
+    Presets = {"changed"}
+    queued()
+    assert(root.index == 3)
+    root.index, queued = nil, nil
+    Presets = {"first", "second"}
+    assert(KeepGuard(window, register) == 3)
+    queued()
+    assert(root.index == 3)
+    return tostring(root.index)
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
 fn keeps_terminal_branch_captures_after_temporary_method_operands() -> Result<()> {
   let terminal = r#"
     function Play(panel, enabled)
