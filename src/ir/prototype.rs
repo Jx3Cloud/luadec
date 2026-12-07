@@ -103,15 +103,16 @@ impl<'a> Node<'a> {
     let returned_local = node.body.as_deref().map_or(Registers::EMPTY, |body| {
       returned_entry_locals(f, body, optimization)
     });
+    let entry_after_prefix = reservations::AnalyzeEntryNilAfterPrefix.analyze(&lift);
     if let Some(body) = &mut node.body {
-      layout.simplify_body(&lift, body, cells, returned_local);
+      layout.simplify_body(&lift, body, cells, returned_local, entry_after_prefix);
     }
     if let Some(body) = &node.body {
       node.entry_locals = node.entry_nil_slots(
         body,
         returned_local,
         lift.entry_assignment_base,
-        reservations::AnalyzeGuardedEntryNil.analyze(&lift),
+        entry_after_prefix,
         optimization,
       );
     }
@@ -123,6 +124,7 @@ impl<'a> Node<'a> {
       } else if !retained_suffix {
         trim_implicit_return(f, body, optimization);
         if optimization == OptimizationLevel::Roundtrip && node.captured == Registers::EMPTY {
+          reservations::ReleaseEntryLocals.apply((body, &mut node.entry_locals));
           scope_locals_before_tail_call(f, body, &mut node.entry_locals);
         }
       }
@@ -135,11 +137,13 @@ impl<'a> Node<'a> {
     body: &[Stmt],
     returned_local: Registers,
     entry_assignment_base: Option<usize>,
-    guarded_entry_nil: Option<usize>,
+    entry_after_prefix: Option<usize>,
     optimization: OptimizationLevel,
   ) -> Registers {
-    let first_write = entry_assignment_base.or_else(|| self.f.initial_write_base(0));
-    let entry = first_write.or(guarded_entry_nil).or_else(|| {
+    let first_write = entry_assignment_base
+      .or(entry_after_prefix)
+      .or_else(|| self.f.initial_write_base(0));
+    let entry = first_write.or_else(|| {
       if optimization == OptimizationLevel::Roundtrip {
         guarded_entry_write_base(self.f, body)
       } else {
@@ -188,9 +192,7 @@ impl<'a> Node<'a> {
     // leaves an allocated prefix even if no later statement reads it.
     let bare = candidates & (bare | returned_local);
     let preserve_prefix = optimization == OptimizationLevel::Roundtrip && self.f.signature[2] == 0;
-    if bare == candidates
-      || preserve_prefix
-        && (bare != Registers::EMPTY || first_write.is_some() || guarded_entry_nil.is_some())
+    if bare == candidates || preserve_prefix && (bare != Registers::EMPTY || first_write.is_some())
     {
       candidates
     } else {
@@ -307,6 +309,7 @@ impl PrototypeLayout {
     body: &mut Vec<Stmt>,
     cells: Registers,
     returned_local: Registers,
+    entry_after_prefix: Option<usize>,
   ) {
     let f = lift.f;
     let Self {
@@ -361,14 +364,21 @@ impl PrototypeLayout {
     body.splice(..0, initial);
     crate::simplify::restore_literal_initializers(body);
     // At entry Lua clears every non-argument stack slot. A captured slot
-    // can be changed indirectly and the legacy vararg table is an input.
+    // can be changed indirectly. The legacy vararg table and recovered
+    // entry bindings keep their own names.
+    let entry = entry_after_prefix.map_or(Registers::EMPTY, |end| range(incoming, end));
     PropagateInitialNil {
-      fresh: range(incoming, f.signature[3] as usize) & !lift.all_captures,
+      fresh: range(incoming, f.signature[3] as usize) & !(lift.all_captures | entry),
     }
     .apply(body);
     let outer =
       Registers::below(incoming) | (unscoped_captures & !branch_captures) | cells | returned_local;
-    let reserved = reservations::AnalyzeNilReservations { lift, incoming }.analyze(body.as_slice());
+    let reserved = reservations::AnalyzeNilReservations {
+      lift,
+      incoming,
+      entry_after_prefix,
+    }
+    .analyze(body.as_slice());
     reservations::RecoverDeclarations { lift, outer }.apply((body, reserved));
   }
 }

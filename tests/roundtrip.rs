@@ -22624,6 +22624,131 @@ fn retains_reserved_locals_across_an_entry_guard() -> Result<()> {
 }
 
 #[test]
+fn restores_entry_locals_after_in_place_parameter_setup() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function note(key, value) trace[#trace + 1] = key .. ':' .. value end
+    function Mask(value, window)
+      note('mask', value .. ':' .. window)
+      return value % window
+    end
+    local proxy
+    proxy = setmetatable({}, {
+      __index = function(_, key)
+        note('index', key)
+        if key == 'value' then return 23 end
+        if key == 'mask' then return Mask end
+        assert(key == 'method')
+        return function(self, value, window)
+          assert(self == proxy)
+          return Mask(value, window)
+        end
+      end,
+      __newindex = function(_, key, value) note(key, value) end,
+    })
+    local low, high = Split(13, proxy)
+    assert(low >= 0 and low < 8 and high >= 0 and high < 4)
+    note('result', low .. ':' .. high)
+    return table.concat(trace, ',')
+  "#;
+  for setup in [
+    "value = value + 7",
+    "target.before = value; value = -value; target.after = value",
+    "value = target.value; target.saved = value",
+  ] {
+    for call in ["Mask", "target.mask", "target:method"] {
+      let sample = format!(
+        "function Split(value, target)
+           local low, high
+           {setup}
+           low = {call}(value, 8)
+           high = {call}(value, 16) / 4
+           return low, high
+         end"
+      );
+      check_executable_roundtrip(&sample)?;
+      check(&sample, exercise, &[])?;
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_a_nil_entry_local_until_return_or_scope_exit() -> Result<()> {
+  let sample = r#"
+    function ReadImplicit(remember, value)
+      local pending
+      value = value + 1
+      remember(value)
+      return pending
+    end
+    function ReleaseImplicit(remember, value)
+      do
+        local pending
+        value = value + 1
+        remember(value)
+      end
+      return remember(value)
+    end
+    function ReadThenAssign(value)
+      local previous
+      value = value + 1
+      previous = Begin(previous, value)
+      return previous
+    end
+    function ReleaseAcrossBranches(remember, value, flag)
+      local retained
+      do
+        local pending
+        value = value + 1
+        remember(value)
+      end
+      if flag then remember(value) end
+      return retained
+    end
+    function ReleaseAcrossFrames(remember, value)
+      do
+        local first
+        do
+          local second
+          value = value + 1
+          remember(value)
+        end
+        remember(value + 1)
+      end
+      for index = 1, 2 do remember(index) end
+    end
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function remember(value)
+        trace[#trace + 1] = value
+        return value, value + 100
+      end
+      function Begin(previous, value)
+        assert(previous == nil)
+        return remember(value)
+      end
+      local nil_result = {n = select('#', ReadImplicit(remember, 3))}
+      assert(nil_result.n == 1 and ReadImplicit(remember, 5) == nil)
+      local low, high = ReleaseImplicit(remember, 8)
+      assert(low == 9 and high == 109)
+      assert(ReadThenAssign(11) == 12 and select('#', ReadThenAssign(12)) == 1)
+      assert(ReleaseAcrossBranches(remember, 29, true) == nil)
+      assert(ReleaseAcrossBranches(remember, 39, false) == nil)
+      ReleaseAcrossFrames(remember, 49)
+      local result = table.concat(trace, ',')
+      assert(result == '4,6,9,9,12,13,30,30,40,50,51,1,2')
+      return result
+    "#,
+    &[],
+  )
+}
+
+#[test]
 fn retains_entry_declarations_before_concatenated_call_arguments() -> Result<()> {
   let sample = r#"
     function ShowLabel(panel, suffix, visible)

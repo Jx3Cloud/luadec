@@ -1,8 +1,8 @@
 //! Recover register reservations left by initializers and parallel copies.
 
 use crate::bytecode::{Arity, Exit, Operand, Operation, RegisterValue, Store, Test};
-use crate::ir::{Lift, Stmt};
-use crate::pass::{Analyze, Transform};
+use crate::ir::{Expr, Lift, LocalScopeEnd, Stmt};
+use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{range, slot, Registers};
 use crate::simplify::{count_scoped_nil, scope_initializers, ScopeReservations};
 use crate::source::OptimizationLevel;
@@ -13,9 +13,9 @@ pub(super) struct NilReservations {
   writes: [usize; 256],
 }
 
-pub(super) struct AnalyzeGuardedEntryNil;
+pub(super) struct AnalyzeEntryNilAfterPrefix;
 
-impl Analyze<&Lift<'_>> for AnalyzeGuardedEntryNil {
+impl Analyze<&Lift<'_>> for AnalyzeEntryNilAfterPrefix {
   type Facts = Option<usize>;
 
   fn analyze(&self, lift: &Lift<'_>) -> Self::Facts {
@@ -23,14 +23,14 @@ impl Analyze<&Lift<'_>> for AnalyzeGuardedEntryNil {
       return None;
     }
     let parameters = usize::from(lift.f.signature[1]);
+    let prefix = comparison_prefix(lift);
+    if prefix == 0 {
+      return entry_nil_after_parameter_setup(lift, parameters);
+    }
     let input = |operand| match operand {
       Operand::Register(register) => register < parameters,
       Operand::Constant(index) => index < lift.f.constants.len(),
     };
-    let prefix = comparison_prefix(lift);
-    if prefix == 0 {
-      return None;
-    }
     let stack = usize::from(lift.f.signature[3]);
     let clear = lift.graph.lift(prefix).ok()?;
     let Operation::Clear { first, last } = clear.operation else {
@@ -60,16 +60,134 @@ impl Analyze<&Lift<'_>> for AnalyzeGuardedEntryNil {
   }
 }
 
+fn entry_nil_after_parameter_setup(lift: &Lift<'_>, parameters: usize) -> Option<usize> {
+  let non_parameters = !Registers::below(parameters);
+  let mut pc = 0;
+  loop {
+    let instruction = lift.graph.lift(pc).ok()?;
+    let flow = lift.graph.at(pc)?.flow;
+    let [Some((next, writes)), None] = flow.successors else {
+      return None;
+    };
+    if instruction.exit != Exit::Next {
+      return None;
+    }
+    if !matches!(
+      instruction.operation,
+      Operation::Load { .. } | Operation::Clear { .. } | Operation::Store(_)
+    ) || (flow.reads | writes) & non_parameters != Registers::EMPTY
+    {
+      // In-place operations on the parameters leave the initial nil
+      // slots untouched until the first write above the input frame.
+      let base = lift.f.initial_write_base(pc)?;
+      let stack = usize::from(lift.f.signature[3]);
+      return (pc != 0 && (parameters + 1..stack).contains(&base)).then_some(base);
+    }
+    pc = next;
+  }
+}
+
+pub(super) struct ReleaseEntryLocals;
+
+struct PlanEntryScopeExits;
+
+struct EntryScopeExit {
+  end: usize,
+  locals: Registers,
+}
+
+impl Plan<(&[Stmt], Registers)> for PlanEntryScopeExits {
+  type Output = Vec<EntryScopeExit>;
+
+  fn plan(&self, (body, mut entry): (&[Stmt], Registers)) -> Self::Output {
+    if entry == Registers::EMPTY {
+      return Vec::new();
+    }
+    let future = body.iter().rev().scan(Registers::EMPTY, |used, statement| {
+      *used |= statement.free_registers();
+      Some(*used)
+    });
+    let future: Vec<_> = future.collect();
+    let mut exits = Vec::new();
+    for (index, (statement, used)) in body
+      .iter()
+      .zip(future.into_iter().rev())
+      .enumerate()
+      .skip(1)
+    {
+      let Some(base) = leading_operand_frame(statement) else {
+        continue;
+      };
+      let reused = !Registers::below(base);
+      let released = entry & reused;
+      // A call or iterator allocates above the active locals. An earlier
+      // binding in that frame can end here if the remaining code only
+      // uses slots below it or introduces a new lexical scope for them.
+      if released != Registers::EMPTY && used & reused == Registers::EMPTY {
+        exits.push(EntryScopeExit {
+          end: index,
+          locals: released,
+        });
+        entry &= !released;
+      }
+    }
+    exits
+  }
+}
+
+impl Transform<(&mut Vec<Stmt>, &mut Registers)> for ReleaseEntryLocals {
+  type Output = ();
+
+  fn apply(&self, (body, entry): (&mut Vec<Stmt>, &mut Registers)) {
+    let exits = PlanEntryScopeExits.plan((body.as_slice(), *entry));
+    if exits.is_empty() {
+      return;
+    }
+    let mut statements = std::mem::take(body).into_iter();
+    let mut previous = 0;
+    for EntryScopeExit { end, locals } in exits {
+      body.extend(statements.by_ref().take(end - previous));
+      let scope = Stmt::Locals(locals, std::mem::take(body), LocalScopeEnd::BeforeReuse);
+      body.push(scope);
+      previous = end;
+      *entry &= !locals;
+    }
+    body.extend(statements);
+  }
+}
+
+fn leading_operand_frame(statement: &Stmt) -> Option<usize> {
+  match statement {
+    Stmt::Call { base, .. } => Some(*base),
+    Stmt::For(first, ..) | Stmt::Each(first, ..) => first.checked_sub(3),
+    Stmt::If(Expr::Reg(_) | Expr::RetainedLocal(_), yes, no) => {
+      // The test uses an existing local. Inspect the first allocation
+      // only when every nonempty arm agrees on its base.
+      let mut arms = [yes.first(), no.first()].into_iter().flatten();
+      let base = leading_operand_frame(arms.next()?)?;
+      arms
+        .all(|statement| leading_operand_frame(statement) == Some(base))
+        .then_some(base)
+    }
+    _ => None,
+  }
+}
+
 pub(super) struct AnalyzeNilReservations<'lift, 'code> {
   pub lift: &'lift Lift<'code>,
   pub incoming: usize,
+  pub entry_after_prefix: Option<usize>,
 }
 
 impl Analyze<&[Stmt]> for AnalyzeNilReservations<'_, '_> {
   type Facts = NilReservations;
 
   fn analyze(&self, body: &[Stmt]) -> Self::Facts {
-    let Self { lift, incoming } = *self;
+    let Self {
+      lift,
+      incoming,
+      entry_after_prefix,
+    } = *self;
     let prefix = comparison_prefix(lift);
     let entry_base = if prefix == 0 {
       lift.entry_assignment_base
@@ -79,6 +197,7 @@ impl Analyze<&[Stmt]> for AnalyzeNilReservations<'_, '_> {
     let entry = range(
       incoming,
       entry_base
+        .or(entry_after_prefix)
         .or_else(|| lift.f.initial_write_base(prefix))
         .unwrap_or(incoming),
     );
@@ -270,6 +389,7 @@ mod tests {
     let nil = AnalyzeNilReservations {
       lift: &lift,
       incoming: 0,
+      entry_after_prefix: None,
     }
     .analyze(&[][..]);
     assert_eq!(nil.explicit, Registers::EMPTY);

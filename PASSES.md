@@ -35,8 +35,8 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Capture windows | Block cuts and protected slots for simplifying regions with different sets of open captures. The rewrite consumes the analysis and carries liveness back from each window's exit. | [AnalyzeCaptureWindows](src/simplify/windows.rs#L28) · [SimplifyCaptureWindows](src/simplify/windows.rs#L78) |
 | Local allocation evidence | Whether a literal or nil initializer reserves space that a later call, guard, closure, or assignment expects. | [Lift-time initializer analysis](src/ir/local_layout.rs) · [Binding layout](src/simplify/binding_layout.rs) |
 | Guard local evidence | A truth test can consume the last read of a local whose slot is still reserved on the continuing edge. The following operand frame supplies the slot boundary. | [AnalyzeGuardLocal](src/ir/local_layout.rs#L14) |
-| Guarded entry reservations | A prefix of tests on parameters and constants can precede the first clear. The clear's base reveals the implicit locals already reserved at entry. | [AnalyzeGuardedEntryNil](src/ir/prototype/reservations.rs#L16) |
-| Nil and copied-result reservations | Enclosing slots reserved by nil clears and temporary groups fed by fixed call or vararg results. Used during declaration recovery. | [AnalyzeNilReservations](src/ir/prototype/reservations.rs#L16) |
+| Entry nil reservations | Tests or in-place parameter setup can precede the first allocation above the inputs. Its register base reveals the implicit locals already reserved at entry. | [AnalyzeEntryNilAfterPrefix](src/ir/prototype/reservations.rs#L16) |
+| Nil and copied-result reservations | Enclosing slots reserved by entry locals or nil clears, and temporary groups fed by fixed call or vararg results. Used during declaration recovery. | [AnalyzeNilReservations](src/ir/prototype/reservations.rs#L176) |
 
 ## Lifting transforms
 
@@ -83,7 +83,8 @@ Large blocks are simplified in bounded windows. Once constructor folding reduces
 | Truthiness-only test cleanup | Remove double negation in positions that inspect only truthiness. Value-producing uses can still need boolean coercion. | [NormalizeTest](src/simplify/choices.rs#L132) |
 | Terminal return folding | At `-O3`, fold eligible single-result return arms into one lazy expression when it yields the same selected value. | [PlanTerminalReturn](src/simplify/choices.rs#L216) |
 | Implicit nil propagation | Replace reads of still-fresh non-argument registers in assignments or returns with `nil`, including an upvalue write with no preceding `LOADNIL`. | [PropagateInitialNil](src/simplify.rs#L49) |
-| Lexical initializer recovery | Turn first writes to private registers into local declarations, using nil and result reservations to protect enclosing slots. | [RecoverDeclarations](src/ir/prototype/reservations.rs#L99) |
+| Lexical initializer recovery | Turn first writes to private registers into local declarations, using nil and result reservations to protect enclosing slots. | [RecoverDeclarations](src/ir/prototype/reservations.rs#L265) |
+| Entry local scope exit | End an entry binding before a later call or iterator reuses its slot and the remaining statements have no free references in that register range. | [PlanEntryScopeExits](src/ir/prototype/reservations.rs#L92) |
 | Redundant close removal | Prune close markers whose effects are already accounted for by the recovered scopes and cells. | [Close cleanup](src/simplify/scopes.rs#L1336) |
 
 ## Source layout decisions
