@@ -1,6 +1,8 @@
 //! Raise recovered loop regions into statements.
 use super::guards::{self, join_predicates, MAX_GUARD_SETUP};
-use super::region::RegionBounds;
+use super::lowering::{
+  LowerRegion, LowerRetainedRange, RegionBounds, RegionInput, RegionOutput, RetainDeadBlock,
+};
 use super::{
   binary, has_free_break, negate, regs, retained_repeat_test_base, ConditionalScope, Expr,
   IterationCaptures, Lift, OptimizationLevel, Stmt,
@@ -109,7 +111,16 @@ impl Lift<'_> {
   fn lift_repeat_latch(&mut self, head: usize, latch: usize, depth: usize) -> Option<Stmt> {
     let exit = latch + 1;
     let condition = self.predicate(latch - 1)?;
-    let (mut body, after) = self.region_with_end(head, latch - 1, depth + 1, Some(exit))?;
+    let RegionOutput {
+      statements: mut body,
+      continuation: after,
+    } = LowerRegion.apply(RegionInput {
+      lift: self,
+      start: head,
+      end: latch - 1,
+      depth: depth + 1,
+      loop_exit: Some(exit),
+    })?;
     if self.optimization == OptimizationLevel::Roundtrip
       && after < latch - 1
       && matches!(body.last(), Some(Stmt::Return { .. } | Stmt::Break))
@@ -120,7 +131,13 @@ impl Lift<'_> {
         return Some(repeated);
       }
     }
-    self.append_dead_block(&mut body, after, latch - 1, depth + 1, Some(exit));
+    RetainDeadBlock {
+      next: after,
+      end: latch - 1,
+      depth: depth + 1,
+      loop_exit: Some(exit),
+    }
+    .apply((self, &mut body));
     let scope = self.conditional_scope(&mut body, head, latch - 1, exit);
     let base = retained_repeat_test_base(&condition);
     Some(Stmt::Repeat(body, condition, scope, base))
@@ -382,7 +399,16 @@ impl Lift<'_> {
     depth: usize,
     continuation: usize,
   ) -> Option<Vec<Stmt>> {
-    let (body, after) = self.region_with_end(start, end, depth, Some(continuation))?;
+    let RegionOutput {
+      statements: body,
+      continuation: after,
+    } = LowerRegion.apply(RegionInput {
+      lift: self,
+      start,
+      end,
+      depth,
+      loop_exit: Some(continuation),
+    })?;
     (after == end).then_some(body)
   }
 
@@ -419,7 +445,13 @@ impl Lift<'_> {
       })
     };
     if self.unconditional_back_edge(latch) == Some(head) {
-      let suffix = self.sequential_regions(after, latch, depth + 1, Some(exit))?;
+      let suffix = LowerRetainedRange.apply(RegionInput {
+        lift: self,
+        start: after,
+        end: latch,
+        depth: depth + 1,
+        loop_exit: Some(exit),
+      })?;
       let mut repeated = body.split_off(index);
       repeated.extend(suffix);
       let scope = scope(self, &mut repeated);
@@ -430,7 +462,13 @@ impl Lift<'_> {
       let recovered = self
         .repeat_condition(start, head, latch, depth + 1)
         .and_then(|(condition, base)| {
-          let suffix = self.sequential_regions(after, start, depth + 1, Some(exit))?;
+          let suffix = LowerRetainedRange.apply(RegionInput {
+            lift: self,
+            start: after,
+            end: start,
+            depth: depth + 1,
+            loop_exit: Some(exit),
+          })?;
           let mut repeated = body.split_off(index);
           repeated.extend(suffix);
           let scope = scope(self, &mut repeated);

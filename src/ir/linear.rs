@@ -1,5 +1,5 @@
 //! Lift instructions that compute values or write to a destination.
-use super::region::RegionBounds;
+use super::lowering::RegionBounds;
 use super::{binary, retain_local_operand, Expr, Lift, Stmt, UnaryOp};
 use crate::bytecode::{Arithmetic, Operand, RegisterValue, Store, Unary};
 use crate::func::Constant;

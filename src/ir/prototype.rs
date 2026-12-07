@@ -1,5 +1,6 @@
 //! Lift a function and its children, then recover lexical scope and entry locals.
 
+use super::lowering::{FunctionOutput, LowerFunction};
 use super::{closed_slots, global_name, names, Expr, Lift, Node, Stmt};
 use crate::bytecode::{fields, Arity, InstructionGraph, Operation, RegisterValue, Store, Values};
 use crate::func::Function;
@@ -66,7 +67,7 @@ impl<'a> Node<'a> {
     }
     let incoming = usize::from(f.signature[1]) + usize::from(f.signature[2] & 4 != 0);
     let (mut body, retained_suffix) = match recover_function_body(&mut lift) {
-      Some((body, retained)) => (Some(body), retained),
+      Some(body) => (Some(body.statements), body.retained_suffix),
       None => (None, false),
     };
     let options = choices
@@ -194,7 +195,7 @@ impl<'a> Node<'a> {
   }
 }
 
-fn recover_function_body(lift: &mut Lift<'_>) -> Option<(Vec<Stmt>, bool)> {
+fn recover_function_body(lift: &mut Lift<'_>) -> Option<FunctionOutput> {
   let f = lift.f;
   if f.signature[1] > f.signature[3]
     || (f.signature[2] & 4 != 0 && (f.signature[2] & 7 != 7 || f.signature[1] >= f.signature[3]))
@@ -230,10 +231,10 @@ fn recover_function_body(lift: &mut Lift<'_>) -> Option<(Vec<Stmt>, bool)> {
     lift.loop_regions = AnalyzeLoopRegions.analyze(&blocks);
     lift.blocks = Some(blocks);
   }
-  lift.function_region().or_else(|| {
+  LowerFunction.apply(lift).or_else(|| {
     // Shared branch tails can need more than one copy. Bound that work.
     lift.graph_budget = Some(256 + 8 * f.code.len());
-    lift.function_region()
+    LowerFunction.apply(lift)
   })
 }
 

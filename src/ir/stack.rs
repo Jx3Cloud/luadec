@@ -1,7 +1,7 @@
 //! Lift calls and returns with explicit ownership of open result windows.
+use super::lowering::RegionBounds;
 use super::origins::{OperandGroup, StatementOrigins};
 use super::prototype::entry_local_slots;
-use super::region::RegionBounds;
 use super::{regs, Expr, Lift, Stmt};
 use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, Values};
 use crate::pass::{Plan, Transform};

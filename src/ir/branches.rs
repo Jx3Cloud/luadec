@@ -1,5 +1,5 @@
 //! Lift verified branch boundaries while preserving lexical arm scopes.
-use super::region::RegionBounds;
+use super::lowering::{LowerRegion, LowerRetainedRange, RegionBounds, RegionInput, RegionOutput};
 use super::value_group::{LiftValueGroup, LiftedValueGroup, PlanValueGroup, ValueGroupInput};
 use super::{binary, has_free_break, negate, retained_repeat_test_base, Expr, Lift, Stmt};
 use crate::bytecode::{BlockInstruction, Comparison, Operation, RegisterCopy, Test, TestSet};
@@ -147,11 +147,29 @@ impl Lift<'_> {
         self.private_frame_start(start, pc, base, reference)
       });
     let split = frame_start.filter(|&at| at > start).and_then(|at| {
-      let (outer, split) = self.region_with_end(start, at, depth + 1, loop_exit)?;
+      let RegionOutput {
+        statements: outer,
+        continuation: split,
+      } = LowerRegion.apply(RegionInput {
+        lift: self,
+        start,
+        end: at,
+        depth: depth + 1,
+        loop_exit,
+      })?;
       if split != at {
         return None;
       }
-      let (taken, finish) = self.region_with_end(at, pc, depth + 1, loop_exit)?;
+      let RegionOutput {
+        statements: taken,
+        continuation: finish,
+      } = LowerRegion.apply(RegionInput {
+        lift: self,
+        start: at,
+        end: pc,
+        depth: depth + 1,
+        loop_exit,
+      })?;
       (finish == pc && !taken.is_empty()).then_some((at, outer, taken))
     });
     if split.is_none() {
@@ -169,7 +187,13 @@ impl Lift<'_> {
     let arm = if prefix_condition.is_some() {
       self.else_region(pc + 1, after, depth + 1, loop_exit)
     } else {
-      self.sequential_regions(pc + 1, after, depth + 1, loop_exit)
+      LowerRetainedRange.apply(RegionInput {
+        lift: self,
+        start: pc + 1,
+        end: after,
+        depth: depth + 1,
+        loop_exit,
+      })
     };
     let Some(arm) = arm.filter(|arm| {
       // A lone loop exit can belong to a preceding guard.

@@ -1,7 +1,7 @@
 //! Lift method operands and group a call when its scratch registers stay private.
 
 use super::linear::field;
-use super::region::RegionBounds;
+use super::lowering::RegionBounds;
 use super::{entry_method_setup, regs, retain_local_operand, rk, Expr, Lift, Stmt};
 use crate::bytecode::{Arity, Operand, Operation, Values};
 use crate::func::Constant;

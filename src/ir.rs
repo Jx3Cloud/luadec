@@ -9,12 +9,12 @@ mod guards;
 mod linear;
 mod local_layout;
 mod loops;
+mod lowering;
 mod method;
 mod names;
 mod nodes;
 mod origins;
 mod prototype;
-mod region;
 mod stack;
 mod value_group;
 mod values;
@@ -22,6 +22,7 @@ mod values;
 pub(crate) use crate::bytecode::Capture;
 use flow::RegisterLiveness;
 pub(crate) use guards::invert_guard;
+use lowering::{LowerRegion, LoweringSchedule, RegionInput, RegionOutput, RetainDeadBlock};
 pub(super) use nodes::bindings_reach_repeat_test;
 use nodes::retained_repeat_test_base;
 pub(crate) use nodes::{
@@ -32,6 +33,7 @@ pub(crate) use prototype::{LiftAlternatives, LiftOptions};
 
 use crate::bytecode::{fields, jump_target, InstructionGraph};
 use crate::func::{Constant, Function};
+use crate::pass::Transform;
 use crate::registers::{range, Registers};
 use crate::source::OptimizationLevel;
 use crate::structure::{ControlFlowGraph, LoopRegion};
@@ -203,6 +205,7 @@ struct Lift<'a> {
   assignment_nils: HashSet<usize>,
   entry_assignment_base: Option<usize>,
   graph_budget: Option<usize>,
+  lowering: std::cell::OnceCell<std::rc::Rc<LoweringSchedule<'a>>>,
 }
 impl<'a> Lift<'a> {
   fn new(f: &'a Function, optimization: OptimizationLevel) -> Self {
@@ -222,6 +225,7 @@ impl<'a> Lift<'a> {
       assignment_nils: HashSet::new(),
       entry_assignment_base: None,
       graph_budget: None,
+      lowering: std::cell::OnceCell::new(),
     }
   }
   fn ins(&self, pc: usize) -> Option<(usize, usize, usize, usize, usize)> {
@@ -848,7 +852,16 @@ impl<'a> Lift<'a> {
     if self.optimization != OptimizationLevel::Roundtrip {
       return self.region(start, join, depth, loop_exit);
     }
-    let (body, next) = self.region_with_end(start, join, depth, loop_exit)?;
+    let RegionOutput {
+      statements: body,
+      continuation: next,
+    } = LowerRegion.apply(RegionInput {
+      lift: self,
+      start,
+      end: join,
+      depth,
+      loop_exit,
+    })?;
     let skips_suffix = self.skipped_arm_end(next, join, |target| target) == Some(join);
     if !skips_suffix && next < join {
       return Some(body);
@@ -878,117 +891,23 @@ impl<'a> Lift<'a> {
     depth: usize,
     loop_exit: Option<usize>,
   ) -> Option<Vec<Stmt>> {
-    let (mut body, next) = self.region_with_end(start, end, depth, loop_exit)?;
-    self.append_dead_block(&mut body, next, end, depth, loop_exit);
-    Some(body)
-  }
-
-  fn append_dead_block(
-    &mut self,
-    body: &mut Vec<Stmt>,
-    next: usize,
-    end: usize,
-    depth: usize,
-    loop_exit: Option<usize>,
-  ) {
-    if self.optimization == OptimizationLevel::Roundtrip
-      && next < end
-      && matches!(body.last(), Some(Stmt::Return { .. } | Stmt::Break))
-      && !self.has_edge((0..next).chain(end..self.f.code.len()), next..end)
-    {
-      let threaded = self.threaded_arm_join(end, loop_exit);
-      let mut statements_end = end;
-      while statements_end > next && self.ins(statements_end - 1).is_some_and(|ins| ins.0 == 35) {
-        // The enclosing block will emit its own closes. A close skipped
-        // by a forward arm belongs to that arm and must be lifted with it.
-        let close = statements_end - 1;
-        if close == next && statements_end == end {
-          let base = self.ins(close).unwrap().1;
-          if matches!(body.last(), Some(Stmt::Return { .. }))
-            && crate::simplify::captures(body).contains(base)
-            && !self.live_at(end).contains(base)
-          {
-            // Keep the scope boundary when the return captures a local
-            // whose register is available again at the branch join.
-            break;
-          }
-        }
-        let closes_skipped_arm = (next..close).any(|jump| {
-          self
-            .skipped_arm_end(jump, end, |target| {
-              if threaded == Some(target) {
-                end
-              } else {
-                target
-              }
-            })
-            .is_some_and(|target| target > close)
-        });
-        if closes_skipped_arm {
-          break;
-        }
-        statements_end -= 1;
-      }
-      let budget = self.graph_budget;
-      if let Some(suffix) = self.sequential_regions(next, statements_end, depth, loop_exit) {
-        body.extend(suffix);
-      } else {
-        self.graph_budget = budget;
-      }
+    let RegionOutput {
+      statements: mut body,
+      continuation: next,
+    } = LowerRegion.apply(RegionInput {
+      lift: self,
+      start,
+      end,
+      depth,
+      loop_exit,
+    })?;
+    RetainDeadBlock {
+      next,
+      end,
+      depth,
+      loop_exit,
     }
-  }
-
-  fn function_region(&mut self) -> Option<(Vec<Stmt>, bool)> {
-    let end = self.f.code.len();
-    let (mut body, next) = self.region_with_end(0, end, 0, None)?;
-    let implicit_return = end.saturating_sub(1);
-    if self.optimization != OptimizationLevel::Roundtrip
-      || next >= implicit_return
-      || !matches!(body.last(), Some(Stmt::Return { .. }))
-      || !matches!(self.ins(implicit_return), Some((30, 0, 1, 0, _)))
-      || !self.graph.stays_in_prefix(next)
-    {
-      return Some((body, false));
-    }
-
-    // The compiler keeps code after `do return ... end`. Lift each remaining
-    // region in order, leaving the final implicit return for recompilation.
-    if let Some(suffix) = self.sequential_regions(next, implicit_return, 0, None) {
-      body.extend(suffix);
-      return Some((body, true));
-    }
-    Some((body, false))
-  }
-
-  // A return ends one source block. The compiler can still emit
-  // subsequent blocks before the end of the surrounding region.
-  fn sequential_regions(
-    &mut self,
-    mut start: usize,
-    end: usize,
-    depth: usize,
-    loop_exit: Option<usize>,
-  ) -> Option<Vec<Stmt>> {
-    let mut body = Vec::new();
-    while start < end {
-      let (statements, next) = match self.region_with_end(start, end, depth, loop_exit) {
-        Some(region) => region,
-        None if self.graph_budget.is_none() => {
-          // A dead block can still contain a branch threaded directly
-          // to its enclosing loop's latch.
-          self.graph_budget = Some(256 + 8 * (end - start));
-          let lifted = self.region_with_end(start, end, depth, loop_exit);
-          self.graph_budget = None;
-          lifted?
-        }
-        None => return None,
-      };
-      if next <= start {
-        return None;
-      }
-      body.extend(statements);
-      start = next;
-    }
+    .apply((self, &mut body));
     Some(body)
   }
 }

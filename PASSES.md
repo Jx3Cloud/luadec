@@ -1,10 +1,16 @@
 # Decompiler analyses and transforms
 
-[`Node::lift`](src/ir/prototype.rs#L26) lifts child prototypes first, builds the current function's instruction graph, and recovers its statement body. Capture scope recovery precedes the main simplifier. Entry nil propagation and declaration recovery follow it. The renderer selects source layouts while walking the finished body. Each entry below identifies one behavior and the code responsible for it. Several of these behaviors share a traversal.
+[`Node::lift`](src/ir/prototype.rs#L26) lifts child prototypes first and builds the current function's instruction graph. The lowering passes recover its statement body. Capture scope recovery precedes the main simplifier. Entry nil propagation and declaration recovery follow it. The renderer selects source layouts from the finished body.
 
-The [pass traits](src/pass.rs) give analysis, planning, and transformation distinct typed results. For short-circuit values, the analysis identifies operand ranges and edges. The planner groups operands in execution order and carries forward any live register writes the new expression would hide. The transform returns the statement with its original instruction span, which the walker uses for subsequent operand and assignment recovery. During simplification, nil trimming returns a change to the scheduler, which refreshes the suffix's liveness before the scalar rewrite reads it.
+The [pass traits](src/pass.rs) give analysis, planning, and transformation distinct typed results. For short-circuit values, the analysis identifies operand ranges and edges. The planner groups operands in execution order and carries forward any live register writes the new expression would hide. The transform returns the statement with its original instruction span for subsequent operand and assignment recovery. During simplification, nil trimming returns a change to the scheduler, which refreshes the suffix's liveness before the scalar rewrite reads it.
 
 Call frames, constructor batches, and parallel assignments use an [operand group](src/ir/origins.rs#L11) to identify the consumed statement prefix and its bytecode continuation. Their plans read the prototype's cached register liveness. In the backward sweep, the [analyzed suffix](src/simplify/suffix.rs#L7) pairs each statement with its live-out set, gives consumer rewrites access to the nearest statement, and hands grouped statements back in execution order.
+
+## Lowering schedule
+
+[`AnalyzeLoweringSchedule`](src/ir/lowering/schedule.rs#L42) partitions the decoded graph once per prototype. It indexes ordered runs of straight-line instructions and standalone control boundaries by bytecode position. Embedded closure bindings and extended `SETLIST` payloads are part of their producing instructions. Loop entry points have their own boundaries so the loop pass can claim the whole loop.
+
+[`LowerFunction`](src/ir/lowering/retained.rs#L84) submits the initial range. [`LowerRegion`](src/ir/lowering.rs#L101) coordinates passes over that range and returns statements with their continuation. The [linear block pass](src/ir/lowering/linear.rs#L16) handles data operations in order. The [control transfer pass](src/ir/lowering/transfer.rs#L12) handles tests, jumps, and exits. Branch and loop passes can request smaller ranges on the same schedule. Each range keeps its own statement origins and pending open results. Register liveness and capture facts stay keyed to original bytecode positions.
 
 ## Analyses
 
@@ -34,7 +40,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | --- | --- | --- |
 | Register loads and stores | Lift moves, constants, fields, globals, upvalues, and arithmetic into assignments and expressions. | [Linear instructions](src/ir/linear.rs#L19) |
 | Explicit nil assignment | Lift a `LOADNIL` register range into a nil assignment. Roundtrip lifting can keep a nil operand separate when a following store reuses its slot. | [LiftNilAssignment](src/ir/assignments.rs#L7) |
-| Branch statements | Lift branch arms to `If` or `ElseIf` and resume at the branch continuation. | [LiftBranchRegion](src/ir/branches.rs#L595) |
+| Branch statements | Lift branch arms to `If` or `ElseIf` and resume at the branch continuation. | [LiftBranchRegion](src/ir/branches.rs#L619) |
 | Compound guards | Lift related tests into a lazy predicate with the test order and grouping recovered from their edges. | [Compound guard lifting](src/ir/guards.rs#L940) |
 | Short-circuit values | Lift tested operands and fallback setup into a value-producing expression. Preserve the selected operand, capture visibility, and the result register. | [PlanValueGroup](src/ir/value_group.rs#L10) · [LiftValueGroup](src/ir/value_group.rs#L24) |
 | Boolean materialization | Lift branches and literal boolean loads into a boolean-producing expression where their join and result agree. | [Boolean value lifting](src/ir/values.rs#L121) |
@@ -45,11 +51,11 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Method operand grouping | Combine receiver and argument setup into a method call when captures and live registers cannot observe its scratch writes. | [PlanCapturedMethod](src/ir/method.rs#L55) |
 | Fixed and open result handling | Keep a call or `...` with open results pending until an open-arity consumer consumes it. Lift a tail call into a return of its results. | [Stack lifting](src/ir/stack.rs#L21) |
 | Table allocation and list batches | Lift `NEWTABLE` and `SETLIST`. Fold a list batch into its originating table when the setup and register effects permit it. | [LiftConstructor](src/ir/constructors.rs#L28) · [PlanListBatch](src/ir/constructors.rs#L91) |
-| Closure binding | Lift a closure with its child prototype index and ordered local or enclosing upvalue bindings. | [Closure lifting](src/ir/region.rs#L311) |
+| Closure binding | Lift a closure with its child prototype index and ordered local or enclosing upvalue bindings. | [Closure lifting](src/ir/lowering/linear.rs#L161) |
 | Close boundaries | Represent a `CLOSE` with the affected local bindings and lifetime information for later scope recovery. | [Local close lifting](src/ir/local_layout.rs#L88) |
 | Parallel assignment recovery | Replace staged register moves and stores with a parallel assignment while instruction origins and evaluation order are available. | [PlanParallelAssignment](src/ir/assignments.rs#L187) |
 | Initializer layout preservation | Keep a literal explicit or end its scope before reuse when `-O0` finds evidence of the original allocation. | [Initializer layout](src/ir/local_layout.rs#L14) |
-| Unreachable suffix recovery | At `-O0`, recover suitable regions after a terminal statement when incoming edges and the enclosing region allow it. | [Dead blocks and function suffixes](src/ir.rs#L883) |
+| Unreachable suffix recovery | At `-O0`, recover suitable regions after a terminal statement when incoming edges and the enclosing region allow it. | [RetainDeadBlock](src/ir/lowering/retained.rs#L8) · [LowerRetainedRange](src/ir/lowering/retained.rs#L137) |
 
 ## Scope recovery and IR rewrites
 
