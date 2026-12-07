@@ -8,6 +8,7 @@ mod fallback;
 mod guard;
 mod lifetime;
 mod operand;
+mod terminal;
 mod value;
 
 use crate::func::{Chunk, Constant, Layout};
@@ -763,44 +764,17 @@ impl Render<'_> {
       }
       let s = &scope;
       let declared = s.locals | n.cells;
-      if let Stmt::Return {
-        base: Some(dst),
-        values,
-      } = stmt
-      {
-        if let [value @ Expr::Binary("and" | "or", ..)] = values.as_slice() {
-          if declared.contains(*dst)
-            && !n.captured.contains(*dst)
-            && stmt.free_registers() & !declared == Registers::EMPTY
-            && self.choices.is_some()
-          {
-            if let Some(branch) =
-              assignment::logical_branch(*dst, value, n.f, s.cell_registers(), |choice| {
-                self.choose(stmt, choice, id)
-              })
-            {
-              self.write_value_branch(*dst, &branch, n, s, id, level, false)?;
-              let ret = Stmt::Return {
-                base: Some(*dst),
-                values: vec![Expr::Reg(*dst)],
-              };
-              self.statement_in_block(&ret, n, s, id, level, false, index + 1 < body.len())?;
-              continue;
-            }
+      if self.choices.is_some() {
+        if let Some(plan) = terminal::prototype(&body[index..], n, &s.register_frame(), |choice| {
+          self.choose(stmt, choice, id)
+        }) {
+          let consumes_tail = plan.consumes_tail();
+          self.write_terminal_plan(plan, n, s, id, level, index + 1 < body.len())?;
+          if consumes_tail {
+            break;
           }
+          continue;
         }
-      }
-      if let [Stmt::Repeat(_, _, None, _), exit @ Stmt::Return { .. }] = &body[index..] {
-        let locals = (stmt.free_registers() | exit.free_registers()) & !declared;
-        if self.returning_loop(&body[index..], locals, n, s, id, level)? {
-          break;
-        }
-      }
-      if self.shortcut_return(&body[index..], declared | n.captured, n, s, id, level)? {
-        break;
-      }
-      if self.shared_terminal_else(&body[index..], declared, n, s, id, level)? {
-        break;
       }
       let needed = stmt.free_registers() & !declared;
       let plan = if self.choices.is_some() {
@@ -843,124 +817,66 @@ impl Render<'_> {
     }
     Ok(())
   }
-  fn shortcut_return(
+  fn write_terminal_plan(
     &mut self,
-    tail: &[Stmt],
-    occupied: Registers,
+    plan: terminal::Plan<'_>,
     n: &Node,
     s: &Scope,
     id: &str,
     level: usize,
-  ) -> Result<bool> {
-    let [branch @ Stmt::If(..), Stmt::Return { values, .. }] = tail else {
-      return Ok(false);
-    };
-    let [Expr::Reg(ret) | Expr::RetainedLocal(ret)] = values.as_slice() else {
-      return Ok(false);
-    };
-    if self.choices.is_none() || occupied.contains(*ret) {
-      return Ok(false);
-    }
-    if let Some((dst, value)) = conditional::shared_branch_value(branch) {
-      if dst == *ret
-        && self
-          .choose(branch, LayoutChoice::ShortcutReturn, id)
-          .is_some()
-      {
+    following: bool,
+  ) -> Result<()> {
+    match plan {
+      terminal::Plan::ReturnFromSlot { slot, branch } => {
+        self.write_value_branch(slot, &branch, n, s, id, level, false)?;
+        let ret = Stmt::Return {
+          base: Some(slot),
+          values: vec![Expr::Reg(slot)],
+        };
+        self.statement_in_block(&ret, n, s, id, level, false, following)?;
+      }
+      terminal::Plan::ReturnValue(value) => {
         let value = self.expr(&value, n, s, id, level)?;
         self.line(level, &format!("return {value}"));
-        return Ok(true);
       }
+      terminal::Plan::SharedElse {
+        condition,
+        returned,
+        otherwise,
+      } => {
+        let test = self.condition(&condition, n, s, id, level)?;
+        self.line(level, &format!("if {test} then"));
+        self.branch(returned, n, s, id, level + 1)?;
+        self.line(level, "else");
+        self.statement(otherwise, n, s, id, level + 1, false)?;
+        self.line(level, "end");
+      }
+      terminal::Plan::Loop(plan) => self.write_returning_loop(plan, n, s, id, level)?,
     }
-    Ok(false)
+    Ok(())
   }
 
-  fn shared_terminal_else(
+  fn write_returning_loop(
     &mut self,
-    tail: &[Stmt],
-    declared: Registers,
+    plan: terminal::ReturningLoop<'_>,
     n: &Node,
     s: &Scope,
     id: &str,
     level: usize,
-  ) -> Result<bool> {
-    let [guard @ Stmt::If(..), otherwise @ Stmt::Return { .. }] = tail else {
-      return Ok(false);
-    };
-    if self.choices.is_none()
-      || (guard.free_registers() | otherwise.free_registers()) & !declared != Registers::EMPTY
-    {
-      return Ok(false);
-    }
-    let Some((test, yes @ [Stmt::Return { .. }], [])) = conditional::shared_guard(guard) else {
-      return Ok(false);
-    };
-    if self
-      .choose(guard, LayoutChoice::SharedTerminalElse, id)
-      .is_none()
-    {
-      return Ok(false);
-    }
-    let test = self.condition(&test, n, s, id, level)?;
-    self.line(level, &format!("if {test} then"));
-    self.branch(yes, n, s, id, level + 1)?;
-    self.line(level, "else");
-    self.statement(otherwise, n, s, id, level + 1, false)?;
-    self.line(level, "end");
-    Ok(true)
-  }
-
-  fn returning_loop(
-    &mut self,
-    tail: &[Stmt],
-    locals: Registers,
-    n: &Node,
-    s: &Scope,
-    id: &str,
-    level: usize,
-  ) -> Result<bool> {
-    let [repeat @ Stmt::Repeat(body, test, None, _), exit @ Stmt::Return { .. }] = tail else {
-      return Ok(false);
-    };
-    if self.choices.is_none()
-      || locals & n.captured != Registers::EMPTY
-      || crate::ir::has_free_break(body)
-    {
-      return Ok(false);
-    }
-    let scopes = loop_scopes(
-      body,
-      locals | n.captured | test.reads() | exit.free_registers(),
-    );
-    // Every moved binding starts with its own initializer on each visit.
-    // A read or a conditional write before that point needs an outer slot.
-    let mut pending = locals;
-    for (_, block) in &scopes {
-      for stmt in *block {
-        let slots = stmt.free_registers() & pending;
-        if slots != Registers::EMPTY && stmt.local_initializer() != Some(slots) {
-          return Ok(false);
-        }
-        pending &= !slots;
-      }
-    }
-    if pending != Registers::EMPTY
-      || self
-        .choose(repeat, LayoutChoice::ReturningLoop, id)
-        .is_none()
-    {
-      return Ok(false);
-    }
+  ) -> Result<()> {
     self.line(level, "while true do");
     let mut scope = s.clone();
-    pending = locals;
-    for (bindings, block) in scopes {
-      let rest;
-      (scope, rest) = self.local_bindings(bindings, block, n, &scope, id, level + 1)?;
-      for stmt in rest {
-        let fresh = stmt.free_registers() & pending;
+    for group in plan.groups {
+      let (inner, remaining) =
+        self.local_bindings(group.bindings, group.body, n, &scope, id, level + 1)?;
+      scope = inner;
+      let emitted = group.body.len() - remaining.len();
+      for (statement, fresh) in remaining
+        .iter()
+        .zip(group.initializers.into_iter().skip(emitted))
+      {
         self.statement_in_block(
-          stmt,
+          statement,
           n,
           &scope,
           id,
@@ -968,17 +884,17 @@ impl Render<'_> {
           fresh != Registers::EMPTY,
           true,
         )?;
-        pending &= !fresh;
         scope.locals |= fresh;
       }
     }
-    let test = self.condition(test, n, &scope, id, level + 1)?;
+    let test = self.condition(plan.test, n, &scope, id, level + 1)?;
     self.line(level + 1, &format!("if {test} then"));
-    self.statement(exit, n, &scope, id, level + 2, false)?;
+    self.statement(plan.exit, n, &scope, id, level + 2, false)?;
     self.line(level + 1, "end");
     self.line(level, "end");
-    Ok(true)
+    Ok(())
   }
+
   fn local_bindings<'a>(
     &mut self,
     slots: Registers,
@@ -1209,8 +1125,15 @@ impl Render<'_> {
         }
         continue;
       }
-      if self.returning_loop(&body[index..], Registers::EMPTY, n, &scope, id, level)? {
-        break;
+      if self.choices.is_some() {
+        if let Some(plan) =
+          terminal::returning_loop(&body[index..], Registers::EMPTY, n.captured, |choice| {
+            self.choose(stmt, choice, id).is_some()
+          })
+        {
+          self.write_returning_loop(plan, n, &scope, id, level)?;
+          break;
+        }
       }
       self.statement_in_block(
         stmt,
