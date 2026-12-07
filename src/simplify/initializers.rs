@@ -79,9 +79,7 @@ pub(crate) fn scope_initializers(
     // A declaration inside a nested block releases its slot when it ends.
     earlier |= statement.free_registers();
   }
-  if reservations.keep_nil_declarations {
-    scope_before_slot_reuse(body, occupied);
-  }
+  scope_before_slot_reuse(body, occupied, reservations.keep_nil_declarations);
   scope_reused_loop_slots(body, occupied);
 }
 

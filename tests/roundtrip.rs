@@ -3070,6 +3070,100 @@ fn generated_record_literals_and_field_stores_roundtrip() -> Result<()> {
 }
 
 #[test]
+fn closes_a_table_scope_after_its_loop_and_final_consumer() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function read()
+      trace[#trace + 1] = 'read'
+      return 65, 66, 67
+    end
+    local function send(value)
+      trace[#trace + 1] = 'send:' .. value
+      return value + 1
+    end
+    local function finish(output, joined)
+      assert(table.concat(output, ',') == '66,67,68' and joined == 'ABC')
+      trace[#trace + 1] = 'finish:' .. joined
+      return 'done'
+    end
+    local status, joined, count = Visit(read, send, finish)
+    assert((status == nil or status == 'done') and joined == 'ABC' and count == 3)
+    local result = table.concat(trace, ',')
+    assert(result == 'read,send:65,send:66,send:67,finish:ABC')
+    return tostring(status) .. ':' .. result
+  "#;
+  let lua = Lua::new();
+  for (header, value) in [
+    ("index = 1, #snapshot", "snapshot[index]"),
+    ("_, item in ipairs(snapshot)", "item"),
+  ] {
+    for finish in [
+      "local status = finish(output, joined); return status, joined, #output",
+      "finish(output, joined); return nil, joined, #output",
+    ] {
+      let sample = format!(
+        "function Visit(read, send, finish)
+           local output = {{}}
+           local joined
+           do
+             local snapshot = {{read()}}
+             for {header} do
+               output[#output + 1] = send({value})
+             end
+             joined = string.char(unpack(snapshot))
+           end
+           {finish}
+         end"
+      );
+      check_executable_roundtrip(&sample)?;
+      check(&sample, exercise, &["do\n    local "])?;
+      let chunk = Chunk::decode(&lua.load(&sample).into_function()?.dump(true))?;
+      let mut source = Vec::new();
+      reconstruct_with_optimization(&chunk, &mut source, OptimizationLevel::Readable)?;
+      let source = String::from_utf8(source)?;
+      assert!(source.contains("do\n    local "), "{source}");
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn closes_an_iterator_local_before_a_later_call_reuses_its_slot() -> Result<()> {
+  let sample = r#"
+    function Visit(rows, measure)
+      local total = 0
+      do
+        local position
+        for index, row in ipairs(rows) do
+          for column = 1, #row do
+            position = (index - 1) * 2 + column
+            total = total + measure(row[column], position)
+          end
+        end
+      end
+      local result = measure(total, -1)
+      return result
+    end
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local result = Visit({{2, 5}, {}, {7}}, function(value, position)
+        trace[#trace + 1] = value .. ':' .. position
+        return value + position
+      end)
+      assert(result == 21)
+      local actual = table.concat(trace, ',')
+      assert(actual == '2:1,5:2,7:5,22:-1')
+      return actual
+    "#,
+    &[],
+  )
+}
+
+#[test]
 fn table_scopes_follow_the_next_register_allocation() -> Result<()> {
   let exercise = r#"
     local trace = {}

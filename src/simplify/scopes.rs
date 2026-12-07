@@ -529,9 +529,6 @@ fn preserves_declaration_frame(
           to.len() == values.len()
             && match values.get(index) {
               Some(Reg(src)) => *src >= end,
-              // The iterator's controls already occupy the slots above
-              // this local. A scalar literal can be written in place.
-              Some(K(_) | Bool(_) | Nil) => inside_iterator && to.len() == 1,
               // GETTABLE can update an active local directly when its
               // operands already occupy registers or constant slots.
               Some(Field(table, key)) if try_capture_scopes => {
@@ -539,7 +536,9 @@ fn preserves_declaration_frame(
                   && matches!(table.as_ref(), Reg(_) | RetainedLocal(_))
                   && matches!(key.as_ref(), Reg(_) | RetainedLocal(_) | K(_))
               }
-              _ => false,
+              // Iterator controls already occupy the slots above this
+              // local. An update can target the active binding directly.
+              _ => inside_iterator && to.len() == 1,
             }
         }
         _ => above(target),
@@ -1216,7 +1215,114 @@ pub(crate) fn restore_literal_initializers(body: &mut [Stmt]) {
   }
 }
 
-pub(super) fn scope_before_slot_reuse(body: &mut Vec<Stmt>, occupied: Live) {
+struct PlanFrameScopeExit {
+  base: usize,
+  live_after: Live,
+  roundtrip: bool,
+}
+
+struct FrameScopeExit {
+  start: usize,
+  enclosing: Live,
+}
+
+impl Plan<(&[Stmt], &[Live])> for PlanFrameScopeExit {
+  type Output = Option<FrameScopeExit>;
+
+  fn plan(&self, (prefix, occupied_before): (&[Stmt], &[Live])) -> Self::Output {
+    let slot = bit(self.base);
+    let reused = !Live::below(self.base);
+    if self.live_after & reused != Live::EMPTY || occupied_before.first()?.contains(self.base) {
+      return None;
+    }
+    let start = occupied_before
+      .partition_point(|earlier| !earlier.contains(self.base))
+      .checked_sub(1)?;
+    let enclosing = self.live_after & !occupied_before[start];
+    if self.roundtrip && enclosing != Live::EMPTY {
+      return None;
+    }
+    let (initializer, uses) = prefix[start..].split_first()?;
+    let Stmt::Set(_, values) = initializer else {
+      return None;
+    };
+    let owns_slot = match values.as_slice() {
+      [Table { base, .. }] => *base == self.base,
+      [Nil | Bool(_) | K(_)] => uses.iter().any(|stmt| {
+        matches!(stmt, Stmt::For(first, ..) | Stmt::Each(first, ..) if *first > self.base + 3)
+      }),
+      _ => false,
+    };
+    if initializer.local_initializer() != Some(slot) || !owns_slot {
+      return None;
+    }
+    // The declaration owns the slot until the first later allocation there.
+    // Keep all intervening users together, including loops and calls.
+    (uses
+      .iter()
+      .all(|stmt| preserves_declaration_frame(stmt, slot, self.base + 1, false, false))
+      && captures(uses) & reused == Live::EMPTY
+      && before(&prefix[start..], Live::EMPTY, Live::ALL) & reused == Live::EMPTY)
+      .then_some(FrameScopeExit { start, enclosing })
+  }
+}
+
+fn adjacent_scope_start(body: &[Stmt], index: usize, base: usize, live: Live) -> Option<usize> {
+  let slot = bit(base);
+  match &body[index] {
+    stmt if stmt.table_destination() == Some(base) && stmt.local_initializer() == Some(slot) => {
+      Some(index)
+    }
+    Stmt::Set(_, from)
+      if body[index].local_initializer() == Some(slot)
+        && matches!(from.as_slice(), [Binary("and" | "or", ..)]) =>
+    {
+      Some(index)
+    }
+    Stmt::If(test, ..) if choice_tests_register(test, base) => {
+      index.checked_sub(1).filter(|&start| {
+        body[start].local_initializer() == Some(slot)
+          && matches!(&body[start], Stmt::Set(_, values)
+        if matches!(values.as_slice(), [Call(..) | Method(..) | Field(..)]))
+      })
+    }
+    Stmt::Call {
+      base: call,
+      expression,
+    } if *call > base && expression.reads().contains(base) => {
+      index.checked_sub(1).filter(|&start| {
+        body[start].local_initializer() == Some(slot)
+          && matches!(&body[start], Stmt::Set(_, values)
+          if matches!(values.as_slice(), [Call(_, _, initial) | Method(_, _, _, initial)]
+            if *initial == base))
+      })
+    }
+    Stmt::Set(targets, _)
+      if live & !Live::below(base) == Live::EMPTY
+        && matches!(targets.as_slice(), [Field(receiver, _)]
+        if matches!(&**receiver, Reg(r) | RetainedLocal(r) if *r == base)) =>
+    {
+      // Constructor writes have already folded into the initializer.
+      // A separate store can be the final use of a block-local table.
+      body[..index]
+        .iter()
+        .rposition(|stmt| {
+          !matches!(stmt, Stmt::Set(..) | Stmt::Call { .. })
+            || !live_in(stmt, slot, Live::EMPTY).contains(base)
+        })
+        .filter(|&start| {
+          body[start].table_destination() == Some(base)
+            && body[start].local_initializer() == Some(slot)
+            && captures(&body[start..=index]) & !Live::below(base) == Live::EMPTY
+            && before(&body[start..=index], Live::EMPTY, Live::EMPTY) & !Live::below(base)
+              == Live::EMPTY
+        })
+    }
+    _ => None,
+  }
+}
+
+pub(super) fn scope_before_slot_reuse(body: &mut Vec<Stmt>, occupied: Live, roundtrip: bool) {
   let mut earlier = occupied;
   let occupied_before: Vec<_> = body
     .iter()
@@ -1233,66 +1339,34 @@ pub(super) fn scope_before_slot_reuse(body: &mut Vec<Stmt>, occupied: Live) {
     index -= 1;
     if let Some(base) = next_base {
       let slot = bit(base);
-      let start = match &body[index] {
-        stmt
-          if stmt.table_destination() == Some(base) && stmt.local_initializer() == Some(slot) =>
-        {
-          Some(index)
-        }
-        Stmt::Set(_, from)
-          if body[index].local_initializer() == Some(slot)
-            && matches!(from.as_slice(), [Binary("and" | "or", ..)]) =>
-        {
-          Some(index)
-        }
-        Stmt::If(test, ..) if choice_tests_register(test, base) => {
-          index.checked_sub(1).filter(|&start| {
-            body[start].local_initializer() == Some(slot)
-              && matches!(&body[start], Stmt::Set(_, values)
-              if matches!(values.as_slice(), [Call(..) | Method(..) | Field(..)]))
+      let scope = PlanFrameScopeExit {
+        base,
+        live_after: live,
+        roundtrip,
+      }
+      .plan((&body[..=index], &occupied_before[..=index]));
+      let scope = scope.or_else(|| {
+        roundtrip
+          .then(|| adjacent_scope_start(body, index, base, live))
+          .flatten()
+          .map(|start| FrameScopeExit {
+            start,
+            enclosing: Live::EMPTY,
           })
-        }
-        Stmt::Call {
-          base: call,
-          expression,
-        } if *call > base && expression.reads().contains(base) => {
-          index.checked_sub(1).filter(|&start| {
-            body[start].local_initializer() == Some(slot)
-              && matches!(&body[start], Stmt::Set(_, values)
-                if matches!(values.as_slice(), [Call(_, _, initial) | Method(_, _, _, initial)]
-                  if *initial == base))
-          })
-        }
-        Stmt::Set(targets, _)
-          if live & !Live::below(base) == Live::EMPTY
-            && matches!(targets.as_slice(), [Field(receiver, _)]
-              if matches!(&**receiver, Reg(r) | RetainedLocal(r) if *r == base)) =>
-        {
-          // Constructor writes have already folded into the initializer.
-          // A separate store can be the final use of a block-local table.
-          body[..index]
-            .iter()
-            .rposition(|stmt| {
-              !matches!(stmt, Stmt::Set(..) | Stmt::Call { .. })
-                || !live_in(stmt, slot, Live::EMPTY).contains(base)
-            })
-            .filter(|&start| {
-              body[start].table_destination() == Some(base)
-                && body[start].local_initializer() == Some(slot)
-                && captures(&body[start..=index]) & !Live::below(base) == Live::EMPTY
-                && before(&body[start..=index], Live::EMPTY, Live::EMPTY) & !Live::below(base)
-                  == Live::EMPTY
-            })
-        }
-        _ => None,
-      };
-      if let Some(start) =
-        start.filter(|&start| (occupied_before[start] | live) & slot == Live::EMPTY)
+      });
+      if let Some(FrameScopeExit { start, enclosing }) =
+        scope.filter(|scope| (occupied_before[scope.start] | live) & slot == Live::EMPTY)
       {
         // The following statement starts its temporaries in this slot.
         // End the binding's lexical scope before that reuse.
         let scope = body.drain(start..=index).collect();
         body.insert(start, Stmt::locals(slot, scope));
+        if enclosing != Live::EMPTY {
+          // Readable mode can discard an earlier nil initializer. Put
+          // that binding outside the recovered scope when it lives on.
+          let rest = body.split_off(start);
+          body.push(Stmt::locals(enclosing, rest));
+        }
         index = start;
       }
     }
