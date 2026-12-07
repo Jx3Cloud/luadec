@@ -166,6 +166,66 @@ fn recovers_while_branches_that_jump_back_to_the_same_test() -> Result<()> {
 }
 
 #[test]
+fn retains_a_while_latch_after_a_threaded_break() -> Result<()> {
+  let sample = r#"
+    function Scan(active, limit, note)
+      local i = 0
+      while true do
+        note(i)
+        if active then return i, 'active' end
+        if i == 2 then return i, 'finished' end
+        i = i + 1
+        if i > limit then break end
+      end
+      return i, 'limit'
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(i) trace[#trace + 1] = i end
+    for _, args in ipairs({{true, 0}, {false, 0}, {false, 3}}) do
+      local i, why = Scan(args[1], args[2], note)
+      trace[#trace + 1] = i .. ':' .. why
+    end
+    return table.concat(trace, ',')
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &["while true do", "break"])
+}
+
+#[test]
+fn retains_else_break_after_a_nested_loop() -> Result<()> {
+  let sample = r#"
+    function Scan(root)
+      local out = {}
+      local row = 1
+      while true do
+        local item = root:lookup(row)
+        if item then
+          local count = 0
+          while item do
+            count = count + 1
+            item = item.next
+          end
+          out[row] = count
+        else
+          break
+        end
+        row = row + 1
+      end
+      return table.concat(out, ',')
+    end
+  "#;
+  let exercise = r#"
+    local rows = {{next = {}}, {}}
+    local function lookup(self, row) return rows[row] end
+    return Scan({lookup = lookup}) .. ':' .. Scan({lookup = function() end})
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &["while true do", "else\n      break"])
+}
+
+#[test]
 fn preserves_guard_bindings_across_allocations_on_the_continuing_edge() -> Result<()> {
   let exercise = r#"
     local trace = {}

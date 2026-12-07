@@ -217,6 +217,11 @@ impl Lift<'_> {
   }
 
   fn raise_loop_at(&mut self, entry: usize, end: usize, depth: usize) -> Option<(Stmt, usize)> {
+    if let Some(latch) = self.retained_while_latch(entry, end) {
+      if let Some(stmt) = self.try_lift_loop(|lift| lift.lift_while_latch(entry, latch, depth)) {
+        return Some((stmt, latch + 1));
+      }
+    }
     let count = self.loop_regions.get(&entry)?.len();
     for index in 0..count {
       let plan = &self.loop_regions[&entry][index];
@@ -229,6 +234,23 @@ impl Lift<'_> {
       }
     }
     None
+  }
+
+  fn retained_while_latch(&self, head: usize, end: usize) -> Option<usize> {
+    // Lua threads the failed break test back to the loop head and keeps
+    // the unconditional latch after the break, even with no incoming edge.
+    let latch = *self.loop_headers().get(&head)?;
+    let test_jump = latch.checked_sub(2)?;
+    (self.optimization == OptimizationLevel::Roundtrip
+      && latch < end
+      && head < test_jump
+      && self.unconditional_back_edge(latch) == Some(head)
+      && self.has_latch_test(test_jump)
+      && self.target(test_jump) == Some(head)
+      && self.is_jump(latch - 1)
+      && self.target(latch - 1) == Some(latch + 1)
+      && !self.has_external_entry(head, latch + 1))
+    .then_some(latch)
   }
 
   pub(super) fn iterator_continuation(&self, entry: usize) -> Option<usize> {
@@ -382,14 +404,46 @@ impl Lift<'_> {
           .map(|(predicate, _)| predicate)
       }
     })?;
-    let setup = self.complete_loop_range(region.entry, first, depth, region.continuation)?;
+    let mut setup = self.complete_loop_range(region.entry, first, depth, region.continuation)?;
     if has_free_break(&setup) {
       return None;
+    }
+    if let Some((yes, rest)) = self.while_else_break(&region, depth) {
+      setup.push(Stmt::If(condition, yes, vec![Stmt::Break]));
+      setup.extend(rest);
+      let scope =
+        self.conditional_scope(&mut setup, region.entry, region.latch, region.continuation);
+      return Some(Stmt::While(Vec::new(), Expr::Bool(true), setup, scope));
     }
     let mut body =
       self.complete_loop_range(region.body, region.latch, depth, region.continuation)?;
     let scope = self.conditional_scope(&mut body, region.entry, region.latch, region.continuation);
     Some(Stmt::While(setup, condition, body, scope))
+  }
+
+  fn while_else_break(
+    &mut self,
+    region: &WhileRegion,
+    depth: usize,
+  ) -> Option<(Vec<Stmt>, Vec<Stmt>)> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    // A retained else break identifies an if in the loop body, even
+    // when the failed entry test jumps straight to the enclosing exit.
+    let budget = self.graph_budget;
+    let (join, yes) = self.terminal_else_break(
+      region.body,
+      region.latch,
+      region.continuation,
+      depth + 1,
+      |target| target,
+    )?;
+    if let Some(rest) = self.complete_loop_range(join, region.latch, depth, region.continuation) {
+      return Some((yes, rest));
+    }
+    self.graph_budget = budget;
+    None
   }
 
   fn complete_loop_range(

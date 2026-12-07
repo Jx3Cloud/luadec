@@ -305,6 +305,20 @@ impl Lift<'_> {
       predicate,
     };
     let fall = test.fallthrough();
+    // The failed test restarts the loop directly. The fallthrough break
+    // still precedes the unconditional latch emitted by `while true`.
+    if self.optimization == OptimizationLevel::Roundtrip
+      && loop_exit == Some(fall + 2)
+      && fall + 1 <= end
+      && self.unconditional_back_edge(fall + 1) == Some(raw_jump)
+      && matches!(self.ins(fall), Some((22, ..)))
+      && self.target(fall) == loop_exit
+    {
+      return Some(BranchStep::plain(
+        fall + 1,
+        Stmt::If(test.predicate, vec![Stmt::Break], Vec::new()),
+      ));
+    }
     if jump > end {
       return self.lift_conditional_break(test, bounds);
     }
