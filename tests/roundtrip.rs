@@ -2179,6 +2179,105 @@ fn reserves_nil_locals_below_a_series_of_closures() -> Result<()> {
 }
 
 #[test]
+fn preserves_nil_slots_between_captured_bindings() -> Result<()> {
+  let sample = r#"
+    function Setup()
+      Prepare()
+      local first, unused, last
+      function Read()
+        return first, last
+      end
+      function Write(a, b)
+        first, last = a, b
+      end
+    end
+  "#;
+  let exercise = r#"
+    local prepared = 0
+    function Prepare() prepared = prepared + 1 end
+    Setup()
+    local first, last = Read()
+    assert(prepared == 1 and first == nil and last == nil)
+    Write(17, false)
+    first, last = Read()
+    assert(first == 17 and last == false)
+    Write(nil, 42)
+    first, last = Read()
+    assert(first == nil and last == 42)
+    return last
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_nil_slots_below_a_discarded_call_frame() -> Result<()> {
+  let exercise = r#"
+    local trace, panel = {}, {}
+    local function record(message) trace[#trace + 1] = message end
+    function panel:GetRowCount() return 3 end
+    function panel:Clear(count, sentinel)
+      assert(self == panel and (count == nil or count == 2) and sentinel == nil)
+      record("clear:" .. tostring(count))
+    end
+    function panel:Append(card)
+      record(card.name)
+      return {Show = function(self, visible) record(self.index .. ":" .. tostring(visible)) end}
+    end
+    function panel:Format() record("format") end
+    function panel:Send(...)
+      local a, b = ...
+      assert(select('#', ...) == 2 and a == nil and b == nil)
+      record("send")
+    end
+    local function clear(target, count, sentinel) target:Clear(count, sentinel) end
+    local enabled = true
+    local source = {
+      Lookup = function() return panel end,
+      Items = function() return {{name = "one", match = enabled}, {name = "two"}} end,
+    }
+    assert(Show(source, clear) == 2)
+    enabled = false
+    assert(Show(source, clear) == 2)
+    return table.concat(trace, ",")
+  "#;
+  for call in [
+    "panel:Clear()",
+    "panel:Clear(count, nil)",
+    "clear(panel, count, nil)",
+  ] {
+    let sample = format!(
+      r#"
+        function Show(source, clear)
+          local panel = source:Lookup()
+          local count = panel:GetRowCount() - 1
+          local selected, unused, target
+          {call}
+          local cards = source:Items()
+          local length = #cards
+          for index = 1, length do
+            local card = cards[index]
+            selected = panel:Append(card)
+            selected.index = index
+            if card.match then
+              target = selected
+              target:Show(false)
+            end
+          end
+          panel:Format()
+          if target then target:Show(true) end
+          panel:Send(nil, nil)
+          return count
+        end
+      "#
+    );
+    check(&sample, exercise, &[])?;
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+  }
+  Ok(())
+}
+
+#[test]
 fn recovers_parallel_field_stores_before_a_method_reuses_the_frame() -> Result<()> {
   let sample = r#"
     local target

@@ -1,5 +1,8 @@
 //! Preserve bindings whose register slots affect subsequent allocations.
-use super::frames::{AnalyzeDeadInitializerFrame, AnalyzeFrameFrontier, AnalyzeGuardedScalarFrame};
+use super::frames::{
+  AnalyzeDeadInitializerFrame, AnalyzeFrameFrontier, AnalyzeGuardedScalarFrame,
+  AnalyzeNilStatementFrame,
+};
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
 use crate::bytecode::{
   Arity, BlockInstruction, Exit, Operand, Operation, RegisterValue, Store, Test,
@@ -452,6 +455,7 @@ impl Lift<'_> {
       .analyze((self, &[next]))
         == Some(last + 1);
     reserves_frame
+      || (AnalyzeNilStatementFrame { end }).analyze((self, pc, base..last + 1))
       || base < last
         && (self.call_reassigns_nil_group(pc, end, base, last)
           || self.field_store_reuses_slot_above_nil_group(pc, end, base, last))

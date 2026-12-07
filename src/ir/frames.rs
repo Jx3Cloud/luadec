@@ -1,11 +1,12 @@
 //! Find the first operand frame reached along forward control-flow paths.
 
 use super::Lift;
-use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, RegisterValue};
+use crate::bytecode::{Arity, BlockInstruction, Capture, Exit, Operation, RegisterValue, Store};
 use crate::pass::Analyze;
-use crate::registers::Registers;
+use crate::registers::{range, Registers};
 use crate::source::OptimizationLevel;
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 pub(super) struct AnalyzeFrameFrontier {
   pub reserved: usize,
@@ -14,6 +15,81 @@ pub(super) struct AnalyzeFrameFrontier {
 
 pub(super) struct AnalyzeInitializerFrame {
   pub end: usize,
+}
+
+pub(super) struct AnalyzeNilStatementFrame {
+  pub end: usize,
+}
+
+impl Analyze<(&Lift<'_>, usize, Range<usize>)> for AnalyzeNilStatementFrame {
+  type Facts = bool;
+
+  fn analyze(&self, (lift, clear, slots): (&Lift<'_>, usize, Range<usize>)) -> bool {
+    let base = slots.end;
+    if slots.len() < 2 || lift.captured_at(clear) & range(slots.start, base) != Registers::EMPTY {
+      return false;
+    }
+    let Ok(frame) = lift.graph.lift(clear + 1) else {
+      return false;
+    };
+    // The next statement starts above the entire declaration. Its
+    // allocation still needs the slots whose nil values are unused.
+    let following = match frame.operation {
+      Operation::Closure {
+        target, bindings, ..
+      } if target == base => {
+        let captures_local = bindings.iter().any(
+          |binding| matches!(binding, Ok(Capture::Local(register)) if slots.contains(&register)),
+        );
+        let store = lift.graph.lift(frame.end).ok().filter(|store| {
+          matches!(store.operation, Operation::Store(Store::Global { source, .. } | Store::Upvalue { source, .. }) if source == base)
+        });
+        store.filter(|_| captures_local).map(|store| store.end)
+      }
+      Operation::Method { destination, .. } if destination == base => {
+        discarded_call_end(lift, frame.end, self.end, base, 1)
+      }
+      Operation::Load {
+        destination,
+        value: RegisterValue::Global(_) | RegisterValue::Upvalue(_) | RegisterValue::Copy(_),
+      } if destination == base => discarded_call_end(lift, frame.end, self.end, base, 0),
+      _ => None,
+    };
+    following.is_some_and(|next| next <= self.end && !lift.has_external_entry(clear, next))
+  }
+}
+
+fn discarded_call_end(
+  lift: &Lift<'_>,
+  start: usize,
+  end: usize,
+  base: usize,
+  receiver_slots: usize,
+) -> Option<usize> {
+  let mut top = base + 1 + receiver_slots;
+  let mut pc = start;
+  while pc < end.min(start + 32) {
+    let instruction = lift.graph.lift(pc).ok()?;
+    match (instruction.operation, instruction.exit) {
+      (Operation::Load { destination, .. }, Exit::Next) if destination == top => top += 1,
+      (Operation::Clear { first, last }, Exit::Next) if first == top && last >= first => {
+        top = last + 1;
+      }
+      (
+        Operation::Call {
+          callee,
+          arguments,
+          results: Arity::Fixed(0),
+        },
+        Exit::Next,
+      ) if callee == base && arguments.count == Arity::Fixed(top - base - 1) => {
+        return Some(instruction.end);
+      }
+      _ => return None,
+    }
+    pc = instruction.end;
+  }
+  None
 }
 
 pub(super) struct AnalyzeGuardedScalarFrame {
