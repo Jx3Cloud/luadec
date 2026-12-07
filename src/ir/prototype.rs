@@ -1,11 +1,11 @@
 //! Lift a function and its children, then recover lexical scope and entry locals.
 
 use super::{closed_slots, global_name, names, Expr, Lift, Node, Stmt};
-use crate::bytecode::{fields, InstructionGraph, Operation, RegisterValue, Store};
+use crate::bytecode::{fields, Arity, InstructionGraph, Operation, RegisterValue, Store, Values};
 use crate::func::Function;
 use crate::pass::{Analyze, Transform};
 use crate::registers::{range, slot, Registers};
-use crate::simplify::PropagateInitialNil;
+use crate::simplify::{PropagateInitialNil, RecoverCloseScopes, ScopeTerminalCaptures};
 use crate::source::OptimizationLevel;
 use crate::structure::{AnalyzeLoopRegions, ControlFlowGraph};
 use std::collections::{HashMap, HashSet};
@@ -265,19 +265,21 @@ impl PrototypeLayout {
     if lift.all_captures != Registers::EMPTY && has_explicit_close {
       let parameters = Registers::below(self.incoming);
       // Trim nested close scopes only after locating their local declarations.
-      if matches!(f.code.as_slice(), [.., inner, outer, ret]
-        if matches!((fields(*inner), fields(*outer), fields(*ret)),
-          ((35, nested, ..), (35, enclosing, ..), (30, _, 1, _, _)) if nested > enclosing))
-      {
-        crate::simplify::scope_terminal_captures(body, parameters, &f.constants, self.optimization);
+      if ends_with_nested_closes(lift) {
+        ScopeTerminalCaptures {
+          incoming: parameters,
+          constants: &f.constants,
+          optimization: self.optimization,
+        }
+        .apply(body.as_mut_slice());
       }
-      crate::simplify::recover_close_scopes(
-        body,
-        parameters,
-        &f.constants,
-        self.optimization,
-        self.capture_scopes,
-      );
+      RecoverCloseScopes {
+        incoming: parameters,
+        constants: &f.constants,
+        optimization: self.optimization,
+        try_capture_scopes: self.capture_scopes,
+      }
+      .apply(body);
     }
     let (shadows, mut cells) = body
       .iter()
@@ -334,12 +336,12 @@ impl PrototypeLayout {
     // Close trimming can already have put a capture inside a lexical
     // scope. A sibling arm is free to reuse that register.
     let unscoped_captures = crate::simplify::captures(body);
-    let branch_captures = crate::simplify::scope_terminal_captures(
-      body,
-      Registers::below(incoming),
-      &f.constants,
+    let branch_captures = ScopeTerminalCaptures {
+      incoming: Registers::below(incoming),
+      constants: &f.constants,
       optimization,
-    );
+    }
+    .apply(body.as_mut_slice());
     let count = unused_entry_locals(f, body, incoming, optimization);
     let initial = body.drain(..count).collect::<Vec<_>>();
     crate::simplify::block(
@@ -361,8 +363,27 @@ impl PrototypeLayout {
     .apply(body);
     let outer =
       Registers::below(incoming) | (unscoped_captures & !branch_captures) | cells | returned_local;
-    reservations::recover(lift, body, incoming, outer);
+    let reserved = reservations::AnalyzeNilReservations { lift, incoming }.analyze(body.as_slice());
+    reservations::RecoverDeclarations { lift, outer }.apply((body, reserved));
   }
+}
+
+fn ends_with_nested_closes(lift: &Lift<'_>) -> bool {
+  let Some(start) = lift.f.code.len().checked_sub(3) else {
+    return false;
+  };
+  let operation = |pc| {
+    lift
+      .graph
+      .lift(pc)
+      .ok()
+      .map(|instruction| instruction.operation)
+  };
+  matches!(
+    (operation(start), operation(start + 1), operation(start + 2)),
+    (Some(Operation::Close(nested)), Some(Operation::Close(enclosing)),
+      Some(Operation::Return(Values { count: Arity::Fixed(0), .. }))) if nested > enclosing
+  )
 }
 
 fn scope_locals_before_tail_call(f: &Function, body: &mut Vec<Stmt>, entry: &mut Registers) {

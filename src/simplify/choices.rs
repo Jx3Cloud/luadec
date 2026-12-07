@@ -1,68 +1,79 @@
 //! Fold branches into value expressions when the selected value and return arity are preserved.
 use crate::ir::{binary, boolean, negate, Expr, Stmt, UnaryOp};
+use crate::pass::{Plan, Transform};
 use crate::registers::{slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
 use Expr::*;
 
 // Recover lazy value expressions while retaining explicit scalar assignments.
-pub(super) fn value_choice(
-  test: &Expr,
-  yes: &[Stmt],
-  no: &[Stmt],
-  pins: Live,
-  parameters: Live,
-  optimization: OptimizationLevel,
-) -> Option<Stmt> {
-  fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
-    let [Stmt::Set(to, values)] = arm else {
-      return None;
+pub(super) struct PlanAssignedChoice {
+  pub pins: Live,
+  pub parameters: Live,
+  pub optimization: OptimizationLevel,
+}
+
+impl Plan<(&Expr, &[Stmt], &[Stmt])> for PlanAssignedChoice {
+  type Output = Option<Stmt>;
+
+  fn plan(&self, (test, yes, no): (&Expr, &[Stmt], &[Stmt])) -> Self::Output {
+    let Self {
+      pins,
+      parameters,
+      optimization,
+    } = *self;
+    fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
+      let [Stmt::Set(to, values)] = arm else {
+        return None;
+      };
+      let ([Reg(dst)], [value]) = (&to[..], &values[..]) else {
+        return None;
+      };
+      Some((*dst, value))
+    }
+    let (dst, yes) = assignment(yes)?;
+    let unchanged = Reg(dst);
+    let keeps_dst = no.is_empty();
+    let no = match assignment(no) {
+      Some((other, value)) if other == dst => value,
+      // A test of a different register followed by a copy is an explicit
+      // branch. Folding it would introduce a TESTSET for the destination.
+      None if keeps_dst && test.reads().contains(dst) && pins & bit(dst) == Live::EMPTY => {
+        &unchanged
+      }
+      _ => return None,
     };
-    let ([Reg(dst)], [value]) = (&to[..], &values[..]) else {
-      return None;
-    };
-    Some((*dst, value))
-  }
-  let (dst, yes) = assignment(yes)?;
-  let unchanged = Reg(dst);
-  let keeps_dst = no.is_empty();
-  let no = match assignment(no) {
-    Some((other, value)) if other == dst => value,
-    // A test of a different register followed by a copy is an explicit
-    // branch. Folding it would introduce a TESTSET for the destination.
-    None if keeps_dst && test.reads().contains(dst) && pins & bit(dst) == Live::EMPTY => &unchanged,
-    _ => return None,
-  };
-  // A fallback built above the destination was assigned to an existing local.
-  if optimization == OptimizationLevel::Roundtrip
-    && keeps_dst
-    && !parameters.contains(dst)
-    && matches!(yes, Table { base, .. } if *base > dst)
-  {
-    return None;
-  }
-  let value = if let Some(value) = retained_value(test, yes, no) {
-    value
-  } else if keeps_dst
-    || optimization == OptimizationLevel::Roundtrip && matches!((yes, no), (Bool(_), Bool(_)))
-  {
-    return None;
-  } else if let Some(value) = boolean_choice(test, yes, no) {
-    value
-  } else if matches!(yes, Table { .. } | Closure { .. }) {
+    // A fallback built above the destination was assigned to an existing local.
     if optimization == OptimizationLevel::Roundtrip
-      && matches!((yes, no), (Table { base: left, .. }, Table { base: right, .. })
-        if *left > dst && *right > dst)
+      && keeps_dst
+      && !parameters.contains(dst)
+      && matches!(yes, Table { base, .. } if *base > dst)
     {
-      // Folding the two assignments inserts a truth test for the first
-      // constructor and compiles it into the destination instead of a temporary.
       return None;
     }
-    // Constructors can reach this pass before they form a single operand.
-    binary("or", binary("and", test.clone(), yes.clone()), no.clone())
-  } else {
-    return None;
-  };
-  Some(Stmt::Set(vec![Reg(dst)], vec![value]))
+    let value = if let Some(value) = retained_value(test, yes, no) {
+      value
+    } else if keeps_dst
+      || optimization == OptimizationLevel::Roundtrip && matches!((yes, no), (Bool(_), Bool(_)))
+    {
+      return None;
+    } else if let Some(value) = boolean_choice(test, yes, no) {
+      value
+    } else if matches!(yes, Table { .. } | Closure { .. }) {
+      if optimization == OptimizationLevel::Roundtrip
+        && matches!((yes, no), (Table { base: left, .. }, Table { base: right, .. })
+          if *left > dst && *right > dst)
+      {
+        // Folding the two assignments inserts a truth test for the first
+        // constructor and compiles it into the destination instead of a temporary.
+        return None;
+      }
+      // Constructors can reach this pass before they form a single operand.
+      binary("or", binary("and", test.clone(), yes.clone()), no.clone())
+    } else {
+      return None;
+    };
+    Some(Stmt::Set(vec![Reg(dst)], vec![value]))
+  }
 }
 
 fn retained_value(test: &Expr, yes: &Expr, no: &Expr) -> Option<Expr> {
@@ -118,93 +129,113 @@ fn returned_value(arm: &[Stmt]) -> Option<&Expr> {
 // In a branch only truthiness is observed. This also holds for both sides
 // of a logical operator in that branch, but a comparison or call can observe
 // the operand's actual type, so stop there.
-fn simplify_test(test: &mut Expr) {
-  match test {
-    Unary(UnaryOp::Not, inner) => {
-      if let Unary(UnaryOp::Not, value) = &mut **inner {
-        *test = std::mem::replace(&mut **value, Nil);
-        simplify_test(test);
-      } else {
-        simplify_test(inner);
-      }
-    }
-    Binary("and" | "or", left, right, _) => {
-      simplify_test(left);
-      simplify_test(right);
-    }
-    _ => {}
-  }
-}
+struct NormalizeTest;
 
-pub(super) fn fold_returns(body: &mut Vec<Stmt>, fold_values: bool) {
-  for stmt in body.iter_mut() {
-    match stmt {
-      Stmt::If(test, yes, no) => {
-        simplify_test(test);
-        fold_returns(yes, fold_values);
-        fold_returns(no, fold_values);
-      }
-      Stmt::ElseIf(arms, tail) => {
-        for (test, arm) in arms {
-          simplify_test(test);
-          fold_returns(arm, fold_values);
+impl Transform<&mut Expr> for NormalizeTest {
+  type Output = ();
+
+  fn apply(&self, test: &mut Expr) {
+    match test {
+      Unary(UnaryOp::Not, inner) => {
+        if let Unary(UnaryOp::Not, value) = &mut **inner {
+          *test = std::mem::replace(&mut **value, Nil);
+          self.apply(test);
+        } else {
+          self.apply(inner);
         }
-        fold_returns(tail, fold_values);
       }
-      Stmt::While(_, test, b, ..) | Stmt::Repeat(b, test, ..) => {
-        simplify_test(test);
-        fold_returns(b, fold_values);
-      }
-      Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Locals(_, b, ..) => {
-        fold_returns(b, fold_values)
+      Binary("and" | "or", left, right, _) => {
+        self.apply(left);
+        self.apply(right);
       }
       _ => {}
     }
   }
-  // Combining explicit returns may replace a TEST and branch with TESTSET.
-  if !fold_values {
-    return;
-  }
-  // Only a terminal branch can become a return statement in Lua source.
-  // Keep a long dispatcher as separate arms so the expression stays readable.
-  let mut following = body.pop_if(|s| matches!(s, Stmt::Return { .. }));
-  for _ in 0..2 {
-    let Some(stmt) = body.last_mut() else { break };
-    let (test, yes, no) = match stmt {
-      Stmt::If(test, yes, no) => (&*test, &*yes, &*no),
-      Stmt::ElseIf(arms, no) => {
-        let (test, yes) = arms.last().unwrap();
-        (test, yes, &*no)
+}
+
+pub(super) fn simplify_choices(body: &mut Vec<Stmt>, fold_values: bool) {
+  for stmt in body.iter_mut() {
+    match stmt {
+      Stmt::If(test, yes, no) => {
+        NormalizeTest.apply(test);
+        simplify_choices(yes, fold_values);
+        simplify_choices(no, fold_values);
       }
-      _ => break,
+      Stmt::ElseIf(arms, tail) => {
+        for (test, arm) in arms {
+          NormalizeTest.apply(test);
+          simplify_choices(arm, fold_values);
+        }
+        simplify_choices(tail, fold_values);
+      }
+      Stmt::While(_, test, b, ..) | Stmt::Repeat(b, test, ..) => {
+        NormalizeTest.apply(test);
+        simplify_choices(b, fold_values);
+      }
+      Stmt::For(_, _, b, _) | Stmt::Each(_, _, _, b, _) | Stmt::Locals(_, b, ..) => {
+        simplify_choices(b, fold_values)
+      }
+      _ => {}
+    }
+  }
+  // Folding these returns can replace a TEST and branch with TESTSET.
+  if fold_values {
+    FoldTerminalReturns.apply(body);
+  }
+}
+
+struct FoldTerminalReturns;
+
+impl Transform<&mut Vec<Stmt>> for FoldTerminalReturns {
+  type Output = ();
+
+  fn apply(&self, body: &mut Vec<Stmt>) {
+    // Only a terminal branch can become a return statement in Lua source.
+    // Keep a long dispatcher as separate arms so the expression stays readable.
+    let mut following = body.pop_if(|s| matches!(s, Stmt::Return { .. }));
+    for _ in 0..2 {
+      let Some(stmt) = body.last_mut() else { break };
+      let Some(result) = PlanTerminalReturn.plan((&*stmt, following.as_slice())) else {
+        break;
+      };
+      if let Stmt::ElseIf(arms, tail) = stmt {
+        if arms.len() > 1 {
+          arms.pop();
+          *tail = vec![result];
+          // Earlier arms can still fall through to the following statement.
+          continue;
+        }
+      }
+      body.pop();
+      following = Some(result);
+    }
+    body.extend(following);
+  }
+}
+
+struct PlanTerminalReturn;
+
+impl Plan<(&Stmt, &[Stmt])> for PlanTerminalReturn {
+  type Output = Option<Stmt>;
+
+  fn plan(&self, (statement, following): (&Stmt, &[Stmt])) -> Self::Output {
+    let (test, yes, no) = match statement {
+      Stmt::If(test, yes, no) => (test, yes, no),
+      Stmt::ElseIf(arms, no) => {
+        let (test, yes) = arms.last()?;
+        (test, yes, no)
+      }
+      _ => return None,
     };
-    let no = if no.is_empty() {
-      following.as_slice()
-    } else {
-      no
-    };
-    let (Some(yes), Some(no)) = (returned_value(yes), returned_value(no)) else {
-      break;
-    };
-    // Separate Boolean returns encode control flow. Only combine the
-    // arms when short-circuiting preserves the tested value itself.
-    let Some(value) = retained_value(test, yes, no) else {
-      break;
-    };
-    let result = Stmt::Return {
+    let no = if no.is_empty() { following } else { no };
+    let yes = returned_value(yes)?;
+    let no = returned_value(no)?;
+    // Separate boolean returns encode control flow. Only combine the arms
+    // when short-circuiting preserves the tested value itself.
+    let value = retained_value(test, yes, no)?;
+    Some(Stmt::Return {
       base: None,
       values: vec![value],
-    };
-    if let Stmt::ElseIf(arms, tail) = stmt {
-      if arms.len() > 1 {
-        arms.pop();
-        *tail = vec![result];
-        // Earlier arms can still fall through to the following statement.
-        continue;
-      }
-    }
-    body.pop();
-    following = Some(result);
+    })
   }
-  body.extend(following);
 }

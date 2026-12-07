@@ -7,6 +7,7 @@ use super::{
 };
 use crate::func::Constant;
 use crate::ir::{CloseKind, Expr, IterationCaptures, LocalScopeEnd, Stmt};
+use crate::pass::{Plan, Transform};
 use crate::registers::{range, slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
 use Expr::*;
@@ -120,149 +121,215 @@ fn captured_method_setup(body: &[Stmt], captured: Live, used: Live) -> Option<us
 }
 
 // A private local captured by an arm at function exit cannot remain open in a sibling.
-pub(crate) fn scope_terminal_captures(
-  body: &mut [Stmt],
-  mut used: Live,
+pub(crate) struct ScopeTerminalCaptures<'a> {
+  pub incoming: Live,
+  pub constants: &'a [Constant],
+  pub optimization: OptimizationLevel,
+}
+
+impl Transform<&mut [Stmt]> for ScopeTerminalCaptures<'_> {
+  type Output = Live;
+
+  fn apply(&self, body: &mut [Stmt]) -> Self::Output {
+    let Self {
+      incoming: mut used,
+      constants,
+      optimization,
+    } = *self;
+    let mut scoped = Live::EMPTY;
+    let last_guard = if matches!(body.last(), Some(Stmt::Return { values, .. }) if values.is_empty())
+    {
+      body.len().checked_sub(2)
+    } else {
+      None
+    };
+    for (index, stmt) in body.iter_mut().enumerate() {
+      let ends_function = Some(index) == last_guard;
+      match stmt {
+        Stmt::If(test, yes, no) => {
+          let incoming = used | test.reads();
+          scoped |= scope_terminal_arm(yes, incoming, constants, optimization, ends_function)
+            | scope_terminal_arm(no, incoming, constants, optimization, ends_function);
+        }
+        Stmt::ElseIf(arms, tail) => {
+          let incoming = arms
+            .iter()
+            .fold(used, |live, (test, _)| live | test.reads());
+          for (_, arm) in arms {
+            scoped |= scope_terminal_arm(arm, incoming, constants, optimization, ends_function);
+          }
+          scoped |= scope_terminal_arm(tail, incoming, constants, optimization, ends_function);
+        }
+        _ => {}
+      }
+      used |= stmt.free_registers();
+    }
+    scoped & !captures(body)
+  }
+}
+
+fn scope_terminal_arm(
+  arm: &mut Vec<Stmt>,
+  incoming: Live,
   constants: &[Constant],
   optimization: OptimizationLevel,
+  ends_function: bool,
 ) -> Live {
-  fn scope(
-    arm: &mut Vec<Stmt>,
-    incoming: Live,
-    constants: &[Constant],
-    optimization: OptimizationLevel,
-    ends_function: bool,
-  ) -> Live {
-    if !ends_function && !matches!(arm.last(), Some(Stmt::Return { .. })) {
-      return Live::EMPTY;
+  if !ends_function && !matches!(arm.last(), Some(Stmt::Return { .. })) {
+    return Live::EMPTY;
+  }
+  if ends_function {
+    // An elseif is still a nested if here. Its arms also exit the function.
+    if let [Stmt::If(test, yes, no)] = arm.as_mut_slice() {
+      let incoming = incoming | test.reads();
+      return scope_terminal_arm(yes, incoming, constants, optimization, true)
+        | scope_terminal_arm(no, incoming, constants, optimization, true);
     }
-    if ends_function {
-      // An elseif is still a nested if here. Its arms also exit the function.
-      if let [Stmt::If(test, yes, no)] = arm.as_mut_slice() {
-        let incoming = incoming | test.reads();
-        return scope(yes, incoming, constants, optimization, true)
-          | scope(no, incoming, constants, optimization, true);
-      }
+  }
+  let captured = captures(arm);
+  if captured == Live::EMPTY {
+    return Live::EMPTY;
+  }
+  fold_terminal_call_setups(arm, incoming, captured, constants, optimization);
+  let plan = PlanTerminalBindings {
+    incoming,
+    captured,
+    ends_function,
+  }
+  .plan(arm);
+  plan.apply(arm)
+}
+
+fn fold_terminal_call_setups(
+  arm: &mut Vec<Stmt>,
+  incoming: Live,
+  captured: Live,
+  constants: &[Constant],
+  optimization: OptimizationLevel,
+) {
+  let mut used = incoming | before(arm, Live::EMPTY, Live::ALL);
+  let mut index = 0;
+  while index < arm.len() {
+    let method = arm
+      .get(index..index + 4)
+      .and_then(method_result_slots)
+      .filter(|&slots| slots & used == Live::EMPTY && slots & captured != Live::EMPTY)
+      .map(|_| 4);
+    let length = method
+      .or_else(|| call_argument_setup(&arm[index..], captured, used))
+      .or_else(|| captured_method_setup(&arm[index..], captured, used));
+    if let Some(length) = length {
+      // Fold the call before scoping locals that reuse its receiver or
+      // argument slots. Those temporaries precede the captured bindings.
+      let mut setup = arm.drain(index..index + length).collect();
+      block(
+        &mut setup,
+        constants,
+        Live::EMPTY,
+        used,
+        optimization,
+        false,
+        false,
+      );
+      arm.splice(index..index, setup);
     }
-    let captured = captures(arm);
-    if captured == Live::EMPTY {
-      return Live::EMPTY;
-    }
-    let mut used = incoming | before(arm, Live::EMPTY, Live::ALL);
-    let mut index = 0;
-    while index < arm.len() {
-      let method = arm
-        .get(index..index + 4)
-        .and_then(method_result_slots)
-        .filter(|&slots| slots & used == Live::EMPTY && slots & captured != Live::EMPTY)
-        .map(|_| 4);
-      let length = method
-        .or_else(|| call_argument_setup(&arm[index..], captured, used))
-        .or_else(|| captured_method_setup(&arm[index..], captured, used));
-      if let Some(length) = length {
-        // Fold the call before scoping locals that reuse its receiver or
-        // argument slots. Those temporaries precede the captured bindings.
-        let mut setup = arm.drain(index..index + length).collect();
-        block(
-          &mut setup,
-          constants,
-          Live::EMPTY,
-          used,
-          optimization,
-          false,
-          false,
-        );
-        arm.splice(index..index, setup);
-      }
-      used |= arm[index].free_registers();
-      index += 1;
-    }
-    let mut seen = incoming | before(arm, Live::EMPTY, Live::ALL);
+    used |= arm[index].free_registers();
+    index += 1;
+  }
+}
+
+struct PlanTerminalBindings {
+  incoming: Live,
+  captured: Live,
+  ends_function: bool,
+}
+
+struct TerminalBindings {
+  initializers: Vec<(usize, Live)>,
+  remove_trailing_close: bool,
+}
+
+impl Plan<&[Stmt]> for PlanTerminalBindings {
+  type Output = TerminalBindings;
+
+  fn plan(&self, arm: &[Stmt]) -> Self::Output {
+    let mut seen = self.incoming | before(arm, Live::EMPTY, Live::ALL);
     let initializers: Vec<_> = arm
       .iter()
       .enumerate()
       .filter_map(|(index, stmt)| {
         let fresh = stmt
           .local_initializer()
-          .filter(|slots| *slots & seen == Live::EMPTY && *slots & captured != Live::EMPTY);
+          .filter(|slots| *slots & seen == Live::EMPTY && *slots & self.captured != Live::EMPTY);
         seen |= stmt.free_registers();
         fresh.map(|slots| (index, slots))
       })
       .collect();
-    let mut scoped = Live::EMPTY;
-    if ends_function {
-      // The inferred nested blocks close these bindings at the end of the arm.
-      let inferred = initializers
-        .iter()
-        .fold(Live::EMPTY, |slots, (_, more)| slots | *more);
-      if matches!(arm.last(), Some(Stmt::Close { slots: closes, .. }) if *closes & !inferred == Live::EMPTY)
-      {
-        arm.pop();
-      }
+    // At function exit the inferred scopes can discharge the trailing CLOSE.
+    let inferred = initializers
+      .iter()
+      .fold(Live::EMPTY, |slots, (_, more)| slots | *more);
+    let remove_trailing_close = self.ends_function
+      && matches!(arm.last(), Some(Stmt::Close { slots, .. }) if *slots & !inferred == Live::EMPTY);
+    TerminalBindings {
+      initializers,
+      remove_trailing_close,
+    }
+  }
+}
+
+impl Transform<&mut Vec<Stmt>> for TerminalBindings {
+  type Output = Live;
+
+  fn apply(&self, arm: &mut Vec<Stmt>) -> Self::Output {
+    if self.remove_trailing_close {
+      arm.pop();
     }
     // Keep the whole initializer together, including any uncaptured results.
-    for (index, slots) in initializers.into_iter().rev() {
+    let mut scoped = Live::EMPTY;
+    for &(index, slots) in self.initializers.iter().rev() {
       let suffix = arm.split_off(index);
       arm.push(Stmt::locals(slots, suffix));
       scoped |= slots;
     }
     scoped
   }
-
-  let mut scoped = Live::EMPTY;
-  let last_guard = if matches!(body.last(), Some(Stmt::Return { values, .. }) if values.is_empty())
-  {
-    body.len().checked_sub(2)
-  } else {
-    None
-  };
-  for (index, stmt) in body.iter_mut().enumerate() {
-    let ends_function = Some(index) == last_guard;
-    match stmt {
-      Stmt::If(test, yes, no) => {
-        let incoming = used | test.reads();
-        scoped |= scope(yes, incoming, constants, optimization, ends_function)
-          | scope(no, incoming, constants, optimization, ends_function);
-      }
-      Stmt::ElseIf(arms, tail) => {
-        let incoming = arms
-          .iter()
-          .fold(used, |live, (test, _)| live | test.reads());
-        for (_, arm) in arms {
-          scoped |= scope(arm, incoming, constants, optimization, ends_function);
-        }
-        scoped |= scope(tail, incoming, constants, optimization, ends_function);
-      }
-      _ => {}
-    }
-    used |= stmt.free_registers();
-  }
-  scoped & !captures(body)
 }
 
-pub(crate) fn recover_close_scopes(
-  body: &mut Vec<Stmt>,
-  incoming: Live,
-  constants: &[Constant],
-  optimization: OptimizationLevel,
-  try_capture_scopes: bool,
-) {
-  let settings = Simplification {
-    try_capture_scopes,
-    ..Simplification::new(constants, Live::EMPTY, Live::EMPTY, optimization)
-  };
-  if try_capture_scopes {
-    fold_captured_calls(body, constants, Live::EMPTY);
-  }
-  trim_closes(body, Live::EMPTY, Live::EMPTY, None, &settings);
-  if optimization == OptimizationLevel::Roundtrip {
-    scope_closes(
-      body,
+pub(crate) struct RecoverCloseScopes<'a> {
+  pub incoming: Live,
+  pub constants: &'a [Constant],
+  pub optimization: OptimizationLevel,
+  pub try_capture_scopes: bool,
+}
+
+impl Transform<&mut Vec<Stmt>> for RecoverCloseScopes<'_> {
+  type Output = ();
+
+  fn apply(&self, body: &mut Vec<Stmt>) {
+    let Self {
       incoming,
-      Live::EMPTY,
-      ClosePosition::Function,
-      &settings,
-    );
+      constants,
+      optimization,
+      try_capture_scopes,
+    } = *self;
+    let settings = Simplification {
+      try_capture_scopes,
+      ..Simplification::new(constants, Live::EMPTY, Live::EMPTY, optimization)
+    };
+    if try_capture_scopes {
+      fold_captured_calls(body, constants, Live::EMPTY);
+    }
+    trim_closes(body, Live::EMPTY, Live::EMPTY, None, &settings);
+    if optimization == OptimizationLevel::Roundtrip {
+      scope_closes(
+        body,
+        incoming,
+        Live::EMPTY,
+        ClosePosition::Function,
+        &settings,
+      );
+    }
   }
 }
 

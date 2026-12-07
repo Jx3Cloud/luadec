@@ -26,7 +26,7 @@ use capture_setup::{capture_setup_start, fold_captured_calls, retain_surplus_ini
 pub(super) use captures::captures;
 use captures::{expression_captures, new_captures, operand_captures};
 use children::simplify_children;
-use choices::{fold_returns, value_choice};
+use choices::simplify_choices;
 pub(super) use constructors::constructor_frame;
 pub(super) use expressions::simplify_expr;
 pub(super) use initializers::{count_scoped_nil, scope_initializers, ScopeReservations};
@@ -34,13 +34,11 @@ pub(super) use liveness::before;
 use liveness::{closure_destination, live_in, reads, through};
 pub(super) use propagation::substitute;
 use propagation::{operands, substitute_with_cells};
-pub(super) use scopes::{
-  recover_close_scopes, restore_literal_initializers, scope_terminal_captures,
-};
+pub(super) use scopes::{restore_literal_initializers, RecoverCloseScopes, ScopeTerminalCaptures};
 
 use crate::func::Constant;
 use crate::ir::{Expr, Stmt};
-use crate::pass::Transform;
+use crate::pass::{Analyze, Transform};
 use crate::registers::{slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
 use Expr::*;
@@ -143,9 +141,9 @@ pub fn block(
       }
     }
   }
-  let plan = windows::WindowPlan::analyze(body, &settings);
+  let plan = windows::AnalyzeCaptureWindows.analyze((body.as_slice(), &settings));
   let split_long_block = plan.split_long_block;
-  plan.apply(body, &settings);
+  windows::SimplifyCaptureWindows.apply((plan, body, &settings));
   if split_long_block {
     // Once the nested values have been simplified, adjacent writes can
     // finish the outer constructor across the original window boundaries.
@@ -156,7 +154,7 @@ pub fn block(
     }
   }
   scopes::prune_unused_closes(body, cells);
-  fold_returns(body, optimization == OptimizationLevel::Readable);
+  simplify_choices(body, optimization == OptimizationLevel::Readable);
 }
 fn simplify_capture_scope(
   body: &mut Vec<Stmt>,

@@ -24,9 +24,9 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Open captures | Locals that an existing closure can observe at a bytecode position. | [Capture data flow](src/ir/flow.rs#L255) |
 | Statement origins | Bytecode ranges behind pending call operands, assignment setup, and unfinished table constructors. | [Statement origins](src/ir/origins.rs#L10) |
 | Structured liveness | Live registers at a statement boundary, including loop back edges and `break` continuations. The rewrite sweep maintains these facts for its suffix. | [Structured liveness](src/simplify/liveness.rs#L32) · [Suffix facts](src/simplify/suffix.rs#L7) |
-| Capture windows | Block cuts and protected slots for simplifying regions with different sets of open captures. | [Window analysis](src/simplify/windows.rs#L28) |
+| Capture windows | Block cuts and protected slots for simplifying regions with different sets of open captures. The rewrite consumes the analysis and carries liveness back from each window's exit. | [AnalyzeCaptureWindows](src/simplify/windows.rs#L28) · [SimplifyCaptureWindows](src/simplify/windows.rs#L78) |
 | Local allocation evidence | Whether a literal or nil initializer reserves space that a later call, guard, closure, or assignment expects. | [Lift-time initializer analysis](src/ir/local_layout.rs) · [Binding layout](src/simplify/binding_layout.rs) |
-| Nil and copied-result reservations | Enclosing slots reserved by nil clears and temporary groups fed by fixed call or vararg results. Used during declaration recovery. | [Prototype reservations](src/ir/prototype/reservations.rs) |
+| Nil and copied-result reservations | Enclosing slots reserved by nil clears and temporary groups fed by fixed call or vararg results. Used during declaration recovery. | [AnalyzeNilReservations](src/ir/prototype/reservations.rs#L16) |
 
 ## Lifting transforms
 
@@ -57,7 +57,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 
 | Transform | Input and result | Implementation |
 | --- | --- | --- |
-| Capture scope recovery | Group local declarations and their closing boundaries into lexical scopes. Carry a cell for bindings that require shared mutation across paths. | [Capture preparation](src/ir/prototype.rs#L241) · [Close scope recovery](src/simplify/scopes.rs#L243) |
+| Capture scope recovery | Group local declarations and their closing boundaries into lexical scopes. Plan the bindings that start in a terminal arm separately from wrapping their scopes. | [PlanTerminalBindings](src/simplify/scopes.rs#L241) · [RecoverCloseScopes](src/simplify/scopes.rs#L299) |
 | Captured call setup | Fold a prepared call in the window where its new capture and the operands that create it can be handled together. | [Captured calls](src/simplify/capture_setup.rs#L293) |
 | Staged assignment folding | Recover parallel field, indexed, or other staged stores in structured IR using live slots and operand order. | [PlanStagedAssignment](src/simplify/assignments.rs#L19) |
 | Record and list constructor folding | Merge compatible field stores and list batches into a table expression while preserving field order and captured reads. | [Constructor rewrites](src/simplify/constructors.rs#L11) |
@@ -66,11 +66,11 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Scalar substitution | Inline a temporary into its consumer when liveness, evaluation order, and captures allow the slot to be released. | [Scalar binding rewrite](src/simplify/bindings.rs) · [Propagation](src/simplify/propagation.rs) |
 | Unused scalar initializer removal | Discard a dead, inert binding when permitted by the profile. `-O3` allows additional removal of unused literal initializers. | [Scalar binding rewrite](src/simplify/bindings.rs) |
 | Expression simplification | Fold known truthiness, simplify selected negations, and recover a method call where receiver evaluation is preserved. | [Expression rewrites](src/simplify/expressions.rs#L35) |
-| Branch assignments to values | Replace eligible arms writing the same slot with a short-circuit or boolean expression that yields the same value on each path. | [Value choice](src/simplify/choices.rs#L8) |
-| Truthiness-only test cleanup | Remove double negation in positions that inspect only truthiness. Value-producing uses can still need boolean coercion. | [Test and return cleanup](src/simplify/choices.rs#L139) |
-| Terminal return folding | At `-O3`, fold eligible single-result return arms into one lazy expression when it yields the same selected value. | [Return folding](src/simplify/choices.rs#L139) |
+| Branch assignments to values | Replace eligible arms writing the same slot with a short-circuit or boolean expression that yields the same value on each path. | [PlanAssignedChoice](src/simplify/choices.rs#L9) |
+| Truthiness-only test cleanup | Remove double negation in positions that inspect only truthiness. Value-producing uses can still need boolean coercion. | [NormalizeTest](src/simplify/choices.rs#L132) |
+| Terminal return folding | At `-O3`, fold eligible single-result return arms into one lazy expression when it yields the same selected value. | [PlanTerminalReturn](src/simplify/choices.rs#L216) |
 | Implicit nil propagation | Replace reads of still-fresh non-argument registers in assignments or returns with `nil`, including an upvalue write with no preceding `LOADNIL`. | [PropagateInitialNil](src/simplify.rs#L49) |
-| Lexical initializer recovery | Turn first writes to private registers into local declarations, using nil and result reservations to protect enclosing slots. | [Initializer scoping](src/simplify/initializers.rs#L70) |
+| Lexical initializer recovery | Turn first writes to private registers into local declarations, using nil and result reservations to protect enclosing slots. | [RecoverDeclarations](src/ir/prototype/reservations.rs#L99) |
 | Redundant close removal | Prune close markers whose effects are already accounted for by the recovered scopes and cells. | [Close cleanup](src/simplify/scopes.rs#L1336) |
 
 ## Source layout decisions

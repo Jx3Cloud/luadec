@@ -2,18 +2,27 @@
 
 use crate::bytecode::{Arity, Operation, RegisterValue, Store, Test};
 use crate::ir::{Lift, Stmt};
+use crate::pass::{Analyze, Transform};
 use crate::registers::{range, slot, Registers};
 use crate::simplify::{count_scoped_nil, scope_initializers, ScopeReservations};
 use crate::source::OptimizationLevel;
 
-struct NilReservations {
+pub(super) struct NilReservations {
   implicit: Registers,
   explicit: Registers,
   writes: [usize; 256],
 }
 
-impl NilReservations {
-  fn analyze(lift: &Lift<'_>, body: &[Stmt], incoming: usize) -> Self {
+pub(super) struct AnalyzeNilReservations<'lift, 'code> {
+  pub lift: &'lift Lift<'code>,
+  pub incoming: usize,
+}
+
+impl Analyze<&[Stmt]> for AnalyzeNilReservations<'_, '_> {
+  type Facts = NilReservations;
+
+  fn analyze(&self, body: &[Stmt]) -> Self::Facts {
+    let Self { lift, incoming } = *self;
     let prefix = comparison_prefix(lift);
     let entry_base = if prefix == 0 {
       lift.entry_assignment_base
@@ -33,7 +42,7 @@ impl NilReservations {
         .iter()
         .fold(entry, |missing, stmt| missing & !stmt.free_registers())
     };
-    let mut result = Self {
+    let mut result = NilReservations {
       implicit: entry,
       explicit: Registers::EMPTY,
       writes: [0; 256],
@@ -65,7 +74,9 @@ impl NilReservations {
     }
     result
   }
+}
 
+impl NilReservations {
   fn reusable_slots(&self, body: &[Stmt]) -> Registers {
     if self.explicit & !self.implicit == Registers::EMPTY {
       return Registers::EMPTY;
@@ -85,27 +96,36 @@ impl NilReservations {
   }
 }
 
-pub(super) fn recover(lift: &Lift<'_>, body: &mut Vec<Stmt>, incoming: usize, outer: Registers) {
-  let nil = NilReservations::analyze(lift, body, incoming);
-  let reserved = nil.implicit | nil.explicit;
-  let reservations = ScopeReservations {
-    nil: reserved,
-    copied_results: copied_result_windows(lift, reserved),
-    captured: lift.all_captures,
-    keep_nil_declarations: lift.optimization == OptimizationLevel::Roundtrip,
-  };
-  scope_initializers(body, outer, reservations);
-  // Slots whose writes all became lexical can be reused after those scopes.
-  let reusable = nil.reusable_slots(body);
-  if reusable != Registers::EMPTY {
-    scope_initializers(
-      body,
-      outer,
-      ScopeReservations {
-        nil: reserved & !reusable,
-        ..reservations
-      },
-    );
+pub(super) struct RecoverDeclarations<'lift, 'code> {
+  pub lift: &'lift Lift<'code>,
+  pub outer: Registers,
+}
+
+impl Transform<(&mut Vec<Stmt>, NilReservations)> for RecoverDeclarations<'_, '_> {
+  type Output = ();
+
+  fn apply(&self, (body, nil): (&mut Vec<Stmt>, NilReservations)) {
+    let Self { lift, outer } = *self;
+    let reserved = nil.implicit | nil.explicit;
+    let reservations = ScopeReservations {
+      nil: reserved,
+      copied_results: copied_result_windows(lift, reserved),
+      captured: lift.all_captures,
+      keep_nil_declarations: lift.optimization == OptimizationLevel::Roundtrip,
+    };
+    scope_initializers(body, outer, reservations);
+    // Slots whose writes all became lexical can be reused after those scopes.
+    let reusable = nil.reusable_slots(body);
+    if reusable != Registers::EMPTY {
+      scope_initializers(
+        body,
+        outer,
+        ScopeReservations {
+          nil: reserved & !reusable,
+          ..reservations
+        },
+      );
+    }
   }
 }
 
@@ -200,7 +220,11 @@ mod tests {
     // The block number has the same bits as LOADNIL for registers 1 and 2.
     chunk.main.code.insert(list + 1, 3 | (1 << 6) | (2 << 23));
     let lift = Lift::new(&chunk.main, OptimizationLevel::Roundtrip);
-    let nil = NilReservations::analyze(&lift, &[], 0);
+    let nil = AnalyzeNilReservations {
+      lift: &lift,
+      incoming: 0,
+    }
+    .analyze(&[][..]);
     assert_eq!(nil.explicit, Registers::EMPTY);
     assert_eq!(nil.writes, [0; 256]);
     Ok(())

@@ -1,10 +1,12 @@
 //! Simplify nested control flow using the liveness of its enclosing block.
 use super::allocation::{locals_below_test_call, loop_branch_reserves_guard};
+use super::choices::PlanAssignedChoice;
 use super::{
   before, captures, live_in, simplify, simplify_capture_scope, simplify_expr, through,
-  value_choice, Simplification,
+  Simplification,
 };
 use crate::ir::{Expr, LocalScopeEnd, Stmt, UnaryOp};
+use crate::pass::Plan;
 use crate::registers::{range, slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
 use Expr::*;
@@ -198,7 +200,13 @@ pub(super) fn simplify_children(
       _ => {}
     }
     if let Stmt::If(test, yes, no) = s {
-      if let Some(choice) = value_choice(test, yes, no, pins, parameters, optimization) {
+      if let Some(choice) = (PlanAssignedChoice {
+        pins,
+        parameters,
+        optimization,
+      })
+      .plan((test, yes.as_slice(), no.as_slice()))
+      {
         *s = choice;
       }
     }

@@ -6,6 +6,7 @@ use super::{
   simplify, Simplification,
 };
 use crate::ir::{Expr, Stmt};
+use crate::pass::{Analyze, Transform};
 use crate::registers::{slot, Registers as Live};
 use crate::source::OptimizationLevel;
 use Expr::*;
@@ -24,8 +25,12 @@ pub(super) struct WindowPlan {
   pub split_long_block: bool,
 }
 
-impl WindowPlan {
-  pub fn analyze(body: &[Stmt], settings: &Simplification<'_>) -> Self {
+pub(super) struct AnalyzeCaptureWindows;
+
+impl Analyze<(&[Stmt], &Simplification<'_>)> for AnalyzeCaptureWindows {
+  type Facts = WindowPlan;
+
+  fn analyze(&self, (body, settings): (&[Stmt], &Simplification<'_>)) -> Self::Facts {
     let mut cuts = vec![CaptureWindow {
       start: 0,
       open: Live::EMPTY,
@@ -62,18 +67,26 @@ impl WindowPlan {
         open &= !*slots;
       }
     }
-    Self {
+    WindowPlan {
       cuts,
       live_out: open,
       split_long_block,
     }
   }
+}
 
-  pub fn apply(self, body: &mut Vec<Stmt>, settings: &Simplification<'_>) {
-    let windows = self.simplify_from_exit(body, settings);
+pub(super) struct SimplifyCaptureWindows;
+
+impl Transform<(WindowPlan, &mut Vec<Stmt>, &Simplification<'_>)> for SimplifyCaptureWindows {
+  type Output = ();
+
+  fn apply(&self, (plan, body, settings): (WindowPlan, &mut Vec<Stmt>, &Simplification<'_>)) {
+    let windows = plan.simplify_from_exit(body, settings);
     rejoin_capture_windows(body, windows, settings);
   }
+}
 
+impl WindowPlan {
   fn simplify_from_exit(
     self,
     body: &mut Vec<Stmt>,
