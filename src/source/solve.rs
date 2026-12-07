@@ -1,13 +1,14 @@
 use super::OptimizationLevel;
 use crate::func::{Chunk, Function, Layout};
 use crate::ir::{LiftAlternatives, LiftOptions, Node};
-use crate::render::{write_node, RenderSite};
+use crate::render::{write_node, RenderSelection, RenderSite};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet};
 
 const COMPILATION_BUDGET: usize = 32;
 const RENDER_BUDGET: usize = 4 * COMPILATION_BUDGET;
 const COMPOSED_RENDER_TRIALS: usize = 2;
+const ITERATION_SCOPE_RENDER_BUDGET: usize = 32;
 
 pub struct SolvedSource {
   pub source: Vec<u8>,
@@ -105,8 +106,25 @@ struct Rendered {
 }
 
 fn render(layout: Layout, root: &Node<'_>, selected: &[RenderSite]) -> Result<Rendered> {
+  render_selection(layout, root, selected, false)
+}
+
+fn render_selection(
+  layout: Layout,
+  root: &Node<'_>,
+  selected: &[RenderSite],
+  iteration_scopes: bool,
+) -> Result<Rendered> {
   let mut source = Vec::new();
-  let sites = write_node(layout, root, &mut source, Some(selected))?;
+  let sites = write_node(
+    layout,
+    root,
+    &mut source,
+    Some(RenderSelection {
+      sites: selected,
+      iteration_scopes,
+    }),
+  )?;
   Ok(Rendered { source, sites })
 }
 
@@ -135,7 +153,8 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
     let unselected_source = self.result.source.clone();
     self.search_renderer(sites)?;
     self.try_scope_and_lifetime_lifts(&unselected_source)?;
-    self.search_composed_lifts()
+    self.search_composed_lifts()?;
+    self.search_iteration_scopes()
   }
 
   fn lift(&self, choices: &LiftAlternatives) -> Node<'a> {
@@ -237,6 +256,57 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
         {
           self.selected = trial;
           break;
+        }
+      }
+    }
+    Ok(())
+  }
+
+  fn search_iteration_scopes(&mut self) -> Result<()> {
+    if self.differences.is_empty() || !self.can_compile() {
+      return Ok(());
+    }
+    let layout = self.original.layout;
+    let initial = render_selection(layout, &self.root, &self.selected, true)?;
+    let mut groups = BTreeMap::<String, Vec<RenderSite>>::new();
+    for site in initial.sites {
+      if site.reuses_iteration_locals() && self.differences.contains(site.prototype()) {
+        let group = groups.entry(site.prototype().to_owned()).or_default();
+        if !group.contains(&site) {
+          group.push(site);
+        }
+      }
+    }
+
+    let mut remaining = ITERATION_SCOPE_RENDER_BUDGET;
+    for (prototype, loops) in groups {
+      let mut seen = HashSet::new();
+      'rebindings: for choices in layouts(loops.len()) {
+        if remaining == 0 || !self.can_compile() {
+          return Ok(());
+        }
+        let mut rebinding = self.selected.clone();
+        rebinding.extend(choices.into_iter().map(|index| loops[index].clone()));
+        remaining -= 1;
+        // Scope exits depend on the locals still bound after reclassifying
+        // the iterator slots. Discover them with those rebindings in effect.
+        let Rendered { sites, .. } = render_selection(layout, &self.root, &rebinding, true)?;
+        let exits: Vec<_> = sites
+          .into_iter()
+          .filter(|site| site.prototype() == prototype && site.shortens_iteration_scope())
+          .collect();
+        for choices in layouts(exits.len()) {
+          if remaining == 0 || !self.can_compile() {
+            return Ok(());
+          }
+          let mut trial = rebinding.clone();
+          trial.extend(choices.into_iter().map(|index| exits[index].clone()));
+          remaining -= 1;
+          let Rendered { source, .. } = render_selection(layout, &self.root, &trial, true)?;
+          if seen.insert(source.clone()) && self.try_source(source, Some(&prototype)) {
+            self.selected = trial;
+            break 'rebindings;
+          }
         }
       }
     }

@@ -3230,6 +3230,106 @@ fn recovers_the_else_join_after_a_return_in_a_loop() -> Result<()> {
 }
 
 #[test]
+fn solver_combines_iterator_rebindings_with_a_scope_exit() -> Result<()> {
+  let sample = r#"
+    local function title() return "title" end
+    local function measure() return "measure" end
+    local function count() return Count() end
+    Entries = {}
+    local labels = {TITLE = title, MEASURE = measure}
+    local rows = LoadRows()
+    for _, row in ipairs(rows) do
+      local key = row.key or ""
+      if row.id ~= "" and key ~= "" then Entries[row.id] = key end
+    end
+    local prefix = "first"
+    local suffix = "second"
+    local max = 202
+    local step = 5
+    local wait = 10
+    local path = "debug"
+    local target = Entries
+    local pending
+    local callbacks = {Ready = CheckReady, Count = count}
+    local messages
+    messages = {}
+    do
+      local rows = LoadRows()
+      for _, row in ipairs(rows) do
+        local kind = row.kind or ""
+        local gate = row.gate or ""
+        table.insert(messages, {
+          id = row.id,
+          hasKind = kind ~= "",
+          kind = kind ~= "" and kind or nil,
+          test = gate ~= "" and callbacks[gate] or nil,
+        })
+      end
+    end
+    local notes = {}
+    local flags = {}
+    local first, last = nil
+    local ready = false
+    function Snapshot()
+      return target, max, step, wait, path, messages, notes, flags, first, last, ready, pending, prefix, suffix
+    end
+    local previous, latest = nil
+    local function difference(a, b) return a - b end
+    function Record(value)
+      local saved = latest
+      previous = saved
+      latest = value
+      pending = value
+    end
+    function Difference() return difference(latest, previous) end
+  "#;
+  let setup = r#"
+    local loads = 0
+    function LoadRows()
+      loads = loads + 1
+      if loads == 1 then return {{id = "title", key = "TITLE"}, {id = "empty"}} end
+      assert(loads == 2)
+      return {{id = "t1", kind = "currency", gate = "Ready"}, {id = "t2", gate = "Count"}}
+    end
+    function CheckReady() return true end
+    function Count() return 202 end
+  "#;
+  let exercise = r#"
+    local entries, maximum, step, delay, path, messages, notes, flags, first, last, ready, pending, prefix, suffix = Snapshot()
+    assert(entries.title == "TITLE" and entries.empty == nil)
+    assert(maximum == 202 and step == 5 and delay == 10 and path == "debug")
+    assert(prefix == "first" and suffix == "second" and not ready)
+    assert(first == nil and last == nil and pending == nil and #notes == 0 and #flags == 0)
+    assert(#messages == 2 and messages[1].kind == "currency" and messages[1].test())
+    assert(not messages[2].hasKind and messages[2].test() == 202)
+    Record(12)
+    Record(20)
+    assert(Difference() == 8 and select(12, Snapshot()) == 20)
+    return tostring(Difference())
+  "#;
+  let lua = Lua::new();
+  let bytes = lua.load(sample).into_function()?.dump(true);
+  let original = Chunk::decode(&bytes)?;
+  let rebuilt = solve_roundtrip(&original, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(rebuilt.source)?;
+  assert!(rebuilt.solved, "{source}");
+  compare_executable(&original.main, &rebuilt.compiled.main, &source);
+  let run_after_setup = |code: &[u8]| -> Result<String> {
+    let lua = Lua::new();
+    lua.load(setup).exec()?;
+    lua.load(code).exec()?;
+    Ok(lua.load(exercise).eval()?)
+  };
+  assert_eq!(
+    run_after_setup(&bytes)?,
+    run_after_setup(source.as_bytes())?
+  );
+  Ok(())
+}
+
+#[test]
 fn ends_local_scope_before_reusing_iterator_slots() -> Result<()> {
   let sample = r#"
     function CheckGroups(groups, report)

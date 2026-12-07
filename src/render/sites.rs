@@ -4,8 +4,14 @@ use crate::ir::{Node, Stmt};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(crate) struct RenderSelection<'a> {
+  pub sites: &'a [RenderSite],
+  pub iteration_scopes: bool,
+}
+
 pub(super) struct RenderChoices<'a> {
   selected: &'a [RenderSite],
+  pub iteration_scopes: bool,
   reported: Vec<RenderSite>,
   // A render visits borrowed statements, often out of lexical order. Only
   // this lookup uses their addresses. Reported keys describe the original IR.
@@ -13,11 +19,12 @@ pub(super) struct RenderChoices<'a> {
 }
 
 impl<'a> RenderChoices<'a> {
-  pub fn new(root: &Node, selected: &'a [RenderSite]) -> Self {
+  pub fn new(root: &Node, selection: RenderSelection<'a>) -> Self {
     let mut statements = HashMap::new();
     index_prototype(root, "0", &mut statements);
     Self {
-      selected,
+      selected: selection.sites,
+      iteration_scopes: selection.iteration_scopes,
       reported: Vec::new(),
       statements,
     }
@@ -51,6 +58,14 @@ pub(crate) struct RenderSite {
 impl RenderSite {
   pub(crate) fn prototype(&self) -> &str {
     &self.statement.prototype
+  }
+
+  pub(crate) fn reuses_iteration_locals(&self) -> bool {
+    self.layout == LayoutChoice::ReuseIterationLocals
+  }
+
+  pub(crate) fn shortens_iteration_scope(&self) -> bool {
+    matches!(self.layout, LayoutChoice::ShortenIterationScope(_))
   }
 }
 
@@ -144,6 +159,7 @@ pub(super) enum LayoutChoice {
   RetainStoredOperand(usize),
   RetainTableStore,
   ReuseLocals,
+  ReuseIterationLocals,
   SequentialCallInitializers,
   SharedContinuation(bool),
   SharedContinuationGuard,
@@ -158,5 +174,6 @@ pub(super) enum LayoutChoice {
   StageArithmeticLocal,
   StoreGuardField(usize, usize, bool, usize),
   ShortenScope(usize),
+  ShortenIterationScope(usize),
   TerminalBreakElse,
 }

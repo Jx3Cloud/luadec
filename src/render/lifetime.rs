@@ -1,5 +1,7 @@
 //! Plan lexical scope exits where the bytecode reuses the released slots.
 
+mod iteration_scopes;
+
 use super::{
   block, branch_arms, guard, loop_scopes, register_or_constant, LayoutChoice, RegisterFrame,
 };
@@ -68,7 +70,7 @@ impl<'stmt, Choose: FnMut(&Stmt, LayoutChoice) -> bool> Plan<Choose>
     }
     let outer = frame.locals | n.cells;
     let steps = block_steps(std::slice::from_ref(statement), outer | n.captured);
-    if let Some(plan) = select_exits(steps, n, outer, &mut choose)? {
+    if let Some(plan) = select_exits(steps, n, outer, LayoutChoice::ShortenScope, &mut choose)? {
       return Ok(Some(LocalBlock::Shortened(plan)));
     }
     Ok(
@@ -83,6 +85,7 @@ pub(super) struct PlanPrototypeEntry<'stmt, 'context, 'code> {
   pub body: &'stmt [Stmt],
   pub node: &'context Node<'code>,
   pub locals: Registers,
+  pub iteration_scopes: bool,
 }
 
 impl<'stmt, Choose: FnMut(&Stmt, LayoutChoice) -> bool> Plan<Choose>
@@ -95,6 +98,7 @@ impl<'stmt, Choose: FnMut(&Stmt, LayoutChoice) -> bool> Plan<Choose>
       body,
       node: n,
       locals,
+      iteration_scopes,
     } = *self;
     let mut entry = n.entry_locals;
     if let Some(slots) = entry_return_locals(body, n, locals | entry) {
@@ -103,8 +107,24 @@ impl<'stmt, Choose: FnMut(&Stmt, LayoutChoice) -> bool> Plan<Choose>
       }
     }
     let outer = locals | n.cells;
-    let steps = prototype_steps(body, entry, outer);
-    let plan = select_exits(steps, n, outer, choose)?;
+    if iteration_scopes {
+      if let Some(steps) =
+        (iteration_scopes::PlanIterationScopes { entry, outer }).plan((body, &mut choose))
+      {
+        let plan = select_exits(
+          steps,
+          n,
+          outer,
+          LayoutChoice::ShortenIterationScope,
+          &mut choose,
+        )?;
+        if plan.is_some() {
+          return Ok((entry, plan));
+        }
+      }
+    }
+    let steps = prototype_steps(body, entry, outer, |_, needed| DeclarationPlan::new(needed));
+    let plan = select_exits(steps, n, outer, LayoutChoice::ShortenScope, choose)?;
     Ok((entry, plan))
   }
 }
@@ -113,6 +133,7 @@ fn select_exits<'a>(
   steps: Vec<Step<'a>>,
   n: &Node,
   outer: Registers,
+  layout: impl Fn(usize) -> LayoutChoice,
   mut choose: impl FnMut(&Stmt, LayoutChoice) -> bool,
 ) -> Result<Option<ScopeExits<'a>>> {
   let mut selected = Vec::new();
@@ -121,7 +142,7 @@ fn select_exits<'a>(
     let anchor = steps[exit.body.end]
       .statement
       .context("scope exit without a following statement")?;
-    if choose(anchor, LayoutChoice::ShortenScope(exit.base)) && last_end <= exit.body.start {
+    if choose(anchor, layout(exit.base)) && last_end <= exit.body.start {
       last_end = exit.body.end;
       selected.push(exit);
     }
@@ -417,6 +438,7 @@ fn scoped_initializers<'a>(
 pub(super) struct Step<'a> {
   pub bindings: Registers,
   pub statement: Option<&'a Stmt>,
+  pub initializers: Vec<*const Stmt>,
 }
 
 fn entry_return_locals(body: &[Stmt], n: &Node, declared: Registers) -> Option<Registers> {
@@ -469,20 +491,27 @@ fn entry_return_locals(body: &[Stmt], n: &Node, declared: Registers) -> Option<R
   .then_some(slots)
 }
 
-fn prototype_steps(body: &[Stmt], entry: Registers, outer: Registers) -> Vec<Step<'_>> {
+fn prototype_steps(
+  body: &[Stmt],
+  entry: Registers,
+  outer: Registers,
+  mut plan: impl FnMut(usize, Registers) -> DeclarationPlan,
+) -> Vec<Step<'_>> {
   let mut bound = outer | entry;
   let entry = (entry != Registers::EMPTY).then_some(Step {
     bindings: entry,
     statement: None,
+    initializers: Vec::new(),
   });
   entry
     .into_iter()
-    .chain(body.iter().map(|stmt| {
-      let bindings = stmt.free_registers() & !bound;
-      bound |= bindings;
+    .chain(body.iter().enumerate().map(|(index, stmt)| {
+      let declaration = plan(index, stmt.free_registers() & !bound);
+      bound |= declaration.slots;
       Step {
-        bindings,
+        bindings: declaration.slots,
         statement: Some(stmt),
+        initializers: declaration.initializers,
       }
     }))
     .collect()
@@ -502,11 +531,13 @@ fn block_steps(body: &[Stmt], outer: Registers) -> Vec<Step<'_>> {
       steps.push(Step {
         bindings: slots,
         statement,
+        initializers: Vec::new(),
       });
     }
     steps.extend(body.iter().map(|stmt| Step {
       bindings: Registers::EMPTY,
       statement: Some(stmt),
+      initializers: Vec::new(),
     }));
   }
   steps
@@ -778,6 +809,16 @@ fn iteration_locals(
   if needed == Registers::EMPTY {
     return None;
   }
+  let (body, occupied) = iteration_body(stmt)?;
+  let occupied = following
+    .iter()
+    .fold(occupied, |used, stmt| used | stmt.free_registers());
+  // Every use must follow an initializer inside the iteration or one
+  // of its own branches.
+  scope_rebindings(body, needed & !occupied)
+}
+
+fn iteration_body(stmt: &Stmt) -> Option<(&[Stmt], Registers)> {
   let (first_free, bounds, body) = match stmt {
     Stmt::For(first, bounds, body, _) => (first + 1, bounds, body),
     Stmt::Each(first, count, bounds, body, _) => (first + count, bounds, body),
@@ -788,12 +829,7 @@ fn iteration_locals(
     .fold(Registers::below(first_free), |used, value| {
       used | value.reads()
     });
-  let occupied = following
-    .iter()
-    .fold(occupied, |used, stmt| used | stmt.free_registers());
-  // Every use must follow an initializer inside the iteration or one
-  // of its own branches.
-  scope_rebindings(body, needed & !occupied)
+  Some((body, occupied))
 }
 
 pub(super) fn while_assignment<'a>(

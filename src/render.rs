@@ -25,8 +25,8 @@ use std::fmt::Write as _;
 use std::io::Write;
 use std::rc::Rc;
 
-pub(crate) use sites::RenderSite;
 use sites::{LayoutChoice, RenderChoices};
+pub(crate) use sites::{RenderSelection, RenderSite};
 
 struct Render<'a> {
   layout: Layout,
@@ -644,11 +644,12 @@ impl Render<'_> {
         self.line(level, &format!("local {cell} = {{{initial}}}"));
       }
     }
-    let entry = if self.choices.is_some() {
+    let entry = if let Some(choices) = &self.choices {
       let (entry, exits) = lifetime::PlanPrototypeEntry {
         body,
         node: n,
         locals: s.locals,
+        iteration_scopes: choices.iteration_scopes,
       }
       .plan(|statement: &Stmt, choice| self.choose(statement, choice).is_some())?;
       if let Some(plan) = exits {
@@ -983,10 +984,18 @@ impl Render<'_> {
             s.locals |= bindings;
           }
           if let Some(stmt) = statement {
+            let mut nested;
+            let scope = if step.initializers.is_empty() {
+              &*s
+            } else {
+              nested = s.clone();
+              nested.planned_initializers.extend(&step.initializers);
+              &nested
+            };
             self.statement_in_block(
               stmt,
               n,
-              s,
+              scope,
               id,
               level,
               inline,
@@ -2245,7 +2254,7 @@ pub(super) fn write_node(
   layout: Layout,
   root: &Node,
   out: &mut impl Write,
-  selected: Option<&[RenderSite]>,
+  selected: Option<RenderSelection<'_>>,
 ) -> Result<Vec<RenderSite>> {
   let mut r = Render {
     layout,
