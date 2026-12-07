@@ -39,6 +39,7 @@ impl Analyze<(&Lift<'_>, &[Stmt])> for AnalyzeStoredBinding {
       [Expr::Call(..)
       | Expr::Method(..)
       | Expr::Closure { .. }
+      | Expr::Binary(..)
       | Expr::Field(..)
       | Expr::Global(_)
       | Expr::Up(_)],

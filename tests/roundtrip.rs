@@ -110,6 +110,103 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn distinguishes_shared_entry_locals_from_branch_private_bindings() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(label, value) trace[#trace + 1] = label .. ":" .. tostring(value) end
+    function SetVisible(value) record("visible", value) end
+    local widgets = {}
+    function widgets:Lookup(key)
+      record("lookup", key)
+      return {Checked = function()
+        record("checked", key)
+        return key ~= "fullscreen"
+      end}
+    end
+    for _, choice in ipairs({{}, {selected = false}, {selected = true}}) do
+      for _, state in ipairs({{}, {visible = false}, {visible = true}}) do
+        local options = setmetatable({}, {
+          __index = function(_, key) record("read", key); return state[key] end,
+          __newindex = function(_, key, value) record("write " .. key, value) end,
+        })
+        Save(options, widgets, choice.selected)
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  for (entry, local_binding) in [("local flag", ""), ("", "local ")] {
+    for (prefix, guard) in [
+      ("", "selected"),
+      ("options.marker = true", "selected"),
+      ("", "selected ~= nil"),
+    ] {
+      let sample = format!(
+        r#"
+          function Save(options, widgets, selected)
+            {entry}
+            {prefix}
+            if {guard} then
+              {local_binding}flag = options.visible
+            else
+              options.fullscreen = widgets:Lookup("fullscreen"):Checked()
+              {local_binding}flag = widgets:Lookup("visible"):Checked()
+            end
+            {local_binding}flag = options.visible ~= nil and selected and options.visible
+              or widgets:Lookup("visible"):Checked()
+            SetVisible(flag)
+          end
+        "#
+      );
+      check(&sample, exercise, &[])?;
+      check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_a_computed_local_when_a_field_store_and_call_share_its_scope() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(label, value) trace[#trace + 1] = label .. ":" .. tostring(value) end
+    Engine = {Apply = function(options) record("apply", options.angle) end}
+    for _, degrees in ipairs({false, 0, 12, 37, 92}) do
+      local config = setmetatable({minAngle = 0.2}, {
+        __newindex = function(t, key, value)
+          record("write " .. key, value)
+          rawset(t, key, value)
+        end,
+      })
+      Update(config, degrees)
+    end
+    return table.concat(trace, ",")
+  "#;
+  for store in [
+    "local angle = degrees * math.pi / 180\nconfig.angle = angle",
+    "config.angle = degrees * math.pi / 180",
+  ] {
+    let sample = format!(
+      r#"
+        function Update(config, degrees)
+          if degrees and degrees ~= 0 then
+            if degrees < 30 then
+              degrees = degrees + config.minAngle * 180 / math.pi
+            end
+            degrees = math.max(degrees, 30)
+            degrees = math.min(degrees, 60)
+            {store}
+            Engine.Apply(config)
+          end
+        end
+      "#
+    );
+    check(&sample, exercise, &[])?;
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+  }
+  Ok(())
+}
+
+#[test]
 fn recovers_an_entry_local_reserved_before_a_guard() -> Result<()> {
   let sample = r#"
     function Apply(panel, key, field, value)

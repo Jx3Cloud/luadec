@@ -5,6 +5,7 @@ use crate::bytecode::{Arity, BlockInstruction, Capture, Exit, Operation, Registe
 use crate::pass::Analyze;
 use crate::registers::{range, Registers};
 use crate::source::OptimizationLevel;
+use crate::structure::{AnalyzeBranchRegion, BranchElse, BranchRegion};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -101,6 +102,59 @@ pub(super) struct AnalyzeDeadInitializerFrame {
 }
 
 pub(super) struct AnalyzeEntryGuardFrame;
+
+pub(super) struct AnalyzeEntryBranchFrame;
+
+impl Analyze<(&Lift<'_>, usize)> for AnalyzeEntryBranchFrame {
+  type Facts = Option<usize>;
+
+  fn analyze(&self, (lift, guard): (&Lift<'_>, usize)) -> Self::Facts {
+    let register = usize::from(lift.f.signature[1]);
+    let parameters = Registers::below(register);
+    let test = lift.graph.lift(guard).ok()?;
+    if !matches!(test.operation, Operation::Test(_))
+      || lift.graph.at(guard)?.flow.reads & !parameters != Registers::EMPTY
+    {
+      return None;
+    }
+    let end = lift.f.code.len();
+    let BranchRegion {
+      then_arm,
+      else_arm: Some(BranchElse::Lexical(otherwise)),
+      continuation,
+      ..
+    } = (AnalyzeBranchRegion {
+      graph: lift.blocks.as_ref()?,
+      end,
+      loop_exit: None,
+      allow_shared: false,
+    })
+    .analyze((guard..=guard, |target| target))?
+    else {
+      return None;
+    };
+    let direct = lift.graph.lift(then_arm.start).ok()?;
+    if direct.end != then_arm.end
+      || !matches!(direct.operation, Operation::Load { destination, value: RegisterValue::Field { .. } }
+        if destination == register)
+      || lift.graph.at(direct.pc)?.flow.reads & !parameters != Registers::EMPTY
+    {
+      return None;
+    }
+    // One arm can assign the field into the local directly. The other
+    // computes a value above it and moves that value into the same slot.
+    // The next expression still allocates above the local at the join.
+    let top = register + 1;
+    let copy = lift.graph.lift(otherwise.end.checked_sub(1)?).ok()?;
+    (otherwise.contains(&copy.pc)
+      && matches!(copy.operation, Operation::Load { destination, value: RegisterValue::Copy(source) }
+        if destination == register && source == top)
+      && lift.prepared_value_base(otherwise.start, otherwise.end) == Some(top)
+      && lift.prepared_value_base(continuation, end) == Some(top)
+      && !lift.has_external_entry(guard, continuation + 1))
+    .then_some(top)
+  }
+}
 
 impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeDeadInitializerFrame {
   type Facts = bool;

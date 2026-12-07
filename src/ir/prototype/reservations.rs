@@ -1,6 +1,6 @@
 //! Recover register reservations left by initializers and parallel copies.
 
-use super::super::frames::AnalyzeEntryGuardFrame;
+use super::super::frames::{AnalyzeEntryBranchFrame, AnalyzeEntryGuardFrame};
 use crate::bytecode::{Arity, Exit, Operand, Operation, RegisterValue, Store, Test};
 use crate::ir::{Expr, Lift, LocalScopeEnd, Stmt};
 use crate::pass::{Analyze, Plan, Transform};
@@ -36,6 +36,7 @@ impl Analyze<&Lift<'_>> for AnalyzeEntryNilAfterPrefix {
       return entry_nil_after_parameter_setup(lift, parameters);
     }
     entry_nil_before_clear(lift, parameters, prefix)
+      .or_else(|| AnalyzeEntryBranchFrame.analyze((lift, 0)))
       .or_else(|| AnalyzeEntryGuardFrame.analyze((lift, 0)))
   }
 }
@@ -79,7 +80,9 @@ fn entry_nil_after_parameter_setup(lift: &Lift<'_>, parameters: usize) -> Option
   loop {
     let instruction = lift.graph.lift(pc).ok()?;
     if matches!(instruction.operation, Operation::Test(_)) {
-      return AnalyzeEntryGuardFrame.analyze((lift, pc));
+      return AnalyzeEntryBranchFrame
+        .analyze((lift, pc))
+        .or_else(|| AnalyzeEntryGuardFrame.analyze((lift, pc)));
     }
     let flow = lift.graph.at(pc)?.flow;
     let [Some((next, writes)), None] = flow.successors else {
