@@ -3164,6 +3164,104 @@ fn closes_an_iterator_local_before_a_later_call_reuses_its_slot() -> Result<()> 
 }
 
 #[test]
+fn separates_successive_frame_lifetimes_in_the_same_registers() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function emit(value, extra)
+      if type(value) == 'table' then
+        trace[#trace + 1] = 'list:' .. table.concat(value, ':')
+      else
+        local event = 'emit:' .. value
+        trace[#trace + 1] = extra and event .. ':' .. extra or event
+        return value + 1
+      end
+    end
+    local function pair(value)
+      trace[#trace + 1] = 'encode:' .. table.concat(value, ':')
+      return 11, 22
+    end
+    local encode = setmetatable({pair = function(_, value) return pair(value) end},
+      {__call = function(_, value) return pair(value) end})
+    local result, count = Build('AB', {8, 9}, emit, encode)
+    assert(table.concat(result, ',') == '66,67,9,10' and count == 152)
+    local events = table.concat(trace, ',')
+    assert(events == 'emit:65,emit:66,list:66:67,emit:8,emit:9,emit:9:8,emit:9:9,' ..
+      'encode:66:67:9:10,emit:11,emit:22,list:66:67:9:10')
+    return events
+  "#;
+  for encode in ["encode(result)", "encode:pair(result)"] {
+    let sample = format!(
+      "function Build(code, ranges, emit, encode)
+         local result = {{}}
+         do
+           local scratch = {{string.byte(code, 1, #code)}}
+           for index = 1, #scratch do
+             result[index] = emit(scratch[index])
+           end
+         end
+         emit(result)
+         do
+           local first = #result + 1
+           for index = 1, #ranges do
+             result[first + index - 1] = emit(ranges[index])
+           end
+           for _, item in ipairs(ranges) do
+             emit(result[first], item)
+           end
+         end
+         do
+           local left, right = {encode}
+           emit(left)
+           emit(right)
+         end
+         emit(result)
+         local count = 0
+         for _, entry in ipairs(result) do
+           count = count + entry
+         end
+         return result, count
+       end"
+    );
+    check_executable_roundtrip(&sample)?;
+    check(&sample, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
+fn releases_an_inner_frame_while_the_outer_binding_is_live() -> Result<()> {
+  let sample = r#"
+    function Visit(make, observe)
+      local count = 0
+      do
+        local scratch = {make(2)}
+        do
+          local first, last = make(scratch[1])
+          observe(first, last, scratch[2])
+        end
+        observe(scratch[1])
+        count = count + #scratch
+      end
+      observe(count)
+      return count
+    end
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local count = Visit(function(value) return value + 1, value * 10 end,
+        function(a, b, c) trace[#trace + 1] = a .. ':' .. tostring(b) .. ':' .. tostring(c) end)
+      local result = table.concat(trace, ',')
+      assert(count == 2 and result == '4:30:20,3:nil:nil,2:nil:nil')
+      return result
+    "#,
+    &[],
+  )
+}
+
+#[test]
 fn table_scopes_follow_the_next_register_allocation() -> Result<()> {
   let exercise = r#"
     local trace = {}

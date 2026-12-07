@@ -85,7 +85,7 @@ Large blocks are simplified in bounded windows. Once constructor folding reduces
 | Implicit nil propagation | Replace reads of still-fresh non-argument registers in assignments or returns with `nil`, including an upvalue write with no preceding `LOADNIL`. | [PropagateInitialNil](src/simplify.rs#L49) |
 | Lexical initializer recovery | Turn first writes to private registers into local declarations, using nil and result reservations to protect enclosing slots. | [RecoverDeclarations](src/ir/prototype/reservations.rs#L265) |
 | Entry local scope exit | End an entry binding before a later call or iterator reuses its slot and the remaining statements have no free references in that register range. | [PlanEntryScopeExits](src/ir/prototype/reservations.rs#L92) |
-| Scope exit before operand reuse | Keep an initializer and its users together until a later operand frame reuses the slot. Use live-out registers and iterator frames to recover the lexical boundary. | [PlanFrameScopeExit](src/simplify/scopes.rs#L1219) |
+| Scope exit before operand reuse | Keep an initializer and its users together until a later operand frame reuses the slot. Track each successive binding using the same registers, including call results that occupy several slots. | [PlanFrameScopes](src/simplify/frame_scopes.rs#L16) · [RecoverFrameScopes](src/simplify/frame_scopes.rs#L11) |
 | Redundant close removal | Prune close markers whose effects are already accounted for by the recovered scopes and cells. | [Close cleanup](src/simplify/scopes.rs#L1336) |
 
 ## Source layout decisions

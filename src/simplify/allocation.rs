@@ -3,6 +3,22 @@ use crate::ir::{Expr, Stmt, UnaryOp};
 use crate::registers::{slot as bit, Registers as Live};
 use Expr::*;
 
+pub(super) fn operand_frame_base(statement: &Stmt) -> Option<usize> {
+  match statement {
+    Stmt::Call { base, .. } => Some(*base),
+    Stmt::For(first, ..) | Stmt::Each(first, ..) => first.checked_sub(3),
+    Stmt::Return {
+      base: Some(base),
+      values,
+    } if !values.is_empty() && !super::reads(values).contains(*base) => Some(*base),
+    Stmt::Set(_, values) => match values.as_slice() {
+      [Call(_, _, base) | Method(_, _, _, base) | Table { base, .. }] => Some(*base),
+      _ => None,
+    },
+    _ => None,
+  }
+}
+
 pub(super) fn lower_rk(operand: &Expr, limit: usize, cells: Live) -> bool {
   match operand {
     Reg(r) | RetainedLocal(r) => *r < limit && !cells.contains(*r),

@@ -9,6 +9,7 @@ mod children;
 mod choices;
 mod constructors;
 mod expressions;
+mod frame_scopes;
 mod initializers;
 mod iterator_setup;
 mod liveness;

@@ -1,8 +1,10 @@
 //! Recover lexical declarations from first writes to private registers.
 
+use super::frame_scopes::RecoverFrameScopes;
 use super::liveness::{before, live_in, reads};
 use super::scopes::{scope_before_slot_reuse, scope_reused_loop_slots};
 use crate::ir::{negate, Expr, Stmt};
+use crate::pass::Transform;
 use crate::registers::Registers as Live;
 use Expr::*;
 
@@ -79,7 +81,14 @@ pub(crate) fn scope_initializers(
     // A declaration inside a nested block releases its slot when it ends.
     earlier |= statement.free_registers();
   }
-  scope_before_slot_reuse(body, occupied, reservations.keep_nil_declarations);
+  RecoverFrameScopes {
+    occupied,
+    roundtrip: reservations.keep_nil_declarations,
+  }
+  .apply(body);
+  if reservations.keep_nil_declarations {
+    scope_before_slot_reuse(body, occupied);
+  }
   scope_reused_loop_slots(body, occupied);
 }
 

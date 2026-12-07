@@ -1,9 +1,9 @@
 //! Recover lexical scopes and local declarations from captures and register reuse.
 
-use super::allocation::choice_tests_register;
+use super::allocation::{choice_tests_register, operand_frame_base};
 use super::{
   before, block, captures, expression_captures, fold_captured_calls, live_in, new_captures,
-  operand_captures, reads, simplify, Simplification,
+  operand_captures, simplify, Simplification,
 };
 use crate::func::Constant;
 use crate::ir::{CloseKind, Expr, IterationCaptures, LocalScopeEnd, Stmt};
@@ -508,7 +508,7 @@ fn allocates_above(value: &Expr, end: usize) -> bool {
   }
 }
 
-fn preserves_declaration_frame(
+pub(super) fn preserves_declaration_frame(
   stmt: &Stmt,
   locals: Live,
   end: usize,
@@ -529,6 +529,7 @@ fn preserves_declaration_frame(
           to.len() == values.len()
             && match values.get(index) {
               Some(Reg(src)) => *src >= end,
+              Some(Call(_, _, base) | Method(_, _, _, base)) => *base >= end,
               // GETTABLE can update an active local directly when its
               // operands already occupy registers or constant slots.
               Some(Field(table, key)) if try_capture_scopes => {
@@ -1215,58 +1216,6 @@ pub(crate) fn restore_literal_initializers(body: &mut [Stmt]) {
   }
 }
 
-struct PlanFrameScopeExit {
-  base: usize,
-  live_after: Live,
-  roundtrip: bool,
-}
-
-struct FrameScopeExit {
-  start: usize,
-  enclosing: Live,
-}
-
-impl Plan<(&[Stmt], &[Live])> for PlanFrameScopeExit {
-  type Output = Option<FrameScopeExit>;
-
-  fn plan(&self, (prefix, occupied_before): (&[Stmt], &[Live])) -> Self::Output {
-    let slot = bit(self.base);
-    let reused = !Live::below(self.base);
-    if self.live_after & reused != Live::EMPTY || occupied_before.first()?.contains(self.base) {
-      return None;
-    }
-    let start = occupied_before
-      .partition_point(|earlier| !earlier.contains(self.base))
-      .checked_sub(1)?;
-    let enclosing = self.live_after & !occupied_before[start];
-    if self.roundtrip && enclosing != Live::EMPTY {
-      return None;
-    }
-    let (initializer, uses) = prefix[start..].split_first()?;
-    let Stmt::Set(_, values) = initializer else {
-      return None;
-    };
-    let owns_slot = match values.as_slice() {
-      [Table { base, .. }] => *base == self.base,
-      [Nil | Bool(_) | K(_)] => uses.iter().any(|stmt| {
-        matches!(stmt, Stmt::For(first, ..) | Stmt::Each(first, ..) if *first > self.base + 3)
-      }),
-      _ => false,
-    };
-    if initializer.local_initializer() != Some(slot) || !owns_slot {
-      return None;
-    }
-    // The declaration owns the slot until the first later allocation there.
-    // Keep all intervening users together, including loops and calls.
-    (uses
-      .iter()
-      .all(|stmt| preserves_declaration_frame(stmt, slot, self.base + 1, false, false))
-      && captures(uses) & reused == Live::EMPTY
-      && before(&prefix[start..], Live::EMPTY, Live::ALL) & reused == Live::EMPTY)
-      .then_some(FrameScopeExit { start, enclosing })
-  }
-}
-
 fn adjacent_scope_start(body: &[Stmt], index: usize, base: usize, live: Live) -> Option<usize> {
   let slot = bit(base);
   match &body[index] {
@@ -1322,7 +1271,7 @@ fn adjacent_scope_start(body: &[Stmt], index: usize, base: usize, live: Live) ->
   }
 }
 
-pub(super) fn scope_before_slot_reuse(body: &mut Vec<Stmt>, occupied: Live, roundtrip: bool) {
+pub(super) fn scope_before_slot_reuse(body: &mut Vec<Stmt>, occupied: Live) {
   let mut earlier = occupied;
   let occupied_before: Vec<_> = body
     .iter()
@@ -1339,52 +1288,18 @@ pub(super) fn scope_before_slot_reuse(body: &mut Vec<Stmt>, occupied: Live, roun
     index -= 1;
     if let Some(base) = next_base {
       let slot = bit(base);
-      let scope = PlanFrameScopeExit {
-        base,
-        live_after: live,
-        roundtrip,
-      }
-      .plan((&body[..=index], &occupied_before[..=index]));
-      let scope = scope.or_else(|| {
-        roundtrip
-          .then(|| adjacent_scope_start(body, index, base, live))
-          .flatten()
-          .map(|start| FrameScopeExit {
-            start,
-            enclosing: Live::EMPTY,
-          })
-      });
-      if let Some(FrameScopeExit { start, enclosing }) =
-        scope.filter(|scope| (occupied_before[scope.start] | live) & slot == Live::EMPTY)
+      let start = adjacent_scope_start(body, index, base, live);
+      if let Some(start) =
+        start.filter(|&start| (occupied_before[start] | live) & slot == Live::EMPTY)
       {
-        // The following statement starts its temporaries in this slot.
-        // End the binding's lexical scope before that reuse.
         let scope = body.drain(start..=index).collect();
         body.insert(start, Stmt::locals(slot, scope));
-        if enclosing != Live::EMPTY {
-          // Readable mode can discard an earlier nil initializer. Put
-          // that binding outside the recovered scope when it lives on.
-          let rest = body.split_off(start);
-          body.push(Stmt::locals(enclosing, rest));
-        }
         index = start;
       }
     }
     let stmt = &body[index];
     live = live_in(stmt, live, Live::ALL);
-    next_base = match stmt {
-      Stmt::Call { base, .. } => Some(*base),
-      Stmt::For(first, ..) | Stmt::Each(first, ..) => first.checked_sub(3),
-      Stmt::Return {
-        base: Some(base),
-        values,
-      } if !values.is_empty() && !reads(values).contains(*base) => Some(*base),
-      Stmt::Set(_, values) => match values.as_slice() {
-        [Call(_, _, base) | Method(_, _, _, base) | Table { base, .. }] => Some(*base),
-        _ => None,
-      },
-      _ => None,
-    };
+    next_base = operand_frame_base(stmt);
   }
 }
 
