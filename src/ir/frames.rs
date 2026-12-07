@@ -1,11 +1,14 @@
 //! Find the first operand frame reached along forward control-flow paths.
 
+mod branch;
+
 use super::Lift;
 use crate::bytecode::{Arity, BlockInstruction, Capture, Exit, Operation, RegisterValue, Store};
 use crate::pass::Analyze;
 use crate::registers::{range, Registers};
 use crate::source::OptimizationLevel;
 use crate::structure::{AnalyzeBranchRegion, BranchElse, BranchRegion};
+use branch::AnalyzeNilBranchFrame;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -78,7 +81,10 @@ impl Analyze<(&Lift<'_>, usize, Range<usize>)> for AnalyzeNilStatementFrame {
         value: RegisterValue::Global(_) | RegisterValue::Upvalue(_) | RegisterValue::Copy(_),
       } if destination == base => discarded_call_end(lift, frame.end, self.end, base, 0),
       _ => None,
-    };
+    }
+    .or_else(|| {
+      (AnalyzeNilBranchFrame { end: self.end }).analyze((lift, frame, slots))
+    });
     following.is_some_and(|next| next <= self.end && !lift.has_external_entry(clear, next))
   }
 }

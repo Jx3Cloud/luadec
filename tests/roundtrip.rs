@@ -18789,6 +18789,99 @@ fn keeps_grouped_nil_locals_and_inlines_nil_guard_arguments() -> Result<()> {
 }
 
 #[test]
+fn keeps_nil_declaration_frames_below_branch_operands() -> Result<()> {
+  let sample = r#"
+    function FromMethod(widget, mode)
+      if not widget:Open() then return end
+      local left, spare, right, last
+      local root = widget:Lookup("root/" .. mode)
+      if mode == 1 or mode == 2 then
+        left, spare, right, last = Lookup(root, mode)
+      elseif mode == 3 then
+        left, right = Lookup(widget, mode)
+      end
+      return left, right
+    end
+
+    function FromResults(widget, mode)
+      if not widget:Open() then return end
+      local left, spare, right, last
+      local root, enabled = Read(widget, mode)
+      if enabled and root then
+        left = Lookup(root, mode)
+        right = Lookup(root, left)
+      elseif mode == 3 then
+        left, right = Lookup(widget, mode)
+      end
+      return left, right
+    end
+
+    function FromArithmetic(widget, other, mode)
+      if not widget:Open() then return end
+      local left, spare, right, last
+      local first = widget.first - other.first
+      local second = widget.second - other.second
+      local distance = first * first + second * second
+      if distance > 0 then
+        left = distance + Weight(widget)
+        right = distance - Weight(other)
+      elseif mode == 3 then
+        left, right = Lookup(widget, mode)
+      end
+      return Report(left, right)
+    end
+
+    function NilArguments(widget, accept, action)
+      if accept(nil, nil, widget:Lookup("root")) then action() end
+    end
+  "#;
+  let exercise = r##"
+    local trace = {}
+    local function note(value) trace[#trace + 1] = value end
+    local methods = {
+      Open = function(self) note("open"); return self.enabled end,
+      Lookup = function(self, name) note(name); return self end,
+    }
+    local widget = setmetatable({first = 8, second = 4, enabled = true}, {
+      __index = function(_, key) note(key); return methods[key] end,
+    })
+    function Lookup(object, value)
+      assert(object == widget)
+      note("lookup " .. value)
+      return value + 1, false, value + 2, nil
+    end
+    function Read(object, mode) note("read " .. mode); return object, mode == 1 end
+    function Weight(object) note("weight " .. object.first); return object.first end
+    function Report(a, b) return tostring(a) .. "/" .. tostring(b) end
+
+    local a, b = FromMethod(widget, 1)
+    assert(a == 2 and b == 3)
+    a, b = FromResults(widget, 1)
+    assert(a == 2 and b == 3)
+    for _, fn in ipairs({FromMethod, FromResults}) do
+      a, b = fn(widget, 3)
+      assert(a == 4 and b == false)
+      a, b = fn(widget, 4)
+      assert(a == nil and b == nil)
+    end
+    assert(FromArithmetic(widget, {first = 5, second = 3}, 1) == "18/5")
+    assert(FromArithmetic(widget, widget, 3) == "4/false")
+    widget.enabled = false
+    assert(select("#", FromResults(widget, 1)) == 0)
+
+    NilArguments(widget, function(...)
+      assert(select("#", ...) == 3 and (...) == nil)
+      assert(select(2, ...) == nil and select(3, ...) == widget)
+      note("accepted")
+      return true
+    end, function() note("ran") end)
+    return table.concat(trace, ",")
+  "##;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn preserves_scalar_branch_assignments_and_table_value_expressions() -> Result<()> {
   let sample = r#"
     function Wrap(x)
