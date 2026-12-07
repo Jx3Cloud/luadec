@@ -1,15 +1,17 @@
 //! Lift calls and returns with explicit ownership of open result windows.
 mod captured_call;
 mod open_call;
+mod returned_choice;
 
 use super::lowering::RegionBounds;
 use super::origins::{OperandGroup, StatementOrigins};
 use super::prototype::entry_local_slots;
 use super::{regs, Expr, Lift, Stmt};
 use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, Values};
-use crate::pass::{Plan, Transform};
+use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{range, Registers};
 use crate::source::OptimizationLevel;
+use returned_choice::{AnalyzeReturnedChoice, ReturnedChoiceInput};
 use Expr::Reg;
 
 #[derive(Default)]
@@ -97,6 +99,7 @@ impl Transform<StackInput<'_, '_>> for LiftStackOperation {
           returned,
           operands,
           body,
+          origins,
         )?),
       }),
       Operation::Vararg(results) => {
@@ -198,6 +201,7 @@ impl<'code> Lift<'code> {
     returned: Values,
     operands: &mut OpenValues,
     body: &[Stmt],
+    origins: &StatementOrigins,
   ) -> Option<Stmt> {
     let base = returned.first;
     let single = returned.count == Arity::Fixed(1);
@@ -208,6 +212,15 @@ impl<'code> Lift<'code> {
       && pc
         .checked_sub(1)
         .is_some_and(|prev| self.write_inputs_above(prev, base) != Registers::EMPTY);
+    let stored_choice = self.optimization == OptimizationLevel::Roundtrip
+      && single
+      && AnalyzeReturnedChoice.analyze(ReturnedChoiceInput {
+        lift: self,
+        return_pc: pc,
+        register: base,
+        body,
+        origins,
+      });
     let entry_local = single
       && entry_local_slots(self.f, self.optimization).contains(base)
       && match body.last() {
@@ -221,7 +234,7 @@ impl<'code> Lift<'code> {
       };
     Some(Stmt::Return {
       base: Some(base),
-      values: if updated_local || entry_local {
+      values: if updated_local || stored_choice || entry_local {
         vec![Expr::RetainedLocal(base)]
       } else {
         operands.take(returned)?

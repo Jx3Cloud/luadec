@@ -4540,6 +4540,45 @@ fn closes_a_call_result_and_preceding_locals_after_their_first_capture() -> Resu
 }
 
 #[test]
+fn retains_the_local_destination_of_a_returned_choice() -> Result<()> {
+  let sample = r#"
+    function Stored(row, flag)
+      local info = ""
+      if flag then Notify(row) end
+      info = row.info or ""
+      return info
+    end
+
+    function Inline(row, flag)
+      local info = ""
+      if flag then Notify(row) end
+      return row.info or ""
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Notify(row)
+      trace[#trace + 1] = "notify"
+      row.info = "updated"
+    end
+    local row = setmetatable({}, { __index = function(_, key)
+      trace[#trace + 1] = key
+      return false
+    end })
+    for _, run in ipairs({Stored, Inline}) do
+      row.info = nil
+      assert(run(row, false) == "")
+      assert(run(row, true) == "updated")
+      row.info = 0
+      assert(run(row, false) == 0)
+    end
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_a_negation_that_is_tested_before_its_slot_is_updated() -> Result<()> {
   let sample = r#"
     function ChooseAnd(value, fallback, observe)
