@@ -7,6 +7,7 @@ use super::{
 };
 use crate::func::Constant;
 use crate::ir::{Expr, Stmt};
+use crate::pass::Plan;
 use crate::registers::{range, Registers as Live};
 use crate::source::OptimizationLevel;
 use std::borrow::Cow;
@@ -213,93 +214,128 @@ fn staged_call(stmt: &Stmt) -> Option<(&Expr, Live)> {
   }
 }
 
-fn assemble_captured_call(
-  body: &[Stmt],
-  call_index: usize,
-  open: &[Live],
-  after: Live,
-  constants: &[Constant],
-  cells: Live,
-) -> Option<(usize, Expr)> {
-  let (call @ Call(callee, args, base), results) = staged_call(&body[call_index])? else {
-    return None;
-  };
-  if !matches!(callee.as_ref(), Reg(r) if r == base)
-    || !args.iter().enumerate().all(|(i, arg)| {
-      matches!(arg, Reg(r) if *r == base + i + 1) || i + 1 == args.len() && matches!(arg, Spread(_))
-    })
-  {
-    return None;
-  }
-  let temps = !Live::below(*base);
-  let blocked = open[call_index] | (after & !results) | cells;
-  let mut remaining = call.reads() & temps;
-  let mut expression = Stmt::Return {
-    base: None,
-    values: vec![call.clone()],
-  };
-  let mut captures_argument = false;
-  let mut index = call_index;
-  while index > 0 {
-    index -= 1;
-    let (target, value) = single_store(&body[index])?;
-    let (slot, value) = match target {
-      Reg(slot) => (*slot, Cow::Borrowed(value)),
-      Field(table, _) => {
-        let Reg(owner) = table.as_ref() else {
-          return None;
-        };
-        if !remaining.contains(*owner) || blocked.contains(*owner) {
-          return None;
-        }
-        // A record constructor has no SETLIST to trigger frame recovery.
-        // Find its allocation without crossing a write to an older binding.
-        let start = body[..index]
-          .iter()
-          .rposition(|stmt| match single_store(stmt) {
-            Some((Reg(dst), _)) => dst <= owner,
-            Some((Field(base, _), _)) => !matches!(base.as_ref(), Reg(dst) if dst >= owner),
-            _ => true,
-          })?;
-        if body[start].table_destination() != Some(*owner) {
-          return None;
-        }
-        let Stmt::Set(_, mut values) = constructor_frame(
-          *owner,
-          &body[start..=index],
-          None,
-          remaining | (after & !results),
-          open[call_index] | cells,
-          constants,
-        )?
-        else {
-          return None;
-        };
-        index = start;
-        (*owner, Cow::Owned(values.pop()?))
-      }
-      _ => return None,
+pub(crate) struct CapturedCallOperands<'a> {
+  pub setup: &'a [Stmt],
+  pub call: &'a Expr,
+  pub open: Live,
+  pub live_after: Live,
+  pub cells: Live,
+  pub constants: &'a [Constant],
+}
+
+pub(crate) struct PlanCapturedCallOperands;
+
+impl Plan<CapturedCallOperands<'_>> for PlanCapturedCallOperands {
+  type Output = Option<(usize, Expr)>;
+
+  fn plan(&self, operands: CapturedCallOperands<'_>) -> Self::Output {
+    let CapturedCallOperands {
+      setup,
+      call,
+      open,
+      live_after,
+      cells,
+      constants,
+    } = operands;
+    let Call(callee, args, base) = call else {
+      return None;
     };
-    if !remaining.contains(slot)
-      || blocked.contains(slot)
-      || !substitute_with_cells(&mut expression, slot, &value, open[call_index], cells)
+    if !matches!(callee.as_ref(), Reg(r) if r == base)
+      || !args.iter().enumerate().all(|(i, arg)| {
+        matches!(arg, Reg(r) if *r == base + i + 1)
+          || i + 1 == args.len() && matches!(arg, Spread(_))
+      })
     {
       return None;
     }
-    // Substituting a SELF lookup ties its receiver to the first argument.
-    let Stmt::Return { values, .. } = &mut expression else {
-      unreachable!()
+    let temps = !Live::below(*base);
+    let blocked = open | live_after | cells;
+    let mut remaining = call.reads() & temps;
+    let mut expression = Stmt::Return {
+      base: None,
+      values: vec![call.clone()],
     };
-    if matches!(value.as_ref(), Field(..)) {
-      simplify_expr(&mut values[0], open[call_index], constants);
+    let mut captures_argument = false;
+    let mut index = setup.len();
+    while index > 0 {
+      index -= 1;
+      let (slot, value) = captured_call_operand(
+        setup,
+        &mut index,
+        remaining,
+        live_after,
+        open | cells,
+        constants,
+      )?;
+      if !remaining.contains(slot)
+        || blocked.contains(slot)
+        || !substitute_with_cells(&mut expression, slot, &value, open, cells)
+      {
+        return None;
+      }
+      // Substituting a SELF lookup ties its receiver to the first argument.
+      let Stmt::Return { values, .. } = &mut expression else {
+        unreachable!()
+      };
+      if matches!(value.as_ref(), Field(..)) {
+        simplify_expr(&mut values[0], open, constants);
+      }
+      captures_argument |= expression_captures(&value) != Live::EMPTY;
+      remaining = values[0].reads() & temps;
+      if remaining == Live::EMPTY {
+        return captures_argument.then(|| (index, values.pop().unwrap()));
+      }
     }
-    captures_argument |= expression_captures(&value) != Live::EMPTY;
-    remaining = values[0].reads() & temps;
-    if remaining == Live::EMPTY {
-      return captures_argument.then(|| (index, values.pop().unwrap()));
-    }
+    None
   }
-  None
+}
+
+fn captured_call_operand<'a>(
+  setup: &'a [Stmt],
+  index: &mut usize,
+  remaining: Live,
+  live_after: Live,
+  pinned: Live,
+  constants: &[Constant],
+) -> Option<(usize, Cow<'a, Expr>)> {
+  let (target, value) = single_store(&setup[*index])?;
+  if let Reg(slot) = target {
+    return Some((*slot, Cow::Borrowed(value)));
+  }
+  let Field(table, _) = target else {
+    return None;
+  };
+  let Reg(owner) = table.as_ref() else {
+    return None;
+  };
+  if !remaining.contains(*owner) || (live_after | pinned).contains(*owner) {
+    return None;
+  }
+  // A record constructor has no SETLIST to trigger frame recovery.
+  // Find its allocation without crossing a write to an older binding.
+  let start = setup[..*index]
+    .iter()
+    .rposition(|stmt| match single_store(stmt) {
+      Some((Reg(dst), _)) => dst <= owner,
+      Some((Field(base, _), _)) => !matches!(base.as_ref(), Reg(dst) if dst >= owner),
+      _ => true,
+    })?;
+  if setup[start].table_destination() != Some(*owner) {
+    return None;
+  }
+  let Stmt::Set(_, mut values) = constructor_frame(
+    *owner,
+    &setup[start..=*index],
+    None,
+    remaining | live_after,
+    pinned,
+    constants,
+  )?
+  else {
+    return None;
+  };
+  *index = start;
+  Some((*owner, Cow::Owned(values.pop()?)))
 }
 
 // Assemble calls with captured arguments before splitting the block by
@@ -328,9 +364,17 @@ pub(super) fn fold_captured_calls(body: &mut Vec<Stmt>, constants: &[Constant], 
   let mut index = body.len();
   while index > first {
     index -= 1;
-    if let Some((start, call)) =
-      assemble_captured_call(body, index, &open_before, after, constants, cells)
-    {
+    let plan = staged_call(&body[index]).and_then(|(call, results)| {
+      PlanCapturedCallOperands.plan(CapturedCallOperands {
+        setup: &body[..index],
+        call,
+        open: open_before[index],
+        live_after: after & !results,
+        cells,
+        constants,
+      })
+    });
+    if let Some((start, call)) = plan {
       match &mut body[index] {
         Stmt::Call { expression, .. } => *expression = call,
         Stmt::Set(_, values) => values[0] = call,

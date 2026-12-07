@@ -1,4 +1,5 @@
 //! Lift calls and returns with explicit ownership of open result windows.
+mod captured_call;
 mod open_call;
 
 use super::lowering::RegionBounds;
@@ -261,6 +262,9 @@ impl Plan<CallFrameInput<'_, '_>> for PlanCallFrame {
       }
     ) {
       return open_call::PlanOpenCallFrame.plan(input);
+    }
+    if let Some(group) = captured_call::PlanCapturedCallFrame.plan(&input) {
+      return Some(group);
     }
     let CallFrameInput {
       lift,

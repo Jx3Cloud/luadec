@@ -24,6 +24,7 @@ pub(super) use assignments::{
 };
 use assignments::{is_staged_result, single_store, store_field_function};
 use capture_setup::{capture_setup_start, fold_captured_calls, retain_surplus_initializers};
+pub(super) use capture_setup::{CapturedCallOperands, PlanCapturedCallOperands};
 pub(super) use captures::captures;
 use captures::{expression_captures, new_captures, operand_captures};
 use children::simplify_children;

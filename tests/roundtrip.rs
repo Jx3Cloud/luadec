@@ -4471,6 +4471,69 @@ fn closes_a_call_result_and_preceding_locals_after_their_first_capture() -> Resu
 }
 
 #[test]
+fn callback_call_frames_end_before_later_locals_reuse_their_slots() -> Result<()> {
+  let mut sample = String::from(
+    r#"
+      local Items, Selection
+      function Configure(items, selection) Items, Selection = items, selection end
+      function BuildMenu(menu, target, choice, mode)
+        if mode == "close" then
+          Close()
+        elseif mode == "other" then
+          Other()
+        elseif mode == "items" then
+          local target = Target(choice)
+          local menu = Menu(choice)
+    "#,
+  );
+  for kind in ["material", "special", "general", "remaining"] {
+    let declare = if kind == "material" { "local " } else { "" };
+    sample.push_str(&format!(
+      r#"
+          local {kind} = Items.{kind}[Selection.index]
+          {declare}title = RenderLabel(Labels.{kind}, #{kind})
+          {kind}.title = title
+          Callbacks.insert(menu, {{
+            title = title,
+            disabled = #{kind} == 0,
+            action = function() OpenItems(target, {kind}, true) end,
+          }})
+      "#,
+    ));
+  }
+  sample.push_str("ShowMenu(menu)\nend\nend\n");
+  let exercise = r#"
+    local trace, result = {}, nil
+    local function record(value) trace[#trace + 1] = value end
+    function Target(choice) record("target"); return choice + 10 end
+    function Menu() record("menu"); return {} end
+    function RenderLabel(label, count) return label .. count end
+    function ShowMenu(menu) result = menu end
+    function Close() record("close") end
+    function Other() record("other") end
+    function OpenItems(target, items, grouped)
+      assert(target == 12 and grouped)
+      record(items.title .. ":" .. tostring(items[1]))
+    end
+    Callbacks = setmetatable({}, {__index = function(_, key)
+      record("lookup:" .. key)
+      return table[key]
+    end})
+    Labels = {material = "m", special = "s", general = "g", remaining = "r"}
+    local items = {material = {{1}}, special = {{}}, general = {{3}}, remaining = {{4}}}
+    Configure(items, {index = 1})
+    for _, mode in ipairs({"close", "other", "unknown", "items"}) do
+      BuildMenu(nil, nil, 2, mode)
+    end
+    assert(#result == 4 and result[2].disabled and not result[1].disabled)
+    items.material[1][1] = 10
+    for i = #result, 1, -1 do result[i].action() end
+    return table.concat(trace, ",")
+  "#;
+  check_solved_roundtrip(&sample, exercise)
+}
+
+#[test]
 fn generated_callback_factories_keep_inline_and_saved_callables() -> Result<()> {
   let exercise = r#"
     local trace, readers = {}, {}
