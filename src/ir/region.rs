@@ -613,6 +613,13 @@ impl Lift<'_> {
             pc = join;
             continue;
           }
+          if matches!(instruction.operation, Operation::TestSet(_)) {
+            let (statement, continuation) =
+              self.raise_test_set(pc, end, depth + 1, loop_exit, &local_target)?;
+            self.push_statement(&mut body, statement, continuation, end);
+            pc = continuation;
+            continue;
+          }
           // At a while head the first break guard synthesized by the
           // lifter will become the loop condition. Preserve its boundary
           // with a later break in the body.
@@ -623,7 +630,7 @@ impl Lift<'_> {
             && body
               .iter()
               .all(|stmt| matches!(stmt, Stmt::Set(..) | Stmt::Call { .. }));
-          if let Some(exit) = loop_exit.filter(|_| op != 27 && !probing_while_head) {
+          if let Some(exit) = loop_exit.filter(|_| !probing_while_head) {
             let budget = self.graph_budget;
             if let Some((after, test)) = self.compound_break(pc, end, exit, depth, local_target) {
               body.push(Stmt::If(test, vec![Stmt::Break], vec![]));
@@ -633,11 +640,7 @@ impl Lift<'_> {
             self.graph_budget = budget;
           }
           let first_test = pc;
-          let compound = if op == 27 {
-            None
-          } else {
-            self.compound_guard(pc, end, depth, local_target, loop_exit)
-          };
+          let compound = self.compound_guard(pc, end, depth, local_target, loop_exit);
           let single_test = compound.is_none();
           let mut cond = if let Some((last, cond)) = compound {
             pc = last;
@@ -647,7 +650,7 @@ impl Lift<'_> {
           };
           let dest = local_target(self.target(pc + 1)?);
           if dest > end {
-            if op != 27 && Some(dest) == loop_exit {
+            if Some(dest) == loop_exit {
               if let Some((after, yes)) =
                 self.terminal_else_break(pc + 2, end, dest, depth + 1, local_target)
               {
@@ -675,7 +678,7 @@ impl Lift<'_> {
             }
             return None;
           }
-          if dest <= pc && op != 27 {
+          if dest <= pc {
             let mut repeated = body.split_off(*offsets.get(&dest)?);
             offsets.retain(|&offset, _| offset < dest);
             if has_free_break(&repeated) {
@@ -690,20 +693,6 @@ impl Lift<'_> {
           if dest < pc + 2 {
             return None;
           }
-          // The source of a returned TESTSET value occupies its own local
-          // slot below the result. Keep the operand there when folding the
-          // short-circuit copy and fallback into a single expression.
-          let tested = if let Some(source) = self.retained_testset_source(pc, dest) {
-            let local = Expr::RetainedLocal(source);
-            cond = if c != 0 {
-              negate(local.clone())
-            } else {
-              local.clone()
-            };
-            local
-          } else {
-            Reg(b)
-          };
           // A truthy literal after an equality test can be interned by the
           // compiler even though both edges reach the same instruction.
           if self.optimization == OptimizationLevel::Roundtrip
@@ -729,33 +718,22 @@ impl Lift<'_> {
               continue;
             }
           }
-          if op == 27 && dest == pc + 2 {
-            // Both edges rejoin here. TESTSET copies the selected operand
-            // only on its jump edge, and otherwise keeps the destination.
-            let operator = if c != 0 { "or" } else { "and" };
-            body.push(assign(binary(operator, Reg(b), Reg(a))));
+          if let Some(value) = self.guarded_update(first_test, pc, dest, depth, &cond) {
+            body.push(value);
             pc = dest;
             continue;
           }
-          if op != 27 {
-            if let Some(value) = self.guarded_update(first_test, pc, dest, depth, &cond) {
-              body.push(value);
-              pc = dest;
-              continue;
-            }
-            if let Some((join, value)) = self.boolean_value(first_test, pc + 2, dest, end, &cond) {
-              emit_operand_value(&mut body, first_test, join, value);
-              pc = join;
-              continue;
-            }
-            if let Some((join, value)) = self.guarded_value(pc, dest, end, depth, loop_exit, &cond)
-            {
-              body.extend(value);
-              pc = join;
-              continue;
-            }
+          if let Some((join, value)) = self.boolean_value(first_test, pc + 2, dest, end, &cond) {
+            emit_operand_value(&mut body, first_test, join, value);
+            pc = join;
+            continue;
           }
-          if op != 27 && single_test {
+          if let Some((join, value)) = self.guarded_value(pc, dest, end, depth, loop_exit, &cond) {
+            body.extend(value);
+            pc = join;
+            continue;
+          }
+          if single_test {
             cond = self.branch_predicate(pc)?;
             let budget = self.graph_budget;
             if self
@@ -765,13 +743,13 @@ impl Lift<'_> {
               self.graph_budget = budget;
             }
           }
-          if op != 27 && self.target(pc + 1) == Some(dest) {
+          if self.target(pc + 1) == Some(dest) {
             let allow_shared = self.graph_budget.is_some();
             if let Some(plan) = self.blocks.as_ref().and_then(|blocks| {
               blocks.branch_region(first_test..=pc, end, loop_exit, allow_shared, &local_target)
             }) {
               let continuation = plan.continuation;
-              let statement = self.raise_branch(plan, depth + 1, loop_exit, cond)?;
+              let statement = self.raise_branch(plan, depth + 1, loop_exit, cond, false)?;
               self.push_statement(&mut body, statement, continuation, end);
               pc = continuation;
               continue;
@@ -783,23 +761,11 @@ impl Lift<'_> {
               .filter(|&join| !self.cuts_loop(pc, join))
             {
               let yes = self.region(pc + 2, join, depth + 1, loop_exit)?;
-              let mut no = self.region(dest, join, depth + 1, loop_exit)?;
-              if op == 27 {
-                no.insert(0, assign(tested));
-              }
+              let no = self.region(dest, join, depth + 1, loop_exit)?;
               self.push_statement(&mut body, Stmt::If(cond, yes, no), join, end);
               pc = join;
               continue;
             }
-          }
-          if op == 27 {
-            body.push(Stmt::If(
-              cond,
-              self.region(pc + 2, dest, depth + 1, loop_exit)?,
-              vec![assign(tested)],
-            ));
-            pc = dest;
-            continue;
           }
           let jump = if dest > pc + 2 && self.ins(dest - 1)?.0 == 22 {
             Some(local_target(self.target(dest - 1)?))

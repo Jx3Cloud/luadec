@@ -863,15 +863,24 @@ impl Lift<'_> {
         binary(["==", "<", "<="][op - 23], operand_expr(b), operand_expr(c)),
         a != 0,
       ),
-      26 | 27 => {
-        let r = if op == 26 { a } else { b };
+      27 => {
+        let test = self.test_set_for_lift(pc)?;
+        if test.copy.source >= self.f.signature[3] as usize {
+          return None;
+        }
+        let Some(truthy) = test.jump_on_truthy() else {
+          return Some(Expr::Bool(false));
+        };
+        (operand_expr(test.copy.source), truthy)
+      }
+      26 => {
+        let r = a;
         if r >= self.f.signature[3] as usize {
           return None;
         }
         // Keep copies used by terminal guards and literals whose truth
         // would otherwise be folded before the observed TEST.
         let retained_operand = self.optimization == OptimizationLevel::Roundtrip
-          && op == 26
           && pc.checked_sub(1).is_some_and(|prev| {
             match self.ins(prev) {
               Some((0, dst, src, ..)) if dst == r && src < dst => {

@@ -175,16 +175,10 @@ impl BlockRenderer<'_> {
           };
           choose(pred, yes, no)
         }
-        26 | 27 => {
-          let test = if op == 26 { a } else { b };
-          let pred = format!("{}r[{test}]", if c == 0 { "not " } else { "" });
-          let assign = if op == 27 {
-            format!("r[{a}] = r[{b}] ")
-          } else {
-            String::new()
-          };
+        26 => {
+          let pred = format!("{}r[{a}]", if c == 0 { "not " } else { "" });
           let (taken, skipped) = branch()?;
-          format!("if {pred} then {assign}return {taken} else return {skipped} end")
+          choose(pred, taken, skipped)
         }
         31 => {
           format!("local step = r[{}]\n    local index = r[{a}] + step\n    if (step > 0 and index <= r[{}]) or (step <= 0 and index >= r[{}]) then\n      r[{a}], r[{}] = index, index\n      return {}\n    end\n    return {}",a+2,a+1,a+1,a+3,dest()?,branch()?.1)
@@ -195,6 +189,20 @@ impl BlockRenderer<'_> {
         }
         _ => bail!("unknown instruction at {id}:{pc}"),
       },
+      Operation::TestSet(test) => {
+        let (taken, skipped) = branch()?;
+        let copy = format!("r[{}] = r[{}]", test.copy.destination, test.copy.source);
+        if let Some(truthy) = test.jump_on_truthy() {
+          let pred = format!(
+            "{}r[{}]",
+            if truthy { "" } else { "not " },
+            test.copy.source
+          );
+          format!("if {pred} then {copy} return {taken} else return {skipped} end")
+        } else {
+          format!("{copy}\n    return {taken}")
+        }
+      }
       Operation::Call {
         callee,
         arguments,

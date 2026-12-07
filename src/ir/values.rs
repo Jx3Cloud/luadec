@@ -341,9 +341,8 @@ impl Lift<'_> {
   }
 
   pub(super) fn retained_testset_source(&self, test: usize, join: usize) -> Option<usize> {
-    let (27, dst, source, ..) = self.ins(test)? else {
-      return None;
-    };
+    let copy = self.test_set_for_lift(test)?.copy;
+    let (dst, source) = (copy.destination, copy.source);
     let reads_choice = match self.ins(join) {
       Some((30, register, 2, ..)) => register == dst,
       // CONCAT starts its operand window above the source of the short
@@ -484,17 +483,28 @@ impl Lift<'_> {
     let mut groups = Vec::new();
     let mut uses_boolean_tail = false;
     for (start, test, target) in tests {
-      let (op, a, b, sense, _) = self.ins(test)?;
+      let (op, a, _, sense, _) = self.ins(test)?;
+      let test_set = if op == 27 {
+        Some(self.test_set_for_lift(test)?)
+      } else {
+        None
+      };
+      let copy = test_set.map(|test| test.copy);
       let literal = tail
         .filter(|&(_, skip)| target == skip + 1 || target == skip + 2)
         .map(|(_, skip)| target == skip + 2);
       uses_boolean_tail |= literal.is_some();
       let (operand, jump_on_true) = if matches!(op, 26 | 27) {
-        let r = if op == 26 { a } else { b };
-        if literal.is_some_and(|value| op != 26 || value == (sense != 0))
-          || (target == join && a != dst)
+        let r = copy.map_or(a, |copy| copy.source);
+        let assigned = copy.map_or(a, |copy| copy.destination);
+        let jump_on_true = match test_set {
+          Some(test_set) => test_set.jump_on_truthy()?,
+          None => sense != 0,
+        };
+        if literal.is_some_and(|value| copy.is_some() || value == jump_on_true)
+          || (target == join && assigned != dst)
           || r >= self.f.signature[3] as usize
-          || (op == 27 && a >= self.f.signature[3] as usize)
+          || (copy.is_some() && assigned >= self.f.signature[3] as usize)
         {
           return None;
         }
@@ -509,7 +519,7 @@ impl Lift<'_> {
           } else {
             Expr::Reg(r)
           };
-          (operand, sense != 0)
+          (operand, jump_on_true)
         }
       } else {
         let base = if tail.is_some() && self.optimization == OptimizationLevel::Roundtrip {
@@ -526,7 +536,7 @@ impl Lift<'_> {
         }
       };
       let (value, writes) = self.inline_operand(start, test, operand, depth)?;
-      let on_jump = writes | if op == 27 { slot(a) } else { Registers::EMPTY };
+      let on_jump = writes | copy.map_or(Registers::EMPTY, |copy| slot(copy.destination));
       if on_jump & self.captured_at(first) != Registers::EMPTY {
         return None;
       }
@@ -645,9 +655,9 @@ impl Lift<'_> {
     if join < test + 4 || join - test > 36 || self.target(test + 1)? != join {
       return None;
     }
-    let (27, dst, src, sense @ 0..=1, _) = self.ins(join - 2)? else {
-      return None;
-    };
+    let test_set = self.test_set_for_lift(join - 2)?;
+    let (dst, src) = (test_set.copy.destination, test_set.copy.source);
+    let jump_on_true = test_set.jump_on_truthy()?;
     let registers = usize::from(self.f.signature[3]);
     if dst >= registers
       || src >= registers
@@ -668,7 +678,7 @@ impl Lift<'_> {
       return None;
     }
     let fallback = Expr::RetainedLocal(dst);
-    let expression = if sense == 1 {
+    let expression = if jump_on_true {
       binary("or", binary("and", guard.clone(), value), fallback)
     } else {
       binary(
@@ -695,12 +705,23 @@ impl Lift<'_> {
     if default < pc + 4 || default >= end || self.target(pc + 1)? != default {
       return None;
     }
-    let (test, dst, src, sense, _) = self.ins(default - 2)?;
-    if !matches!(test, 26 | 27) || self.ins(default - 1)?.0 != 22 {
+    if self.ins(default - 1)?.0 != 22 {
       return None;
     }
+    let test_pc = default - 2;
+    let (dst, tested, jump_on_true) = match self.ins(test_pc)? {
+      (27, ..) => {
+        let test = self.test_set_for_lift(test_pc)?;
+        (
+          test.copy.destination,
+          test.copy.source,
+          test.jump_on_truthy()?,
+        )
+      }
+      (26, operand, _, sense, _) => (operand, operand, sense != 0),
+      _ => return None,
+    };
     let join = self.target(default - 1)?;
-    let tested = if test == 26 { dst } else { src };
     let registers = self.f.signature[3] as usize;
     if join <= default
       || join > end
@@ -732,7 +753,7 @@ impl Lift<'_> {
       return None;
     }
     let fallback = self.region(default, join, depth + 1, loop_exit)?;
-    let (selected, use_default) = if sense != 0 {
+    let (selected, use_default) = if jump_on_true {
       (binary("and", guard.clone(), value), negate(Expr::Reg(dst)))
     } else {
       (

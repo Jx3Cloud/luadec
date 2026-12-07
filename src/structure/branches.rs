@@ -1,6 +1,7 @@
 //! Prove lexical branch arms against the block graph.
 use super::cfg::{BlockId, ControlFlowGraph};
-use crate::registers::Registers;
+use crate::bytecode::RegisterCopy;
+use crate::registers::{slot, Registers};
 use std::collections::BTreeSet;
 use std::ops::{Range, RangeInclusive};
 
@@ -8,6 +9,7 @@ use std::ops::{Range, RangeInclusive};
 pub(crate) struct BranchRegion {
   pub then_arm: Range<usize>,
   pub else_arm: Option<BranchElse>,
+  pub on_jump_copy: Option<RegisterCopy>,
   pub continuation: usize,
 }
 
@@ -27,15 +29,19 @@ impl ControlFlowGraph {
     local_target: impl Fn(usize) -> usize,
   ) -> Option<BranchRegion> {
     let last = *tests.end();
-    let paired = self.block_at(last + 1)?;
-    let test = paired.checked_sub(1)?;
-    if self.blocks[test].terminator != last {
-      return None;
-    }
-    let (_, fall, otherwise) = self.test_pair(test)?;
+    let test = self.paired_test_block_at(last)?;
+    let on_jump_copy = self.blocks[test].on_jump_copy;
+    let (_, fall, otherwise) = if let Some(copy) = on_jump_copy {
+      if *tests.start() != last || self.blocks[test].exit_writes != slot(copy.destination) {
+        return None;
+      }
+      self.paired_jump(test)?
+    } else {
+      self.test_pair(test)?
+    };
     let then_start = self.blocks[fall].words.start;
     let else_start = self.blocks[otherwise].words.start;
-    if otherwise <= fall || else_start > end {
+    if otherwise < fall || else_start > end || (otherwise == fall && on_jump_copy.is_none()) {
       return None;
     }
 
@@ -78,6 +84,7 @@ impl ControlFlowGraph {
             return Some(BranchRegion {
               then_arm: then_start..skip.terminator,
               else_arm: Some(BranchElse::Lexical(else_start..continuation)),
+              on_jump_copy,
               continuation,
             });
           }
@@ -99,6 +106,7 @@ impl ControlFlowGraph {
           return Some(BranchRegion {
             then_arm: then_start..continuation,
             else_arm: Some(BranchElse::Shared(else_start..continuation)),
+            on_jump_copy,
             continuation,
           });
         }
@@ -115,6 +123,7 @@ impl ControlFlowGraph {
       .then_some(BranchRegion {
         then_arm: then_start..else_start,
         else_arm: None,
+        on_jump_copy,
         continuation: else_start,
       })
   }

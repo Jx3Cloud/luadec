@@ -1,4 +1,4 @@
-use crate::bytecode::{Exit, InstructionGraph, Operation};
+use crate::bytecode::{Exit, InstructionGraph, Operation, RegisterCopy};
 use crate::registers::Registers;
 use std::ops::Range;
 
@@ -17,6 +17,7 @@ pub(super) struct Block {
   pub exit: Exit,
   pub plain_jump: bool,
   pub exit_writes: Registers,
+  pub on_jump_copy: Option<RegisterCopy>,
   pub close_before_jump: Option<usize>,
   pub iterator: Option<IteratorInstruction>,
   pub successors: [Option<BlockId>; 2],
@@ -85,6 +86,10 @@ impl ControlFlowGraph {
         plain_jump: terminator.operands.0 == 22,
         close_before_jump,
         iterator,
+        on_jump_copy: match terminator.operation {
+          Operation::TestSet(test) => Some(test.copy),
+          _ => None,
+        },
         exit_writes: graph
           .at(terminator.pc)?
           .flow
@@ -108,6 +113,17 @@ impl ControlFlowGraph {
 
   pub(super) fn block_at(&self, pc: usize) -> Option<BlockId> {
     self.starts.get(pc).copied().flatten()
+  }
+
+  pub(super) fn paired_test_block_at(&self, pc: usize) -> Option<BlockId> {
+    let id = self.block_at(pc + 1)?.checked_sub(1)?;
+    (self.blocks[id].terminator == pc).then_some(id)
+  }
+
+  pub(crate) fn has_private_test_set_jump(&self, pc: usize) -> bool {
+    self
+      .paired_test_block_at(pc)
+      .is_some_and(|id| self.blocks[id].on_jump_copy.is_some() && self.paired_jump(id).is_some())
   }
 
   pub(super) fn test_pair(&self, test: BlockId) -> Option<(BlockId, BlockId, BlockId)> {

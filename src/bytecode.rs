@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 mod block;
-pub(crate) use block::{Arity, BlockInstruction, Capture, Exit, Operation, Values};
+pub(crate) use block::{
+  Arity, BlockInstruction, Capture, Exit, Operation, RegisterCopy, TestSet, Values,
+};
 
 #[cfg(test)]
 mod tests;

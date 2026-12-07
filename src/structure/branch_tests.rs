@@ -1,5 +1,7 @@
 use super::tests::{blocks, compile};
 use super::{BranchElse, ControlFlowGraph};
+use crate::bytecode::{InstructionGraph, RegisterCopy};
+use crate::func::Chunk;
 use crate::source::{reconstruct_with_optimization, OptimizationLevel};
 use anyhow::{Context, Result};
 use mlua::{Function, Lua};
@@ -134,6 +136,120 @@ fn graph_finds_a_join_after_interleaved_branch_paths() -> Result<()> {
   assert_eq!(plan.then_arm, 2..7);
   assert_eq!(plan.else_arm, Some(BranchElse::Shared(4..7)));
   assert_eq!(plan.continuation, 7);
+  Ok(())
+}
+
+fn routed_copy(sense: u32) -> Result<Chunk> {
+  let mut chunk = compile(b"return function(source, prior, reject, accept) return prior end")?;
+  let abc = |op: u32, a: u32, b: u32, c: u32| op | (a << 6) | (b << 23) | (c << 14);
+  let jump = |pc: u32, target: u32| 22 | ((131_071 + target - pc - 1) << 14);
+  let route = &mut chunk.main.children[0];
+  route.lines.clear();
+  route.locals.clear();
+  route.signature[3] = 6;
+  route.code = vec![
+    abc(27, 1, 0, sense), // Copy source into prior only on the jump.
+    jump(1, 6),
+    abc(0, 4, 2, 0), // reject(prior)
+    abc(0, 5, 1, 0),
+    abc(28, 4, 2, 1),
+    jump(5, 9),
+    abc(0, 4, 3, 0), // accept(prior) must see the copied value.
+    abc(0, 5, 1, 0),
+    abc(28, 4, 2, 1),
+    abc(30, 1, 2, 0),
+    abc(30, 0, 1, 0),
+  ];
+  Ok(chunk)
+}
+
+#[test]
+fn branch_plan_keeps_the_copy_on_the_taken_edge() -> Result<()> {
+  let mut chunk = routed_copy(1)?;
+  let route = &mut chunk.main.children[0];
+  let graph =
+    ControlFlowGraph::build(&InstructionGraph::new(route)).context("missing block graph")?;
+  let plan = graph
+    .branch_region(0..=0, route.code.len(), None, false, |target| target)
+    .context("missing branch with a copy")?;
+  assert_eq!(plan.then_arm, 2..5);
+  assert_eq!(plan.else_arm, Some(BranchElse::Lexical(6..9)));
+  assert_eq!(
+    plan.on_jump_copy,
+    Some(RegisterCopy {
+      source: 0,
+      destination: 1
+    })
+  );
+  assert_eq!(plan.continuation, 9);
+
+  // A branch can reach the paired JMP directly without executing TESTSET.
+  // In that shape the copy does not belong to every entry into the JMP.
+  route.code.splice(0..0, [26, 22 | ((131_071 + 1) << 14)]);
+  let graph =
+    ControlFlowGraph::build(&InstructionGraph::new(route)).context("missing block graph")?;
+  assert!(graph
+    .branch_region(2..=2, route.code.len(), None, false, |target| target)
+    .is_none());
+  Ok(())
+}
+
+#[test]
+fn edge_copy_runs_before_the_taken_arm_and_keeps_exact_lua_values() -> Result<()> {
+  use crate::ir::Node;
+  use crate::render::write_node;
+
+  let lua = Lua::new();
+  let execute: Function = lua
+    .load(
+      r#"
+    return function(route)
+      local inputs = {[2] = false, [3] = 0, [4] = "value"}
+      local trace = {}
+      local function record(tag, value) trace[#trace + 1] = tag .. tostring(value) end
+      for i = 1, 4 do
+        local result = route(inputs[i], "prior",
+          function(value) record("reject:", value) end,
+          function(value) record("accept:", value) end)
+        record("result:", result)
+      end
+      return table.concat(trace, "|")
+    end
+  "#,
+    )
+    .eval()?;
+  for (sense, bypass_copy) in [(0, false), (1, false), (2, false), (1, true)] {
+    let mut chunk = routed_copy(sense)?;
+    if bypass_copy {
+      let route = &mut chunk.main.children[0];
+      route.code.splice(0..0, [26, 22 | ((131_071 + 1) << 14)]);
+    }
+    let encoded = chunk.encode(chunk.layout)?;
+    let original: Function = lua
+      .load(&encoded)
+      .eval()
+      .with_context(|| format!("original TESTSET sense {sense}"))?;
+    let expected: String = execute.call(original)?;
+    for mode in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+      let mut output = Vec::new();
+      reconstruct_with_optimization(&chunk, &mut output, mode)?;
+      let source = String::from_utf8(output)?;
+      if !bypass_copy {
+        assert!(!source.contains("-- basic blocks"), "{source}");
+      }
+      let reconstructed: Function = lua.load(&source).eval()?;
+      let actual: String = execute.call(reconstructed)?;
+      assert_eq!(actual, expected, "sense {sense}: {source}");
+    }
+    let mut fallback = Node::lift(&chunk.main, OptimizationLevel::Roundtrip);
+    fallback.body = None;
+    fallback.children[0].body = None;
+    let mut output = Vec::new();
+    write_node(chunk.layout, &fallback, &mut output, None)?;
+    let reconstructed: Function = lua.load(&output).eval()?;
+    let actual: String = execute.call(reconstructed)?;
+    assert_eq!(actual, expected, "fallback with sense {sense}");
+  }
   Ok(())
 }
 

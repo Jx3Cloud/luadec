@@ -40,6 +40,7 @@ pub(crate) struct Values {
 #[derive(Clone, Copy)]
 pub(crate) enum Operation<'a> {
   Instruction(usize),
+  TestSet(TestSet),
   Call {
     callee: usize,
     arguments: Values,
@@ -62,6 +63,30 @@ pub(crate) enum Operation<'a> {
     bindings: ClosureBindings<'a>,
   },
   Vararg(Values),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegisterCopy {
+  pub source: usize,
+  pub destination: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TestSet {
+  pub copy: RegisterCopy,
+  sense: usize,
+}
+
+impl TestSet {
+  // The VM compares this field to l_isfalse, which can only be 0 or 1.
+  // Other values make the copy edge unconditional.
+  pub fn jump_on_truthy(self) -> Option<bool> {
+    match self.sense {
+      0 => Some(false),
+      1 => Some(true),
+      _ => None,
+    }
+  }
 }
 
 impl Operation<'_> {
@@ -160,6 +185,11 @@ pub(crate) struct BlockInstruction<'a> {
 }
 
 impl<'a> InstructionGraph<'a> {
+  pub fn test_set(&self, pc: usize) -> Option<TestSet> {
+    self.at(pc)?;
+    decode_test_set(fields(*self.code.get(pc)?))
+  }
+
   pub fn lift(&self, pc: usize) -> Result<BlockInstruction<'a>, &'static str> {
     let word = *self.code.get(pc).ok_or("instruction outside prototype")?;
     let operands = fields(word);
@@ -175,6 +205,7 @@ impl<'a> InstructionGraph<'a> {
       count: Arity::biased(b),
     };
     let operation = match op {
+      27 => Operation::TestSet(decode_test_set(operands).ok_or("invalid TESTSET")?),
       28 => Operation::Call {
         callee: a,
         arguments: arguments(),
@@ -257,4 +288,17 @@ impl<'a> InstructionGraph<'a> {
       Some(instruction)
     })
   }
+}
+
+fn decode_test_set(operands: (usize, usize, usize, usize, usize)) -> Option<TestSet> {
+  let (27, destination, source, sense, _) = operands else {
+    return None;
+  };
+  Some(TestSet {
+    copy: RegisterCopy {
+      source,
+      destination,
+    },
+    sense,
+  })
 }
