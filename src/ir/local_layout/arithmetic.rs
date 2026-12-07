@@ -1,0 +1,129 @@
+//! Keep arithmetic operands whose slots were reserved by an earlier statement.
+
+use crate::bytecode::{Arity, BlockInstruction, Exit, Operand, Operation, RegisterValue};
+use crate::ir::frames::AnalyzeFrameFrontier;
+use crate::ir::Lift;
+use crate::pass::Analyze;
+use crate::registers::Registers;
+use crate::source::OptimizationLevel;
+
+pub(in crate::ir) struct AnalyzeArithmeticOperandBinding {
+  pub start: usize,
+  pub pc: usize,
+  pub end: usize,
+}
+
+impl Analyze<(&Lift<'_>, usize, usize)> for AnalyzeArithmeticOperandBinding {
+  type Facts = bool;
+
+  fn analyze(&self, (lift, target, operand): (&Lift<'_>, usize, usize)) -> bool {
+    if lift.optimization != OptimizationLevel::Roundtrip
+      || operand <= target
+      || operand >= usize::from(lift.f.signature[3])
+    {
+      return false;
+    }
+    let setup = AnalyzeRegisterProducer {
+      start: self.start.max(self.pc.saturating_sub(16)),
+      consumer: self.pc,
+    };
+    let Some(producer) = setup
+      .analyze((lift, operand))
+      .filter(|p| p.only_higher_loads)
+    else {
+      return false;
+    };
+    let next = self.pc + 1;
+    match producer.instruction.operation {
+      Operation::Call {
+        callee,
+        results: Arity::Fixed(1),
+        ..
+      } if callee == operand => {
+        // A new frame starts above the call result after its last use.
+        let frame = !Registers::below(operand);
+        !producer.read_during_setup
+          && next < self.end
+          && lift.live_at(next) & frame == Registers::EMPTY
+          && (AnalyzeFrameFrontier {
+            reserved: operand,
+            end: self.end,
+          })
+          .analyze((lift, &[next]))
+            == Some(operand + 1)
+          && !lift.enters_span_after_start(producer.instruction.pc, next)
+      }
+      Operation::Load {
+        destination,
+        value: RegisterValue::Arithmetic { left, right, .. },
+      } if destination == operand => {
+        let local = Operand::Register(operand);
+        let input = match (left, right) {
+          (left, input) if left == local => input,
+          (input, right) if right == local => input,
+          _ => return false,
+        };
+        let update = producer.instruction.pc;
+        if !matches!(input, Operand::Register(scratch) if scratch > operand
+          && update.checked_sub(1).and_then(|pc| lift.graph.value_destination(pc)) == Some(scratch))
+        {
+          return false;
+        }
+        // The earlier copy occupied its own slot. The update prepares
+        // its input above that slot and writes back before the next use.
+        let initializer = AnalyzeRegisterProducer {
+          start: self.start.max(update.saturating_sub(32)),
+          consumer: update,
+        };
+        initializer.analyze((lift, operand)).is_some_and(|initial| {
+          matches!(initial.instruction.operation,
+            Operation::Load { destination, value: RegisterValue::Copy(source) }
+              if destination == operand && source < operand)
+            && !lift.has_external_entry(initial.instruction.pc, next)
+        })
+      }
+      _ => false,
+    }
+  }
+}
+
+struct AnalyzeRegisterProducer {
+  start: usize,
+  consumer: usize,
+}
+
+struct RegisterProducer<'code> {
+  instruction: BlockInstruction<'code>,
+  only_higher_loads: bool,
+  read_during_setup: bool,
+}
+
+impl<'code> Analyze<(&Lift<'code>, usize)> for AnalyzeRegisterProducer {
+  type Facts = Option<RegisterProducer<'code>>;
+
+  fn analyze(&self, (lift, register): (&Lift<'code>, usize)) -> Self::Facts {
+    let mut only_higher_loads = true;
+    let mut read_during_setup = false;
+    for pc in (self.start..self.consumer).rev() {
+      let instruction = lift.graph.lift(pc).ok()?;
+      let flow = lift.graph.at(pc)?.flow;
+      let [Some((next, writes)), None] = flow.successors else {
+        return None;
+      };
+      if instruction.exit != Exit::Next || next != pc + 1 {
+        return None;
+      }
+      if writes.contains(register) {
+        return Some(RegisterProducer {
+          instruction,
+          only_higher_loads,
+          read_during_setup,
+        });
+      }
+      only_higher_loads &= matches!(instruction.operation,
+        Operation::Load { destination, .. } if destination > register);
+      read_during_setup |= flow.reads.contains(register);
+    }
+    None
+  }
+}

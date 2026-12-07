@@ -3,7 +3,7 @@
 mod branch;
 mod initializers;
 
-use super::Lift;
+use super::{lowering::RegionBounds, Lift};
 use crate::bytecode::{Arity, BlockInstruction, Capture, Exit, Operation, RegisterValue, Store};
 use crate::pass::Analyze;
 use crate::registers::{range, Registers};
@@ -168,8 +168,8 @@ fn discarded_call_end(
   None
 }
 
-pub(super) struct AnalyzeGuardedScalarFrame {
-  pub end: usize,
+pub(super) struct AnalyzeGuardedScalarFrame<'a> {
+  pub bounds: &'a RegionBounds,
 }
 
 pub(super) struct AnalyzeDeadInitializerFrame {
@@ -290,13 +290,16 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeEntryGuardFrame {
       &[guard],
       lift.f.code.len(),
       parameters,
-      Some(parameters),
+      Some(GuardedPaths {
+        writes_below: parameters,
+        bounds: None,
+      }),
     )
     .filter(|base| (parameters + 1..stack).contains(base))
   }
 }
 
-impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeGuardedScalarFrame {
+impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeGuardedScalarFrame<'_> {
   type Facts = bool;
 
   fn analyze(
@@ -308,7 +311,7 @@ impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeGuardedScalarF
     }
     let mut top = register;
     let mut next = initializer.end;
-    while next < self.end {
+    while next < self.bounds.end {
       let Ok(instruction) = lift.graph.lift(next) else {
         return false;
       };
@@ -336,7 +339,11 @@ impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeGuardedScalarF
           // allocates any temporaries. Follow those writes to find the
           // first frame above the whole initialized group.
           let base = top + 1;
-          return first_frame(lift, &[next], self.end, base, Some(base)) == Some(base)
+          let guard = GuardedPaths {
+            writes_below: base,
+            bounds: Some(self.bounds),
+          };
+          return first_frame(lift, &[next], self.bounds.end, base, Some(guard)) == Some(base)
             && !lift.enters_span_after_start(initializer.pc, next);
         }
         _ => return false,
@@ -411,17 +418,24 @@ impl Analyze<(&Lift<'_>, &[usize])> for AnalyzeFrameFrontier {
   }
 }
 
+struct GuardedPaths<'a> {
+  writes_below: usize,
+  bounds: Option<&'a RegionBounds>,
+}
+
 fn first_frame(
   lift: &Lift<'_>,
   entries: &[usize],
   end: usize,
   minimum_base: usize,
-  guarded_writes_below: Option<usize>,
+  guard: Option<GuardedPaths<'_>>,
 ) -> Option<usize> {
   if lift.optimization != OptimizationLevel::Roundtrip {
     return None;
   }
-  let writes_below = guarded_writes_below.unwrap_or(minimum_base.saturating_sub(1));
+  let writes_below = guard
+    .as_ref()
+    .map_or(minimum_base.saturating_sub(1), |guard| guard.writes_below);
   let higher = !Registers::below(minimum_base);
   let mut pending: BTreeSet<_> = entries.iter().copied().collect();
   let mut lowest: Option<usize> = None;
@@ -430,6 +444,16 @@ fn first_frame(
       return lowest;
     };
     if pc >= end {
+      // Lowering already identifies the destinations that end this
+      // region. Read liveness at the actual destination of a threaded
+      // jump, which can skip over a sibling arm and its scratch writes.
+      if guard.as_ref().is_some_and(|guard| {
+        guard.bounds.map_or(pc, |bounds| bounds.target(pc)) == end
+          && lift.graph.at(pc).is_some()
+          && (lift.live_at(pc) | lift.captured_at(pc)) & higher == Registers::EMPTY
+      }) {
+        continue;
+      }
       return None;
     }
     let instruction = lift.graph.lift(pc).ok()?;
@@ -470,7 +494,7 @@ fn first_frame(
             else {
               return None;
             };
-            (guarded_writes_below.is_some() && lift.live_at(pc) & higher == Registers::EMPTY)
+            (guard.is_some() && lift.live_at(pc) & higher == Registers::EMPTY)
               .then_some(destination)
           })?;
         if base < minimum_base {

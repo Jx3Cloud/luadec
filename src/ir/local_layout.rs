@@ -1,9 +1,12 @@
 //! Preserve bindings whose register slots affect subsequent allocations.
+mod arithmetic;
+
 use super::frames::{
   AnalyzeConditionOperandFrame, AnalyzeDeadInitializerFrame, AnalyzeFrameFrontier,
   AnalyzeGuardedScalarFrame, AnalyzeNilStatementFrame, AnalyzeNumericIteratorFrame,
   AnalyzeReassignedInitializerFrame,
 };
+use super::lowering::RegionBounds;
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
 use crate::bytecode::{
   Arity, BlockInstruction, Exit, Operand, Operation, RegisterValue, Store, Test,
@@ -12,6 +15,7 @@ use crate::pass::{Analyze, Transform};
 use crate::registers::{range, slot, Registers};
 use crate::source::OptimizationLevel;
 use crate::structure::{IteratorRegion, LoopRegion};
+pub(super) use arithmetic::AnalyzeArithmeticOperandBinding;
 use std::collections::{BTreeMap, BTreeSet};
 
 enum InitializerLayout {
@@ -66,12 +70,6 @@ impl Analyze<(&Lift<'_>, &[Stmt])> for AnalyzeStoredBinding {
   }
 }
 
-pub(super) struct AnalyzeArithmeticCallBinding {
-  pub start: usize,
-  pub pc: usize,
-  pub end: usize,
-}
-
 pub(super) struct AnalyzeStoredFieldKey {
   pub pc: usize,
   pub end: usize,
@@ -101,53 +99,6 @@ impl Analyze<(&Lift<'_>, &[Stmt], Store)> for AnalyzeStoredFieldKey {
       })
       .analyze((lift, &[self.pc + 1]))
         == Some(key + 1)
-  }
-}
-
-impl Analyze<(&Lift<'_>, usize, usize)> for AnalyzeArithmeticCallBinding {
-  type Facts = bool;
-
-  fn analyze(&self, (lift, target, operand): (&Lift<'_>, usize, usize)) -> bool {
-    let next = self.pc + 1;
-    if lift.optimization != OptimizationLevel::Roundtrip
-      || operand <= target
-      || operand >= usize::from(lift.f.signature[3])
-      || next >= self.end
-    {
-      return false;
-    }
-    let frame = !Registers::below(operand);
-    if lift.live_at(next) & frame != Registers::EMPTY {
-      return false;
-    }
-    for producer in (self.start.max(self.pc.saturating_sub(16))..self.pc).rev() {
-      let Ok(instruction) = lift.graph.lift(producer) else {
-        return false;
-      };
-      if matches!(instruction.operation, Operation::Call { callee, results: Arity::Fixed(1), .. }
-        if callee == operand)
-      {
-        // The arithmetic reads the result for the last time. A new call
-        // frame above that slot shows that the binding is still active.
-        return (AnalyzeFrameFrontier {
-          reserved: operand,
-          end: self.end,
-        })
-        .analyze((lift, &[next]))
-          == Some(operand + 1)
-          && !lift.enters_span_after_start(producer, next);
-      }
-      if instruction.exit != Exit::Next
-        || !matches!(instruction.operation, Operation::Load { destination, .. } if destination > operand)
-        || lift
-          .graph
-          .at(producer)
-          .is_none_or(|step| step.flow.reads.contains(operand))
-      {
-        break;
-      }
-    }
-    false
   }
 }
 
@@ -356,7 +307,7 @@ impl Lift<'_> {
   pub(super) fn preserve_initializer_layout(
     &self,
     instruction: &BlockInstruction<'_>,
-    end: usize,
+    bounds: &RegionBounds,
     iterator_local: bool,
     statement: Stmt,
   ) -> Stmt {
@@ -366,7 +317,7 @@ impl Lift<'_> {
     let layout = if iterator_local {
       InitializerLayout::RetainValue
     } else {
-      self.initializer_layout(instruction, end)
+      self.initializer_layout(instruction, bounds)
     };
     match layout {
       InitializerLayout::Ordinary => statement,
@@ -386,15 +337,16 @@ impl Lift<'_> {
   fn initializer_layout(
     &self,
     instruction: &BlockInstruction<'_>,
-    end: usize,
+    bounds: &RegionBounds,
   ) -> InitializerLayout {
+    let end = bounds.end;
     let (base, scalar, nil_end) = match instruction.operation {
       Operation::Load {
         destination,
         value: RegisterValue::Upvalue(_),
       } => {
         return if (AnalyzeDeadInitializerFrame { end }).analyze((self, *instruction, destination))
-          || (AnalyzeGuardedScalarFrame { end }).analyze((self, *instruction, destination))
+          || (AnalyzeGuardedScalarFrame { bounds }).analyze((self, *instruction, destination))
         {
           InitializerLayout::RetainValue
         } else {
@@ -414,7 +366,7 @@ impl Lift<'_> {
         return InitializerLayout::EndBeforeReuse(base);
       }
       if self.scalar_initializer_reserves_slot(*instruction, end, base)
-        || (AnalyzeGuardedScalarFrame { end }).analyze((self, *instruction, base))
+        || (AnalyzeGuardedScalarFrame { bounds }).analyze((self, *instruction, base))
         || (AnalyzeReassignedInitializerFrame { end }).analyze((self, *instruction, base))
         || nil_end.is_none()
           && (AnalyzeDeadInitializerFrame { end }).analyze((self, *instruction, base))

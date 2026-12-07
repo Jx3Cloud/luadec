@@ -21312,6 +21312,97 @@ fn keeps_initializers_before_direct_local_reassignments() -> Result<()> {
 }
 
 #[test]
+fn preserves_local_updates_before_a_lower_arithmetic_destination() -> Result<()> {
+  let sample = r#"
+    function Volume(state, candidate, enabled)
+      local adjusted = 0
+      do
+        local spare = 0
+        if candidate and enabled then
+          if state.start < 0 then
+            spare = candidate
+            spare = spare * (1 - state.scale * spare / state.factor * (state.scale * spare / state.factor))
+            adjusted = spare - state.start
+          else
+            adjusted = candidate
+          end
+        end
+      end
+      return adjusted
+    end
+
+    function ExpressionOnly(state, candidate, enabled)
+      local adjusted = 0
+      if candidate and enabled then
+        adjusted = candidate * (1 - state.scale * candidate / state.factor * (state.scale * candidate / state.factor)) - state.start
+      end
+      return adjusted
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local fields = {start = -2, scale = 1, factor = 8}
+    local state = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      return fields[key]
+    end})
+    assert(Volume(state, 2, true) == 3.875)
+    assert(ExpressionOnly(state, 2, true) == 3.875)
+    assert(Volume(state, nil, true) == 0)
+    assert(ExpressionOnly(state, 2, false) == 0)
+    fields.start = 1
+    assert(Volume(state, 2, true) == 2)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_the_frame_when_a_guard_jumps_past_an_else_arm() -> Result<()> {
+  let sample = r#"
+    function Measure(state, delta, time, active, emit)
+      if active == 1 then
+        local goal = state.start + delta
+        local spare = 0
+        if delta and time then
+          state.speed, state.value = delta / (time * 0.125), state.value + 1
+          if goal > 0 then
+            spare = delta
+            emit(spare)
+          end
+          emit(state.value)
+        end
+      else
+        emit(active)
+      end
+      return state.value
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local fields = {start = -1, value = 7}
+    local state = setmetatable({}, {
+      __index = function(_, key)
+        trace[#trace + 1] = "read " .. key
+        return fields[key]
+      end,
+      __newindex = function(_, key, value)
+        trace[#trace + 1] = "write " .. key .. " " .. value
+        fields[key] = value
+      end,
+    })
+    local function emit(value) trace[#trace + 1] = "emit " .. value end
+    assert(Measure(state, 2, 4, 1, emit) == 8 and fields.speed == 4)
+    assert(Measure(state, 2, nil, 1, emit) == 8)
+    assert(Measure(state, 2, 4, 0, emit) == 8)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
   let sample = r#"
     function Choose(actor)
