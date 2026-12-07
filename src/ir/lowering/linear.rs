@@ -9,7 +9,6 @@ use super::schedule::ScheduledInstruction;
 use super::{spend_step, Boundary, GroupInput, PublishStatement, StatementEdit};
 use crate::bytecode::Operation;
 use crate::pass::{Plan, Transform};
-use crate::source::OptimizationLevel;
 
 pub(super) struct LowerLinearBlock;
 
@@ -27,7 +26,7 @@ impl<'code> Transform<(GroupInput<'_, 'code>, &[ScheduledInstruction<'code>])>
       bounds,
       state,
     } = context;
-    let roundtrip = lift.optimization == OptimizationLevel::Roundtrip;
+    let track_assignments = lift.tracks_assignment_operands();
     let mut continuation = run.first()?.instruction.pc;
     for (index, &entry) in run.iter().enumerate() {
       if entry.instruction.pc >= bounds.end {
@@ -36,7 +35,7 @@ impl<'code> Transform<(GroupInput<'_, 'code>, &[ScheduledInstruction<'code>])>
       if index != 0 {
         spend_step(lift)?;
       }
-      state.begin_instruction(entry, roundtrip)?;
+      state.begin_instruction(entry, track_assignments)?;
       let progress = lower_statement(
         GroupInput {
           lift,

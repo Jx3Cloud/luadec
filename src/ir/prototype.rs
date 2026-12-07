@@ -21,6 +21,7 @@ pub(crate) struct LiftOptions {
   pub terminal_assignments: bool,
   pub capture_scopes: bool,
   pub register_lifetimes: bool,
+  pub assignment_path_reuse: bool,
 }
 
 impl<'a> Node<'a> {
@@ -50,7 +51,12 @@ impl<'a> Node<'a> {
       .iter()
       .flat_map(|child| child.globals.iter().copied())
       .collect();
+    let options = choices
+      .and_then(|(enabled, path)| enabled.get(path))
+      .copied()
+      .unwrap_or_default();
     let mut lift = Lift::new(f, optimization);
+    lift.assignment_path_reuse |= options.assignment_path_reuse;
     let mut has_explicit_close = false;
     for (pc, _) in lift.graph.iter() {
       if let Ok(instruction) = lift.graph.lift(pc) {
@@ -70,10 +76,6 @@ impl<'a> Node<'a> {
       Some(body) => (Some(body.statements), body.retained_suffix),
       None => (None, false),
     };
-    let options = choices
-      .and_then(|(enabled, path)| enabled.get(path))
-      .copied()
-      .unwrap_or_default();
     let layout = PrototypeLayout {
       incoming,
       optimization,

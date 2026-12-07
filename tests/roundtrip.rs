@@ -17513,6 +17513,76 @@ fn recovers_parallel_field_results_before_return_slots_are_reused() -> Result<()
 }
 
 #[test]
+fn recovers_parallel_field_results_across_lower_register_writes() -> Result<()> {
+  let followers = [
+    "if active then return notify(row, state) end",
+    "if active and state.allowed then return notify(row, state) end",
+    r#"if active then
+      local function report() return notify(row, state) end
+      return report()
+    end"#,
+  ];
+  let mut sample = String::new();
+  for (index, follower) in followers.iter().enumerate() {
+    sample.push_str(&format!(
+      r#"
+      function Snapshot{index}(read, state, active, notify)
+        local row = {{}}
+        row.first, row.second = read()
+        active = state.ready
+        {follower}
+        return row, state
+      end
+      "#,
+    ));
+  }
+  sample.push_str(
+    r#"
+    function Saved(read, state, active, notify)
+      local row = {}
+      local first, second = read()
+      row.second = second
+      row.first = first
+      active = state.ready
+      if active then
+        local function report() return notify(row, state, first) end
+        return report()
+      end
+      return row, state, first
+    end
+    "#,
+  );
+  let exercise = r#"
+    local cases = {Snapshot0, Snapshot1, Snapshot2, Saved}
+    for index, snapshot in ipairs(cases) do
+      for _, ready in ipairs({false, true}) do
+        for _, allowed in ipairs({false, true}) do
+          local calls = {}
+          local state = {ready = ready, allowed = allowed}
+          local function read()
+            calls[#calls + 1] = 'read'
+            return false, 73, 'discarded'
+          end
+          local function notify(row, context, ...)
+            calls[#calls + 1] = 'notify'
+            assert(context == state and row.first == false and row.second == 73)
+            assert(select('#', ...) == (index == #cases and 1 or 0))
+            return row, context, ...
+          end
+          local row, context, saved = snapshot(read, state, not ready, notify)
+          assert(context == state and row.first == false and row.second == 73)
+          if index == #cases then assert(saved == false) else assert(saved == nil) end
+          local notified = ready and (index ~= 2 or allowed)
+          assert(table.concat(calls, ',') == (notified and 'read,notify' or 'read'))
+        end
+      end
+    end
+    return 'checked'
+    "#;
+  check_solved_roundtrip(&sample, exercise)
+}
+
+#[test]
 fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
   let sample = r#"
     local last

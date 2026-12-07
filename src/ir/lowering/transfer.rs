@@ -28,7 +28,7 @@ impl<'code> Transform<(GroupInput<'_, 'code>, ScheduledInstruction<'code>)>
     } = context;
     let instruction = entry.instruction;
     let roundtrip = lift.optimization == OptimizationLevel::Roundtrip;
-    state.begin_instruction(entry, roundtrip)?;
+    state.begin_instruction(entry, lift.tracks_assignment_operands())?;
     let (statement, next) = match instruction.operation {
       Operation::Jump => {
         match lift.lift_jump(instruction, bounds, &mut state.body, &mut state.offsets)? {

@@ -2,6 +2,7 @@
 
 mod branch;
 mod initializers;
+mod reuse;
 mod stores;
 
 use super::{lowering::RegionBounds, Lift};
@@ -14,9 +15,10 @@ use branch::AnalyzeNilBranchFrame;
 pub(super) use initializers::{
   AnalyzeAdjacentValueFrames, AnalyzeConditionOperandFrame, AnalyzeReassignedInitializerFrame,
 };
+pub(super) use reuse::AnalyzeReusedOperandFrame;
 use std::collections::BTreeSet;
 use std::ops::Range;
-pub(super) use stores::AnalyzeStoreRun;
+pub(super) use stores::{staged_source, AnalyzeStoreRun};
 
 pub(super) struct AnalyzeFrameFrontier {
   pub reserved: usize,

@@ -74,7 +74,7 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeStoreRun {
   }
 }
 
-fn staged_source(operation: Operation<'_>) -> Option<usize> {
+pub(in crate::ir) fn staged_source(operation: Operation<'_>) -> Option<usize> {
   match operation {
     Operation::Load {
       destination,

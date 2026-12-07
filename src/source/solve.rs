@@ -97,6 +97,7 @@ pub fn solve_roundtrip(
     lifted_sources: HashSet::new(),
   };
   search.run(initial.sites)?;
+  search.try_assignment_path_reuse()?;
   Ok(search.result)
 }
 
@@ -346,6 +347,7 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
           terminal_assignments: terminal,
           capture_scopes: capture,
           register_lifetimes: lifetime,
+          ..*settings
         };
       });
       let alternate = self.lift(&options);
@@ -363,6 +365,24 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
         self.selected = selected;
       }
     }
+    Ok(())
+  }
+
+  fn try_assignment_path_reuse(&mut self) -> Result<()> {
+    if self.differences.is_empty() || !self.can_compile() {
+      return Ok(());
+    }
+    // Keep the verified prototypes and try the broader frame analysis
+    // only in the prototypes the existing layout search could not solve.
+    let choices = self.alternative_lift(|options| options.assignment_path_reuse = true);
+    let alternate = self.lift(&choices);
+    let selected = self
+      .selected
+      .iter()
+      .filter(|site| !self.differences.contains(site.prototype()))
+      .cloned()
+      .collect();
+    self.try_composed_layout(&alternate, selected)?;
     Ok(())
   }
 

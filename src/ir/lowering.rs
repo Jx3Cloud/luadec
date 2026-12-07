@@ -252,7 +252,7 @@ impl RegionState {
   fn begin_instruction(
     &mut self,
     instruction: ScheduledInstruction<'_>,
-    roundtrip: bool,
+    track_assignments: bool,
   ) -> Option<()> {
     if !instruction.structured_operands {
       return None;
@@ -260,7 +260,7 @@ impl RegionState {
     self.origins.begin_instruction(
       instruction.instruction.pc,
       self.body.len(),
-      instruction.operand_setup && roundtrip,
+      instruction.operand_setup && track_assignments,
     );
     self
       .operands
@@ -333,7 +333,7 @@ impl<'code> Transform<(GroupInput<'_, 'code>, StatementEdit<'code>)> for Publish
     let terminates = returns || matches!(statement, Stmt::Break);
     let raw_setup =
       (instruction.operand_setup || completed_constructor) && matches!(statement, Stmt::Set(..));
-    let raw_assignment = roundtrip && raw_setup;
+    let raw_assignment = lift.tracks_assignment_operands() && raw_setup;
     lift.push_statement(&mut state.body, statement, next, bounds.end);
     if raw_assignment
       && matches!(

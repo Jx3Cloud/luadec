@@ -205,6 +205,7 @@ struct Lift<'a> {
   graph: InstructionGraph<'a>,
   blocks: Option<ControlFlowGraph>,
   optimization: OptimizationLevel,
+  assignment_path_reuse: bool,
   all_captures: Registers,
   open_at: std::cell::OnceCell<Vec<Registers>>,
   loop_headers: std::cell::OnceCell<std::collections::BTreeMap<usize, usize>>,
@@ -226,6 +227,7 @@ impl<'a> Lift<'a> {
       graph,
       blocks: None,
       optimization,
+      assignment_path_reuse: optimization == OptimizationLevel::Readable,
       open_at: std::cell::OnceCell::new(),
       loop_headers: std::cell::OnceCell::new(),
       loop_regions: std::collections::BTreeMap::new(),
@@ -240,6 +242,9 @@ impl<'a> Lift<'a> {
   }
   fn ins(&self, pc: usize) -> Option<(usize, usize, usize, usize, usize)> {
     Some(fields(*self.f.code.get(pc)?))
+  }
+  fn tracks_assignment_operands(&self) -> bool {
+    self.optimization == OptimizationLevel::Roundtrip || self.assignment_path_reuse
   }
   fn first_constant_references(&self) -> &[usize] {
     &self.first_references().constants
