@@ -14508,6 +14508,59 @@ fn keeps_a_closure_inside_the_guarded_argument_of_a_method() -> Result<()> {
 }
 
 #[test]
+fn keeps_the_tested_binding_for_short_circuit_stores() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(value) trace[#trace + 1] = tostring(value) end
+    local function exercise(input)
+      local function probe()
+        record("probe")
+        return input
+      end
+      local function fallback()
+        record("fallback")
+        return "alternate", "extra"
+      end
+      local receiver = setmetatable({ Probe = probe }, { __index = probe })
+      Write(probe, receiver, fallback)
+      local saved = Read()
+      if type(saved) == "table" then
+        record(saved[1])
+      else
+        record(saved)
+      end
+      record(Published)
+    end
+    exercise(false)
+    exercise(nil)
+    exercise("selected")
+    return table.concat(trace, ",")
+  "#;
+  for producer in ["probe()", "receiver:Probe()", "receiver.ready"] {
+    for operator in ["and", "or"] {
+      let value = format!("tested {operator} fallback()");
+      for store in [
+        format!("Published = {value}"),
+        format!("saved = {value}"),
+        format!("saved = {{ {value} }}"),
+      ] {
+        let sample = format!(
+          "local saved = 'old'
+           function Write(probe, receiver, fallback)
+             local tested = {producer}
+             {store}
+           end
+           function Read() return saved end"
+        );
+        check_executable_roundtrip(&sample)?;
+        check(&sample, exercise, &[])?;
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_short_circuit_operand_in_a_parallel_upvalue_assignment() -> Result<()> {
   let sample = r#"
     local left, right = 0, 0

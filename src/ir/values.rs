@@ -247,28 +247,6 @@ impl Lift<'_> {
     Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![value])))
   }
 
-  pub(super) fn retained_testset_source(&self, test: usize, join: usize) -> Option<usize> {
-    let copy = self.test_set_for_lift(test)?.copy;
-    let (dst, source) = (copy.destination, copy.source);
-    let reads_choice = match self.ins(join) {
-      Some((30, register, 2, ..)) => register == dst,
-      // CONCAT starts its operand window above the source of the short
-      // circuit. That earlier binding was already reserved before Lua
-      // evaluated the concatenation's first operand.
-      Some((21, _, first, last, _)) => source < first && first < dst && dst <= last,
-      // The tested local sits between the table and the RHS result. The
-      // compiler copies its false value into the RHS instead of testing
-      // the same temporary that will supply the store.
-      Some((9, table, _, value, _)) => table < source && value == dst,
-      _ => false,
-    };
-    (self.optimization == OptimizationLevel::Roundtrip
-      && source < dst
-      && join > test + 2
-      && reads_choice)
-      .then_some(source)
-  }
-
   // Both the guard's skip and TESTSET's rejected edge keep the old value.
   // Lua can omit the fallback MOVE when the expression assigns to itself.
   pub(super) fn guarded_update(

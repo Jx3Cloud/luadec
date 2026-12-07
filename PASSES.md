@@ -26,6 +26,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Post-test loop recognition | `repeat` candidates with a condition at the latch and paths that end each iteration. | [Repeat analysis](src/structure/repeat.rs#L32) |
 | Guard paths | The order and grouping of tests whose true and false edges combine as `and` or `or`. | [Guard reducer](src/structure/short_circuit.rs#L36) |
 | Short-circuit value regions | Operand setup ranges, jump senses, fallback range, result register, and join. | [AnalyzeValueRegion](src/structure/values.rs#L35) |
+| Short-circuit binding evidence | A `TESTSET` copy into a separate result slot can preserve the tested local before a store, return, list write, or concatenation. | [AnalyzeTestSetBinding](src/ir/value_group.rs#L13) |
 | Bytecode liveness | Registers that may still be read from an instruction or outgoing edge. Used to check whether lifting can absorb a write into an expression. | [AnalyzeRegisterLiveness](src/ir/flow.rs#L16) |
 | Open captures | Locals that an existing closure can observe at a bytecode position. | [Capture data flow](src/ir/flow.rs#L255) |
 | Statement origins | Bytecode ranges behind pending call operands, assignment setup, and unfinished table constructors. | [Statement origins](src/ir/origins.rs#L10) |

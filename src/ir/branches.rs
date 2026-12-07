@@ -1,6 +1,8 @@
 //! Lift verified branch boundaries while preserving lexical arm scopes.
 use super::lowering::{LowerRegion, LowerRetainedRange, RegionBounds, RegionInput, RegionOutput};
-use super::value_group::{LiftValueGroup, LiftedValueGroup, PlanValueGroup, ValueGroupInput};
+use super::value_group::{
+  AnalyzeTestSetBinding, LiftValueGroup, LiftedValueGroup, PlanValueGroup, ValueGroupInput,
+};
 use super::{binary, has_free_break, negate, retained_repeat_test_base, Expr, Lift, Stmt};
 use crate::bytecode::{BlockInstruction, Comparison, Operation, RegisterCopy, Test, TestSet};
 use crate::func::Constant;
@@ -549,7 +551,7 @@ impl Lift<'_> {
     let raw_jump = self.target(pc + 1)?;
     let jump = local_target(raw_jump);
     let copy = test.copy;
-    let retain = self.retained_testset_source(pc, jump).is_some();
+    let retain = AnalyzeTestSetBinding.analyze((&*self, pc, jump)).is_some();
     let source = copy_operand(copy, retain);
     let sense = test.jump_on_truthy();
     if jump == fall {

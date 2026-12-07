@@ -2,12 +2,54 @@
 use super::{
   binary, invert_guard, negate, retain_local_operand, Expr, Lift, OptimizationLevel, Stmt,
 };
-use crate::pass::{Plan, Transform};
+use crate::bytecode::{Arity, Operand, Operation, RegisterValue, Store, Values};
+use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{slot, Registers};
 use crate::structure::{ValueRegion, ValueTerm, ValueTest};
 use std::ops::Range;
 
 pub(super) struct PlanValueGroup;
+
+pub(super) struct AnalyzeTestSetBinding;
+
+impl Analyze<(&Lift<'_>, usize, usize)> for AnalyzeTestSetBinding {
+  type Facts = Option<usize>;
+
+  fn analyze(&self, (lift, test, join): (&Lift<'_>, usize, usize)) -> Self::Facts {
+    if lift.optimization != OptimizationLevel::Roundtrip || join <= test + 2 {
+      return None;
+    }
+    let copy = lift.test_set_for_lift(test)?.copy;
+    let (dst, source) = (copy.destination, copy.source);
+    if source >= dst {
+      return None;
+    }
+    // The compiler uses TEST when the tested value is already in the
+    // result slot. A copy into a separate consumer frame can require the
+    // source to remain a binding during source simplification.
+    let reads_choice = match lift.graph.lift(join).ok()?.operation {
+      Operation::Return(Values {
+        first,
+        count: Arity::Fixed(1),
+      }) => first == dst,
+      Operation::Store(
+        Store::Global { source: input, .. } | Store::Upvalue { source: input, .. },
+      ) => input == dst,
+      Operation::Store(Store::Field {
+        table,
+        value: Operand::Register(input),
+        ..
+      }) => table < source && input == dst,
+      Operation::List(batch) => source < batch.table && batch.reads_fixed_operand(dst),
+      Operation::Load {
+        value: RegisterValue::Concat { first, last },
+        ..
+      } => source < first && first < dst && dst <= last,
+      _ => false,
+    };
+    reads_choice.then_some(source)
+  }
+}
 
 pub(super) struct ValueGroupInput<'lift, 'code> {
   pub lift: &'lift mut Lift<'code>,
@@ -85,7 +127,7 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
     {
       return None;
     }
-    let retained = lift.retained_testset_source(first, join);
+    let retained = AnalyzeTestSetBinding.analyze((&*lift, first, join));
     let keeps_old_value = region.terms.iter().any(|term| {
       term.taken == join
         && matches!(term.test,
