@@ -224,12 +224,15 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeEntryGuardFrame {
 impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeGuardedScalarFrame {
   type Facts = bool;
 
-  fn analyze(&self, (lift, literal, register): (&Lift<'_>, BlockInstruction<'_>, usize)) -> bool {
-    if (lift.live_at(literal.end) | lift.captured_at(literal.pc)).contains(register) {
+  fn analyze(
+    &self,
+    (lift, initializer, register): (&Lift<'_>, BlockInstruction<'_>, usize),
+  ) -> bool {
+    if (lift.live_at(initializer.end) | lift.captured_at(initializer.pc)).contains(register) {
       return false;
     }
     let mut top = register;
-    let mut next = literal.end;
+    let mut next = initializer.end;
     while next < self.end {
       let Ok(instruction) = lift.graph.lift(next) else {
         return false;
@@ -238,7 +241,8 @@ impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeGuardedScalarF
         (
           Operation::Load {
             destination,
-            value: RegisterValue::Constant(_) | RegisterValue::Boolean(_),
+            value:
+              RegisterValue::Constant(_) | RegisterValue::Boolean(_) | RegisterValue::Upvalue(_),
           },
           Exit::Next,
         ) if destination == top + 1 => {
@@ -253,10 +257,12 @@ impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeGuardedScalarF
           {
             return false;
           }
-          // A direct guard uses existing registers. The next allocation
-          // along its continuing edges can reveal the whole reserved group.
-          return first_frame(lift, &[next], self.end, top + 1, Some(register)) == Some(top + 1)
-            && !lift.enters_span_after_start(literal.pc, next);
+          // A direct guard can write to an existing local before it
+          // allocates any temporaries. Follow those writes to find the
+          // first frame above the whole initialized group.
+          let base = top + 1;
+          return first_frame(lift, &[next], self.end, base, Some(base)) == Some(base)
+            && !lift.enters_span_after_start(initializer.pc, next);
         }
         _ => return false,
       }
@@ -335,12 +341,12 @@ fn first_frame(
   entries: &[usize],
   end: usize,
   minimum_base: usize,
-  guarded_base: Option<usize>,
+  guarded_writes_below: Option<usize>,
 ) -> Option<usize> {
   if lift.optimization != OptimizationLevel::Roundtrip {
     return None;
   }
-  let writes_below = guarded_base.unwrap_or(minimum_base.saturating_sub(1));
+  let writes_below = guarded_writes_below.unwrap_or(minimum_base.saturating_sub(1));
   let higher = !Registers::below(minimum_base);
   let mut pending: BTreeSet<_> = entries.iter().copied().collect();
   let mut lowest: Option<usize> = None;
@@ -388,7 +394,7 @@ fn first_frame(
             else {
               return None;
             };
-            (guarded_base.is_some() && lift.live_at(pc) & higher == Registers::EMPTY)
+            (guarded_writes_below.is_some() && lift.live_at(pc) & higher == Registers::EMPTY)
               .then_some(destination)
           })?;
         if base < minimum_base {

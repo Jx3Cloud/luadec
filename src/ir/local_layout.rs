@@ -395,7 +395,9 @@ impl Lift<'_> {
         destination,
         value: RegisterValue::Upvalue(_),
       } => {
-        return if (AnalyzeDeadInitializerFrame { end }).analyze((self, *instruction, destination)) {
+        return if (AnalyzeDeadInitializerFrame { end }).analyze((self, *instruction, destination))
+          || (AnalyzeGuardedScalarFrame { end }).analyze((self, *instruction, destination))
+        {
           InitializerLayout::RetainValue
         } else {
           InitializerLayout::Ordinary

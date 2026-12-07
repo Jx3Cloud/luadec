@@ -625,6 +625,75 @@ fn keeps_an_overwritten_upvalue_initializer_before_a_computed_guard() -> Result<
 }
 
 #[test]
+fn keeps_initializers_overwritten_before_guarded_operand_frames() -> Result<()> {
+  let sample = r#"
+    local unit
+    function Configure(value) unit = value end
+    function Dimensions(aspect, round)
+      local width, height = unit, unit
+      if aspect >= 1 then
+        height = unit
+        width = round(height * aspect)
+      else
+        width = unit
+        height = round(width / aspect)
+      end
+      return width, height
+    end
+
+    function Duration(length, speed, acceleration)
+      local duration = 0
+      if length == 0 then return 0 end
+      if acceleration == 0 and speed == 0 then return 0 end
+      if acceleration == 0 then
+        duration = length / speed
+        return Clamp(duration, 0)
+      end
+      local a = 0.5 * acceleration
+      local b = speed
+      local c = -length
+      local delta = b * b - 4 * a * c
+      if delta < 0 then Record(); return 0 end
+      duration = (-b + Root(delta)) * 0.5 / a
+      return Clamp(duration, 0)
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Record() trace[#trace + 1] = "no solution" end
+    function Root(value)
+      trace[#trace + 1] = "root:" .. value
+      return math.sqrt(value)
+    end
+    function Clamp(value, limit)
+      trace[#trace + 1] = "clamp:" .. value
+      return math.max(value, limit)
+    end
+    Configure(10)
+    local width, height = Dimensions(2, function(value)
+      assert(value == 20)
+      Configure(30)
+      return 21
+    end)
+    assert(width == 21 and height == 10)
+    width, height = Dimensions(0.5, function(value)
+      assert(value == 60)
+      Configure(40)
+      return 61
+    end)
+    assert(width == 30 and height == 61)
+    assert(Duration(0, 3, 2) == 0)
+    assert(Duration(12, 0, 0) == 0)
+    assert(Duration(12, 3, 0) == 4)
+    assert(Duration(2, 1, -2) == 0)
+    assert(Duration(2, 1, 2) == 1)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_an_unread_nil_below_an_initializer_live_across_a_call() -> Result<()> {
   let sample = r#"
     function BuildRecorder(normal, selected, disabled)
