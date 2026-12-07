@@ -1,6 +1,7 @@
 //! Prove lexical branch arms against the block graph.
 use super::cfg::{BlockId, ControlFlowGraph};
 use crate::bytecode::RegisterCopy;
+use crate::pass::Analyze;
 use crate::registers::{slot, Registers};
 use std::collections::BTreeSet;
 use std::ops::{Range, RangeInclusive};
@@ -19,28 +20,36 @@ pub(crate) enum BranchElse {
   Shared(Range<usize>),
 }
 
-impl ControlFlowGraph {
-  pub fn branch_region(
-    &self,
-    tests: RangeInclusive<usize>,
-    end: usize,
-    loop_exit: Option<usize>,
-    allow_shared: bool,
-    local_target: impl Fn(usize) -> usize,
-  ) -> Option<BranchRegion> {
+pub(crate) struct AnalyzeBranchRegion<'a> {
+  pub graph: &'a ControlFlowGraph,
+  pub end: usize,
+  pub loop_exit: Option<usize>,
+  pub allow_shared: bool,
+}
+
+impl<F: Fn(usize) -> usize> Analyze<(RangeInclusive<usize>, F)> for AnalyzeBranchRegion<'_> {
+  type Facts = Option<BranchRegion>;
+
+  fn analyze(&self, (tests, local_target): (RangeInclusive<usize>, F)) -> Self::Facts {
+    let Self {
+      graph,
+      end,
+      loop_exit,
+      allow_shared,
+    } = *self;
     let last = *tests.end();
-    let test = self.paired_test_block_at(last)?;
-    let on_jump_copy = self.blocks[test].on_jump_copy;
+    let test = graph.paired_test_block_at(last)?;
+    let on_jump_copy = graph.blocks[test].on_jump_copy;
     let (_, fall, otherwise) = if let Some(copy) = on_jump_copy {
-      if *tests.start() != last || self.blocks[test].exit_writes != slot(copy.destination) {
+      if *tests.start() != last || graph.blocks[test].exit_writes != slot(copy.destination) {
         return None;
       }
-      self.paired_jump(test)?
+      graph.paired_jump(test)?
     } else {
-      self.test_pair(test)?
+      graph.test_pair(test)?
     };
-    let then_start = self.blocks[fall].words.start;
-    let else_start = self.blocks[otherwise].words.start;
+    let then_start = graph.blocks[fall].words.start;
+    let else_start = graph.blocks[otherwise].words.start;
     if otherwise < fall || else_start > end || (otherwise == fall && on_jump_copy.is_none()) {
       return None;
     }
@@ -54,14 +63,14 @@ impl ControlFlowGraph {
       }
     };
     let skip_id = otherwise - 1;
-    let skip = &self.blocks[skip_id];
-    if skip.plain_jump && skip.exit_writes == Registers::EMPTY && !self.is_test_jump(skip_id) {
+    let skip = &graph.blocks[skip_id];
+    if skip.plain_jump && skip.exit_writes == Registers::EMPTY && !graph.is_test_jump(skip_id) {
       if let [Some(join), None] = skip.successors {
-        let continuation = local_target(self.blocks[join].words.start);
+        let continuation = local_target(graph.blocks[join].words.start);
         if continuation >= else_start
           && continuation <= end
           && Some(continuation) != loop_exit
-          && self.arm_is_closed(
+          && graph.arm_is_closed(
             fall..otherwise,
             else_start,
             &guard,
@@ -71,10 +80,10 @@ impl ControlFlowGraph {
         {
           // A jump threaded to the loop header can stand for the latch at
           // the end of the else arm. That latch can lie inside a block.
-          let else_end = self
+          let else_end = graph
             .blocks
             .partition_point(|block| block.words.start < continuation);
-          if self.arm_is_closed(
+          if graph.arm_is_closed(
             otherwise..else_end,
             continuation,
             &guard,
@@ -92,10 +101,10 @@ impl ControlFlowGraph {
       }
     }
     if allow_shared {
-      if let Some(join) = self.forward_branch_join(fall, otherwise, end, loop_exit, local_target) {
-        let continuation = self.blocks[join].words.start;
+      if let Some(join) = graph.forward_branch_join(fall, otherwise, end, loop_exit, local_target) {
+        let continuation = graph.blocks[join].words.start;
         if join > otherwise
-          && self.arm_is_closed(
+          && graph.arm_is_closed(
             fall..join,
             continuation,
             &guard,
@@ -112,7 +121,7 @@ impl ControlFlowGraph {
         }
       }
     }
-    self
+    graph
       .arm_is_closed(
         fall..otherwise,
         else_start,
@@ -127,7 +136,9 @@ impl ControlFlowGraph {
         continuation: else_start,
       })
   }
+}
 
+impl ControlFlowGraph {
   fn forward_branch_join(
     &self,
     fall: BlockId,

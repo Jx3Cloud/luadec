@@ -6,6 +6,7 @@ use super::{
   IterationCaptures, Lift, OptimizationLevel, Stmt,
 };
 use crate::bytecode::Operation;
+use crate::pass::Transform;
 use crate::registers::{range, Registers};
 use crate::structure::{
   GuardExpr, IteratorKind, IteratorRegion, LoopRegion, RepeatExit, RepeatRegion, WhileRegion,
@@ -22,35 +23,47 @@ pub(super) enum LoopEntry {
   },
 }
 
-impl Lift<'_> {
-  pub(super) fn lift_loop_entry(
-    &mut self,
-    head: usize,
-    bounds: &RegionBounds,
-    waiting_for_open_values: bool,
-  ) -> Option<LoopEntry> {
+pub(super) struct LiftLoopEntry;
+
+pub(super) struct LoopEntryInput<'state, 'code> {
+  pub lift: &'state mut Lift<'code>,
+  pub head: usize,
+  pub bounds: &'state RegionBounds,
+  pub waiting_for_open_values: bool,
+}
+
+impl Transform<LoopEntryInput<'_, '_>> for LiftLoopEntry {
+  type Output = Option<LoopEntry>;
+
+  fn apply(&self, input: LoopEntryInput<'_, '_>) -> Self::Output {
+    let LoopEntryInput {
+      lift,
+      head,
+      bounds,
+      waiting_for_open_values,
+    } = input;
     let RegionBounds { end, depth, .. } = *bounds;
     if !waiting_for_open_values {
-      if let Some((statement, continuation)) = self.raise_loop_at(head, end, depth + 1) {
+      if let Some((statement, continuation)) = lift.raise_loop_at(head, end, depth + 1) {
         return Some(LoopEntry::Lifted {
           statement,
           continuation,
         });
       }
     }
-    let latch = self.loop_headers().get(&head).copied();
-    if !waiting_for_open_values && self.graph_budget.is_some() {
-      if let Some(latch) = latch.filter(|&latch| latch < end && self.is_jump(latch)) {
+    let latch = lift.loop_headers().get(&head).copied();
+    if !waiting_for_open_values && lift.graph_budget.is_some() {
+      if let Some(latch) = latch.filter(|&latch| latch < end && lift.is_jump(latch)) {
         let continuation = latch + 1;
-        if self.unconditional_back_edge(latch) == Some(head) {
-          let statement = self.lift_while_latch(head, latch, depth)?;
+        if lift.unconditional_back_edge(latch) == Some(head) {
+          let statement = lift.lift_while_latch(head, latch, depth)?;
           return Some(LoopEntry::Lifted {
             statement,
             continuation,
           });
         }
-        if latch > head && self.has_latch_test(latch) {
-          let statement = self.lift_repeat_latch(head, latch, depth)?;
+        if latch > head && lift.has_latch_test(latch) {
+          let statement = lift.lift_repeat_latch(head, latch, depth)?;
           return Some(LoopEntry::Lifted {
             statement,
             continuation,
@@ -62,7 +75,23 @@ impl Lift<'_> {
       remember_head: latch.is_some(),
     })
   }
+}
 
+struct LiftLoopRegion;
+
+impl Transform<(&mut Lift<'_>, LoopRegion, usize)> for LiftLoopRegion {
+  type Output = Option<Stmt>;
+
+  fn apply(&self, (lift, region, depth): (&mut Lift<'_>, LoopRegion, usize)) -> Self::Output {
+    lift.try_lift_loop(|lift| match region {
+      LoopRegion::Iterator(region) => lift.raise_iterator(region, depth),
+      LoopRegion::Repeat(region) => lift.raise_repeat(region, depth),
+      LoopRegion::While(region) => lift.raise_while(region, depth),
+    })
+  }
+}
+
+impl Lift<'_> {
   fn lift_while_latch(&mut self, head: usize, latch: usize, depth: usize) -> Option<Stmt> {
     let exit = latch + 1;
     let mut body = self.region(head, latch, depth + 1, Some(exit))?;
@@ -176,20 +205,13 @@ impl Lift<'_> {
       let plan = &self.loop_regions[&entry][index];
       let continuation = plan.continuation();
       if continuation <= end {
-        if let Some(stmt) = self.raise_loop(plan.clone(), depth) {
+        let plan = plan.clone();
+        if let Some(stmt) = LiftLoopRegion.apply((self, plan, depth)) {
           return Some((stmt, continuation));
         }
       }
     }
     None
-  }
-
-  fn raise_loop(&mut self, region: LoopRegion, depth: usize) -> Option<Stmt> {
-    self.try_lift_loop(|lift| match region {
-      LoopRegion::Iterator(region) => lift.raise_iterator(region, depth),
-      LoopRegion::Repeat(region) => lift.raise_repeat(region, depth),
-      LoopRegion::While(region) => lift.raise_while(region, depth),
-    })
   }
 
   pub(super) fn iterator_continuation(&self, entry: usize) -> Option<usize> {
@@ -488,8 +510,9 @@ fn raise_guard(
 mod tests {
   use super::*;
   use crate::func::Chunk;
+  use crate::pass::Analyze;
   use crate::source::OptimizationLevel;
-  use crate::structure::recover_loop_regions;
+  use crate::structure::{AnalyzeLoopRegions, ControlFlowGraph};
   use anyhow::Result;
   use mlua::Lua;
 
@@ -510,13 +533,13 @@ mod tests {
       .dump(true);
     let chunk = Chunk::decode(&bytes)?;
     let mut lift = Lift::new(&chunk.main, OptimizationLevel::Roundtrip);
-    let plan =
-      recover_loop_regions(&crate::structure::ControlFlowGraph::build(&lift.graph).unwrap())
-        .remove(&0)
-        .unwrap()
-        .remove(0);
+    let plan = AnalyzeLoopRegions
+      .analyze(&ControlFlowGraph::build(&lift.graph).unwrap())
+      .remove(&0)
+      .unwrap()
+      .remove(0);
     assert!(lift.loop_regions.is_empty());
-    let recovered = lift.raise_loop(plan, 0);
+    let recovered = LiftLoopRegion.apply((&mut lift, plan, 0));
     assert!(matches!(recovered, Some(Stmt::Repeat(..))), "{recovered:?}");
     Ok(())
   }
@@ -529,12 +552,12 @@ mod tests {
       .dump(true);
     let chunk = Chunk::decode(&bytes)?;
     let mut lift = Lift::new(&chunk.main, OptimizationLevel::Roundtrip);
-    let plan =
-      recover_loop_regions(&crate::structure::ControlFlowGraph::build(&lift.graph).unwrap())
-        .remove(&0)
-        .unwrap()
-        .remove(0);
-    let recovered = lift.raise_loop(plan, 0);
+    let plan = AnalyzeLoopRegions
+      .analyze(&ControlFlowGraph::build(&lift.graph).unwrap())
+      .remove(&0)
+      .unwrap()
+      .remove(0);
+    let recovered = LiftLoopRegion.apply((&mut lift, plan, 0));
     assert!(
       matches!(&recovered, Some(Stmt::While(setup, _, body, _))
         if !setup.is_empty() && !body.is_empty()),
@@ -551,12 +574,12 @@ mod tests {
       .dump(true);
     let chunk = Chunk::decode(&bytes)?;
     let mut lift = Lift::new(&chunk.main, OptimizationLevel::Roundtrip);
-    let plan =
-      recover_loop_regions(&crate::structure::ControlFlowGraph::build(&lift.graph).unwrap())
-        .remove(&0)
-        .unwrap()
-        .remove(0);
-    let recovered = lift.raise_loop(plan, 0);
+    let plan = AnalyzeLoopRegions
+      .analyze(&ControlFlowGraph::build(&lift.graph).unwrap())
+      .remove(&0)
+      .unwrap()
+      .remove(0);
+    let recovered = LiftLoopRegion.apply((&mut lift, plan, 0));
     assert!(
       matches!(&recovered, Some(Stmt::While(_, Expr::Binary("or", ..), body, _)) if body.len() == 2),
       "{recovered:?}"

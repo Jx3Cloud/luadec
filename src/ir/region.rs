@@ -3,13 +3,13 @@
 use super::assignments::{LiftNilAssignment, NilAssignment};
 use super::branches::{BranchOutput, JumpStep};
 use super::constructors::{ConstructorInput, LiftConstructor};
-use super::linear::field;
-use super::loops::LoopEntry;
+use super::loops::{LiftLoopEntry, LoopEntry, LoopEntryInput};
+use super::method::{CapturedMethodInput, LiftMethodOperands, MethodSetup, PlanCapturedMethod};
 use super::origins::{OperandGroup, StatementOrigins};
 use super::stack::{LiftStackOperation, OpenValues, StackInput, StackOutput};
-use super::{retain_local_operand, rk, Capture, Expr, Lift, Stmt};
+use super::{Capture, Expr, Lift, Stmt};
 use crate::bytecode::{Exit, Operation, RegisterValue};
-use crate::pass::Transform;
+use crate::pass::{Plan, Transform};
 use crate::source::OptimizationLevel;
 use std::collections::BTreeMap;
 use Expr::Reg;
@@ -97,7 +97,12 @@ impl Lift<'_> {
       if let Some(remaining) = &mut self.graph_budget {
         *remaining = remaining.checked_sub(1)?;
       }
-      match self.lift_loop_entry(pc, &bounds, operands.is_pending())? {
+      match LiftLoopEntry.apply(LoopEntryInput {
+        lift: self,
+        head: pc,
+        bounds: &bounds,
+        waiting_for_open_values: operands.is_pending(),
+      })? {
         LoopEntry::Lifted {
           statement,
           continuation,
@@ -197,20 +202,28 @@ impl Lift<'_> {
           receiver,
           key,
         } => {
-          let budget = self.graph_budget;
-          if let Some((after, call)) = self.method_before_capture(pc, end, depth, &mut body) {
-            body.push(call);
-            pc = after;
+          let setup = MethodSetup {
+            destination,
+            receiver,
+            key,
+          };
+          if let Some(group) = PlanCapturedMethod.plan(CapturedMethodInput {
+            lift: self,
+            setup,
+            pc,
+            bounds: &bounds,
+            preceding: body.last(),
+          }) {
+            if group.consumes_receiver {
+              body.pop();
+            }
+            body.push(group.statement);
+            pc = group.continuation;
             continue;
           }
-          self.graph_budget = budget;
-          // A receiver below the call base retains its local slot.
-          let receiver = retain_local_operand(receiver, destination);
-          body.push(Stmt::Set(vec![Reg(destination + 1)], vec![receiver]));
-          Stmt::Set(
-            vec![Reg(destination)],
-            vec![field(Reg(destination + 1), rk(key.encoded()))],
-          )
+          let [receiver, lookup] = LiftMethodOperands.apply(setup);
+          body.push(receiver);
+          lookup
         }
         Operation::Jump => match self.lift_jump(instruction, &bounds, &mut body, &mut offsets)? {
           JumpStep::End => break,

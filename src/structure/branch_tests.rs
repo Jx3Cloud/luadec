@@ -1,10 +1,12 @@
 use super::tests::{blocks, compile};
-use super::{BranchElse, ControlFlowGraph};
+use super::{AnalyzeBranchRegion, BranchElse, BranchRegion, ControlFlowGraph};
 use crate::bytecode::{InstructionGraph, RegisterCopy};
 use crate::func::Chunk;
+use crate::pass::Analyze;
 use crate::source::{reconstruct_with_optimization, OptimizationLevel};
 use anyhow::{Context, Result};
 use mlua::{Function, Lua};
+use std::ops::RangeInclusive;
 
 const CAPTURED_ARMS: &[u8] = br#"
   local choice = ...
@@ -45,15 +47,29 @@ fn tests(graph: &ControlFlowGraph) -> impl Iterator<Item = usize> + '_ {
     .filter_map(|block| block.exit.branch().map(|_| block.terminator))
 }
 
+fn analyze_branch(
+  graph: &ControlFlowGraph,
+  tests: RangeInclusive<usize>,
+  end: usize,
+  loop_exit: Option<usize>,
+  allow_shared: bool,
+) -> Option<BranchRegion> {
+  AnalyzeBranchRegion {
+    graph,
+    end,
+    loop_exit,
+    allow_shared,
+  }
+  .analyze((tests, |target| target))
+}
+
 #[test]
 fn branch_graph_finds_capture_arms_with_one_continuation() -> Result<()> {
   let mut chunk = compile(CAPTURED_ARMS)?;
   let graph = blocks(&chunk)?;
   let test = tests(&graph).next().context("missing test")?;
   let end = chunk.main.code.len();
-  let plan = graph
-    .branch_region(test..=test, end, None, false, |target| target)
-    .context("missing branch")?;
+  let plan = analyze_branch(&graph, test..=test, end, None, false).context("missing branch")?;
   let Some(BranchElse::Lexical(otherwise)) = plan.else_arm else {
     anyhow::bail!("missing lexical else arm");
   };
@@ -68,9 +84,7 @@ fn branch_graph_finds_capture_arms_with_one_continuation() -> Result<()> {
     .code
     .splice(0..0, [26, 22 | ((131_071 + inner) << 14)]);
   let graph = blocks(&chunk)?;
-  assert!(graph
-    .branch_region(test + 2..=test + 2, end + 2, None, false, |target| target)
-    .is_none());
+  assert!(analyze_branch(&graph, test + 2..=test + 2, end + 2, None, false).is_none());
   Ok(())
 }
 
@@ -79,10 +93,7 @@ fn early_exits_are_distinct_from_the_branch_continuation() -> Result<()> {
   let chunk = compile(RETURN_ARM)?;
   let graph = blocks(&chunk)?;
   let test = tests(&graph).next().context("missing test")?;
-  let plan = graph
-    .branch_region(test..=test, chunk.main.code.len(), None, true, |target| {
-      target
-    })
+  let plan = analyze_branch(&graph, test..=test, chunk.main.code.len(), None, true)
     .context("missing return branch")?;
   assert!(matches!(plan.else_arm, Some(BranchElse::Lexical(_))));
   assert!(graph.blocks.iter().any(|block| {
@@ -96,22 +107,11 @@ fn early_exits_are_distinct_from_the_branch_continuation() -> Result<()> {
   let break_test = conditions.next().context("missing break test")?;
   let exit =
     crate::bytecode::jump_target(&chunk.main.code, while_test + 1).context("missing loop exit")?;
-  let plan = graph
-    .branch_region(
-      break_test..=break_test,
-      exit - 1,
-      Some(exit),
-      false,
-      |target| target,
-    )
+  let plan = analyze_branch(&graph, break_test..=break_test, exit - 1, Some(exit), false)
     .context("missing break branch")?;
   assert!(matches!(plan.else_arm, Some(BranchElse::Lexical(_))));
   assert!(plan.continuation < exit - 1);
-  assert!(graph
-    .branch_region(break_test..=break_test, exit - 1, None, false, |target| {
-      target
-    })
-    .is_none());
+  assert!(analyze_branch(&graph, break_test..=break_test, exit - 1, None, false).is_none());
   Ok(())
 }
 
@@ -130,9 +130,7 @@ fn graph_finds_a_join_after_interleaved_branch_paths() -> Result<()> {
     30 | (1 << 23),
   ];
   let graph = blocks(&chunk)?;
-  let plan = graph
-    .branch_region(0..=0, 8, None, true, |target| target)
-    .context("missing join")?;
+  let plan = analyze_branch(&graph, 0..=0, 8, None, true).context("missing join")?;
   assert_eq!(plan.then_arm, 2..7);
   assert_eq!(plan.else_arm, Some(BranchElse::Shared(4..7)));
   assert_eq!(plan.continuation, 7);
@@ -169,8 +167,7 @@ fn branch_plan_keeps_the_copy_on_the_taken_edge() -> Result<()> {
   let route = &mut chunk.main.children[0];
   let graph =
     ControlFlowGraph::build(&InstructionGraph::new(route)).context("missing block graph")?;
-  let plan = graph
-    .branch_region(0..=0, route.code.len(), None, false, |target| target)
+  let plan = analyze_branch(&graph, 0..=0, route.code.len(), None, false)
     .context("missing branch with a copy")?;
   assert_eq!(plan.then_arm, 2..5);
   assert_eq!(plan.else_arm, Some(BranchElse::Lexical(6..9)));
@@ -188,9 +185,7 @@ fn branch_plan_keeps_the_copy_on_the_taken_edge() -> Result<()> {
   route.code.splice(0..0, [26, 22 | ((131_071 + 1) << 14)]);
   let graph =
     ControlFlowGraph::build(&InstructionGraph::new(route)).context("missing block graph")?;
-  assert!(graph
-    .branch_region(2..=2, route.code.len(), None, false, |target| target)
-    .is_none());
+  assert!(analyze_branch(&graph, 2..=2, route.code.len(), None, false).is_none());
   Ok(())
 }
 

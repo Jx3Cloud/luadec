@@ -3,11 +3,11 @@
 use super::{closed_slots, global_name, names, Expr, Lift, Node, Stmt};
 use crate::bytecode::{fields, InstructionGraph, Operation, RegisterValue, Store};
 use crate::func::Function;
-use crate::pass::Transform;
+use crate::pass::{Analyze, Transform};
 use crate::registers::{range, slot, Registers};
 use crate::simplify::PropagateInitialNil;
 use crate::source::OptimizationLevel;
-use crate::structure::{recover_loop_regions, ControlFlowGraph};
+use crate::structure::{AnalyzeLoopRegions, ControlFlowGraph};
 use std::collections::HashSet;
 use Expr::Reg;
 
@@ -219,7 +219,7 @@ fn recover_function_body(lift: &mut Lift<'_>) -> Option<(Vec<Stmt>, bool)> {
     return None;
   }
   if let Some(blocks) = ControlFlowGraph::for_regions(&lift.graph) {
-    lift.loop_regions = recover_loop_regions(&blocks);
+    lift.loop_regions = AnalyzeLoopRegions.analyze(&blocks);
     lift.blocks = Some(blocks);
   }
   lift.function_region().or_else(|| {

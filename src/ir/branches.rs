@@ -6,8 +6,9 @@ use crate::bytecode::{BlockInstruction, Comparison, Operation, RegisterCopy, Tes
 use crate::func::Constant;
 use crate::pass::{Analyze, Plan, Transform};
 use crate::source::OptimizationLevel;
-use crate::structure::{AnalyzeValueRegion, BranchElse, BranchRegion};
+use crate::structure::{AnalyzeBranchRegion, AnalyzeValueRegion, BranchElse, BranchRegion};
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
 pub(super) struct BranchStep {
   pub continuation: usize,
@@ -240,8 +241,7 @@ impl Lift<'_> {
       });
     }
     if is_test_set {
-      let (statement, continuation) =
-        self.raise_test_set(first, end, depth + 1, loop_exit, local_target)?;
+      let (statement, continuation) = self.raise_test_set(first, bounds)?;
       return Some(BranchStep::scoped(continuation, statement));
     }
 
@@ -413,18 +413,17 @@ impl Lift<'_> {
     }
     let allow_shared = self.graph_budget.is_some();
     if test.raw_jump == test.jump {
-      if let Some(plan) = self.blocks.as_ref().and_then(|blocks| {
-        blocks.branch_region(
-          test.first..=test.last,
-          end,
-          loop_exit,
-          allow_shared,
-          local_target,
-        )
-      }) {
-        let continuation = plan.continuation;
-        let statement = self.raise_branch(plan, depth, loop_exit, test.predicate, false)?;
-        return Some(BranchStep::scoped(continuation, statement));
+      if let Some(region) = self.analyze_branch(test.first..=test.last, bounds) {
+        return LiftBranchRegion
+          .apply(BranchInput {
+            lift: self,
+            region,
+            depth,
+            loop_exit,
+            condition: test.predicate,
+            retain_copy_source: false,
+          })
+          .map(|(statement, continuation)| BranchStep::scoped(continuation, statement));
       }
     }
     if allow_shared {
@@ -498,38 +497,29 @@ impl Lift<'_> {
     Some(BranchStep::scoped(continuation, statement))
   }
 
-  fn raise_branch(
-    &mut self,
-    plan: BranchRegion,
-    depth: usize,
-    loop_exit: Option<usize>,
-    condition: Expr,
-    retain_copy_source: bool,
-  ) -> Option<Stmt> {
-    let then_arm = self.region(plan.then_arm.start, plan.then_arm.end, depth, loop_exit)?;
-    let mut else_arm = match plan.else_arm {
-      Some(BranchElse::Lexical(arm)) if arm.is_empty() => vec![Stmt::Empty],
-      Some(BranchElse::Lexical(arm)) => self.else_region(arm.start, arm.end, depth, loop_exit)?,
-      Some(BranchElse::Shared(arm)) => self.region(arm.start, arm.end, depth, loop_exit)?,
-      None => Vec::new(),
-    };
-    if let Some(copy) = plan.on_jump_copy {
-      else_arm.insert(
-        0,
-        copy_statement(copy, copy_operand(copy, retain_copy_source)),
-      );
+  fn analyze_branch(
+    &self,
+    tests: RangeInclusive<usize>,
+    bounds: &RegionBounds,
+  ) -> Option<BranchRegion> {
+    AnalyzeBranchRegion {
+      graph: self.blocks.as_ref()?,
+      end: bounds.end,
+      loop_exit: bounds.loop_exit,
+      allow_shared: self.graph_budget.is_some(),
     }
-    Some(Stmt::If(condition, then_arm, else_arm))
+    .analyze((tests, |target| bounds.target(target)))
   }
 
-  pub(super) fn raise_test_set(
-    &mut self,
-    pc: usize,
-    end: usize,
-    depth: usize,
-    loop_exit: Option<usize>,
-    local_target: impl Fn(usize) -> usize,
-  ) -> Option<(Stmt, usize)> {
+  fn raise_test_set(&mut self, pc: usize, bounds: &RegionBounds) -> Option<(Stmt, usize)> {
+    let RegionBounds {
+      end,
+      depth,
+      loop_exit,
+      ..
+    } = *bounds;
+    let depth = depth + 1;
+    let local_target = |target| bounds.target(target);
     let test = self.test_set_for_lift(pc)?;
     let fall = pc + 2;
     let raw_jump = self.target(pc + 1)?;
@@ -564,12 +554,15 @@ impl Lift<'_> {
 
     let allow_shared = self.graph_budget.is_some();
     if jump == raw_jump {
-      if let Some(plan) = self.blocks.as_ref().and_then(|blocks| {
-        blocks.branch_region(pc..=pc, end, loop_exit, allow_shared, &local_target)
-      }) {
-        let continuation = plan.continuation;
-        let statement = self.raise_branch(plan, depth, loop_exit, condition, retain)?;
-        return Some((statement, continuation));
+      if let Some(region) = self.analyze_branch(pc..=pc, bounds) {
+        return LiftBranchRegion.apply(BranchInput {
+          lift: self,
+          region,
+          depth,
+          loop_exit,
+          condition,
+          retain_copy_source: retain,
+        });
       }
     }
 
@@ -596,6 +589,46 @@ impl Lift<'_> {
       .as_ref()
       .is_none_or(|blocks| blocks.has_private_test_set_jump(pc))
       .then_some(test)
+  }
+}
+
+struct LiftBranchRegion;
+
+struct BranchInput<'state, 'code> {
+  lift: &'state mut Lift<'code>,
+  region: BranchRegion,
+  depth: usize,
+  loop_exit: Option<usize>,
+  condition: Expr,
+  retain_copy_source: bool,
+}
+
+impl Transform<BranchInput<'_, '_>> for LiftBranchRegion {
+  type Output = Option<(Stmt, usize)>;
+
+  fn apply(&self, input: BranchInput<'_, '_>) -> Self::Output {
+    let BranchInput {
+      lift,
+      region,
+      depth,
+      loop_exit,
+      condition,
+      retain_copy_source,
+    } = input;
+    let then_arm = lift.region(region.then_arm.start, region.then_arm.end, depth, loop_exit)?;
+    let mut else_arm = match region.else_arm {
+      Some(BranchElse::Lexical(arm)) if arm.is_empty() => vec![Stmt::Empty],
+      Some(BranchElse::Lexical(arm)) => lift.else_region(arm.start, arm.end, depth, loop_exit)?,
+      Some(BranchElse::Shared(arm)) => lift.region(arm.start, arm.end, depth, loop_exit)?,
+      None => Vec::new(),
+    };
+    if let Some(copy) = region.on_jump_copy {
+      else_arm.insert(
+        0,
+        copy_statement(copy, copy_operand(copy, retain_copy_source)),
+      );
+    }
+    Some((Stmt::If(condition, then_arm, else_arm), region.continuation))
   }
 }
 

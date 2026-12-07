@@ -9,6 +9,7 @@ mod guards;
 mod linear;
 mod local_layout;
 mod loops;
+mod method;
 mod names;
 mod nodes;
 mod origins;

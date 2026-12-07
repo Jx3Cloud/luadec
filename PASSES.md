@@ -14,7 +14,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Register effects | Reads and successor-specific writes. `TESTSET` copies its source only on the corresponding edge. | [Instruction effects](src/bytecode/effects.rs) |
 | Basic blocks | Block ranges, terminators, predecessors, and successors, including paired tests and jumps. | [Control-flow graph](src/structure/cfg.rs#L45) |
 | Dominance | For each reachable block, which blocks every path from entry must traverse to reach it. Loop recovery uses dominance to check back edges. | [Dominators](src/structure/dominators.rs#L11) |
-| Branch joins and arm boundaries | Candidate `if` and `else` ranges, their continuation, and whether execution can enter an arm in the middle. | [Branch regions](src/structure/branches.rs#L23) |
+| Branch joins and arm boundaries | Candidate `if` and `else` ranges, their continuation, and whether execution can enter an arm in the middle. | [AnalyzeBranchRegion](src/structure/branches.rs#L23) |
 | Iterator loop recognition | Entry, control registers, latch, and continuation for numeric and generic `for` loops. | [Iterator analysis](src/structure/iterators.rs#L21) |
 | Pre-test loop recognition | `while` candidates with a condition at entry and a back edge from the body. | [While analysis](src/structure/while_loop.rs#L15) |
 | Post-test loop recognition | `repeat` candidates with a condition at the latch and paths that end each iteration. | [Repeat analysis](src/structure/repeat.rs#L32) |
@@ -34,17 +34,18 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | --- | --- | --- |
 | Register loads and stores | Lift moves, constants, fields, globals, upvalues, and arithmetic into assignments and expressions. | [Linear instructions](src/ir/linear.rs#L19) |
 | Explicit nil assignment | Lift a `LOADNIL` register range into a nil assignment. Roundtrip lifting can keep a nil operand separate when a following store reuses its slot. | [LiftNilAssignment](src/ir/assignments.rs#L7) |
-| Branch statements | Lift branch arms to `If` or `ElseIf` and resume at the branch continuation. | [Conditional lifting](src/ir/branches.rs#L199) |
+| Branch statements | Lift branch arms to `If` or `ElseIf` and resume at the branch continuation. | [LiftBranchRegion](src/ir/branches.rs#L595) |
 | Compound guards | Lift related tests into a lazy predicate with the test order and grouping recovered from their edges. | [Compound guard lifting](src/ir/guards.rs#L940) |
 | Short-circuit values | Lift tested operands and fallback setup into a value-producing expression. Preserve the selected operand, capture visibility, and the result register. | [PlanValueGroup](src/ir/value_group.rs#L10) · [LiftValueGroup](src/ir/value_group.rs#L24) |
-| Boolean materialization | Lift branches and literal boolean loads into a boolean-producing expression where their join and result agree. | [Boolean value lifting](src/ir/values.rs#L209) |
+| Boolean materialization | Lift branches and literal boolean loads into a boolean-producing expression where their join and result agree. | [Boolean value lifting](src/ir/values.rs#L121) |
 | `TESTSET` with an explicit branch | Represent the copy on the proper branch when it remains a separate statement. | [Edge-copy lifting](src/ir/branches.rs#L525) |
-| Loop statements | Lift a loop candidate into `While`, `Repeat`, `For`, or `Each`, retaining iteration-local capture boundaries. | [Loop lifting](src/ir/loops.rs#L187) |
+| Loop statements | Lift a loop candidate into `While`, `Repeat`, `For`, or `Each`, retaining iteration-local capture boundaries. | [AnalyzeLoopRegions](src/structure.rs#L49) · [LiftLoopRegion](src/ir/loops.rs#L80) |
 | Loop exits | Lift jumps targeting the enclosing loop's exit into `break`, including conditional exits. | [Jump lifting](src/ir/branches.rs#L84) · [Conditional break](src/ir/branches.rs#L332) |
 | Call operand folding | Fold a prepared callee and its arguments into a call, consuming the corresponding setup only when admissible. | [PlanCallFrame](src/ir/stack.rs#L230) |
+| Method operand grouping | Combine receiver and argument setup into a method call when captures and live registers cannot observe its scratch writes. | [PlanCapturedMethod](src/ir/method.rs#L55) |
 | Fixed and open result handling | Keep a call or `...` with open results pending until an open-arity consumer consumes it. Lift a tail call into a return of its results. | [Stack lifting](src/ir/stack.rs#L21) |
 | Table allocation and list batches | Lift `NEWTABLE` and `SETLIST`. Fold a list batch into its originating table when the setup and register effects permit it. | [LiftConstructor](src/ir/constructors.rs#L28) · [PlanListBatch](src/ir/constructors.rs#L91) |
-| Closure binding | Lift a closure with its child prototype index and ordered local or enclosing upvalue bindings. | [Closure lifting](src/ir/region.rs#L284) |
+| Closure binding | Lift a closure with its child prototype index and ordered local or enclosing upvalue bindings. | [Closure lifting](src/ir/region.rs#L311) |
 | Close boundaries | Represent a `CLOSE` with the affected local bindings and lifetime information for later scope recovery. | [Local close lifting](src/ir/local_layout.rs#L88) |
 | Parallel assignment recovery | Replace staged register moves and stores with a parallel assignment while instruction origins and evaluation order are available. | [PlanParallelAssignment](src/ir/assignments.rs#L187) |
 | Initializer layout preservation | Keep a literal explicit or end its scope before reuse when `-O0` finds evidence of the original allocation. | [Initializer layout](src/ir/local_layout.rs#L14) |
