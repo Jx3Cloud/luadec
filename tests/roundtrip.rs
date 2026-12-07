@@ -110,6 +110,62 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn recovers_while_branches_that_jump_back_to_the_same_test() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function note(...)
+      for i = 1, select('#', ...) do
+        trace[#trace + 1] = tostring(select(i, ...))
+      end
+    end
+    local function visit(last, blocked)
+      local rows = { { id = "first", ready = true, next = 2 }, last }
+      local callbacks = {}
+      local function allow(current)
+        note("allow", current)
+        return current ~= blocked
+      end
+      local function save(fn) callbacks[#callbacks + 1] = fn end
+      note("done", Walk(1, rows, allow, note, save))
+      for _, fn in ipairs(callbacks) do note("capture", fn()) end
+    end
+    visit({ id = "last", ready = true })
+    visit({ id = "last", ready = false })
+    visit({ id = "last", ready = true, stop = true })
+    visit({ id = "last", ready = true }, 2)
+    return table.concat(trace, ",")
+  "#;
+  for condition in ["current", "current and allow(current)"] {
+    for capture in ["", "save(function() return row.id, current end)"] {
+      for tail in [
+        r#"if current == nil then note("end") end"#,
+        r#"if current == nil or rows[current].stop then current = nil; note("end") end"#,
+      ] {
+        let sample = format!(
+          "function Walk(current, rows, allow, note, save)
+             while {condition} do
+               local row = rows[current]
+               note(row.id)
+               {capture}
+               if row.ready then
+                 current = row.next
+                 {tail}
+               else
+                 current = nil
+               end
+             end
+             return current
+           end"
+        );
+        check_executable_roundtrip(&sample)?;
+        check(&sample, exercise, &["while "])?;
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn preserves_guard_bindings_across_allocations_on_the_continuing_edge() -> Result<()> {
   let exercise = r#"
     local trace = {}
@@ -945,7 +1001,7 @@ fn solver_reuses_a_tested_local_in_the_following_while_body() -> Result<()> {
 }
 
 #[test]
-fn solver_recovers_the_break_arm_at_the_end_of_a_while_branch() -> Result<()> {
+fn recovers_the_break_arm_at_the_end_of_a_while_branch() -> Result<()> {
   let sample = r#"
     function Step(input, last, read)
       local index = 1
@@ -983,7 +1039,8 @@ fn solver_recovers_the_break_arm_at_the_end_of_a_while_branch() -> Result<()> {
     assert(result == "1,2,3,4,5,1")
     return result
   "#;
-  check_solved_roundtrip(sample, exercise)
+  check(sample, exercise, &["while ", "break"])?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]

@@ -10,6 +10,7 @@ pub(crate) struct WhileRegion {
   pub body: usize,
   pub latch: usize,
   pub continuation: usize,
+  pub threaded_back_edges: bool,
 }
 
 pub(super) fn recover<'a>(
@@ -29,9 +30,6 @@ fn while_region(graph: &ControlFlowGraph, span: LoopSpan) -> Option<WhileRegion>
     continuation,
     back_edges,
   } = span;
-  if back_edges != 1 {
-    return None;
-  }
   let back_edge = &graph.blocks[latch];
   // A paired jump belongs to the closing test of a post-test loop.
   if graph.is_test_jump(latch) {
@@ -65,6 +63,7 @@ fn while_region(graph: &ControlFlowGraph, span: LoopSpan) -> Option<WhileRegion>
     body: graph.blocks[body].words.start,
     latch: back_edge.terminator,
     continuation: graph.blocks[continuation].words.start,
+    threaded_back_edges: back_edges > 1,
   })
 }
 

@@ -12,6 +12,7 @@ use super::{Lift, Stmt};
 use crate::bytecode::{Operation, RegisterValue};
 use crate::pass::{Analyze, Transform};
 use crate::source::OptimizationLevel;
+use crate::structure::LoopRegion;
 use linear::LowerLinearBlock;
 use schedule::{AnalyzeLoweringSchedule, Group, ScheduledInstruction};
 use std::collections::BTreeMap;
@@ -58,17 +59,37 @@ impl Analyze<(&Lift<'_>, usize, usize, usize, Option<usize>)> for AnalyzeRegionB
     &self,
     (lift, start, end, depth, loop_exit): (&Lift<'_>, usize, usize, usize, Option<usize>),
   ) -> Self::Facts {
-    // A nested test can jump directly to the then arm's join or loop latch.
-    let join = lift
-      .ins(end)
-      .filter(|ins| ins.0 == 22)
-      .and_then(|_| lift.target(end))
-      .filter(|&target| target > end);
     let graph_exit = loop_exit.filter(|_| lift.graph_budget.is_some());
-    let back_edge = graph_exit.and_then(|exit| {
+    let back_edge = loop_exit.and_then(|exit| {
       let latch = exit.checked_sub(1)?;
-      Some((lift.unconditional_back_edge(latch)?, latch))
+      let head = lift.unconditional_back_edge(latch)?;
+      let threaded_while = lift.loop_regions.get(&head).is_some_and(|regions| {
+        regions.iter().any(|region| {
+          matches!(region, LoopRegion::While(region)
+            if region.threaded_back_edges && region.latch == latch
+               && region.body <= start && end <= latch)
+        })
+      });
+      (graph_exit.is_some() || threaded_while).then_some((head, latch))
     });
+    // A nested test can jump directly to the enclosing arm's continuation.
+    // If the arm ends at a jump to the enclosing loop head, the jump and
+    // the head name the same continuation for this arm.
+    let join = lift
+      .graph
+      .lift(end)
+      .ok()
+      .filter(|ins| matches!(ins.operation, Operation::Jump))
+      .and_then(|ins| ins.exit.jump())
+      .filter(|&target| {
+        target > end
+          || back_edge.is_some_and(|(head, latch)| {
+            target == head
+              && head < start
+              && end <= latch
+              && lift.unconditional_back_edge(end) == Some(head)
+          })
+      });
     let exit_targets = graph_exit
       .map(|exit| lift.exit_targets(exit))
       .unwrap_or_default();

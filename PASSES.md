@@ -22,7 +22,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Dominance | For each reachable block, which blocks every path from entry must traverse to reach it. Loop recovery uses dominance to check back edges. | [Dominators](src/structure/dominators.rs#L11) |
 | Branch joins and arm boundaries | Candidate `if` and `else` ranges, their continuation, and whether execution can enter an arm in the middle. | [AnalyzeBranchRegion](src/structure/branches.rs#L23) |
 | Iterator loop recognition | Entry, control registers, latch, and continuation for numeric and generic `for` loops. | [Iterator analysis](src/structure/iterators.rs#L21) |
-| Pre-test loop recognition | `while` candidates with a condition at entry and a back edge from the body. | [While analysis](src/structure/while_loop.rs#L15) |
+| Pre-test loop recognition | `while` candidates with a condition at entry and a closing jump from the body. Branches can share that continuation when Lua threads their jumps to the loop test. | [While analysis](src/structure/while_loop.rs#L16) |
 | Post-test loop recognition | `repeat` candidates with a condition at the latch and paths that end each iteration. | [Repeat analysis](src/structure/repeat.rs#L32) |
 | Guard paths | The order and grouping of tests whose true and false edges combine as `and` or `or`. | [Guard reducer](src/structure/short_circuit.rs#L36) |
 | Short-circuit value regions | Operand setup ranges, jump senses, fallback range, result register, and join. | [AnalyzeValueRegion](src/structure/values.rs#L35) |
