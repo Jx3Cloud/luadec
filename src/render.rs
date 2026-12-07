@@ -1,6 +1,7 @@
 //! Render structured IR in lexical scopes. A prototype with unstructured
 //! edges shares upvalue cells with its surrounding lexical functions.
 mod assignment;
+mod block;
 mod conditional;
 mod continuation;
 mod fallback;
@@ -87,11 +88,6 @@ enum LayoutChoice {
   StoreGuardField(usize, usize, bool, usize),
   ShortenScope(usize),
   TerminalBreakElse,
-}
-
-enum RenderedGuard {
-  Guard,
-  GuardAndLoop,
 }
 
 struct Materialization<'a> {
@@ -759,25 +755,14 @@ impl Render<'_> {
     let mut declarations = lifetime::DeclarationPlanner::default();
     let mut statements = body.iter().enumerate();
     while let Some((index, stmt)) = statements.next() {
-      if self.choices.is_some() {
-        if let Some(rendered) =
-          self.render_continuing_guard(&body[index..], n, &mut scope, id, level)?
-        {
-          if matches!(rendered, RenderedGuard::GuardAndLoop) {
-            statements.next();
-          }
-          continue;
+      if let Some(consumed) = self.write_block_prefix(&body[index..], n, &mut scope, id, level)? {
+        if consumed == 2 {
+          statements.next();
         }
-      }
-      if self.choices.is_some() && self.render_stored_operand(stmt, n, &mut scope, id, level)? {
         continue;
       }
       let s = &scope;
       let declared = s.locals | n.cells;
-      if self.choices.is_some() && self.render_retained_operand(&body[index..], n, s, id, level)? {
-        statements.next();
-        continue;
-      }
       if let Stmt::Return {
         base: Some(dst),
         values,
@@ -1218,23 +1203,10 @@ impl Render<'_> {
     let mut scope = s.clone();
     let mut statements = body.iter().enumerate();
     while let Some((index, stmt)) = statements.next() {
-      if self.choices.is_some() {
-        if let Some(rendered) =
-          self.render_continuing_guard(&body[index..], n, &mut scope, id, level)?
-        {
-          if matches!(rendered, RenderedGuard::GuardAndLoop) {
-            statements.next();
-          }
-          continue;
+      if let Some(consumed) = self.write_block_prefix(&body[index..], n, &mut scope, id, level)? {
+        if consumed == 2 {
+          statements.next();
         }
-      }
-      if self.choices.is_some() && self.render_stored_operand(stmt, n, &mut scope, id, level)? {
-        continue;
-      }
-      if self.choices.is_some()
-        && self.render_retained_operand(&body[index..], n, &scope, id, level)?
-      {
-        statements.next();
         continue;
       }
       if self.returning_loop(&body[index..], Registers::EMPTY, n, &scope, id, level)? {
@@ -1539,78 +1511,6 @@ impl Render<'_> {
     Ok(())
   }
 
-  // A selected guard renders this statement, and can also render the
-  // immediately following loop with the same local binding.
-  fn render_continuing_guard(
-    &mut self,
-    tail: &[Stmt],
-    n: &Node,
-    s: &mut Scope,
-    id: &str,
-    level: usize,
-  ) -> Result<Option<RenderedGuard>> {
-    let [stmt @ Stmt::If(test, yes, no), following @ ..] = tail else {
-      return Ok(None);
-    };
-    let declared = s.locals | n.cells;
-    let pending = stmt.free_registers() & !declared;
-    if pending != Registers::EMPTY {
-      return self
-        .render_initialized_guard(stmt, pending, n, s, id, level)
-        .map(|rendered| rendered.then_some(RenderedGuard::Guard));
-    }
-    let [next, ..] = following else {
-      return Ok(None);
-    };
-    let excluded = declared | n.captured;
-    for right in [false, true] {
-      let Some(operand) = guard::Operand::from_test(test, right, n) else {
-        continue;
-      };
-      let slots = operand.retained_slots(&n.f.code, excluded);
-      for dst in (0..s.regs.len()).filter(|&dst| slots.contains(dst)) {
-        if following
-          .iter()
-          .any(|stmt| stmt.free_registers().contains(dst))
-        {
-          continue;
-        }
-        let loop_assignment = lifetime::while_assignment(next, dst, &n.f.code);
-        let render_loop = loop_assignment.is_some()
-          && self
-            .choose(stmt, LayoutChoice::ContinueGuardThroughLoop(right, dst), id)
-            .is_some();
-        if !render_loop
-          && self
-            .choose(stmt, LayoutChoice::ContinueGuard(right, dst), id)
-            .is_none()
-        {
-          continue;
-        }
-        let prepared = operand.prepare(dst, true);
-        self.write_materialized_value(&prepared, n, s, id, level)?;
-        s.locals |= slot(dst);
-        self.write_if(
-          std::iter::once((&prepared.result, yes.as_slice())),
-          no,
-          n,
-          s,
-          id,
-          level,
-        )?;
-        if let Some((condition, body)) = loop_assignment.filter(|_| render_loop) {
-          let condition = self.condition(condition, n, s, id, level)?;
-          self.line(level, &format!("while {condition} do"));
-          self.branch(body, n, s, id, level + 1)?;
-          self.line(level, "end");
-          return Ok(Some(RenderedGuard::GuardAndLoop));
-        }
-        return Ok(Some(RenderedGuard::Guard));
-      }
-    }
-    Ok(None)
-  }
-
   fn render_initialized_guard(
     &mut self,
     stmt: &Stmt,
@@ -1620,47 +1520,40 @@ impl Render<'_> {
     id: &str,
     level: usize,
   ) -> Result<bool> {
-    let Stmt::If(test, yes, no) = stmt else {
+    let Some(plan) = block::initialized_guard(stmt, bindings, n, &s.register_frame(), |choice| {
+      self.choose(stmt, choice, id).is_some()
+    }) else {
       return Ok(false);
     };
-    let declared = s.locals | n.cells;
-    if bindings.count() != 1
-      || bindings & (declared | test.reads()) != Registers::EMPTY
-      || stmt.free_registers() & !(declared | bindings) != Registers::EMPTY
-      || [yes, no]
-        .into_iter()
-        .any(|arm| arm.first().and_then(Stmt::local_initializer) != Some(bindings))
-    {
-      return Ok(false);
+    self.write_bound_guard(plan, n, s, id, level)?;
+    Ok(true)
+  }
+
+  fn write_bound_guard(
+    &mut self,
+    guard: block::Guard<'_>,
+    n: &Node,
+    s: &mut Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<()> {
+    self.write_materialized_value(&guard.operand, n, s, id, level)?;
+    s.locals |= slot(guard.operand.slot);
+    self.write_if(
+      std::iter::once((&guard.operand.result, guard.yes)),
+      guard.no,
+      n,
+      s,
+      id,
+      level,
+    )?;
+    if let Some((condition, body)) = guard.following_loop {
+      let condition = self.condition(condition, n, s, id, level)?;
+      self.line(level, &format!("while {condition} do"));
+      self.branch(body, n, s, id, level + 1)?;
+      self.line(level, "end");
     }
-    let Some(dst) = (0..s.regs.len()).find(|&dst| bindings.contains(dst)) else {
-      return Ok(false);
-    };
-    // Both arms overwrite the slot before reading it. It can already hold
-    // the operand tested by the original instructions at the branch entry.
-    for right in [false, true] {
-      let Some(prepared) = guard::materialize(test, right, dst, n, true) else {
-        continue;
-      };
-      if self
-        .choose(stmt, LayoutChoice::InitializeGuardResult(right, dst), id)
-        .is_none()
-      {
-        continue;
-      }
-      self.write_materialized_value(&prepared, n, s, id, level)?;
-      s.locals |= bindings;
-      self.write_if(
-        std::iter::once((&prepared.result, yes.as_slice())),
-        no,
-        n,
-        s,
-        id,
-        level,
-      )?;
-      return Ok(true);
-    }
-    Ok(false)
+    Ok(())
   }
 
   fn write_if_arms<'s>(
@@ -1791,105 +1684,71 @@ impl Render<'_> {
     Ok(())
   }
 
-  fn render_stored_operand(
+  fn write_block_prefix(
     &mut self,
-    stmt: &Stmt,
+    body: &[Stmt],
     n: &Node,
     s: &mut Scope,
     id: &str,
     level: usize,
-  ) -> Result<bool> {
-    let Stmt::Set(targets, values) = stmt else {
-      return Ok(false);
+  ) -> Result<Option<usize>> {
+    let Some(first) = body.first().filter(|_| self.choices.is_some()) else {
+      return Ok(None);
     };
-    let ([target], [value]) = (targets.as_slice(), values.as_slice()) else {
-      return Ok(false);
+    let Some(plan) = block::prefix(body, n, &s.register_frame(), |choice| {
+      self.choose(first, choice, id).is_some()
+    }) else {
+      return Ok(None);
     };
-    let declared = s.locals | n.cells;
-    if stmt.free_registers() & !declared != Registers::EMPTY {
-      return Ok(false);
-    }
-    if let Some((receiver, key, base)) = operand::stored_table_receiver(target, value, &n.f.code) {
-      let slots = range(base, base + 2);
-      if base + 1 < s.regs.len()
-        && slots & (declared | n.captured) == Registers::EMPTY
-        && self
-          .choose(stmt, LayoutChoice::RetainTableStore, id)
-          .is_some()
-      {
+    let consumed = plan.consumed();
+    match plan {
+      block::Prefix::Guard(guard) => self.write_bound_guard(guard, n, s, id, level)?,
+      block::Prefix::TableStore {
+        base,
+        receiver,
+        key,
+        value,
+      } => {
         let receiver_name = s.register(base)?.read();
         let value_name = s.register(base + 1)?.read();
         let receiver = self.expr(receiver, n, s, id, level)?;
         let value = self.expr(value, n, s, id, level)?;
-        let lhs = Expr::Field(Box::new(Expr::Reg(base)), Box::new(key.clone()));
-        let lhs = self.expr(&lhs, n, s, id, level)?;
+        let target = Expr::Field(Box::new(Expr::Reg(base)), Box::new(key.clone()));
+        let target = self.expr(&target, n, s, id, level)?;
         self.line(level, &format!("local {receiver_name} = {receiver}"));
         self.line(level, &format!("local {value_name} = {value}"));
-        self.line(level, &format!("{lhs} = {value_name}"));
-        s.locals |= slots;
-        return Ok(true);
+        self.line(level, &format!("{target} = {value_name}"));
+        s.locals |= range(base, base + 2);
+      }
+      block::Prefix::Store {
+        slot: saved,
+        target,
+        value,
+      } => {
+        let name = s.register(saved)?.read();
+        let initial = self.expr(value, n, s, id, level)?;
+        self.line(level, &format!("local {name} = {initial}"));
+        s.locals |= slot(saved);
+        let target = self.expr(target, n, s, id, level)?;
+        self.line(level, &format!("{target} = {name}"));
+      }
+      block::Prefix::ScopedValue {
+        target,
+        operand,
+        following,
+      } => {
+        self.line(level, "do");
+        self.write_materialized_value(&operand, n, s, id, level + 1)?;
+        let target = s.register(target)?.read();
+        let result = self.expr(&operand.result, n, s, id, level + 1)?;
+        self.line(level + 1, &format!("{target} = {result}"));
+        let mut inner = s.clone();
+        inner.locals |= slot(operand.slot);
+        self.statement(following, n, &inner, id, level + 1, false)?;
+        self.line(level, "end");
       }
     }
-    let Some(saved) = operand::stored_value_slot(target, value, &n.f.code) else {
-      return Ok(false);
-    };
-    if saved >= s.regs.len()
-      || (declared | n.captured).contains(saved)
-      || self
-        .choose(stmt, LayoutChoice::RetainStoredOperand(saved), id)
-        .is_none()
-    {
-      return Ok(false);
-    }
-    let name = s.register(saved)?.read();
-    let initial = self.expr(value, n, s, id, level)?;
-    self.line(level, &format!("local {name} = {initial}"));
-    s.locals |= slot(saved);
-    let lhs = self.expr(target, n, s, id, level)?;
-    self.line(level, &format!("{lhs} = {name}"));
-    Ok(true)
-  }
-
-  fn render_retained_operand(
-    &mut self,
-    tail: &[Stmt],
-    n: &Node,
-    s: &Scope,
-    id: &str,
-    level: usize,
-  ) -> Result<bool> {
-    let [stmt @ Stmt::Set(targets, values), next, ..] = tail else {
-      return Ok(false);
-    };
-    let ([Expr::Reg(target)], [value]) = (targets.as_slice(), values.as_slice()) else {
-      return Ok(false);
-    };
-    let in_scope = s.locals | n.cells;
-    let used = stmt.free_registers() | next.free_registers();
-    if !s.locals.contains(*target) || used & !in_scope != Registers::EMPTY {
-      return Ok(false);
-    }
-    let Some(prepared) = operand::retained_value(value, *target, next, &n.f.code) else {
-      return Ok(false);
-    };
-    if prepared.slot >= s.regs.len()
-      || (in_scope | n.captured).contains(prepared.slot)
-      || self
-        .choose(stmt, LayoutChoice::RetainOperand(prepared.slot), id)
-        .is_none()
-    {
-      return Ok(false);
-    }
-    self.line(level, "do");
-    self.write_materialized_value(&prepared, n, s, id, level + 1)?;
-    let target = s.register(*target)?.read();
-    let result = self.expr(&prepared.result, n, s, id, level + 1)?;
-    self.line(level + 1, &format!("{target} = {result}"));
-    let mut scope = s.clone();
-    scope.locals |= slot(prepared.slot);
-    self.statement(next, n, &scope, id, level + 1, false)?;
-    self.line(level, "end");
-    Ok(true)
+    Ok(Some(consumed))
   }
 
   fn write_materialized_value(
