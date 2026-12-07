@@ -36,7 +36,7 @@ pub(super) use liveness::before;
 use liveness::{closure_destination, live_in, reads, through};
 use propagation::{operands, substitute_with_cells};
 pub(super) use propagation::{substitute, substitute_operand};
-pub(super) use scopes::{restore_literal_initializers, RecoverCloseScopes, ScopeTerminalCaptures};
+pub(super) use scopes::{restore_retained_initializers, RecoverCloseScopes, ScopeTerminalCaptures};
 
 use crate::func::Constant;
 use crate::ir::{Expr, Stmt};

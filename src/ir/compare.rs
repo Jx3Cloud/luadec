@@ -45,7 +45,7 @@ fn resolve_expr(expr: &mut Expr, ids: &[usize]) {
     Expr::Unary(_, value)
     | Expr::Spread(value)
     | Expr::SingleResult(value)
-    | Expr::RetainedLiteral(value) => resolve_expr(value, ids),
+    | Expr::RetainedInitializer(value) => resolve_expr(value, ids),
     Expr::Call(callee, args, _) | Expr::Method(callee, _, args, _) => {
       resolve_expr(callee, ids);
       resolve_exprs(args, ids);

@@ -114,7 +114,7 @@ fn callee_reads(expr: &Expr) -> Registers {
     Expr::Unary(_, value)
     | Expr::Spread(value)
     | Expr::SingleResult(value)
-    | Expr::RetainedLiteral(value) => callee_reads(value),
+    | Expr::RetainedInitializer(value) => callee_reads(value),
     Expr::Table { fields, .. } => fields.iter().fold(Registers::EMPTY, |reads, (key, value)| {
       reads | key.as_ref().map_or(Registers::EMPTY, callee_reads) | callee_reads(value)
     }),

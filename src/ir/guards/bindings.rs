@@ -125,7 +125,7 @@ impl Transform<(&mut [Stmt], &mut Stmt)> for RetainGuardBindings<'_, '_> {
       {
         if let Stmt::Set(_, values) = stmt {
           if let [value @ (Expr::Nil | Expr::Bool(_) | K(_))] = values.as_mut_slice() {
-            *value = Expr::RetainedLiteral(Box::new(std::mem::replace(value, Expr::Nil)));
+            *value = Expr::RetainedInitializer(Box::new(std::mem::replace(value, Expr::Nil)));
           }
         }
       }

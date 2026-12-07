@@ -75,7 +75,7 @@ impl Lift<'_> {
 
     let reserve = Stmt::Set(
       regs(first, count),
-      vec![Expr::RetainedLiteral(Box::new(Expr::Nil))],
+      vec![Expr::RetainedInitializer(Box::new(Expr::Nil))],
     );
     let statements = vec![
       Stmt::Set(vec![Expr::Reg(receiver)], vec![source]),

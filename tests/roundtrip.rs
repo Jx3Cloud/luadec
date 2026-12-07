@@ -494,6 +494,160 @@ fn keeps_a_call_result_reserved_below_later_arithmetic_operands() -> Result<()> 
 }
 
 #[test]
+fn keeps_an_overwritten_upvalue_initializer_before_a_computed_guard() -> Result<()> {
+  let sample = r#"
+    function MakeChooser(last, first, second)
+      return function(record)
+        local value = last
+        if record.first then
+          value = first
+          Show(record)
+        elseif record.second then
+          Hide(record)
+          value = second
+        else
+          Hide(record)
+          value = last
+        end
+        return value
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Show(record) trace[#trace + 1] = "show:" .. record.id end
+    function Hide(record) trace[#trace + 1] = "hide:" .. record.id end
+    local choose = MakeChooser("last", "first", "second")
+    assert(choose({ id = "a", first = true }) == "first")
+    assert(choose({ id = "b", second = true }) == "second")
+    assert(choose({ id = "c" }) == "last")
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_an_unread_nil_below_an_initializer_live_across_a_call() -> Result<()> {
+  let sample = r#"
+    function BuildRecorder(normal, selected, disabled)
+      return function(records)
+        for key, record in pairs(records) do
+          local link = tonumber(record:GetLink())
+          local unused
+          local state = normal
+          Register(key, link)
+          if record[1] == 0 then
+            Show(record)
+          elseif record[2] == 0 then
+            Hide(record)
+            state = selected
+          else
+            Hide(record)
+            state = disabled
+          end
+          Save(key, state)
+        end
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Register(key, link) trace[#trace + 1] = key .. ":" .. link end
+    function Save(key, state) trace[#trace + 1] = key .. ":" .. state end
+    function Show(record) trace[#trace + 1] = "show" end
+    function Hide(record) trace[#trace + 1] = "hide" end
+    local record = { GetLink = function() return "123" end }
+    local visit = BuildRecorder("normal", "selected", "disabled")
+    record[1] = 0
+    visit({ one = record })
+    record[1], record[2] = 1, 0
+    visit({ two = record })
+    record[1], record[2] = 1, 1
+    visit({ three = record })
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_an_overwritten_literal_inside_an_iterator() -> Result<()> {
+  let sample = r#"
+    function Present(entries)
+      for idx, entry in ipairs(entries) do
+        if entry.valid then
+          local slot = View(idx)
+          slot.index = idx
+          local tip = ""
+          slot.state = entry.state
+          slot.active = entry.active
+          if entry.used then
+            tip = Tips.used
+          elseif not entry.active then
+            tip = Tips.disabled
+          else
+            tip = Tips.ready
+          end
+          slot.tip = tip
+        end
+      end
+    end
+  "#;
+  let exercise = r#"
+    local slots = {}
+    function View(index)
+      local slot = {}
+      slots[index] = slot
+      return slot
+    end
+    Tips = {used = "used", disabled = "disabled", ready = "ready"}
+    Present({
+      {valid = true, used = true, state = "first", active = true},
+      {valid = false},
+      {valid = true, state = "third", active = false},
+      {valid = true, state = "fourth", active = true}
+    })
+    assert(slots[2] == nil and slots[3].state == "third")
+    return slots[1].tip .. ":" .. slots[3].tip .. ":" .. slots[4].tip
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_closure_store_key_reserved_below_the_next_store_frame() -> Result<()> {
+  let sample = r#"
+    function Install(actions, register, state)
+      local handlers = {}
+      local rotate = actions.rotate or 5
+      handlers[rotate] = function(amount) state.angle = amount end
+      handlers[actions.stop] = function() return state.angle end
+      register(handlers)
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function install(rotate)
+      local state = {}
+      local actions = setmetatable({rotate = rotate}, {__index = function(_, key)
+        trace[#trace + 1] = key
+        if key == "stop" then return 9 end
+      end})
+      Install(actions, function(handlers)
+        handlers[rotate or 5](60)
+        trace[#trace + 1] = tostring(handlers[9]())
+      end, state)
+    end
+    install(7)
+    install(false)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_while_branches_that_jump_back_to_the_same_test() -> Result<()> {
   let exercise = r#"
     local trace = {}
@@ -4557,7 +4711,7 @@ fn preserves_outer_declarations_across_a_recursive_closure_scope() -> Result<()>
 }
 
 #[test]
-fn solver_recovers_unused_locals_before_field_closures() -> Result<()> {
+fn recovers_unused_locals_before_field_closures() -> Result<()> {
   let sample = r#"
     function InstallGlobal(prefix)
       Notify(prefix)
@@ -4585,7 +4739,8 @@ fn solver_recovers_unused_locals_before_field_closures() -> Result<()> {
     assert(events[1] == "first:" and events[2] == ":last")
     return receiver.describe("value")
   "#;
-  check_solved_roundtrip(sample, exercise)
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]
@@ -19181,7 +19336,7 @@ fn preserves_local_writes_across_a_short_circuit_call() -> Result<()> {
 }
 
 #[test]
-fn solver_keeps_unused_initializers_below_reused_call_slots() -> Result<()> {
+fn keeps_unused_initializers_below_reused_call_slots() -> Result<()> {
   let sample = r#"
     function Split(items, now, record, format)
       for id, state in pairs(items) do
@@ -19200,7 +19355,7 @@ fn solver_keeps_unused_initializers_below_reused_call_slots() -> Result<()> {
       end
     end
   "#;
-  check_solved_roundtrip(
+  check(
     sample,
     r#"
       local state = {limit = 3668.5}
@@ -19210,7 +19365,9 @@ fn solver_keeps_unused_initializers_below_reused_call_slots() -> Result<()> {
       assert(state.id == 'entry' and state.active and time == '1:1:3')
       return time
     "#,
-  )
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]

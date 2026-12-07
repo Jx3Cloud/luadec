@@ -752,6 +752,9 @@ impl Lift<'_> {
         // The prefix reserved a local below the closure's temporary slot.
         return Some(base);
       }
+      if roundtrip && op == 36 && self.field_closure_finishes_frame(start, pc, end, base) {
+        return Some(base);
+      }
       // Stores into fresh table arguments are still part of the setup.
       if constructor_slots.contains(dest) && (op == 9 || op == 34 && count != 0 && other != 0) {
         continue;
@@ -793,6 +796,43 @@ impl Lift<'_> {
       }
     }
     None
+  }
+
+  fn field_closure_finishes_frame(&self, start: usize, pc: usize, end: usize, base: usize) -> bool {
+    let Ok(closure) = self.graph.lift(pc) else {
+      return false;
+    };
+    let Operation::Closure { target, .. } = closure.operation else {
+      return false;
+    };
+    if target != base + 1 || closure.end >= end {
+      return false;
+    }
+    let Ok(store) = self.graph.lift(closure.end) else {
+      return false;
+    };
+    let Operation::Store(Store::Field {
+      table,
+      key,
+      value: Operand::Register(value),
+    }) = store.operation
+    else {
+      return false;
+    };
+    // The key (or receiver) and then the closure occupy an ordered
+    // two-slot frame. Capture descriptors belong to the closure itself.
+    let staged = if table == base {
+      matches!(key, Operand::Constant(_)) || matches!(key, Operand::Register(slot) if slot < base)
+    } else {
+      table < base && key == Operand::Register(base)
+    };
+    let scratch = !Registers::below(base);
+    value == target
+      && staged
+      && (self.live_at(start) | self.live_at(store.end) | self.graph.captures_in(pc..pc + 1))
+        & scratch
+        == Registers::EMPTY
+      && !self.has_external_entry(start, store.end)
   }
 
   fn parallel_field_stores_use_base(

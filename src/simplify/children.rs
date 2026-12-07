@@ -162,7 +162,7 @@ pub(super) fn simplify_children(
                   .iter()
                   .all(|target| matches!(target, Reg(r) if bindings.contains(*r)))
               {
-                *value = RetainedLiteral(Box::new(std::mem::replace(value, Nil)));
+                *value = RetainedInitializer(Box::new(std::mem::replace(value, Nil)));
               }
             }
           }

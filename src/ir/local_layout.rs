@@ -1,7 +1,9 @@
 //! Preserve bindings whose register slots affect subsequent allocations.
-use super::frames::{AnalyzeFrameFrontier, AnalyzeGuardedScalarFrame};
+use super::frames::{AnalyzeDeadInitializerFrame, AnalyzeFrameFrontier, AnalyzeGuardedScalarFrame};
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
-use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, RegisterValue, Test};
+use crate::bytecode::{
+  Arity, BlockInstruction, Exit, Operand, Operation, RegisterValue, Store, Test,
+};
 use crate::pass::{Analyze, Transform};
 use crate::registers::{range, slot, Registers};
 use crate::source::OptimizationLevel;
@@ -63,6 +65,38 @@ pub(super) struct AnalyzeArithmeticCallBinding {
   pub start: usize,
   pub pc: usize,
   pub end: usize,
+}
+
+pub(super) struct AnalyzeStoredFieldKey {
+  pub pc: usize,
+  pub end: usize,
+}
+
+impl Analyze<(&Lift<'_>, &[Stmt], Store)> for AnalyzeStoredFieldKey {
+  type Facts = bool;
+
+  fn analyze(&self, (lift, prefix, store): (&Lift<'_>, &[Stmt], Store)) -> bool {
+    let Store::Field {
+      table,
+      key: Operand::Register(key),
+      value: Operand::Register(source),
+    } = store
+    else {
+      return false;
+    };
+    lift.optimization == OptimizationLevel::Roundtrip
+      && table < key
+      && source == key + 1
+      && matches!(prefix.last(), Some(Stmt::Set(to, from))
+        if matches!((to.as_slice(), from.as_slice()),
+          ([Expr::Reg(dest)], [Expr::Closure { base, .. }]) if *dest == source && *base == source))
+      && (AnalyzeFrameFrontier {
+        reserved: key,
+        end: self.end,
+      })
+      .analyze((lift, &[self.pc + 1]))
+        == Some(key + 1)
+  }
 }
 
 impl Analyze<(&Lift<'_>, usize, usize)> for AnalyzeArithmeticCallBinding {
@@ -341,8 +375,8 @@ impl Lift<'_> {
         let Stmt::Set(targets, mut values) = statement else {
           unreachable!();
         };
-        let literal = Expr::RetainedLiteral(Box::new(values.pop().unwrap()));
-        Stmt::Set(targets, vec![literal])
+        let retained = Expr::RetainedInitializer(Box::new(values.pop().unwrap()));
+        Stmt::Set(targets, vec![retained])
       }
     }
   }
@@ -353,6 +387,16 @@ impl Lift<'_> {
     end: usize,
   ) -> InitializerLayout {
     let (base, scalar, nil_end) = match instruction.operation {
+      Operation::Load {
+        destination,
+        value: RegisterValue::Upvalue(_),
+      } => {
+        return if (AnalyzeDeadInitializerFrame { end }).analyze((self, *instruction, destination)) {
+          InitializerLayout::RetainValue
+        } else {
+          InitializerLayout::Ordinary
+        };
+      }
       Operation::Load {
         destination,
         value: RegisterValue::Constant(_) | RegisterValue::Boolean(_),
@@ -367,6 +411,8 @@ impl Lift<'_> {
       }
       if self.scalar_initializer_reserves_slot(pc, end, base)
         || (AnalyzeGuardedScalarFrame { end }).analyze((self, *instruction, base))
+        || nil_end.is_none()
+          && (AnalyzeDeadInitializerFrame { end }).analyze((self, *instruction, base))
       {
         return InitializerLayout::RetainValue;
       }

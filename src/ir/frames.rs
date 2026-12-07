@@ -20,7 +20,29 @@ pub(super) struct AnalyzeGuardedScalarFrame {
   pub end: usize,
 }
 
+pub(super) struct AnalyzeDeadInitializerFrame {
+  pub end: usize,
+}
+
 pub(super) struct AnalyzeEntryGuardFrame;
+
+impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeDeadInitializerFrame {
+  type Facts = bool;
+
+  fn analyze(&self, (lift, initializer, slot): (&Lift<'_>, BlockInstruction<'_>, usize)) -> bool {
+    // An overwritten value can still have occupied its own slot while
+    // the next operand frame was being prepared.
+    let next = initializer.end;
+    initializer.exit == Exit::Next
+      && !(lift.live_at(next) | lift.captured_at(initializer.pc)).contains(slot)
+      && (AnalyzeFrameFrontier {
+        reserved: slot,
+        end: self.end,
+      })
+      .analyze((lift, &[next]))
+        == Some(slot + 1)
+  }
+}
 
 impl Analyze<(&Lift<'_>, usize)> for AnalyzeEntryGuardFrame {
   type Facts = Option<usize>;
@@ -205,6 +227,7 @@ fn first_frame(
           .prepared_value_base(pc, end)
           .or_else(|| lift.assignment_reuse_base(pc, end, false))
           .or_else(|| AnalyzeArithmeticOperandFrame { end }.analyze((lift, pc)))
+          .or_else(|| AnalyzeCallAboveLiveInitializer { end }.analyze((lift, pc)))
           .or_else(|| {
             // A branch entered with no live higher operands can begin
             // with a plain value load, before a call or an indexed store.
@@ -265,6 +288,54 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeArithmeticOperandFrame {
         .then_some(base);
       }
       prepared |= crate::registers::slot(destination);
+      pc = instruction.end;
+    }
+    None
+  }
+}
+
+struct AnalyzeCallAboveLiveInitializer {
+  end: usize,
+}
+
+impl Analyze<(&Lift<'_>, usize)> for AnalyzeCallAboveLiveInitializer {
+  type Facts = Option<usize>;
+
+  fn analyze(&self, (lift, start): (&Lift<'_>, usize)) -> Self::Facts {
+    let instruction = lift.graph.lift(start).ok()?;
+    let Operation::Load {
+      destination: local, ..
+    } = instruction.operation
+    else {
+      return None;
+    };
+    if instruction.exit != Exit::Next
+      || lift.live_at(start) & !Registers::below(local) != Registers::EMPTY
+    {
+      return None;
+    }
+    let callee_slot = local + 1;
+    let mut pc = instruction.end;
+    let mut loads_callee = false;
+    while pc < self.end.min(start + super::guards::MAX_GUARD_SETUP) {
+      let instruction = lift.graph.lift(pc).ok()?;
+      let flow = lift.graph.at(pc)?.flow;
+      if instruction.exit != Exit::Next || flow.reads.contains(local) {
+        return None;
+      }
+      match instruction.operation {
+        Operation::Load { destination, .. } if destination >= callee_slot => {
+          loads_callee |= destination == callee_slot;
+        }
+        Operation::Call { callee, .. } if callee == callee_slot && loads_callee => {
+          // The lower value is neither a call operand nor overwritten by
+          // the call. Its later read proves it occupies an enclosing slot.
+          return (lift.live_at(instruction.end).contains(local)
+            && !lift.enters_span_after_start(start, instruction.end))
+          .then_some(local);
+        }
+        _ => return None,
+      }
       pc = instruction.end;
     }
     None

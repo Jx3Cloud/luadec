@@ -227,7 +227,7 @@ fn staged_nil_padding(
     return None;
   };
   if !matches!(final_values.as_slice(), [Nil])
-    && !matches!(final_values.as_slice(), [RetainedLiteral(value)] if matches!(value.as_ref(), Nil))
+    && !matches!(final_values.as_slice(), [RetainedInitializer(value)] if matches!(value.as_ref(), Nil))
   {
     return None;
   }
@@ -534,7 +534,7 @@ fn staged_assignment_values(
     let [value] = from.as_slice() else {
       return None;
     };
-    let value = if let RetainedLiteral(literal) = value {
+    let value = if let RetainedInitializer(literal) = value {
       literal.as_ref()
     } else {
       value

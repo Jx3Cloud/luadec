@@ -483,7 +483,7 @@ impl Render<'_> {
     let mut sub = |v: &Expr| self.expr(v, n, s, id, level);
     Ok(match e {
       Reg(r) | RetainedLocal(r) => s.register(*r)?.read(),
-      RetainedLiteral(value) => self.expr(value, n, s, id, level)?,
+      RetainedInitializer(value) => self.expr(value, n, s, id, level)?,
       Up(i) => s.up.get(*i).context("invalid IR upvalue")?.read(),
       K(k) => {
         let value = n.f.constants.get(*k).context("invalid constant")?;
@@ -2107,7 +2107,7 @@ pub(super) fn fits_expression(value: &Expr) -> bool {
         key.as_ref().is_none_or(|key| child(key, 1)) && child(value, 1 + usize::from(grouped))
       }),
       Expr::SingleResult(value) => child(value, 1),
-      Expr::Spread(value) | Expr::RetainedLiteral(value) => child(value, 0),
+      Expr::Spread(value) | Expr::RetainedInitializer(value) => child(value, 0),
       _ => true,
     }
   }

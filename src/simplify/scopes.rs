@@ -924,7 +924,7 @@ fn split_nil_initializer_at_close(body: &mut Vec<Stmt>, close: usize) -> Option<
     return None;
   };
   let literal = match &*value {
-    RetainedLiteral(literal) => literal.as_ref(),
+    RetainedInitializer(literal) => literal.as_ref(),
     value => value,
   };
   if !matches!(literal, Nil)
@@ -941,7 +941,7 @@ fn split_nil_initializer_at_close(body: &mut Vec<Stmt>, close: usize) -> Option<
   // bindings belong to the scope ended by this CLOSE.
   let inner = targets.split_off(base - first);
   let bindings = range(base, base + inner.len());
-  *value = RetainedLiteral(Box::new(Nil));
+  *value = RetainedInitializer(Box::new(Nil));
   body.insert(initializer + 1, Stmt::Set(inner, vec![Nil]));
   Some((initializer + 1, bindings))
 }
@@ -1197,7 +1197,7 @@ impl CloseScopePlan {
         // declaration sharing the same close.
         if let Some(Stmt::Set(_, values)) = suffix.first_mut() {
           if let [value @ (K(_) | Bool(_) | Nil)] = values.as_mut_slice() {
-            *value = RetainedLiteral(Box::new(std::mem::replace(value, Nil)));
+            *value = RetainedInitializer(Box::new(std::mem::replace(value, Nil)));
           }
         }
       }
@@ -1260,12 +1260,12 @@ fn scope_branch(
   body.push(Stmt::locals(private, scoped));
 }
 
-pub(crate) fn restore_literal_initializers(body: &mut [Stmt]) {
+pub(crate) fn restore_retained_initializers(body: &mut [Stmt]) {
   for stmt in body {
     match stmt {
       Stmt::Set(_, values) => {
         for value in values {
-          if let RetainedLiteral(inner) = value {
+          if let RetainedInitializer(inner) = value {
             *value = std::mem::replace(inner.as_mut(), Nil);
           }
         }
@@ -1273,16 +1273,16 @@ pub(crate) fn restore_literal_initializers(body: &mut [Stmt]) {
       Stmt::Locals(_, block, ..)
       | Stmt::For(_, _, block, _)
       | Stmt::Each(_, _, _, block, _)
-      | Stmt::Repeat(block, ..) => restore_literal_initializers(block),
+      | Stmt::Repeat(block, ..) => restore_retained_initializers(block),
       Stmt::If(_, first, second) | Stmt::While(first, _, second, ..) => {
-        restore_literal_initializers(first);
-        restore_literal_initializers(second);
+        restore_retained_initializers(first);
+        restore_retained_initializers(second);
       }
       Stmt::ElseIf(arms, tail) => {
         for (_, arm) in arms {
-          restore_literal_initializers(arm);
+          restore_retained_initializers(arm);
         }
-        restore_literal_initializers(tail);
+        restore_retained_initializers(tail);
       }
       _ => {}
     }

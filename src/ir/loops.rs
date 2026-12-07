@@ -289,7 +289,7 @@ impl Lift<'_> {
           .filter(|stmt| stmt.local_initializer() == Some(reserved))
         {
           if let [value @ Expr::Nil] = values.as_mut_slice() {
-            *value = Expr::RetainedLiteral(Box::new(Expr::Nil));
+            *value = Expr::RetainedInitializer(Box::new(Expr::Nil));
           }
         }
       }

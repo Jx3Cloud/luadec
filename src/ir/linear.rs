@@ -1,7 +1,7 @@
 //! Lift instructions that compute values or write to a destination.
 use super::assignments::AnalyzeStoredValueOrder;
 use super::local_layout::{
-  AnalyzeArithmeticCallBinding, AnalyzeFieldReceiver, AnalyzeStoredBinding,
+  AnalyzeArithmeticCallBinding, AnalyzeFieldReceiver, AnalyzeStoredBinding, AnalyzeStoredFieldKey,
 };
 use super::lowering::RegionBounds;
 use super::{binary, retain_local_operand, Expr, Lift, Stmt, UnaryOp};
@@ -172,6 +172,7 @@ impl Lift<'_> {
         let key = if stored_binding == Some(b)
           || assigned_call == Some(b)
           || self.retains_key_before_next_store(pc, a, b, c)
+          || (AnalyzeStoredFieldKey { pc, end }).analyze((self, body, store))
         {
           Expr::RetainedLocal(b)
         } else {

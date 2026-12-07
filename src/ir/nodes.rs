@@ -27,7 +27,7 @@ pub(crate) enum Expr {
   // An assignment evaluates nil in a temporary and pads its remaining values.
   PaddedNil,
   // The following computation allocates its operands above this original write.
-  RetainedLiteral(Box<Expr>),
+  RetainedInitializer(Box<Expr>),
   Field(Box<Expr>, Box<Expr>),
   Unary(UnaryOp, Box<Expr>),
   // A field update can retain the first slot of its prepared operands.

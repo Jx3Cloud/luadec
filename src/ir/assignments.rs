@@ -47,7 +47,7 @@ impl Transform<(usize, usize)> for LiftNilAssignment<'_, '_> {
         return Some(NilAssignment::Split {
           prefix: Stmt::Set(
             regs(first, count - 1),
-            vec![Expr::RetainedLiteral(Box::new(Expr::Nil))],
+            vec![Expr::RetainedInitializer(Box::new(Expr::Nil))],
           ),
           operand: Stmt::Set(vec![Expr::Reg(last)], vec![Expr::Nil]),
         });

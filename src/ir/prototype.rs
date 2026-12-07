@@ -362,7 +362,7 @@ impl PrototypeLayout {
       self.register_lifetimes,
     );
     body.splice(..0, initial);
-    crate::simplify::restore_literal_initializers(body);
+    crate::simplify::restore_retained_initializers(body);
     // At entry Lua clears every non-argument stack slot. A captured slot
     // can be changed indirectly. The legacy vararg table and recovered
     // entry bindings keep their own names.

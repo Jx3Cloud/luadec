@@ -75,7 +75,7 @@ pub(super) fn keeps_nil_group(
             if dst == first && live.contains(*last)
               && matches!(receiver.as_ref(), Reg(table) | RetainedLocal(table) if table < first));
       let reserves_next_slot = matches!((slots.last(), to.as_slice(), from.as_slice()),
-          (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | RetainedLiteral(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1);
+          (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | RetainedInitializer(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1);
       let before_table = matches!((slots.last(), to.as_slice(), from.as_slice()),
           (Some(Reg(last)), [Reg(dst)], [Table { base, .. }]) if *dst == *last + 1 && base == dst);
       let before_stored_value = matches!(
@@ -234,7 +234,7 @@ fn keeps_adjacent_declaration(
           if keep_unused_initializers
             && matches!(value, K(_) | Bool(_) | Nil)
             && (matches!(initial, Nil)
-              || matches!(initial, RetainedLiteral(value) if matches!(value.as_ref(), Nil))) =>
+              || matches!(initial, RetainedInitializer(value) if matches!(value.as_ref(), Nil))) =>
         {
           *next == *r + 1
             && to
@@ -247,7 +247,7 @@ fn keeps_adjacent_declaration(
           [K(_)
           | Bool(_)
           | Nil
-          | RetainedLiteral(_)
+          | RetainedInitializer(_)
           | Table { .. }
           | Field(..)
           | Unary(..)
