@@ -2244,7 +2244,6 @@ pub(super) fn write_node(
       &format!("return H.closure(\"0\", {{{cells}}}, __lua_env(1))(...)"),
     );
   }
-  writeln!(out, "-- Reconstructed Lua 5.1 source.")?;
   if r.legacy_args {
     writeln!(out, "local __lua_select = select")?;
   }

@@ -2,11 +2,13 @@
 //! Lua expressions. Block transitions preserve arbitrary branches in stripped
 //! prototypes, including branches which cannot be expressed as a single loop.
 mod blocks;
+mod metadata;
 mod solve;
 
 pub(super) use blocks::prototype;
 
 pub use crate::ir::compare::{compare_ir, IrComparison};
+pub use metadata::{write_verified_source, BUNDLED_COMPILER};
 pub use solve::{solve_roundtrip, SolvedSource};
 
 use crate::func::{Chunk, Constant, Function, Layout};
@@ -29,6 +31,40 @@ pub fn reconstruct(chunk: &Chunk, out: &mut impl Write) -> Result<()> {
 }
 
 pub fn reconstruct_with_optimization(
+  chunk: &Chunk,
+  out: &mut impl Write,
+  optimization: OptimizationLevel,
+) -> Result<()> {
+  let lua = mlua::Lua::new();
+  reconstruct_with_compiler(chunk, out, optimization, BUNDLED_COMPILER, |source| {
+    let compiled = lua.load(source).into_function()?.dump(true);
+    Chunk::decode(&compiled)
+  })
+}
+
+pub fn reconstruct_with_compiler(
+  chunk: &Chunk,
+  out: &mut impl Write,
+  optimization: OptimizationLevel,
+  compiler: &str,
+  compile: impl FnOnce(&[u8]) -> Result<Chunk>,
+) -> Result<()> {
+  let mut source = Vec::new();
+  render_source(chunk, &mut source, optimization)?;
+  // Preserve the source for inspection if the compiler cannot verify it.
+  let compiled = compile(&source).ok();
+  Ok(write_verified_source(
+    chunk,
+    &source,
+    compiled.as_ref(),
+    compiler,
+    optimization,
+    out,
+  )?)
+}
+
+/// Render Lua for a caller that performs its own bytecode comparison.
+pub fn render_source(
   chunk: &Chunk,
   out: &mut impl Write,
   optimization: OptimizationLevel,

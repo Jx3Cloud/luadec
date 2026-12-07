@@ -23,11 +23,7 @@ fn differing_functions(original: &Function, compiled: &Function) -> HashSet<Stri
     path: &str,
     differences: &mut HashSet<String>,
   ) {
-    if original.signature != compiled.signature
-      || original.code != compiled.code
-      || original.constants != compiled.constants
-      || original.children.len() != compiled.children.len()
-    {
+    if !original.same_prototype_code(compiled) {
       differences.insert(path.to_owned());
     }
     for (index, (a, b)) in original.children.iter().zip(&compiled.children).enumerate() {

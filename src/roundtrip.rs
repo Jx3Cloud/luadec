@@ -2,7 +2,7 @@ use anyhow::{ensure, Context, Result};
 use mlua::Lua;
 use luadec::{
   func::{Chunk, Function, LUA},
-  source::{compare_ir, reconstruct_with_optimization, solve_roundtrip, OptimizationLevel},
+  source::{compare_ir, render_source, solve_roundtrip, OptimizationLevel, BUNDLED_COMPILER},
 };
 use serde_json::{json, Value};
 use std::{
@@ -17,6 +17,7 @@ pub(super) enum Compiler<'a> {
   External {
     program: &'a Path,
     source_dir: tempfile::TempDir,
+    label: String,
   },
 }
 
@@ -25,14 +26,27 @@ impl<'a> Compiler<'a> {
     let Some(program) = program else {
       return Ok(Self::Bundled(Lua::new()));
     };
-    let compiler = Self::External {
+    let mut compiler = Self::External {
       program,
       source_dir: tempfile::tempdir()?,
+      label: "Lua 5.1 (external)".into(),
     };
     compiler
       .compile(b"return", Path::new("check.lua"))
       .with_context(|| format!("check Lua 5.1 compiler at {}", program.display()))?;
+    if let Self::External { label, .. } = &mut compiler {
+      if let Some(version) = compiler_version(program) {
+        *label = format!("Lua {version} (external)");
+      }
+    }
     Ok(compiler)
+  }
+
+  pub(super) fn label(&self) -> &str {
+    match self {
+      Self::Bundled(_) => BUNDLED_COMPILER,
+      Self::External { label, .. } => label,
+    }
   }
 
   pub(super) fn compile(&self, source: &[u8], name: &Path) -> Result<Chunk> {
@@ -45,6 +59,7 @@ impl<'a> Compiler<'a> {
       Self::External {
         program,
         source_dir,
+        ..
       } => {
         // Pass a file to luac so the child can read arbitrarily large source
         // while its output and diagnostics are captured.
@@ -78,6 +93,31 @@ impl<'a> Compiler<'a> {
     }
     Ok(chunk)
   }
+}
+
+fn compiler_version(program: &Path) -> Option<String> {
+  let output = Command::new(program)
+    .arg("-v")
+    .stdin(Stdio::null())
+    .output()
+    .ok()?;
+  if !output.status.success() {
+    return None;
+  }
+  [output.stdout, output.stderr]
+    .into_iter()
+    .find_map(|stream| {
+      let text = std::str::from_utf8(&stream).ok()?;
+      let version = text
+        .trim_start()
+        .strip_prefix("Lua ")?
+        .split_whitespace()
+        .next()?;
+      version
+        .strip_prefix("5.1.")
+        .filter(|patch| !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(|_| version.to_owned())
+    })
 }
 
 #[derive(Default)]
@@ -181,7 +221,7 @@ fn compare(
     )
   } else {
     let mut source = Vec::new();
-    reconstruct_with_optimization(&original, &mut source, options.optimization)
+    render_source(&original, &mut source, options.optimization)
       .context("reconstruct Lua source")?;
     let recompiled = compiler
       .compile(&source, path)

@@ -90,6 +90,13 @@ pub struct Function {
 }
 
 impl Function {
+  pub(crate) fn same_prototype_code(&self, other: &Self) -> bool {
+    self.signature == other.signature
+      && self.code == other.code
+      && self.constants == other.constants
+      && self.children.len() == other.children.len()
+  }
+
   pub(super) fn initial_write_base(&self, pc: usize) -> Option<usize> {
     let (op, a, ..) = crate::bytecode::fields(*self.code.get(pc)?);
     // An eligible entry instruction writes at A or above. Earlier slots

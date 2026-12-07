@@ -143,6 +143,16 @@ fn local_tree_discovers_chunks_by_signature_and_preserves_assets() -> Result<()>
     String::from_utf8_lossy(&result.stderr)
   );
   let source = fs::read(output.join("nested/compiled.dat"))?;
+  let header = std::str::from_utf8(&source)?;
+  let endian = if chunk.layout.little_endian {
+    "big"
+  } else {
+    "little"
+  };
+  assert!(header.contains(&format!("endian={endian}, int=2, size_t=8")));
+  assert!(header.contains(r#"-- Verification compiler: "Lua 5.1.5 (bundled)""#));
+  assert!(header.contains("-- Executable bytecode: identical"));
+  assert!(header.contains("-- IR: indexed=match, resolved=match"));
   assert_eq!(
     lua.load(&source).eval::<(String, u32)>()?,
     ("local".into(), 17)
@@ -438,6 +448,13 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
   assert_eq!(differing.len(), 1);
   assert_eq!(differing[0]["prototype"], "main.4");
   assert_eq!(row["ir"]["resolved_match"], true);
+  let direct = run(&["--source"])?;
+  assert!(direct.status.success(), "{:?}", direct.stderr);
+  let direct = std::str::from_utf8(&direct.stdout)?;
+  assert!(direct.contains("-- Executable bytecode: different (first at main.4)"));
+  assert!(direct
+    .lines()
+    .any(|line| line.starts_with("-- IR:") && line.ends_with("resolved=match")));
   let verified = run(&[
     "--roundtrip",
     "--compare-ir",
@@ -460,6 +477,8 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
   assert!(directory.status.success(), "{:?}", directory.stderr);
   assert_eq!(fs::read(output.join("receivers.luac"))?, source.stdout);
   let rendered = std::str::from_utf8(&source.stdout)?;
+  assert!(rendered.contains("-- Executable bytecode: identical"));
+  assert!(rendered.contains("-- IR: indexed=match, resolved=match"));
   let interacting = rendered.split("function Interacting").nth(1).unwrap();
   assert_eq!(
     interacting

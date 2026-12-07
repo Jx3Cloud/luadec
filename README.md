@@ -12,6 +12,8 @@ The [analysis and transform inventory](PASSES.md) describes the rules used durin
 
 The default, `-O0`, favors bytecode roundtrips. It preserves explicit return branches, recoverable unreachable regions after an early return, and some unused initial values whose declarations affect Lua 5.1 register allocation. Add `-O3` to fold equivalent return branches and remove dead scalar initializers for readability. The cleanup checks liveness and captures before removing an assignment. Both levels apply to single files, directory reconstruction and `--roundtrip`.
 
+Each reconstructed chunk starts with a Lua comment that records the original binary layout, the optimization level and the verification compiler. The compiler checks the emitted source and the comment reports executable bytecode equality and both indexed and resolved IR equality. Differences name the first affected prototype. Source verification uses bundled Lua 5.1.5 by default. Pass `--source --luac PROGRAM` to choose another compiler, or add `--solve` to try alternate layouts before reporting the emitted result.
+
 Printable UTF-8 appears directly in string literals. For GB18030, the renderer keeps the original byte escapes and adds a readable comment. When a byte sequence is valid in both encodings, the renderer uses the other strings in the chunk as evidence.
 
 To reconstruct an already extracted directory, run the same tool on the local files.
