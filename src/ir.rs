@@ -276,38 +276,6 @@ impl<'a> Lift<'a> {
       }
     })
   }
-  fn retain_call_before_global_store(&self, pc: usize, slot: usize, target: usize) -> bool {
-    if self.optimization != OptimizationLevel::Roundtrip {
-      return false;
-    }
-    if self.call_constant_before_store(pc, slot, target) {
-      return true;
-    }
-    if pc < 2 || !matches!(self.ins(pc - 1), Some((28, a, 2, 2, _)) if a == slot) {
-      return false;
-    }
-    let reference = match self.ins(pc - 2) {
-      Some((5, argument_slot, _, _, argument)) if argument_slot == slot + 1 => {
-        Some((argument, pc - 2))
-      }
-      Some((0, argument_slot, _, _, _)) if argument_slot == slot + 1 && pc >= 3 => {
-        match self.ins(pc - 3) {
-          Some((5, callee_slot, _, _, callee)) if callee_slot == slot => Some((callee, pc - 3)),
-          _ => None,
-        }
-      }
-      _ => None,
-    };
-    let Some((constant, reference_pc)) = reference else {
-      return false;
-    };
-    // A direct assignment interns its global target before parsing the call.
-    // Keep the result in a local when these first references show the reverse order.
-    let first = self.first_constant_references();
-    constant < target
-      && first.get(constant) == Some(&reference_pc)
-      && first.get(target) == Some(&pc)
-  }
   fn assigned_call_result_before_store(&self, pc: usize) -> Option<usize> {
     // The call fills a temporary, then a MOVE updates the binding that
     // supplies an operand to the store.
@@ -334,20 +302,6 @@ impl<'a> Lift<'a> {
       && matches!(self.ins(pc - 1), Some((28, slot, 1, 2, _)) if slot == result)
   }
 
-  fn retain_call_before_direct_field_store(
-    &self,
-    pc: usize,
-    table: usize,
-    key: usize,
-    result: usize,
-  ) -> bool {
-    self.optimization == OptimizationLevel::Roundtrip
-      && key >= 256
-      && result > table
-      && result < 256
-      && self.call_constant_before_store(pc, result, key - 256)
-  }
-
   fn retain_field_read_before_next_store(&self, pc: usize, table: usize, result: usize) -> bool {
     if self.optimization != OptimizationLevel::Roundtrip || !(table < result && result < 255) {
       return false;
@@ -363,95 +317,6 @@ impl<'a> Lift<'a> {
         if dst < result && key >= 256 && value == result + 1)
   }
 
-  fn call_constant_before_store(&self, pc: usize, result: usize, target: usize) -> bool {
-    if pc < 2 {
-      return false;
-    }
-    let Some((28, function, count @ 1.., 2, _)) = self.ins(pc - 1) else {
-      return false;
-    };
-    if function != result {
-      return false;
-    }
-    // Inline assignments intern the destination before parsing the call.
-    // Earlier first references in the call setup distinguish a saved result.
-    let references = self.first_constant_references();
-    if references.get(target) != Some(&pc) {
-      return false;
-    }
-    let before_target =
-      |constant, reference| constant < target && references.get(constant) == Some(&reference);
-    let mut setup = pc - 2;
-    let mut remaining_arguments = count - 1;
-    let mut earlier_argument = false;
-    // Walk back through the fixed arguments. SELF prepares the receiver
-    // together with the callee, leaving one argument to account for.
-    while remaining_arguments > 0 {
-      let Some((op, destination, source, c, bx)) = self.ins(setup) else {
-        return false;
-      };
-      if destination != result + remaining_arguments {
-        break;
-      }
-      match op {
-        0 if source < result => {}
-        1 | 5 => earlier_argument |= before_target(bx, setup),
-        2 if source <= 1 && c == 0 => {}
-        4 => {}
-        6 if source < result && c >= 256 => earlier_argument |= before_target(c - 256, setup),
-        6 if source == destination && c >= 256 => {
-          earlier_argument |= before_target(c - 256, setup);
-          let Some(receiver) = setup.checked_sub(1) else {
-            return false;
-          };
-          match self.ins(receiver) {
-            Some((5, dst, _, _, global)) if dst == destination => {
-              earlier_argument |= before_target(global, receiver);
-            }
-            Some((4, dst, ..)) if dst == destination => {}
-            _ => return false,
-          }
-          setup = receiver;
-        }
-        _ => break,
-      }
-      let Some(previous) = setup.checked_sub(1) else {
-        return false;
-      };
-      setup = previous;
-      remaining_arguments -= 1;
-    }
-    match (remaining_arguments, self.ins(setup)) {
-      (0, Some((0, function, source, ..))) if function == result && source < result => {
-        earlier_argument
-      }
-      (0, Some((4, function, ..))) if function == result => earlier_argument,
-      (0, Some((5, function, _, _, callee))) if function == result => {
-        earlier_argument || before_target(callee, setup)
-      }
-      (0, Some((6, function, receiver, member, _)))
-      | (1, Some((11, function, receiver, member, _)))
-        if function == result && receiver < result && member >= 256 =>
-      {
-        earlier_argument || before_target(member - 256, setup)
-      }
-      (0, Some((6, function, receiver, member, _)))
-        if function == result && receiver == result && member >= 256 =>
-      {
-        // A global or captured table can be loaded into the callee's own slot.
-        let Some(load) = setup.checked_sub(1) else {
-          return false;
-        };
-        let earlier_receiver = match self.ins(load) {
-          Some((5, dst, _, _, global)) if dst == result => before_target(global, load),
-          Some((4, dst, ..)) if dst == result => false,
-          _ => return false,
-        };
-        earlier_receiver || before_target(member - 256, setup) || earlier_argument
-      }
-      _ => false,
-    }
-  }
   fn retains_key_before_next_store(
     &self,
     pc: usize,

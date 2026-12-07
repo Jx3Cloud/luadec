@@ -9747,6 +9747,149 @@ fn retains_a_stored_result_below_the_next_operand_frame() -> Result<()> {
 }
 
 #[test]
+fn preserves_open_arguments_nil_reservations_and_staged_store_order() -> Result<()> {
+  let sample = r#"
+    local rows = {}
+
+    function Choose(record, convert, finish)
+      local value = record and finish(0, convert(record.amount or 0)) or 0
+      return value
+    end
+
+    function WithExtra(record, extra, finish)
+      local value = record and finish(record.amount or 0, extra()) or 0
+      return value
+    end
+
+    function Reserve(flag, mark)
+      if flag then
+        mark("before")
+        local value, other
+        mark("after")
+        if flag == 1 then
+          value = 1
+          other = 2
+        else
+          value = 3
+          other = 4
+        end
+        mark(value, other)
+      end
+    end
+
+    function Install(out, member, index)
+      local value = member.ScheduleUpdate(rows[index + 1].duration, "sample.lua", rows[index + 1].period, index + 1)
+      out.customValue = value
+    end
+
+    function SetRows(config)
+      rows = config
+    end
+
+    function Nested(groups)
+      return {
+        [1] = { name = groups.names[1], active = true },
+        [2] = { name = groups.names[2], active = false },
+      }
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function mark(...)
+        for i = 1, select('#', ...) do
+          trace[#trace + 1] = tostring(select(i, ...))
+        end
+        return false
+      end
+      local function convert(value)
+        mark('convert', value)
+        return value, nil, 9
+      end
+      local function extra()
+        mark('extra')
+        return nil, false
+      end
+      assert(Choose(nil, convert, mark) == 0)
+      assert(Choose({}, convert, mark) == 0)
+      assert(WithExtra({amount = false}, extra, mark) == 0)
+      Reserve(nil, mark)
+      Reserve(1, mark)
+      Reserve(2, mark)
+      SetRows({setmetatable({}, {__index = function(_, key)
+        mark(key)
+        return 10
+      end})})
+      local out = setmetatable({}, {__newindex = function(_, key, value)
+        mark(key, value)
+      end})
+      Install(out, {ScheduleUpdate = function(...)
+        mark(...)
+        return 12
+      end}, 0)
+      local nested = Nested({names = {'one', 'two'}})
+      assert(nested[1].name == 'one' and nested[1].active)
+      assert(nested[2].name == 'two' and not nested[2].active)
+      local sequence = table.concat(trace, ',')
+      assert(sequence == 'convert,0,0,0,nil,9,extra,0,nil,false,before,after,1,2,before,after,3,4,duration,period,10,sample.lua,10,1,customValue,12')
+      return sequence
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn indexed_lookup_preserves_reads_of_native_captures_and_saved_receivers() -> Result<()> {
+  let sample = r#"
+    function Pick(rows, scores, register)
+      local active = scores
+      register(function(replacement) active = replacement end)
+      local key = rows[1]
+      local score = active[rows[1]].score or 0
+      return key, score
+    end
+
+    function Snapshot(rows, scores, register)
+      local active = scores
+      register(function(replacement) active = replacement end)
+      local saved = active
+      local key = rows[1]
+      local score = saved[key].score or 0
+      return score
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace, replace = {}
+      local function register(callback) replace = callback end
+      local function scores(label, value)
+        return setmetatable({}, {__index = function(_, key)
+          trace[#trace + 1] = label .. key
+          return {score = value}
+        end})
+      end
+      local old, new = scores('old:', 2), scores('new:', 5)
+      local rows = setmetatable({}, {__index = function()
+        trace[#trace + 1] = 'row'
+        replace(new)
+        return 'a'
+      end})
+      local key, score = Pick(rows, old, register)
+      assert(key == 'a' and score == 5)
+      assert(Snapshot(rows, old, register) == 2)
+      local result = table.concat(trace, ',')
+      assert(result == 'row,row,new:a,row,old:a')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn guard_edges_preserve_local_slots_until_the_next_allocation() -> Result<()> {
   let sample = r#"
     function Inspect(target, read, report)

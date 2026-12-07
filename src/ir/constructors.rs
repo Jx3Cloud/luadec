@@ -180,34 +180,45 @@ impl Lift<'_> {
       return false;
     }
 
-    let mut records = 0;
-    for statement in body.iter().rev().take(64) {
-      match statement {
-        Stmt::Set(targets, values) => {
-          if targets
-            .iter()
-            .any(|target| matches!(target, Expr::Reg(slot) | Expr::RetainedLocal(slot) if *slot == table))
-          {
-            // NEWTABLE encodes an upper bound on the record count. A store
-            // beyond that count must follow the initializer, even for a mixed
-            // constructor whose list fields are flushed separately.
-            return matches!(
-              (targets.as_slice(), values.as_slice()),
-              ([Expr::Reg(slot)], [Expr::Table { base, remaining_records, .. }])
-                if *slot == table && *base == table && records >= *remaining_records
-            );
-          }
-          if matches!(targets.as_slice(), [Expr::Field(receiver, _)]
-            if matches!(&**receiver, Expr::Reg(slot) | Expr::RetainedLocal(slot) if *slot == table))
-          {
-            records += 1;
-          }
-        }
-        Stmt::List(..) => {}
-        Stmt::Call { base, .. } if *base > table => {}
-        _ => break,
-      }
-    }
-    false
+    remaining_record_fields(body, table) == Some(0)
   }
+}
+
+pub(super) fn remaining_record_fields(body: &[Stmt], table: usize) -> Option<u64> {
+  let mut records: u64 = 0;
+  for statement in body.iter().rev().take(64) {
+    match statement {
+      Stmt::Set(targets, values) => {
+        if targets.iter().any(
+          |target| matches!(target, Expr::Reg(slot) | Expr::RetainedLocal(slot) if *slot == table),
+        ) {
+          // NEWTABLE encodes an upper bound on the record count. A store
+          // beyond that count must follow the initializer, even for a mixed
+          // constructor whose list fields are flushed separately.
+          return match (targets.as_slice(), values.as_slice()) {
+            (
+              [Expr::Reg(slot)],
+              [Expr::Table {
+                base,
+                remaining_records,
+                ..
+              }],
+            ) if *slot == table && *base == table => {
+              Some(remaining_records.saturating_sub(records))
+            }
+            _ => None,
+          };
+        }
+        if matches!(targets.as_slice(), [Expr::Field(receiver, _)]
+            if matches!(&**receiver, Expr::Reg(slot) | Expr::RetainedLocal(slot) if *slot == table))
+        {
+          records += 1;
+        }
+      }
+      Stmt::List(..) => {}
+      Stmt::Call { base, .. } if *base > table => {}
+      _ => break,
+    }
+  }
+  None
 }

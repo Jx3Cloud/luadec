@@ -106,15 +106,16 @@ impl UseSite {
         self.earlier_effect = true; // the right operand can be skipped
         self.visit(b, level + 1);
       }
-      Binary(
+      Field(a, b)
+      | Binary(
         "==" | "~=" | "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%" | "^",
         a,
         b,
         _,
       ) => {
         if let Some(lhs) = self.native_register(a) {
-          // An RK operand that names a native local has no load instruction.
-          // Its register is read after the other operand's setup completes.
+          // A native local used by GETTABLE or an RK operation has no
+          // load instruction. It is read after the other operand's setup.
           if lhs != self.reg {
             self.visit(b, level + 1);
             self.visit(a, level + 1);
@@ -130,7 +131,7 @@ impl UseSite {
           self.visit(b, level + 1);
         }
       }
-      Field(a, b) | Binary(_, a, b, _) => {
+      Binary(_, a, b, _) => {
         self.visit(a, level + 1);
         self.visit(b, level + 1)
       }

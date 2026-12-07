@@ -1,6 +1,6 @@
 //! Recover short-circuit paths that deliver a value to a common register.
 use super::ControlFlowGraph;
-use crate::bytecode::{Arity, Exit, InstructionGraph, Operation, RegisterCopy, Test};
+use crate::bytecode::{Arity, Exit, InstructionGraph, Operation, RegisterCopy, Test, Values};
 use crate::pass::Analyze;
 use std::ops::Range;
 
@@ -118,6 +118,33 @@ impl Analyze<Range<usize>> for AnalyzeValueRegion<'_, '_> {
 }
 
 impl AnalyzeValueRegion<'_, '_> {
+  pub(crate) fn is_fixed_argument(&self, start: usize, end: usize, argument: usize) -> bool {
+    let mut pc = start;
+    let mut open_tail = None;
+    while pc <= end.min(start + 32) {
+      let Ok(instruction) = self.instructions.lift(pc) else {
+        return false;
+      };
+      if let Operation::Call { arguments, .. } | Operation::TailCall { arguments, .. } =
+        instruction.operation
+      {
+        if uses_fixed_argument(arguments, open_tail, argument) {
+          return true;
+        }
+      }
+      if instruction.exit != Exit::Next
+        || !instruction
+          .value_destination()
+          .is_some_and(|slot| slot > argument)
+      {
+        return false;
+      }
+      open_tail = instruction.operation.open_result();
+      pc = instruction.end;
+    }
+    false
+  }
+
   fn test_edges(&self, pc: usize) -> Option<(ValueTest, usize, usize)> {
     let instruction = self.instructions.lift(pc).ok()?;
     let test = match instruction.operation {
@@ -175,6 +202,7 @@ impl AnalyzeValueRegion<'_, '_> {
   fn argument_call_end(&self, start: usize, end: usize) -> Option<usize> {
     let argument = tested_destination(self.instructions.lift(start).ok()?.operation)?;
     let (mut pc, mut join) = (start, start);
+    let mut open_tail = None;
     while pc < end {
       let instruction = self.instructions.lift(pc).ok()?;
       if tested_destination(instruction.operation) == Some(argument) {
@@ -184,17 +212,16 @@ impl AnalyzeValueRegion<'_, '_> {
         }
         join = join.max(target);
         pc = skipped;
+        open_tail = None;
         continue;
       }
       if let Operation::Call {
         arguments,
-        results: Arity::Fixed(1),
+        results: Arity::Fixed(1) | Arity::Open,
         ..
       } = instruction.operation
       {
-        if matches!(arguments.count, Arity::Fixed(count)
-          if (arguments.first..arguments.first + count).contains(&argument) && pc >= join)
-        {
+        if uses_fixed_argument(arguments, open_tail, argument) && pc >= join {
           return Some(instruction.end);
         }
       }
@@ -204,6 +231,7 @@ impl AnalyzeValueRegion<'_, '_> {
       {
         return None;
       }
+      open_tail = instruction.operation.open_result();
       pc = instruction.end;
     }
     None
@@ -234,6 +262,15 @@ impl AnalyzeValueRegion<'_, '_> {
     }
     Some((result, join))
   }
+}
+
+fn uses_fixed_argument(arguments: Values, open_tail: Option<usize>, argument: usize) -> bool {
+  let fixed_end = match arguments.count {
+    Arity::Fixed(count) => Some(arguments.first + count),
+    // Only slots below the final producer are fixed arguments.
+    Arity::Open => open_tail,
+  };
+  fixed_end.is_some_and(|end| (arguments.first..end).contains(&argument))
 }
 
 fn tested_destination(operation: Operation<'_>) -> Option<usize> {

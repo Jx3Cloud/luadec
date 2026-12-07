@@ -1,4 +1,5 @@
 //! Lift instructions that compute values or write to a destination.
+use super::assignments::AnalyzeStoredValueOrder;
 use super::local_layout::{AnalyzeFieldReceiver, AnalyzeStoredBinding};
 use super::lowering::RegionBounds;
 use super::{binary, retain_local_operand, Expr, Lift, Stmt, UnaryOp};
@@ -90,6 +91,11 @@ impl Lift<'_> {
   ) -> Stmt {
     let RegionBounds { start, end, .. } = *bounds;
     let stored_binding = AnalyzeStoredBinding { pc, end }.analyze((self, body));
+    let ordered_value = AnalyzeStoredValueOrder {
+      start,
+      store_pc: pc,
+    }
+    .analyze((self, store, body));
     match store {
       Store::Global {
         name: bx,
@@ -97,7 +103,7 @@ impl Lift<'_> {
       } => {
         let value = if stored_binding == Some(a)
           || self.assigned_call_result_before_store(pc) == Some(a)
-          || self.retain_call_before_global_store(pc, a, bx)
+          || ordered_value == Some(a)
         {
           Expr::RetainedLocal(a)
         } else {
@@ -111,7 +117,7 @@ impl Lift<'_> {
       } => {
         let value = if stored_binding == Some(a)
           || self.assigned_call_result_before_store(pc) == Some(a)
-          || self.staged_store_operand(pc, start, a)
+          || ordered_value == Some(a)
         {
           Expr::RetainedLocal(a)
         } else {
@@ -177,8 +183,7 @@ impl Lift<'_> {
         let value = if table_after_close
           || stored_binding == Some(c)
           || assigned_call == Some(c)
-          || self.staged_store_operand(pc, start, c)
-          || self.retain_call_before_direct_field_store(pc, a, b, c)
+          || ordered_value == Some(c)
           || self.retain_field_read_before_next_store(pc, a, c)
           || pc.checked_sub(1).is_some_and(|arithmetic| {
             matches!(

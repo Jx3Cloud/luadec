@@ -863,7 +863,11 @@ fn split_nil_initializer_at_close(body: &mut Vec<Stmt>, close: usize) -> Option<
   let [value] = values.as_mut_slice() else {
     return None;
   };
-  if !matches!(value, Nil)
+  let literal = match &*value {
+    RetainedLiteral(literal) => literal.as_ref(),
+    value => value,
+  };
+  if !matches!(literal, Nil)
     || base <= *first
     || base >= first + targets.len()
     || targets

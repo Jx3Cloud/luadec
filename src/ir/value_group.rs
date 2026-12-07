@@ -5,7 +5,7 @@ use super::{
 use crate::bytecode::{Arity, Operand, Operation, RegisterValue, Store, Values};
 use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{slot, Registers};
-use crate::structure::{ValueRegion, ValueTerm, ValueTest};
+use crate::structure::{AnalyzeValueRegion, ValueRegion, ValueTerm, ValueTest};
 use std::ops::Range;
 
 pub(super) struct PlanValueGroup;
@@ -98,8 +98,8 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
     let join = region.continuation;
     let stored_test = matches!(lift.ins(join), Some((26, test, ..)) if test == dst);
     let argument = join == end && operand_result == Some(dst)
-      || matches!(lift.ins(join), Some((28 | 29, base, count, ..))
-        if base < dst && dst < base + count);
+      || AnalyzeValueRegion::new(&lift.graph, lift.blocks.as_ref())
+        .is_fixed_argument(join, end, dst);
     let single_test_in_place = matches!(
       region.terms.as_slice(),
       [ValueTerm {

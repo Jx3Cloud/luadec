@@ -1,4 +1,8 @@
 //! Recover assignment windows from their operand origins and register uses.
+mod order;
+
+pub(super) use order::AnalyzeStoredValueOrder;
+
 use super::origins::{OperandGroup, StatementOrigins};
 use super::{regs, Expr, Lift, OptimizationLevel, Stmt};
 use crate::bytecode::Operation;

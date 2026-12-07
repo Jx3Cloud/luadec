@@ -3,7 +3,7 @@ use super::frames::AnalyzeFrameFrontier;
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
 use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, RegisterValue, Test};
 use crate::pass::{Analyze, Transform};
-use crate::registers::{slot, Registers};
+use crate::registers::{range, slot, Registers};
 use crate::source::OptimizationLevel;
 use crate::structure::{IteratorRegion, LoopRegion};
 use std::collections::{BTreeMap, BTreeSet};
@@ -338,9 +338,22 @@ impl Lift<'_> {
     base: usize,
     last: usize,
   ) -> bool {
-    base < last
-      && (self.call_reassigns_nil_group(pc, end, base, last)
-        || self.field_store_reuses_slot_above_nil_group(pc, end, base, last))
+    let next = pc + 1;
+    let slots = range(base, last + 1);
+    // An unread clear can still reserve the slots for later assignments.
+    // A nil operand passed to an expression would be live at this point.
+    let reserves_frame = next < end
+      && self.live_at(next) & slots == Registers::EMPTY
+      && (AnalyzeFrameFrontier {
+        reserved: last,
+        end,
+      })
+      .analyze((self, &[next]))
+        == Some(last + 1);
+    reserves_frame
+      || base < last
+        && (self.call_reassigns_nil_group(pc, end, base, last)
+          || self.field_store_reuses_slot_above_nil_group(pc, end, base, last))
       || self.closures_reserve_nil_group(pc, end, base, last)
   }
 
