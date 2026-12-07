@@ -6,7 +6,7 @@ use crate::bytecode::InstructionGraph;
 use crate::func::Function;
 use crate::registers::{range, slot, Registers};
 use crate::source::OptimizationLevel;
-use crate::structure::recover_loop_regions;
+use crate::structure::{recover_loop_regions, ControlFlowGraph};
 use std::collections::HashSet;
 use Expr::Reg;
 
@@ -64,7 +64,10 @@ impl<'a> Node<'a> {
           .count()
           <= 12000)
     {
-      lift.loop_regions = recover_loop_regions(&lift.graph);
+      if let Some(blocks) = ControlFlowGraph::for_regions(&lift.graph) {
+        lift.loop_regions = recover_loop_regions(&blocks);
+        lift.blocks = Some(blocks);
+      }
       lift.function_region().or_else(|| {
         // Shared branch tails may need to appear in more than one arm.
         // Bound the work and output when the graph is deeply interleaved.

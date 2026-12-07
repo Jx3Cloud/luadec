@@ -1,7 +1,7 @@
 //! Common control-flow analysis for the loop recovery passes.
 use super::cfg::{BlockId, ControlFlowGraph};
 use super::dominators::Dominators;
-use crate::bytecode::{Exit, InstructionGraph};
+use crate::bytecode::Exit;
 use crate::registers::Registers;
 use std::collections::BTreeMap;
 
@@ -13,25 +13,22 @@ pub(super) struct LoopSpan {
   pub back_edges: usize,
 }
 
-pub(super) struct LoopAnalysis {
-  pub graph: ControlFlowGraph,
+pub(super) struct LoopAnalysis<'a> {
+  pub graph: &'a ControlFlowGraph,
   pub spans: Vec<LoopSpan>,
 }
 
-impl LoopAnalysis {
-  pub fn build(instructions: &InstructionGraph<'_>) -> Option<Self> {
-    // A closing jump goes backwards without writing registers. Straight-line
-    // functions can skip the block and dominance analyses.
-    if !instructions.iter().any(|(pc, instruction)| {
-      matches!(instruction.flow.successors,
-        [Some((target, writes)), None] if target < pc && writes == Registers::EMPTY)
+impl<'a> LoopAnalysis<'a> {
+  pub fn new(graph: &'a ControlFlowGraph) -> Self {
+    let spans = if graph.blocks.iter().any(|block| {
+      matches!(block.exit, Exit::Jump(target) if target <= block.words.start)
+        && block.exit_writes == Registers::EMPTY
     }) {
-      return None;
-    }
-    let graph = ControlFlowGraph::build(instructions)?;
-    let dominators = Dominators::compute(&graph);
-    let spans = loop_spans(&graph, &dominators);
-    Some(Self { graph, spans })
+      loop_spans(graph, &Dominators::compute(graph))
+    } else {
+      Vec::new()
+    };
+    Self { graph, spans }
   }
 }
 

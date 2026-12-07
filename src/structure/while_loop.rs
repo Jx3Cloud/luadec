@@ -12,12 +12,14 @@ pub(crate) struct WhileRegion {
   pub continuation: usize,
 }
 
-pub(super) fn recover(analysis: &LoopAnalysis) -> impl Iterator<Item = WhileRegion> + '_ {
+pub(super) fn recover<'a>(
+  analysis: &'a LoopAnalysis<'_>,
+) -> impl Iterator<Item = WhileRegion> + 'a {
   analysis
     .spans
     .iter()
     .copied()
-    .filter_map(|span| while_region(&analysis.graph, span))
+    .filter_map(|span| while_region(analysis.graph, span))
 }
 
 fn while_region(graph: &ControlFlowGraph, span: LoopSpan) -> Option<WhileRegion> {
@@ -32,10 +34,7 @@ fn while_region(graph: &ControlFlowGraph, span: LoopSpan) -> Option<WhileRegion>
   }
   let back_edge = &graph.blocks[latch];
   // A paired jump belongs to the closing test of a post-test loop.
-  if back_edge.predecessors.iter().any(|&pred| {
-    let previous = &graph.blocks[pred];
-    previous.terminator + 1 == back_edge.terminator && previous.exit.branch().is_some()
-  }) {
+  if graph.is_test_jump(latch) {
     return None;
   }
 

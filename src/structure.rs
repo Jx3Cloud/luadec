@@ -1,4 +1,7 @@
 //! Recover regions from basic-block control flow.
+#[cfg(test)]
+mod branch_tests;
+mod branches;
 mod cfg;
 mod dominators;
 mod loops;
@@ -8,10 +11,11 @@ pub(crate) mod short_circuit;
 mod tests;
 mod while_loop;
 
-use crate::bytecode::InstructionGraph;
 use loops::LoopAnalysis;
 use std::collections::BTreeMap;
 
+pub(crate) use branches::{BranchElse, BranchRegion};
+pub(crate) use cfg::ControlFlowGraph;
 pub(crate) use repeat::{RepeatExit, RepeatRegion};
 pub(crate) use short_circuit::GuardExpr;
 pub(crate) use while_loop::WhileRegion;
@@ -31,12 +35,8 @@ impl LoopRegion {
   }
 }
 
-pub(crate) fn recover_loop_regions(
-  graph: &InstructionGraph<'_>,
-) -> BTreeMap<usize, Vec<LoopRegion>> {
-  let Some(analysis) = LoopAnalysis::build(graph) else {
-    return BTreeMap::new();
-  };
+pub(crate) fn recover_loop_regions(graph: &ControlFlowGraph) -> BTreeMap<usize, Vec<LoopRegion>> {
+  let analysis = LoopAnalysis::new(graph);
   let repeats = repeat::recover(&analysis).map(|region| (region.entry, LoopRegion::Repeat(region)));
   let whiles =
     while_loop::recover(&analysis).map(|region| (region.entry, LoopRegion::While(region)));

@@ -188,10 +188,11 @@ mod tests {
       .dump(true);
     let chunk = Chunk::decode(&bytes)?;
     let mut lift = Lift::new(&chunk.main, OptimizationLevel::Roundtrip);
-    let plan = recover_loop_regions(&lift.graph)
-      .remove(&0)
-      .unwrap()
-      .remove(0);
+    let plan =
+      recover_loop_regions(&crate::structure::ControlFlowGraph::build(&lift.graph).unwrap())
+        .remove(&0)
+        .unwrap()
+        .remove(0);
     assert!(lift.loop_regions.is_empty());
     let recovered = lift.raise_loop(plan, 0);
     assert!(matches!(recovered, Some(Stmt::Repeat(..))), "{recovered:?}");
@@ -206,10 +207,11 @@ mod tests {
       .dump(true);
     let chunk = Chunk::decode(&bytes)?;
     let mut lift = Lift::new(&chunk.main, OptimizationLevel::Roundtrip);
-    let plan = recover_loop_regions(&lift.graph)
-      .remove(&0)
-      .unwrap()
-      .remove(0);
+    let plan =
+      recover_loop_regions(&crate::structure::ControlFlowGraph::build(&lift.graph).unwrap())
+        .remove(&0)
+        .unwrap()
+        .remove(0);
     let recovered = lift.raise_loop(plan, 0);
     assert!(
       matches!(&recovered, Some(Stmt::While(setup, _, body, _))
@@ -227,10 +229,11 @@ mod tests {
       .dump(true);
     let chunk = Chunk::decode(&bytes)?;
     let mut lift = Lift::new(&chunk.main, OptimizationLevel::Roundtrip);
-    let plan = recover_loop_regions(&lift.graph)
-      .remove(&0)
-      .unwrap()
-      .remove(0);
+    let plan =
+      recover_loop_regions(&crate::structure::ControlFlowGraph::build(&lift.graph).unwrap())
+        .remove(&0)
+        .unwrap()
+        .remove(0);
     let recovered = lift.raise_loop(plan, 0);
     assert!(
       matches!(&recovered, Some(Stmt::While(_, Expr::Binary("or", ..), body, _)) if body.len() == 2),

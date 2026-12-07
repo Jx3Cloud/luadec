@@ -29,11 +29,13 @@ struct ClosingTests {
   exit: RepeatExit,
 }
 
-pub(super) fn recover(analysis: &LoopAnalysis) -> impl Iterator<Item = RepeatRegion> + '_ {
+pub(super) fn recover<'a>(
+  analysis: &'a LoopAnalysis<'_>,
+) -> impl Iterator<Item = RepeatRegion> + 'a {
   analysis
     .spans
     .chunk_by(|left, right| left.header == right.header)
-    .flat_map(|spans| repeat_regions(&analysis.graph, spans))
+    .flat_map(|spans| repeat_regions(analysis.graph, spans))
 }
 
 fn repeat_regions(graph: &ControlFlowGraph, spans: &[LoopSpan]) -> Vec<RepeatRegion> {

@@ -1,4 +1,6 @@
-use super::{loops::LoopAnalysis, repeat, while_loop, GuardExpr, RepeatExit, RepeatRegion};
+use super::{
+  loops::LoopAnalysis, repeat, while_loop, ControlFlowGraph, GuardExpr, RepeatExit, RepeatRegion,
+};
 use crate::bytecode::InstructionGraph;
 use crate::func::Chunk;
 use anyhow::{Context, Result};
@@ -47,28 +49,29 @@ const WHILE_COMPOUND_TEST: &[u8] = br#"
   return step
 "#;
 
-fn compile(source: &[u8]) -> Result<Chunk> {
+pub(super) fn compile(source: &[u8]) -> Result<Chunk> {
   let lua = Lua::new();
   let bytes = lua.load(source).into_function()?.dump(true);
   Chunk::decode(&bytes)
 }
 
-fn analyze(chunk: &Chunk) -> Result<LoopAnalysis> {
-  LoopAnalysis::build(&InstructionGraph::new(&chunk.main)).context("missing loop analysis")
+pub(super) fn blocks(chunk: &Chunk) -> Result<ControlFlowGraph> {
+  ControlFlowGraph::build(&InstructionGraph::new(&chunk.main)).context("missing block graph")
 }
 
 fn repeat_regions(chunk: &Chunk) -> Result<Vec<RepeatRegion>> {
-  Ok(repeat::recover(&analyze(chunk)?).collect())
+  Ok(repeat::recover(&LoopAnalysis::new(&blocks(chunk)?)).collect())
 }
 
 #[test]
 fn finds_the_post_test_and_early_exit_from_blocks_alone() -> Result<()> {
-  let analysis = analyze(&compile(REPEAT_EARLY_EXIT)?)?;
+  let blocks = blocks(&compile(REPEAT_EARLY_EXIT)?)?;
+  let analysis = LoopAnalysis::new(&blocks);
   let regions: Vec<_> = repeat::recover(&analysis).collect();
   assert_eq!(regions.len(), 1);
   assert_eq!(while_loop::recover(&analysis).count(), 0);
   let region = &regions[0];
-  let cfg = &analysis.graph;
+  let cfg = analysis.graph;
   let header = cfg.block_at(region.entry).unwrap();
   let latch = cfg.block_at(region.condition.first_test() + 1).unwrap();
   let continuation = cfg.block_at(region.continuation).unwrap();
@@ -110,7 +113,8 @@ fn rejects_a_closing_test_with_a_conditional_register_write() -> Result<()> {
 #[test]
 fn compound_repeat_groups_back_edges_at_the_same_header() -> Result<()> {
   let chunk = compile(b"repeat Record() until First() and Second()")?;
-  let analysis = analyze(&chunk)?;
+  let blocks = blocks(&chunk)?;
+  let analysis = LoopAnalysis::new(&blocks);
   assert_eq!(analysis.graph.blocks[0].predecessors.len(), 2);
   let span = analysis.spans.first().unwrap();
   assert_eq!(span.back_edges, 2);
@@ -127,7 +131,8 @@ fn compound_repeat_keeps_both_close_paths_and_its_break() -> Result<()> {
   use mlua::Function;
 
   let chunk = compile(REPEAT_COMPOUND_CAPTURE)?;
-  let analysis = analyze(&chunk)?;
+  let blocks = blocks(&chunk)?;
+  let analysis = LoopAnalysis::new(&blocks);
   let region = repeat::recover(&analysis)
     .next()
     .context("missing repeat")?;
@@ -192,7 +197,8 @@ fn a_wide_guard_keeps_its_iteration_local_through_the_last_test() -> Result<()> 
       "local step = 0\nrepeat\nstep = step + 1\nlocal value = Read(step)\nuntil {guard}\nreturn step"
     );
     let chunk = compile(sample.as_bytes())?;
-    let analysis = analyze(&chunk)?;
+    let blocks = blocks(&chunk)?;
+    let analysis = LoopAnalysis::new(&blocks);
     if terms > MAX_GUARD_TERMS {
       assert_eq!(repeat::recover(&analysis).count(), 0);
     }
@@ -269,12 +275,13 @@ fn repeat_source_preserves_the_break_and_the_single_call_per_iteration() -> Resu
 
 #[test]
 fn finds_the_pre_test_and_early_exit_from_blocks_alone() -> Result<()> {
-  let analysis = analyze(&compile(WHILE_EARLY_EXIT)?)?;
+  let blocks = blocks(&compile(WHILE_EARLY_EXIT)?)?;
+  let analysis = LoopAnalysis::new(&blocks);
   let regions: Vec<_> = while_loop::recover(&analysis).collect();
   assert_eq!(regions.len(), 1);
   assert_eq!(repeat::recover(&analysis).count(), 0);
   let region = &regions[0];
-  let cfg = &analysis.graph;
+  let cfg = analysis.graph;
   let header = cfg.block_at(region.entry).unwrap();
   let body = cfg.block_at(region.body).unwrap();
   let continuation = cfg.block_at(region.continuation).unwrap();
@@ -289,27 +296,35 @@ fn finds_the_pre_test_and_early_exit_from_blocks_alone() -> Result<()> {
 #[test]
 fn rejects_a_while_body_with_a_second_entry() -> Result<()> {
   let mut chunk = compile(WHILE_EARLY_EXIT)?;
-  let analysis = analyze(&chunk)?;
+  let blocks = blocks(&chunk)?;
+  let analysis = LoopAnalysis::new(&blocks);
   let body = while_loop::recover(&analysis).next().unwrap().body as u32;
   chunk
     .main
     .code
     .splice(0..0, [26, 22 | ((131_071 + body) << 14)]);
-  assert_eq!(while_loop::recover(&analyze(&chunk)?).count(), 0);
+  assert_eq!(
+    while_loop::recover(&LoopAnalysis::new(&self::blocks(&chunk)?)).count(),
+    0
+  );
   Ok(())
 }
 
 #[test]
 fn rejects_an_entry_test_with_a_conditional_register_write() -> Result<()> {
   let mut chunk = compile(WHILE_EARLY_EXIT)?;
-  let analysis = analyze(&chunk)?;
+  let blocks = blocks(&chunk)?;
+  let analysis = LoopAnalysis::new(&blocks);
   let test = while_loop::recover(&analysis)
     .next()
     .unwrap()
     .condition
     .first_test();
   chunk.main.code[test] = 27 | (1 << 6) | (2 << 23);
-  assert_eq!(while_loop::recover(&analyze(&chunk)?).count(), 0);
+  assert_eq!(
+    while_loop::recover(&LoopAnalysis::new(&self::blocks(&chunk)?)).count(),
+    0
+  );
   Ok(())
 }
 
@@ -326,7 +341,8 @@ fn finds_the_compound_while_condition_without_the_body_break() -> Result<()> {
   }
 
   let mut chunk = compile(WHILE_COMPOUND_TEST)?;
-  let analysis = analyze(&chunk)?;
+  let blocks = blocks(&chunk)?;
+  let analysis = LoopAnalysis::new(&blocks);
   let region = while_loop::recover(&analysis)
     .next()
     .context("missing while region")?;
@@ -335,7 +351,7 @@ fn finds_the_compound_while_condition_without_the_body_break() -> Result<()> {
   assert_eq!(operands.len(), 4);
   assert!(operands.windows(2).all(|pair| pair[0] < pair[1]));
   assert_eq!(operands[3] + 2, region.body);
-  let cfg = &analysis.graph;
+  let cfg = analysis.graph;
   let exit = &cfg.blocks[cfg.block_at(region.continuation).unwrap()];
   assert!(exit
     .predecessors
@@ -345,7 +361,10 @@ fn finds_the_compound_while_condition_without_the_body_break() -> Result<()> {
   // Disallow reducing the prefix to a complete guard when its last edge
   // writes a register and earlier tests can skip it to enter the body.
   chunk.main.code[operands[3]] = 27 | (1 << 6) | (2 << 23);
-  assert_eq!(while_loop::recover(&analyze(&chunk)?).count(), 0);
+  assert_eq!(
+    while_loop::recover(&LoopAnalysis::new(&self::blocks(&chunk)?)).count(),
+    0
+  );
   Ok(())
 }
 

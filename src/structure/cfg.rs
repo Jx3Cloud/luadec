@@ -8,18 +8,31 @@ pub(super) struct Block {
   pub words: Range<usize>,
   pub terminator: usize,
   pub exit: Exit,
+  pub plain_jump: bool,
   pub exit_writes: Registers,
   pub close_before_jump: Option<usize>,
   pub successors: [Option<BlockId>; 2],
   pub predecessors: Vec<BlockId>,
 }
 
-pub(super) struct ControlFlowGraph {
-  pub blocks: Vec<Block>,
+pub(crate) struct ControlFlowGraph {
+  pub(super) blocks: Vec<Block>,
   starts: Vec<Option<BlockId>>,
 }
 
 impl ControlFlowGraph {
+  pub fn for_regions(graph: &InstructionGraph<'_>) -> Option<Self> {
+    graph
+      .iter()
+      .any(|(pc, ins)| match ins.flow.successors {
+        [Some(_), Some(_)] => true,
+        [Some((target, writes)), None] => target < pc && writes == Registers::EMPTY,
+        _ => false,
+      })
+      .then(|| Self::build(graph))
+      .flatten()
+  }
+
   pub fn build(graph: &InstructionGraph<'_>) -> Option<Self> {
     let boundaries: Vec<_> = graph.block_boundaries().into_iter().collect();
     let mut starts = vec![None; *boundaries.last()?];
@@ -55,6 +68,7 @@ impl ControlFlowGraph {
         words,
         terminator: terminator.pc,
         exit: terminator.exit,
+        plain_jump: terminator.operands.0 == 22,
         close_before_jump,
         exit_writes: graph
           .at(terminator.pc)?
@@ -77,11 +91,11 @@ impl ControlFlowGraph {
     Some(Self { blocks, starts })
   }
 
-  pub fn block_at(&self, pc: usize) -> Option<BlockId> {
+  pub(super) fn block_at(&self, pc: usize) -> Option<BlockId> {
     self.starts.get(pc).copied().flatten()
   }
 
-  pub fn test_pair(&self, test: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
+  pub(super) fn test_pair(&self, test: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
     let block = self.blocks.get(test)?;
     let [Some(paired), Some(next)] = block.successors else {
       return None;
@@ -91,6 +105,7 @@ impl ControlFlowGraph {
       return None;
     };
     (block.exit_writes == Registers::EMPTY
+      && jump.plain_jump
       && paired == test + 1
       && next == paired + 1
       && jump.predecessors.as_slice() == [test]
@@ -98,7 +113,15 @@ impl ControlFlowGraph {
       .then_some((paired, next, target))
   }
 
-  pub fn reverse_postorder(&self) -> Vec<BlockId> {
+  pub(super) fn is_test_jump(&self, id: BlockId) -> bool {
+    let jump = &self.blocks[id];
+    jump.predecessors.iter().any(|&pred| {
+      let test = &self.blocks[pred];
+      test.terminator + 1 == jump.terminator && test.exit.branch().is_some()
+    })
+  }
+
+  pub(super) fn reverse_postorder(&self) -> Vec<BlockId> {
     let mut order = Vec::new();
     let mut visited = vec![false; self.blocks.len()];
     let mut pending = vec![(0, false)];

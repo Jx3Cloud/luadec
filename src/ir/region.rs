@@ -782,30 +782,19 @@ impl Lift<'_> {
               self.graph_budget = budget;
             }
           }
-          if self.graph_budget.is_some() {
-            // A then-arm can return before its jump over the else-arm, so
-            // finding joins through reachable paths alone can miss that split.
-            if self.optimization == OptimizationLevel::Roundtrip
-              && op != 27
-              && dest > pc + 2
-              && matches!(self.ins(dest - 1), Some((22, ..)))
-              && !matches!(
-                self.ins(dest - 2),
-                Some((23..=27 | 33, ..) | (34, _, _, 0, _))
-              )
-            {
-              if let Some(exit) = self.target(dest - 1).map(local_target).filter(|&exit| {
-                exit >= dest && exit <= end && Some(exit) != loop_exit && !self.cuts_loop(pc, exit)
-              }) {
-                let budget = self.graph_budget;
-                if let Some((yes, no)) = self.else_arms(pc + 2, dest, exit, depth + 1, loop_exit) {
-                  self.push_statement(&mut body, Stmt::If(cond, yes, no), exit, end);
-                  pc = exit;
-                  continue;
-                }
-                self.graph_budget = budget;
-              }
+          if op != 27 && self.target(pc + 1) == Some(dest) {
+            let allow_shared = self.graph_budget.is_some();
+            if let Some(plan) = self.blocks.as_ref().and_then(|blocks| {
+              blocks.branch_region(first_test..=pc, end, loop_exit, allow_shared, &local_target)
+            }) {
+              let continuation = plan.continuation;
+              let statement = self.raise_branch(plan, depth + 1, loop_exit, cond)?;
+              self.push_statement(&mut body, statement, continuation, end);
+              pc = continuation;
+              continue;
             }
+          }
+          if self.graph_budget.is_some() {
             if let Some(join) = self
               .forward_join(pc + 2, dest, end, loop_exit, local_target)
               .filter(|&join| !self.cuts_loop(pc, join))

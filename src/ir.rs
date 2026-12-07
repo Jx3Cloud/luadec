@@ -1,5 +1,6 @@
 //! Lift Lua 5.1 instructions into expressions, statements and single-entry regions.
 //! Registers remain explicit until the value/liveness pass can eliminate them.
+mod branches;
 pub(crate) mod compare;
 pub(crate) mod flow;
 mod guards;
@@ -24,7 +25,7 @@ use crate::bytecode::{fields, jump_target, InstructionGraph};
 use crate::func::{Constant, Function};
 use crate::registers::{range, slot, Registers};
 use crate::source::OptimizationLevel;
-use crate::structure::LoopRegion;
+use crate::structure::{ControlFlowGraph, LoopRegion};
 use std::collections::HashSet;
 
 pub(super) fn closed_slots(stmt: &Stmt) -> Registers {
@@ -227,6 +228,7 @@ struct FirstReferences {
 struct Lift<'a> {
   f: &'a Function,
   graph: InstructionGraph<'a>,
+  blocks: Option<ControlFlowGraph>,
   optimization: OptimizationLevel,
   all_captures: Registers,
   open_at: std::cell::OnceCell<Vec<Registers>>,
@@ -246,6 +248,7 @@ impl<'a> Lift<'a> {
       f,
       all_captures: graph.captures_in(0..f.code.len()),
       graph,
+      blocks: None,
       optimization,
       open_at: std::cell::OnceCell::new(),
       loop_headers: std::cell::OnceCell::new(),
