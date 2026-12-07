@@ -1,8 +1,96 @@
-use super::{check, check_executable_roundtrip, check_solved_roundtrip};
+use super::{check, compare_executable, run};
 use anyhow::{Context, Result};
+use luadec::func::{Chunk, Function};
+use luadec::source::{render_source, solve_roundtrip, OptimizationLevel};
+use mlua::Lua;
+use std::collections::BTreeMap;
 
 const ASSIGNMENT_EXERCISE: &str = include_str!("../fixtures/assignment_operand_windows.lua");
 const BRANCH_EXERCISE: &str = include_str!("../fixtures/branch_operand_frames.lua");
+
+const TAIL_CALL: &str = "return notify(out, slot, key)";
+const EARLY_RETURN: &str = "if not active then return out, slot end\nreturn notify(out, slot, key)";
+const GUARDED_CALL: &str =
+  "if active and key then notify(out, slot, key) end\nreturn out, slot, key";
+const CAPTURE_ASSIGNMENT: &str = "return function() return notify(out, slot, key) end";
+const CAPTURE_BRANCH: &str = "spare = delta\nreturn function() return emit(spare) end";
+
+#[derive(Default)]
+struct FixtureChecks {
+  require_plain_exact: bool,
+  known_solved_difference: bool,
+}
+
+type Fixtures = BTreeMap<String, FixtureChecks>;
+
+#[derive(Default)]
+struct BytecodeTotals {
+  plain: usize,
+  solved: usize,
+}
+
+fn executable_matches(original: &Function, rebuilt: &Function) -> bool {
+  original.signature == rebuilt.signature
+    && original.code == rebuilt.code
+    && original.constants == rebuilt.constants
+    && original.children.len() == rebuilt.children.len()
+    && original
+      .children
+      .iter()
+      .zip(&rebuilt.children)
+      .all(|(a, b)| executable_matches(a, b))
+}
+
+fn check_bytecode(sample: &str, exercise: &str, checks: &FixtureChecks) -> Result<(bool, bool)> {
+  let lua = Lua::new();
+  let original_bytes = lua.load(sample).into_function()?.dump(true);
+  let original = Chunk::decode(&original_bytes)?;
+  let compile = |source: &[u8]| Chunk::decode(&lua.load(source).into_function()?.dump(true));
+  let mut source = Vec::new();
+  render_source(&original, &mut source, OptimizationLevel::Roundtrip)?;
+  let plain = compile(&source)?;
+  let plain_exact = executable_matches(&original.main, &plain.main);
+  if checks.require_plain_exact && !plain_exact {
+    compare_executable(
+      &original.main,
+      &plain.main,
+      &String::from_utf8_lossy(&source),
+    );
+  }
+
+  let solved = solve_roundtrip(&original, compile)?;
+  let solved_exact = executable_matches(&original.main, &solved.compiled.main);
+  if !checks.known_solved_difference && !solved_exact {
+    compare_executable(
+      &original.main,
+      &solved.compiled.main,
+      &String::from_utf8_lossy(&solved.source),
+    );
+  }
+  assert_eq!(
+    run(&original_bytes, exercise)?,
+    run(&solved.source, exercise)?,
+    "solver changed runtime behavior for\n{sample}"
+  );
+  Ok((plain_exact, solved_exact))
+}
+
+fn check_fixtures(name: &str, fixtures: Fixtures, exercise: &str) -> Result<()> {
+  let total = fixtures.len();
+  let mut counts = BytecodeTotals::default();
+  for (sample, checks) in fixtures {
+    check(&sample, exercise, &[]).with_context(|| sample.clone())?;
+    let (plain, solved) =
+      check_bytecode(&sample, exercise, &checks).with_context(|| sample.clone())?;
+    counts.plain += usize::from(plain);
+    counts.solved += usize::from(solved);
+  }
+  println!(
+    "{name} checked {total} fixtures with {} exact at -O0 and {} exact with --solve.",
+    counts.plain, counts.solved
+  );
+  Ok(())
+}
 
 fn assignment_sample(assignment: &str, lower_write: &str, continuation: &str) -> String {
   format!(
@@ -18,8 +106,8 @@ fn assignment_sample(assignment: &str, lower_write: &str, continuation: &str) ->
   )
 }
 
-#[test]
-fn generated_assignment_operand_windows_preserve_effects_across_continuations() -> Result<()> {
+fn assignment_fixtures() -> Fixtures {
+  let mut fixtures = Fixtures::new();
   for targets in [
     "out[key], key",
     "out.first, out",
@@ -36,23 +124,33 @@ fn generated_assignment_operand_windows_preserve_effects_across_continuations() 
       "read(input), input.fallback",
     ] {
       for (lower_write, continuation) in [
-        ("", "return notify(out, slot, key)"),
-        (
-          "slot = input.replacement",
-          "if not active then return out, slot end\nreturn notify(out, slot, key)",
-        ),
-        (
-          "if active then slot = input.replacement end",
-          "if active and key then notify(out, slot, key) end\nreturn out, slot, key",
-        ),
-        (
-          "slot = input.replacement",
-          "return function() return notify(out, slot, key) end",
-        ),
+        ("", TAIL_CALL),
+        ("slot = input.replacement", EARLY_RETURN),
+        ("if active then slot = input.replacement end", GUARDED_CALL),
+        ("slot = input.replacement", CAPTURE_ASSIGNMENT),
       ] {
         let assignment = format!("{targets} = {rhs}");
         let sample = assignment_sample(&assignment, lower_write, continuation);
-        check(&sample, ASSIGNMENT_EXERCISE, &[]).with_context(|| sample.clone())?;
+        // These known differences involve a vararg window crossing a
+        // lower write, or repeated targets receiving padded or vararg results.
+        let vararg_window = matches!(
+          targets,
+          "out[key], key" | "out.first, out" | "out.first, slot"
+        ) && rhs == "input.first, ..."
+          && matches!(
+            continuation,
+            EARLY_RETURN | GUARDED_CALL | CAPTURE_ASSIGNMENT
+          );
+        let repeated_target = targets == "out[key], out[key]"
+          && matches!(rhs, "input.first" | "input.first, ...")
+          && matches!(continuation, EARLY_RETURN | CAPTURE_ASSIGNMENT);
+        fixtures.insert(
+          sample,
+          FixtureChecks {
+            known_solved_difference: vararg_window || repeated_target,
+            ..FixtureChecks::default()
+          },
+        );
       }
     }
   }
@@ -68,17 +166,12 @@ fn generated_assignment_operand_windows_preserve_effects_across_continuations() 
     "return function() return notify(out, first, second) end",
   ] {
     let sample = assignment_sample(assignment, "slot = input.replacement", continuation);
-    check(&sample, ASSIGNMENT_EXERCISE, &[]).with_context(|| sample.clone())?;
+    fixtures.insert(sample, FixtureChecks::default());
   }
-  Ok(())
-}
 
-#[test]
-fn generated_assignment_operand_windows_recompile_through_the_solver() -> Result<()> {
-  let early_return = "if not active then return out, slot end\nreturn notify(out, slot, key)";
-  let guarded_call = "if active and key then notify(out, slot, key) end\nreturn out, slot, key";
+  // Include the previously pinned solver layouts in the same fixture set.
   for (rhs, lower_write, continuation) in [
-    ("read(input)", "slot = input.replacement", early_return),
+    ("read(input)", "slot = input.replacement", EARLY_RETURN),
     (
       "input.first",
       "slot = input.replacement",
@@ -87,19 +180,19 @@ fn generated_assignment_operand_windows_recompile_through_the_solver() -> Result
     (
       "input.first, input.preferred and input.fallback",
       "if active then slot = input.replacement end",
-      guarded_call,
+      GUARDED_CALL,
     ),
   ] {
     let sample = assignment_sample(&format!("out[key], key = {rhs}"), lower_write, continuation);
-    check_solved_roundtrip(&sample, ASSIGNMENT_EXERCISE).with_context(|| sample.clone())?;
+    fixtures.insert(sample, FixtureChecks::default());
   }
   for rhs in [
     "read(input), input.fallback",
     "input.first, input.preferred or input.fallback",
   ] {
     for continuation in [
-      early_return,
-      guarded_call,
+      EARLY_RETURN,
+      GUARDED_CALL,
       "out.third, key = read(input)\nreturn out, key",
     ] {
       let sample = assignment_sample(
@@ -107,10 +200,10 @@ fn generated_assignment_operand_windows_recompile_through_the_solver() -> Result
         "slot = input.replacement",
         continuation,
       );
-      check_solved_roundtrip(&sample, ASSIGNMENT_EXERCISE).with_context(|| sample.clone())?;
+      fixtures.insert(sample, FixtureChecks::default());
     }
   }
-  Ok(())
+  fixtures
 }
 
 fn branch_sample(declaration: &str, guard: &str, guarded: &str, continuation: &str) -> String {
@@ -137,35 +230,49 @@ fn branch_sample(declaration: &str, guard: &str, guarded: &str, continuation: &s
   )
 }
 
-#[test]
-fn generated_branch_operand_frames_preserve_exits_and_reservations() -> Result<()> {
+fn branch_fixtures() -> Fixtures {
+  let mut fixtures = Fixtures::new();
   for declaration in ["local spare = 0", "local spare", "local spare = state.seed"] {
     for guard in ["delta and time", "time and state.ready"] {
       for guarded in [
         "spare = delta\nemit(spare)",
         "state.mark = delta\nspare = state.value\nemit(spare)",
         "spare = delta\nreturn emit(spare)",
-        "spare = delta\nreturn function() return emit(spare) end",
+        CAPTURE_BRANCH,
       ] {
         for continuation in ["", "return state.value, spare"] {
           let sample = branch_sample(declaration, guard, guarded, continuation);
-          check(&sample, BRANCH_EXERCISE, &[]).with_context(|| sample.clone())?;
+          let forwarded_guard = declaration == "local spare = 0"
+            && guard == "delta and time"
+            && continuation.is_empty()
+            && matches!(
+              guarded,
+              "spare = delta\nemit(spare)" | "spare = delta\nreturn emit(spare)"
+            );
+          let closure_exit = declaration == "local spare = 0"
+            && guarded == CAPTURE_BRANCH
+            && continuation.is_empty();
+          fixtures.insert(
+            sample,
+            FixtureChecks {
+              require_plain_exact: forwarded_guard,
+              known_solved_difference: closure_exit,
+            },
+          );
         }
       }
     }
   }
-  Ok(())
+  fixtures
 }
 
 #[test]
-fn generated_branch_operand_frames_preserve_forwarded_guard_layout() -> Result<()> {
-  for guarded in [
-    "spare = delta\nemit(spare)",
-    "spare = delta\nreturn emit(spare)",
-  ] {
-    let sample = branch_sample("local spare = 0", "delta and time", guarded, "");
-    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
-    check(&sample, BRANCH_EXERCISE, &[]).with_context(|| sample.clone())?;
-  }
+fn generated_operand_frames_check_runtime_and_bytecode() -> Result<()> {
+  check_fixtures(
+    "Assignment operand windows",
+    assignment_fixtures(),
+    ASSIGNMENT_EXERCISE,
+  )?;
+  check_fixtures("Branch operand frames", branch_fixtures(), BRANCH_EXERCISE)?;
   Ok(())
 }
