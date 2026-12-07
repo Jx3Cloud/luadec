@@ -1,4 +1,6 @@
 //! Lift calls and returns with explicit ownership of open result windows.
+mod open_call;
+
 use super::lowering::RegionBounds;
 use super::origins::{OperandGroup, StatementOrigins};
 use super::prototype::entry_local_slots;
@@ -242,6 +244,24 @@ impl Plan<CallFrameInput<'_, '_>> for PlanCallFrame {
   type Output = Option<(Expr, OperandGroup)>;
 
   fn plan(&self, input: CallFrameInput<'_, '_>) -> Self::Output {
+    if matches!(
+      input.instruction.operation,
+      Operation::Call {
+        arguments: Values {
+          count: Arity::Open,
+          ..
+        },
+        ..
+      } | Operation::TailCall {
+        arguments: Values {
+          count: Arity::Open,
+          ..
+        },
+        ..
+      }
+    ) {
+      return open_call::PlanOpenCallFrame.plan(input);
+    }
     let CallFrameInput {
       lift,
       instruction,

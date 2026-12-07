@@ -4891,6 +4891,70 @@ fn folds_operands_before_scoping_a_captured_result_group() -> Result<()> {
 }
 
 #[test]
+fn groups_open_call_operands_before_reusing_their_slots_for_captured_locals() -> Result<()> {
+  let sample = r#"
+    function Dispatch(window)
+      local name = window:GetName()
+      if name == "close" then
+        Close()
+      elseif name == "confirm" then
+        local id = Find(GetId())
+        local detail, action = GetService().Query(id)
+        local count = GetCount()
+        local function confirm()
+          Use(detail, action, count)
+        end
+        Show({action = function() confirm() end})
+      end
+    end
+    function Forward(...)
+      return Finish("tail", Relay(First(...)))
+    end
+  "#;
+  let exercise = r##"
+    local calls, callback = {}
+    local function Find(...)
+      assert(select("#", ...) == 3)
+      local a, b, c = ...
+      assert(a == nil and b == 17 and c == nil)
+      return b
+    end
+    local function GetId() return nil, 17, nil end
+    function GetService()
+      return {Query = function(id) return "detail", id * 2 end}
+    end
+    function Close() calls[#calls + 1] = "close" end
+    function GetCount() return 9 end
+    function Use(detail, action, count)
+      calls[#calls + 1] = detail .. ":" .. action .. ":" .. count
+    end
+    function Show(options) callback = options.action end
+    setfenv(Dispatch, setmetatable({}, {__index = function(_, key)
+      if key == "Find" or key == "GetId" then
+        calls[#calls + 1] = key
+        if key == "Find" then return Find end
+        return GetId
+      end
+      return _G[key]
+    end}))
+    Dispatch({GetName = function() return "confirm" end})
+    Dispatch({GetName = function() return "close" end})
+    callback()
+    function First(...) return ... end
+    function Relay(...) return ... end
+    function Finish(label, ...)
+      assert(label == "tail" and select("#", ...) == 3)
+      local a, b, c = ...
+      assert(a == nil and b == 4 and c == nil)
+      return table.concat(calls, ",")
+    end
+    return Forward(nil, 4, nil)
+  "##;
+  check(sample, exercise, &["Find(GetId())"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_tested_call_result_copies_across_operand_and_store_setup() -> Result<()> {
   let sample = r#"
     function Compare(read, n)
