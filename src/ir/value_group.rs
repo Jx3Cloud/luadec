@@ -1,7 +1,7 @@
 //! Plan short-circuit value groups in instruction order and preserve live outputs.
 mod guard;
 
-use super::frames::AnalyzeAdjacentValueFrames;
+use super::frames::{AnalyzeAdjacentValueFrames, AnalyzeStoreRun};
 use super::{
   binary, invert_guard, negate, retain_local_operand, Expr, Lift, OptimizationLevel, Stmt,
 };
@@ -114,6 +114,14 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
         ..
       }]
     );
+    // The last RHS can be a short-circuit value prepared in place.
+    // Keep its producer available to the descending stores that consume
+    // the assignment's staged operands.
+    let staged_store = single_test_in_place
+      && (AnalyzeStoreRun { end })
+        .analyze((&*lift, join))
+        .staged_sources
+        .is_some_and(|range| *range.end() == dst && *range.start() < dst);
     // The next operand frame can show that an unread fallback result
     // still reserves a local.
     let reserved_result = single_test_in_place
@@ -130,7 +138,8 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
         && single_test_in_place
         && !stored_test
         && !reserved_result
-        && !argument)
+        && !argument
+        && !staged_store)
       || ((region.has_boolean_tail || single_test_in_place) && lift.has_external_entry(first, join))
     {
       return None;
@@ -364,7 +373,7 @@ impl Lift<'_> {
 
   fn fallback_reserves_slot(&self, join: usize, end: usize, dst: usize) -> bool {
     let base = dst + 1;
-    let (start, _, _) = self.assignment_successor(join, end);
+    let start = AnalyzeStoreRun { end }.analyze((self, join)).next;
     if start >= end {
       return false;
     }

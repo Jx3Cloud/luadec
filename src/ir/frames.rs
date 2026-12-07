@@ -2,6 +2,7 @@
 
 mod branch;
 mod initializers;
+mod stores;
 
 use super::{lowering::RegionBounds, Lift};
 use crate::bytecode::{Arity, BlockInstruction, Capture, Exit, Operation, RegisterValue, Store};
@@ -15,6 +16,7 @@ pub(super) use initializers::{
 };
 use std::collections::BTreeSet;
 use std::ops::Range;
+pub(super) use stores::AnalyzeStoreRun;
 
 pub(super) struct AnalyzeFrameFrontier {
   pub reserved: usize,

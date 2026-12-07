@@ -7,10 +7,10 @@ use super::origins::{OperandGroup, StatementOrigins};
 use super::{regs, Expr, Lift, OptimizationLevel, Stmt};
 use crate::bytecode::{Operation, RegisterValue};
 use crate::pass::{Analyze, Plan, Transform};
-use crate::registers::{range, slot, Registers};
+use crate::registers::{range, Registers};
 use std::ops::RangeInclusive;
 
-use super::frames::AnalyzeNumericIteratorFrame;
+use super::frames::{AnalyzeNumericIteratorFrame, AnalyzeStoreRun};
 use order::AnalyzeParallelNameOrder;
 
 pub(super) struct LiftNilAssignment<'lift, 'code> {
@@ -160,8 +160,9 @@ impl Analyze<usize> for AnalyzeAssignmentFrame<'_, '_> {
 
   fn analyze(&self, next: usize) -> Self::Facts {
     let Self { lift, pc, end } = *self;
-    let (following, reads, constant_stores) = lift.assignment_successor(next, end);
-    let eligible = |base: &usize| reads & !Registers::below(*base) == Registers::EMPTY;
+    let stores = AnalyzeStoreRun { end }.analyze((lift, next));
+    let following = stores.next;
+    let eligible = |base: &usize| stores.reads & !Registers::below(*base) == Registers::EMPTY;
     let reused = (following < end)
       .then(|| {
         // A following assignment can prepare a field operand at the same
@@ -179,7 +180,8 @@ impl Analyze<usize> for AnalyzeAssignmentFrame<'_, '_> {
     }
     // Even without another allocation, the last store can consume a
     // staged register. Check its base and the intervening reads.
-    let base = constant_stores
+    let base = stores
+      .constant_values
       .then(|| lift.terminal_assignment_base(pc, following, end))
       .flatten()
       .or_else(|| {
@@ -392,32 +394,6 @@ impl Lift<'_> {
       existing(left) && existing(right)
     })
     .then_some(base)
-  }
-  pub(super) fn assignment_successor(
-    &self,
-    mut next: usize,
-    end: usize,
-  ) -> (usize, Registers, bool) {
-    let mut reads = Registers::EMPTY;
-    let mut constant_stores = true;
-    let limit = end.min(next + 32);
-    // These stores can run between two operand frames without allocating.
-    // Remember their operands to rule out reuse across a live temporary.
-    while next < limit {
-      match self.ins(next) {
-        Some((7 | 8, value, ..)) => {
-          reads |= slot(value);
-          constant_stores = false;
-        }
-        Some((9, table, key, value, _)) => {
-          reads |= slot(table) | slot(key) | slot(value);
-          constant_stores &= value >= 256;
-        }
-        _ => break,
-      }
-      next += 1;
-    }
-    (next, reads, constant_stores)
   }
   pub(super) fn nil_store_reuses_top_slot(&self, pc: usize, end: usize, last: usize) -> bool {
     let following = pc + 2;

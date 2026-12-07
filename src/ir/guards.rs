@@ -5,7 +5,7 @@ pub(super) mod bindings;
 pub(super) mod loop_break;
 mod operands;
 
-use super::frames::{AnalyzeFrameFrontier, AnalyzeInitializerFrame};
+use super::frames::{AnalyzeFrameFrontier, AnalyzeInitializerFrame, AnalyzeStoreRun};
 use super::{binary, negate, Constant, Expr, Lift, OptimizationLevel, Stmt};
 use crate::bytecode::{Arity, Comparison, Exit, Operand, Operation, RegisterValue, Store, Test};
 use crate::pass::{Analyze, Transform};
@@ -319,12 +319,12 @@ impl Lift<'_> {
     let (op, result, input, count, _) = self.ins(prev)?;
     let first = test + 2;
     let jump = self.target(test + 1)?;
-    let (allocation, reads, _) = self.assignment_successor(first, jump);
+    let stores = AnalyzeStoreRun { end: jump }.analyze((self, first));
     let prepares_closure = self.optimization == OptimizationLevel::Roundtrip
       && op == 28
       && count == 2
-      && reads & !Registers::below(result) == Registers::EMPTY
-      && matches!(self.ins(allocation), Some((36, dst, ..)) if dst == result);
+      && stores.reads & !Registers::below(result) == Registers::EMPTY
+      && matches!(self.ins(stores.next), Some((36, dst, ..)) if dst == result);
     let reuses_slot = match self.ins(first)? {
       (11, base, ..) => base == result,
       (4..=6, dst, ..) if dst == result => {

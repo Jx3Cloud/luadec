@@ -579,6 +579,9 @@ fn staged_assignment_values(
           Some(Binary("+" | "-" | "*" | "/" | "%" | "^", left, right, _)) => {
             !matches!((&**left, &**right), (K(_), K(_)))
           }
+          // A runtime choice joins in a register even when its fallback
+          // is a literal that would fit directly in SETTABLE on its own.
+          Some(Binary("and" | "or", left, ..)) => !matches!(&**left, K(_) | Nil | Bool(_)),
           Some(K(index)) => *index >= 256 || !matches!(target, Field(..)),
           Some(Bool(_)) => !matches!(target, Field(..)),
           _ => false,
@@ -613,17 +616,21 @@ fn simplify_assignment_setup(
   body: &[Stmt],
   base: usize,
   outputs: Live,
+  final_value: Option<(usize, &Expr)>,
   captured: Live,
   constants: &[Constant],
 ) -> Vec<Stmt> {
-  let mut setup = body
+  let mut setup: Vec<_> = body
     .iter()
     .map(|stmt| match stmt {
       Stmt::Set(to, from) => Stmt::Set(to.clone(), from.clone()),
       _ => unreachable!(),
     })
     .collect();
-  if !body.is_empty() {
+  if let Some((slot, value)) = final_value {
+    setup.push(Stmt::Set(vec![Reg(slot)], vec![value.clone()]));
+  }
+  if !setup.is_empty() {
     let settings = Simplification::new(
       constants,
       Live::EMPTY,
@@ -633,6 +640,55 @@ fn simplify_assignment_setup(
     simplify(&mut setup, outputs, Live::EMPTY, captured, &settings);
   }
   setup
+}
+
+fn assignment_setup_writes(setup: &[Stmt]) -> Live {
+  setup.iter().fold(Live::EMPTY, |slots, stmt| {
+    let Stmt::Set(to, _) = stmt else {
+      unreachable!();
+    };
+    slots | reads(to)
+  })
+}
+
+struct PlanDirectLocalOperand<'a> {
+  base: usize,
+  staged_count: usize,
+  live: Live,
+  captured: Live,
+  constants: &'a [Constant],
+}
+
+impl Plan<(&[Stmt], &Expr)> for PlanDirectLocalOperand<'_> {
+  type Output = Option<(usize, Vec<Expr>)>;
+
+  fn plan(&self, (body, value): (&[Stmt], &Expr)) -> Self::Output {
+    let start = assignment_setup_start(body, self.base);
+    let setup = &body[start..];
+    let output = self.base + self.staged_count;
+    let writes = assignment_setup_writes(setup) | bit(output);
+    if writes & (self.live | self.captured) != Live::EMPTY || value.reads() & writes == Live::EMPTY
+    {
+      return None;
+    }
+    // The last RHS assigns straight to a local. Give the setup
+    // simplifier a temporary output so it can fold that value's
+    // producers while keeping the other RHS values available.
+    let normalized = simplify_assignment_setup(
+      setup,
+      self.base,
+      range(self.base, output + 1),
+      Some((output, value)),
+      self.captured,
+      self.constants,
+    );
+    let (0, values) =
+      staged_assignment_values(&normalized, self.base, self.staged_count + 1, false, None)?
+    else {
+      return None;
+    };
+    (reads(&values) & writes == Live::EMPTY).then_some((start, values))
+  }
 }
 
 fn valid_staged_target(target: &Expr, base: usize, first_temporary: usize) -> bool {
@@ -758,12 +814,7 @@ pub(crate) fn parallel_assignment(
     }) {
       return None;
     }
-    let written = setup.iter().fold(Live::EMPTY, |slots, stmt| {
-      let Stmt::Set(to, _) = stmt else {
-        unreachable!()
-      };
-      slots | reads(to)
-    });
+    let written = assignment_setup_writes(setup);
     let (live, captured) = *registers_at_end;
     // Normalizing these operands must not remove a producer still read by
     // the final value stored directly to its destination.
@@ -774,6 +825,7 @@ pub(crate) fn parallel_assignment(
       setup,
       base,
       range(base, base + staged_count),
+      None,
       captured,
       constants,
     );
@@ -802,13 +854,29 @@ pub(crate) fn parallel_assignment(
     if !valid_staged_target(target, base, first_temporary) || matches!(value, Varargs | Spread(_)) {
       return None;
     }
-    let (producer, mut values) = operands(before_last, None, value.reads())?;
-    if matches!(values.last(), Some(Spread(_))) {
-      return None;
-    }
+    let staged = match operands(before_last, None, value.reads()) {
+      Some((producer, mut values)) => {
+        if matches!(values.last(), Some(Spread(_))) {
+          return None;
+        }
+        values.push(value.clone());
+        (producer, values)
+      }
+      None if matches!(target, Reg(slot) if *slot < first_temporary) => {
+        let (live, captured) = *registers_at_end;
+        PlanDirectLocalOperand {
+          base,
+          staged_count,
+          live,
+          captured,
+          constants,
+        }
+        .plan((before_last, value))?
+      }
+      None => return None,
+    };
     targets.push(target);
-    values.push(value.clone());
-    (producer, values)
+    staged
   };
   if targets.len() < 2 || reads(&values) & scratch != Live::EMPTY {
     return None;
@@ -827,6 +895,7 @@ pub(crate) fn parallel_assignment(
     &body[setup_start..producer],
     first_temporary,
     prepared_slots,
+    None,
     captured,
     constants,
   );

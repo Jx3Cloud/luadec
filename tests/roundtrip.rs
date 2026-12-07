@@ -21475,6 +21475,87 @@ fn ends_computed_local_scopes_before_operand_slots_are_reused() -> Result<()> {
 }
 
 #[test]
+fn recovers_short_circuit_values_inside_parallel_stores() -> Result<()> {
+  let sample = r#"
+    function Assign(out, incoming)
+      out.id, out.name = incoming.id, incoming.preferred or incoming.fallback
+      Observe(out.id, out.name)
+    end
+
+    function KeepSnapshot(out, incoming)
+      local id = incoming.id
+      out.name = incoming.preferred or incoming.fallback
+      out.id = id
+      Observe(id, out.name)
+      return id
+    end
+
+    function Nested(out, incoming, enabled)
+      out.id, out.name = incoming.id, enabled and incoming.preferred or incoming.fallback
+      Observe(out.id, out.name)
+    end
+
+    function CopyToLocal(out, incoming)
+      local id
+      id, out.name = incoming.id, incoming.preferred and false
+      Observe(id, out.name)
+      return id, out.name
+    end
+
+    function CopyToField(out, incoming)
+      local name
+      out.id, name = incoming.id, incoming.preferred or incoming.fallback
+      Observe(out.id, name)
+      return name
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(message) trace[#trace + 1] = message end
+    function Observe(id, name)
+      note("observe " .. id .. " " .. tostring(name))
+    end
+    local function inputs(preferred)
+      local input = {id = 17, preferred = preferred, fallback = "fallback"}
+      local output = {}
+      return setmetatable({}, {
+        __index = function(_, key)
+          note("out " .. key)
+          return output[key]
+        end,
+        __newindex = function(_, key, value)
+          note("write " .. key .. " " .. tostring(value))
+          if key == "name" then input.id = 29 end
+          output[key] = value
+        end,
+      }), setmetatable({}, {__index = function(_, key)
+        note("input " .. key)
+        return input[key]
+      end}), output
+    end
+    local out, incoming, values = inputs("preferred")
+    Assign(out, incoming)
+    assert(values.id == 17 and values.name == "preferred")
+    out, incoming, values = inputs(false)
+    assert(KeepSnapshot(out, incoming) == 17 and values.name == "fallback")
+    out, incoming, values = inputs("preferred")
+    Nested(out, incoming, false)
+    assert(values.id == 17 and values.name == "fallback")
+    out, incoming, values = inputs(nil)
+    Nested(out, incoming, true)
+    assert(values.id == 17 and values.name == "fallback")
+    out, incoming = inputs("preferred")
+    local id, name = CopyToLocal(out, incoming)
+    assert(id == 17 and name == false)
+    out, incoming, values = inputs(false)
+    assert(CopyToField(out, incoming) == "fallback" and values.id == 17)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
   let sample = r#"
     function Choose(actor)
