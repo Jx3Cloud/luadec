@@ -13,9 +13,15 @@ pub(super) struct RecoverFrameScopes {
   pub roundtrip: bool,
 }
 
+pub(crate) struct RecoverTableFrameScopes {
+  pub incoming: Live,
+  pub captured: Live,
+}
+
 struct PlanFrameScopes {
   occupied: Live,
   roundtrip: bool,
+  table_reuse: Option<Live>,
 }
 
 #[derive(Clone, Copy)]
@@ -29,6 +35,7 @@ struct FrameScopeExit {
   span: Range<usize>,
   bindings: Live,
   enclosing: Live,
+  later_bindings: Vec<(usize, Live)>,
 }
 
 pub(crate) struct RecoverLiteralFrameScopes {
@@ -112,6 +119,7 @@ impl AnalyzeLiteralFrameExits {
       span: start..end,
       bindings,
       enclosing: Live::EMPTY,
+      later_bindings: Vec::new(),
     })
   }
 }
@@ -124,14 +132,7 @@ impl Transform<&mut Vec<Stmt>> for RecoverLiteralFrameScopes {
       incoming: self.incoming,
     }
     .analyze(body);
-    for exit in exits.into_iter().rev() {
-      let start = exit.span.start;
-      let scope = body.drain(exit.span).collect();
-      body.insert(
-        start,
-        Stmt::Locals(exit.bindings, scope, LocalScopeEnd::BeforeReuse),
-      );
-    }
+    apply_exits(body, exits, LocalScopeEnd::BeforeReuse);
   }
 }
 
@@ -208,6 +209,17 @@ impl PlanFrameScopes {
     let [Stmt::Set(_, values), uses @ ..] = &body[span.clone()] else {
       return None;
     };
+    if let Some(captured) = self.table_reuse {
+      // A later closure can capture this register after the second table
+      // takes ownership of it. Only declarations and captures within the
+      // first table's lifetime belong to the first binding.
+      if !captured.contains(base)
+        || !matches!(values.as_slice(), [Expr::Table { .. }])
+        || body[end].table_destination() != Some(base)
+      {
+        return None;
+      }
+    }
     let top = base + declaration.bindings.count();
     let owns_frame = match values.as_slice() {
       [Expr::Table {
@@ -223,18 +235,55 @@ impl PlanFrameScopes {
       }
       _ => false,
     };
-    (owns_frame
-      && uses
+    if !owns_frame
+      || captures(&body[span.clone()]) & reused != Live::EMPTY
+      || before(&body[span.clone()], Live::EMPTY, Live::ALL) & reused != Live::EMPTY
+    {
+      return None;
+    }
+    let later_bindings = if self.table_reuse.is_some() {
+      table_frame_declarations(declaration, top, uses)?
+    } else {
+      if !uses
         .iter()
         .all(|stmt| preserves_declaration_frame(stmt, declaration.bindings, top, false, false))
-      && captures(uses) & reused == Live::EMPTY
-      && before(&body[span.clone()], Live::EMPTY, Live::ALL) & reused == Live::EMPTY)
-      .then_some(FrameScopeExit {
-        span,
-        bindings: declaration.bindings,
-        enclosing,
-      })
+      {
+        return None;
+      }
+      Vec::new()
+    };
+    Some(FrameScopeExit {
+      span,
+      bindings: declaration.bindings,
+      enclosing,
+      later_bindings,
+    })
   }
+}
+
+fn table_frame_declarations(
+  first: Declaration,
+  mut top: usize,
+  uses: &[Stmt],
+) -> Option<Vec<(usize, Live)>> {
+  let mut locals = first.bindings;
+  let mut used = first.occupied_before | locals;
+  let mut declarations = Vec::new();
+  for (offset, statement) in uses.iter().enumerate() {
+    if !preserves_declaration_frame(statement, locals, top, false, false) {
+      return None;
+    }
+    // A first write to the next free slot can extend the old table's
+    // frame. All later allocations must still fit above that declaration.
+    if let Some((_, bindings)) = declaration_slots(statement, used).filter(|(base, _)| *base == top)
+    {
+      top += bindings.count();
+      locals |= bindings;
+      declarations.push((first.at + 1 + offset, bindings));
+    }
+    used |= statement.free_registers();
+  }
+  Some(declarations)
 }
 
 fn uses_higher_frame(statement: &Stmt, top: usize) -> bool {
@@ -274,36 +323,67 @@ impl Transform<&mut Vec<Stmt>> for RecoverFrameScopes {
     let exits = PlanFrameScopes {
       occupied: self.occupied,
       roundtrip: self.roundtrip,
+      table_reuse: None,
     }
     .plan(body.as_slice());
-    if exits.is_empty() {
+    apply_exits(body, exits, LocalScopeEnd::Inferred);
+  }
+}
+
+impl Transform<&mut Vec<Stmt>> for RecoverTableFrameScopes {
+  type Output = ();
+
+  fn apply(&self, body: &mut Vec<Stmt>) {
+    if self.captured == Live::EMPTY {
       return;
     }
-    let mut source = std::mem::take(body).into_iter().enumerate();
-    let mut output: Vec<(usize, Stmt)> = Vec::new();
-    let mut next = 0;
-    for FrameScopeExit {
-      span,
-      bindings,
-      enclosing,
-    } in exits
-    {
-      output.extend(source.by_ref().take(span.end - next));
-      next = span.end;
-      let first = output.partition_point(|(index, _)| *index < span.start);
-      let inner = output.drain(first..).map(|(_, stmt)| stmt).collect();
-      if enclosing != Live::EMPTY {
-        // Readable mode can discard a nil initializer for a lower slot.
-        // Restore its declaration outside the scope that needs to end.
-        let targets = (0..256)
-          .filter(|&slot| enclosing.contains(slot))
-          .map(Expr::Reg)
-          .collect();
-        output.push((span.start, Stmt::Set(targets, vec![Expr::Nil])));
-      }
-      output.push((span.start, Stmt::locals(bindings, inner)));
+    let exits = PlanFrameScopes {
+      occupied: self.incoming,
+      roundtrip: true,
+      table_reuse: Some(self.captured),
     }
-    output.extend(source);
-    body.extend(output.into_iter().map(|(_, statement)| statement));
+    .plan(body.as_slice());
+    apply_exits(body, exits, LocalScopeEnd::BeforeReuse);
   }
+}
+
+fn apply_exits(body: &mut Vec<Stmt>, exits: Vec<FrameScopeExit>, end: LocalScopeEnd) {
+  if exits.is_empty() {
+    return;
+  }
+  let mut source = std::mem::take(body).into_iter().enumerate();
+  let mut output: Vec<(usize, Stmt)> = Vec::new();
+  let mut next = 0;
+  for FrameScopeExit {
+    span,
+    bindings,
+    enclosing,
+    later_bindings,
+  } in exits
+  {
+    output.extend(source.by_ref().take(span.end - next));
+    next = span.end;
+    let first = output.partition_point(|(index, _)| *index < span.start);
+    for (at, slots) in later_bindings.into_iter().rev() {
+      let start = output.partition_point(|(index, _)| *index < at);
+      let body = output
+        .drain(start..)
+        .map(|(_, statement)| statement)
+        .collect();
+      output.push((at, Stmt::Locals(slots, body, LocalScopeEnd::Shared)));
+    }
+    let inner = output.drain(first..).map(|(_, stmt)| stmt).collect();
+    if enclosing != Live::EMPTY {
+      // Readable mode can discard a nil initializer for a lower slot.
+      // Restore its declaration outside the scope that needs to end.
+      let targets = (0..256)
+        .filter(|&slot| enclosing.contains(slot))
+        .map(Expr::Reg)
+        .collect();
+      output.push((span.start, Stmt::Set(targets, vec![Expr::Nil])));
+    }
+    output.push((span.start, Stmt::Locals(bindings, inner, end)));
+  }
+  output.extend(source);
+  body.extend(output.into_iter().map(|(_, statement)| statement));
 }

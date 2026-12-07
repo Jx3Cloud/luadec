@@ -3747,6 +3747,120 @@ fn generated_record_literals_and_field_stores_roundtrip() -> Result<()> {
 }
 
 #[test]
+fn reuses_a_nil_field_operand_slot_for_a_later_local() -> Result<()> {
+  let sample = r#"
+    function LoadItems(items, handlers, publish)
+      for _, item in ipairs(items) do
+        if item.display then
+          local index = item.index or ""
+          local view = {
+            hasIndex = index ~= "",
+            index = index ~= "" and index or nil,
+            visible = item.visible or nil,
+          }
+          if item.frame > 0 then
+            view.frame = item.frame
+          end
+          local name = item.handler or ""
+          if name ~= "" then
+            view.handler = handlers[name]
+          end
+          publish(view)
+        end
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace, views = {}, {}
+    local function item(fields)
+      return setmetatable({}, {__index = function(_, key)
+        trace[#trace + 1] = key
+        return fields[key]
+      end})
+    end
+    local handler = function() return 42 end
+    LoadItems({
+      item({display = false}),
+      item({display = true, frame = 0}),
+      item({display = true, index = 0, visible = true, frame = 2, handler = "show"}),
+    }, {show = handler}, function(view) views[#views + 1] = view end)
+    assert(#views == 2)
+    assert(views[1].index == nil and not views[1].hasIndex and views[1].frame == nil)
+    assert(views[2].index == 0 and views[2].hasIndex and views[2].frame == 2)
+    assert(views[2].visible and views[2].handler == handler)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn scopes_tables_before_a_later_binding_captures_the_same_register() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    function IsVisible()
+      trace[#trace + 1] = "default"
+      return true
+    end
+    local key = {}
+    function ReadItems()
+      trace[#trace + 1] = "read"
+      return {{group = 1, title = "first", handler = "default"},
+              {group = 1, title = "skipped", handler = "missing"},
+              {group = 2, title = "second", handler = "missing"}}
+    end
+    Settings = setmetatable({}, {__index = function(_, field)
+      trace[#trace + 1] = field
+      return field == "first" and 1 or 2
+    end})
+    Setup()
+    assert(PanelVisible(1) == 42 and PanelVisible(2) == 43 and PanelVisible(key) == nil)
+    if OldHandler then assert(OldHandler()) end
+    return table.concat(trace, ",")
+  "#;
+  for escape in ["", "OldHandler = function() return handlers.default() end"] {
+    let sample = format!(
+      r#"
+        function Setup()
+          local function DefaultVisible() return IsVisible() end
+          local views
+          do
+            local handlers = {{default = DefaultVisible}}
+            views = {{}}
+            local group = -1
+            local items = ReadItems()
+            for _, item in ipairs(items) do
+              if group ~= item.group then
+                group = item.group
+                table.insert(views, {{title = item.title, handler = handlers[item.handler]}})
+              end
+            end
+            table.insert(views, {{title = "default", handler = DefaultVisible}})
+            {escape}
+          end
+          local amounts = {{}}
+          local enabled = {{[Settings.first] = true, [Settings.second] = true}}
+          local function Visible(view)
+            return not view.handler or view.handler()
+          end
+          amounts[1], amounts[2] = 42, 43
+          function PanelVisible(item)
+            return enabled[item] and Visible(views[item]) and amounts[item]
+          end
+        end
+      "#
+    );
+    check(&sample, exercise, &[])?;
+    // The escaping-handler variant also exercises CLOSE recovery. Check
+    // that it keeps the old table observable after the new captures.
+    if escape.is_empty() {
+      check_executable_roundtrip(&sample)?;
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn closes_a_table_scope_after_its_loop_and_final_consumer() -> Result<()> {
   let exercise = r#"
     local trace = {}

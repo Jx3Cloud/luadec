@@ -67,7 +67,7 @@ pub(crate) struct ConditionalScope {
   pub closes_after_test: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalScopeEnd {
   Inferred,
   Shared,

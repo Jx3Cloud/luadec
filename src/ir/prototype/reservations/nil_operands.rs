@@ -1,6 +1,6 @@
 //! Distinguish nil expression operands from lexical register reservations.
 
-use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, Values};
+use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, Test, Values};
 use crate::ir::{Capture, Lift};
 use crate::pass::Analyze;
 use crate::registers::{range, Registers};
@@ -25,10 +25,26 @@ impl Analyze<(&Lift<'_>, usize, RangeInclusive<usize>)> for AnalyzeNilOperands {
 }
 
 fn short_circuit_nil(lift: &Lift<'_>, clear: usize, slot: usize) -> bool {
-  clear >= 2
-    && matches!(lift.ins(clear - 2), Some((26, test, _, 1, _)) if test == slot)
-    && matches!(lift.ins(clear - 1), Some((22, ..)))
-    && lift.target(clear - 1) == Some(clear + 1)
+  let Some(test) = clear.checked_sub(2).and_then(|pc| lift.graph.lift(pc).ok()) else {
+    return false;
+  };
+  let selects_value = match test.operation {
+    Operation::Test(Test::Truth {
+      register,
+      jump_on_truthy,
+    }) => register == slot && jump_on_truthy,
+    Operation::TestSet(test) => {
+      test.copy.destination == slot && test.jump_on_truthy() == Some(true)
+    }
+    _ => false,
+  };
+  // On a truthy input the paired jump skips the fallback write. Both
+  // routes supply the same expression result, possibly through a copy.
+  selects_value
+    && test.exit.branch() == Some((clear - 1, clear))
+    && lift.graph.lift(clear - 1).is_ok_and(|jump| {
+      matches!(jump.operation, Operation::Jump) && jump.exit.jump() == Some(clear + 1)
+    })
 }
 
 fn operand_setup_end(lift: &Lift<'_>, start: usize, last: usize, slots: Registers) -> usize {

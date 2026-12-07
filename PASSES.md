@@ -49,7 +49,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Tested call result | Follow comparison operand loads back to a copy into a local. Match that copy and any higher result stores with the fixed result window of the call. | [AnalyzeTestedCallLocal](src/ir/guards.rs#L13) |
 | Entry nil reservations | Tests or in-place parameter setup can precede the first allocation above the inputs. Its register base reveals the implicit locals already reserved at entry. | [AnalyzeEntryNilAfterPrefix](src/ir/prototype/reservations.rs#L16) |
 | Nil and copied-result reservations | Enclosing slots reserved by entry locals or nil clears, and temporary groups fed by fixed call or vararg results. Used during declaration recovery. | [AnalyzeNilReservations](src/ir/prototype/reservations.rs#L176) |
-| Nil expression operands | Recognize `LOADNIL` ranges consumed by expressions, including call arguments before inline callbacks. Follow decoded closure boundaries and check captures and live registers before releasing the slots. | [AnalyzeNilOperands](src/ir/prototype/reservations/nil_operands.rs) |
+| Nil expression operands | Recognize `LOADNIL` ranges consumed by expressions, including short-circuit fallbacks with a conditional register copy and call arguments before inline callbacks. Follow decoded branch and closure boundaries and check captures and live registers before releasing argument slots. | [AnalyzeNilOperands](src/ir/prototype/reservations/nil_operands.rs) |
 
 ## Lifting transforms
 
@@ -109,6 +109,7 @@ Large blocks are simplified in bounded windows. Once constructor folding reduces
 | Branch-local nil reservations | Let an earlier branch reuse a slot when the later nil initializer belongs to another arm and its value stays private across the join. | [Initializer suffix facts](src/simplify/initializers.rs) |
 | Entry local scope exit | End an entry binding before a later call or iterator reuses its slot and the remaining statements have no free references in that register range. | [PlanEntryScopeExits](src/ir/prototype/reservations.rs#L92) |
 | Scope exit before operand reuse | Keep an initializer and its users together until a later operand frame reuses the slot. Track each successive binding using the same registers, including call results that occupy several slots. | [PlanFrameScopes](src/simplify/frame_scopes.rs#L16) · [RecoverFrameScopes](src/simplify/frame_scopes.rs#L11) |
+| Table scope before captured reuse | End an uncaptured table frame before a second constructor allocates at the same base. Place later declarations at their first writes within the old frame and check intervening allocations, captures, and liveness before releasing it. | [RecoverTableFrameScopes](src/simplify/frame_scopes.rs) |
 | Scope exit before a closure store | End a consecutive group of literal locals when a later closure store reuses their frame. Check each first use, intervening allocations, captures, and liveness at the store. | [RecoverLiteralFrameScopes](src/simplify/frame_scopes.rs) |
 | Redundant close removal | Prune close markers whose effects are already accounted for by the recovered scopes and cells. | [Close cleanup](src/simplify/scopes.rs#L1336) |
 
