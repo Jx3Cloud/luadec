@@ -1,6 +1,9 @@
 //! Match original guard operands to the instructions that allocate them.
 
-use super::{comparison_opcode, fits_expression, register_or_constant, Materialization};
+use super::{
+  branch_arms, comparison_opcode, fallback, first_call_slot, fits_expression, logical_terms,
+  operand, register_or_constant, LayoutChoice, Materialization,
+};
 use crate::bytecode::fields;
 use crate::bytecode::jump_target;
 use crate::ir::{binary, invert_guard, Expr, Node, Stmt, UnaryOp};
@@ -367,4 +370,190 @@ pub(super) fn materialize<'a>(
   operand
     .matching_slot(&n.f.code, dst)
     .then(|| operand.prepare(dst, local))
+}
+
+pub(super) enum Placement {
+  Inline,
+  Scope,
+  AfterTest(Expr),
+}
+
+type Arm<'a> = (&'a Expr, &'a [Stmt]);
+
+pub(super) struct LocalGuard<'a> {
+  pub earlier_arms: Vec<Arm<'a>>,
+  pub placement: Placement,
+  pub operand: Materialization<'a>,
+  pub later_terms: Vec<&'a Expr>,
+  pub arm: &'a [Stmt],
+  pub following_arms: Vec<Arm<'a>>,
+  pub otherwise: &'a [Stmt],
+}
+
+pub(super) fn and_terms(first: Expr, tail: &[&Expr]) -> Expr {
+  tail
+    .iter()
+    .fold(first, |left, right| binary("and", left, (*right).clone()))
+}
+
+/// A materialized guard must keep the same tests, in the same order, and
+/// introduce its temporary only on paths that evaluate the original operand.
+pub(super) fn local_guard<'a>(
+  stmt: &'a Stmt,
+  n: &Node,
+  locals: Registers,
+  register_count: usize,
+  mut choose: impl FnMut(LayoutChoice) -> bool,
+) -> Option<LocalGuard<'a>> {
+  let (arms, tail) = branch_arms(stmt);
+  let occupied = locals | n.cells | n.captured | stmt.free_registers();
+  let private = locals & !(n.cells | n.captured);
+  for (arm_index, &(condition, yes)) in arms.iter().enumerate() {
+    let (following, otherwise) = match (arm_index, stmt) {
+      (0, Stmt::If(_, _, no)) => (&[][..], no.as_slice()),
+      _ => (&arms[arm_index + 1..], tail),
+    };
+    let has_alternate = !following.is_empty() || !otherwise.is_empty();
+    let [yes_slot, no_slot] =
+      [first_call_slot(yes), first_call_slot(otherwise)].map(|base| base?.checked_sub(1));
+    let call_slots = [yes_slot, no_slot.filter(|_| no_slot != yes_slot)];
+    let mut terms = Vec::new();
+    logical_terms(condition, "and", &mut terms);
+    for (index, &term) in terms.iter().enumerate() {
+      if index > 0 && has_alternate {
+        break;
+      }
+      let operands = GuardTerm {
+        arm: arm_index,
+        index,
+        term,
+        later_terms: &terms[index + 1..],
+        call_slots,
+      };
+      let Some(operand) = operands.choose(n, occupied, private, register_count, &mut choose) else {
+        continue;
+      };
+      let placement = if index > 0 {
+        Placement::AfterTest(and_terms(terms[0].clone(), &terms[1..index]))
+      } else if arm_index == 0 {
+        Placement::Scope
+      } else {
+        Placement::Inline
+      };
+      return Some(LocalGuard {
+        earlier_arms: arms[..arm_index].to_vec(),
+        placement,
+        operand,
+        later_terms: terms[index + 1..].to_vec(),
+        arm: yes,
+        following_arms: following.to_vec(),
+        otherwise,
+      });
+    }
+  }
+  None
+}
+
+struct GuardTerm<'a, 'terms> {
+  arm: usize,
+  index: usize,
+  term: &'a Expr,
+  later_terms: &'terms [&'a Expr],
+  call_slots: [Option<usize>; 2],
+}
+
+impl<'a> GuardTerm<'a, '_> {
+  fn retained_slot(&self, right: bool, dst: usize) -> LayoutChoice {
+    LayoutChoice::RetainGuardOperand(self.arm, self.index, right, dst)
+  }
+
+  fn carries_slot(&self, dst: usize) -> bool {
+    self
+      .later_terms
+      .iter()
+      .any(|term| term.reads().contains(dst))
+  }
+
+  fn choose(
+    &self,
+    n: &Node,
+    occupied: Registers,
+    private: Registers,
+    register_count: usize,
+    choose: &mut impl FnMut(LayoutChoice) -> bool,
+  ) -> Option<Materialization<'a>> {
+    self
+      .call_slots
+      .into_iter()
+      .flatten()
+      .filter(|&dst| !occupied.contains(dst))
+      .find_map(|dst| {
+        [false, true].into_iter().find_map(|right| {
+          let prepared = materialize(self.term, right, dst, n, true)?;
+          choose(self.retained_slot(right, dst)).then_some(prepared)
+        })
+      })
+      .or_else(|| {
+        let prepared = fallback::materialize(self.term, &n.f.code, private, occupied)?;
+        (!self.carries_slot(prepared.slot)
+          && choose(LayoutChoice::GuardFallback(self.arm, self.index)))
+        .then_some(prepared)
+      })
+      .or_else(|| self.existing_field_slot(n, private, choose))
+      .or_else(|| self.temporary_slot(n, occupied, register_count, choose))
+  }
+
+  fn existing_field_slot(
+    &self,
+    n: &Node,
+    private: Registers,
+    choose: &mut impl FnMut(LayoutChoice) -> bool,
+  ) -> Option<Materialization<'a>> {
+    let Expr::Binary(_, left, right, _) = self.term else {
+      return None;
+    };
+    let reads = self.term.reads();
+    for (value, right) in [(left, false), (right, true)] {
+      let mut seen = Registers::EMPTY;
+      for dst in operand::stored_field_slots(value, &n.f.code) {
+        if seen.contains(dst)
+          || !private.contains(dst)
+          || reads.contains(dst)
+          || self.carries_slot(dst)
+        {
+          continue;
+        }
+        seen |= slot(dst);
+        if let Some(prepared) = materialize(self.term, right, dst, n, false) {
+          if choose(LayoutChoice::StoreGuardField(
+            self.arm, self.index, right, dst,
+          )) {
+            return Some(prepared);
+          }
+        }
+      }
+    }
+    None
+  }
+
+  fn temporary_slot(
+    &self,
+    n: &Node,
+    occupied: Registers,
+    register_count: usize,
+    choose: &mut impl FnMut(LayoutChoice) -> bool,
+  ) -> Option<Materialization<'a>> {
+    let unavailable = self
+      .call_slots
+      .into_iter()
+      .flatten()
+      .fold(occupied, |slots, dst| slots | slot(dst));
+    [false, true].into_iter().find_map(|right| {
+      let operand = Operand::from_test(self.term, right, n)?;
+      let slots = operand.retained_slots(&n.f.code, unavailable);
+      (0..register_count)
+        .filter(|&dst| slots.contains(dst))
+        .find_map(|dst| choose(self.retained_slot(right, dst)).then(|| operand.prepare(dst, true)))
+    })
+  }
 }

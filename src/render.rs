@@ -1971,147 +1971,45 @@ impl Render<'_> {
     id: &str,
     level: usize,
   ) -> Result<bool> {
-    let (arms, tail) = branch_arms(stmt);
-    let occupied = s.locals | n.cells | n.captured | stmt.free_registers();
-    let private = s.locals & !(n.cells | n.captured);
-    for (arm_index, &(condition, yes)) in arms.iter().enumerate() {
-      let (next_arms, no) = match (arm_index, stmt) {
-        // Keep the renderer's existing distinction between an else block
-        // and an elseif ladder when changing the first condition.
-        (0, Stmt::If(_, _, no)) => (&[][..], no.as_slice()),
-        _ => (&arms[arm_index + 1..], tail),
-      };
-      let has_alternate = !next_arms.is_empty() || !no.is_empty();
-      let [yes_slot, no_slot] =
-        [first_call_slot(yes), first_call_slot(no)].map(|base| base?.checked_sub(1));
-      let call_slots = [yes_slot, no_slot.filter(|_| no_slot != yes_slot)];
-      let mut terms = Vec::new();
-      logical_terms(condition, "and", &mut terms);
-      for (index, term) in terms.iter().enumerate() {
-        if index != 0 && has_alternate {
-          break;
-        }
-        let prepared = call_slots
-          .into_iter()
-          .flatten()
-          .filter(|&dst| !occupied.contains(dst))
-          .find_map(|dst| {
-            [false, true].into_iter().find_map(|right| {
-              let prepared = guard::materialize(term, right, dst, n, true)?;
-              self
-                .choose(
-                  stmt,
-                  LayoutChoice::RetainGuardOperand(arm_index, index, right, dst),
-                  id,
-                )
-                .map(|_| prepared)
-            })
-          })
-          .or_else(|| {
-            let prepared = fallback::materialize(term, &n.f.code, private, occupied)?;
-            if terms[index + 1..]
-              .iter()
-              .any(|term| term.reads().contains(prepared.slot))
-            {
-              return None;
-            }
-            self
-              .choose(stmt, LayoutChoice::GuardFallback(arm_index, index), id)
-              .map(|_| prepared)
-          })
-          .or_else(|| {
-            let Expr::Binary(_, left, right, _) = term else {
-              return None;
-            };
-            for (value, from_right) in [(left, false), (right, true)] {
-              let mut seen = Registers::EMPTY;
-              for dst in operand::stored_field_slots(value, &n.f.code) {
-                if seen.contains(dst)
-                  || !private.contains(dst)
-                  || term.reads().contains(dst)
-                  || terms[index + 1..]
-                    .iter()
-                    .any(|term| term.reads().contains(dst))
-                {
-                  continue;
-                }
-                seen |= slot(dst);
-                if let Some(prepared) = guard::materialize(term, from_right, dst, n, false) {
-                  if self
-                    .choose(
-                      stmt,
-                      LayoutChoice::StoreGuardField(arm_index, index, from_right, dst),
-                      id,
-                    )
-                    .is_some()
-                  {
-                    return Some(prepared);
-                  }
-                }
-              }
-            }
-            None
-          })
-          .or_else(|| {
-            let call_slots = call_slots
-              .into_iter()
-              .flatten()
-              .fold(Registers::EMPTY, |slots, dst| slots | slot(dst));
-            [false, true].into_iter().find_map(|right| {
-              let operand = guard::Operand::from_test(term, right, n)?;
-              let slots = operand.retained_slots(&n.f.code, occupied | call_slots);
-              (0..s.regs.len())
-                .filter(|&dst| slots.contains(dst))
-                .find_map(|dst| {
-                  self
-                    .choose(
-                      stmt,
-                      LayoutChoice::RetainGuardOperand(arm_index, index, right, dst),
-                      id,
-                    )
-                    .map(|_| operand.prepare(dst, true))
-                })
-            })
-          });
-        let Some(prepared) = prepared else { continue };
-        let chain = |first: Expr, tail: &[&Expr]| {
-          tail
-            .iter()
-            .fold(first, |left, right| binary("and", left, (*right).clone()))
-        };
-        let level = if arm_index > 0 {
-          self.write_if_arms(arms[..arm_index].iter().copied(), true, n, s, id, level)?;
-          self.line(level, "else");
-          level + 1
-        } else {
-          level
-        };
-        let scoped_block = arm_index == 0 || index != 0;
-        if index != 0 {
-          let prefix = chain(terms[0].clone(), &terms[1..index]);
-          let prefix = self.condition(&prefix, n, s, id, level)?;
-          self.line(level, &format!("if {prefix} then"));
-        } else if scoped_block {
-          self.line(level, "do");
-        }
-        let inner = level + usize::from(scoped_block);
-        self.write_materialized_value(&prepared, n, s, id, inner)?;
-        let dst = prepared.slot;
-        let test = chain(prepared.result, &terms[index + 1..]);
-        let mut scope = s.clone();
-        scope.locals |= slot(dst);
-        let remaining = std::iter::once((&test, yes)).chain(next_arms.iter().copied());
-        self.write_if(remaining, no, n, &scope, id, inner)?;
-        if scoped_block {
-          self.line(level, "end");
-        }
-        if arm_index > 0 {
-          self.line(level - 1, "end");
-        }
-        return Ok(true);
+    let Some(plan) = guard::local_guard(stmt, n, s.locals, s.regs.len(), |choice| {
+      self.choose(stmt, choice, id).is_some()
+    }) else {
+      return Ok(false);
+    };
+    let nested_else = !plan.earlier_arms.is_empty();
+    let level = if nested_else {
+      self.write_if_arms(plan.earlier_arms.into_iter(), true, n, s, id, level)?;
+      self.line(level, "else");
+      level + 1
+    } else {
+      level
+    };
+    let scoped_block = match plan.placement {
+      guard::Placement::Inline => false,
+      guard::Placement::Scope => {
+        self.line(level, "do");
+        true
       }
+      guard::Placement::AfterTest(prefix) => {
+        let prefix = self.condition(&prefix, n, s, id, level)?;
+        self.line(level, &format!("if {prefix} then"));
+        true
+      }
+    };
+    let inner = level + usize::from(scoped_block);
+    self.write_materialized_value(&plan.operand, n, s, id, inner)?;
+    let mut scope = s.clone();
+    scope.locals |= slot(plan.operand.slot);
+    let test = guard::and_terms(plan.operand.result, &plan.later_terms);
+    let arms = std::iter::once((&test, plan.arm)).chain(plan.following_arms);
+    self.write_if(arms, plan.otherwise, n, &scope, id, inner)?;
+    if scoped_block {
+      self.line(level, "end");
     }
-    Ok(false)
+    if nested_else {
+      self.line(level - 1, "end");
+    }
+    Ok(true)
   }
 
   // A selected guard renders this statement, and can also render the
