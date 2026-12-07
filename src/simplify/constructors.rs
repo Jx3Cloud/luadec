@@ -8,7 +8,7 @@ use crate::registers::Registers as Live;
 use crate::source::OptimizationLevel;
 use Expr::*;
 
-pub(super) fn list_literals(body: &mut [Stmt], captured: Live) -> bool {
+pub(super) fn fold_list_literals(body: &mut [Stmt], captured: Live) -> bool {
   let mut changed = false;
   for i in 0..body.len() {
     let (setup, tail) = body.split_at_mut(i);
@@ -44,10 +44,10 @@ pub(super) fn list_literals(body: &mut [Stmt], captured: Live) -> bool {
   changed
 }
 
-fn append_constructor_record(
-  table: &mut Expr,
+fn record_can_follow(
+  table: &Expr,
   owner: usize,
-  store: &mut Stmt,
+  store: &Stmt,
   constants: &[Constant],
   list_length: &mut Option<usize>,
 ) -> bool {
@@ -62,7 +62,7 @@ fn append_constructor_record(
   let Stmt::Set(to, from) = store else {
     return false;
   };
-  let ([Field(receiver, key)], [value]) = (to.as_slice(), from.as_mut_slice()) else {
+  let ([Field(receiver, key)], [value]) = (to.as_slice(), from.as_slice()) else {
     return false;
   };
   if *remaining_records == 0
@@ -77,19 +77,36 @@ fn append_constructor_record(
   let non_numeric = matches!(**key, Bool(_))
     || matches!(**key, K(i)
       if matches!(constants.get(i), Some(Constant::String(_) | Constant::Bool(_))));
-  if !non_numeric
-    && *list_length.get_or_insert_with(|| fields.iter().filter(|(key, _)| key.is_none()).count())
+  non_numeric
+    || *list_length.get_or_insert_with(|| fields.iter().filter(|(key, _)| key.is_none()).count())
       % FIELDS_PER_SETLIST
-      != 0
-  {
-    return false;
-  }
-  *remaining_records -= 1;
-  fields.push((Some(*key.clone()), std::mem::replace(value, Nil)));
-  true
+      == 0
 }
 
-pub(super) fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Constant]) -> bool {
+fn append_record(table: &mut Expr, store: &mut Stmt) {
+  let Table {
+    fields,
+    remaining_records,
+    ..
+  } = table
+  else {
+    unreachable!()
+  };
+  let Stmt::Set(to, from) = store else {
+    unreachable!()
+  };
+  let ([Field(_, key)], [value]) = (to.as_slice(), from.as_mut_slice()) else {
+    unreachable!()
+  };
+  *remaining_records -= 1;
+  fields.push((Some(*key.clone()), std::mem::replace(value, Nil)));
+}
+
+pub(super) fn fold_adjacent_fields(
+  body: &mut Vec<Stmt>,
+  captured: Live,
+  constants: &[Constant],
+) -> bool {
   let mut merged = Vec::with_capacity(body.len());
   let mut list_length = None;
   let mut changed = false;
@@ -97,7 +114,8 @@ pub(super) fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Co
     if let Some(Stmt::Set(lhs, values)) = merged.last_mut() {
       if let ([Reg(owner)], [table]) = (lhs.as_slice(), values.as_mut_slice()) {
         if !captured.contains(*owner) {
-          if append_constructor_record(table, *owner, &mut stmt, constants, &mut list_length) {
+          if record_can_follow(table, *owner, &stmt, constants, &mut list_length) {
+            append_record(table, &mut stmt);
             changed = true;
             continue;
           }
@@ -125,34 +143,88 @@ pub(super) fn constructors(body: &mut Vec<Stmt>, captured: Live, constants: &[Co
   changed
 }
 
-// Within a constructor, Lua evaluates each positional expression into the
-// next register, but delays the writes until SETLIST. Record writes happen
-// immediately. Put both kinds of field back in their evaluation order.
+pub(super) enum ConstructorPlan {
+  Record,
+  Batch {
+    statements: usize,
+    entries: usize,
+    records: u64,
+  },
+}
+
+impl ConstructorPlan {
+  pub fn consumed(&self) -> usize {
+    match self {
+      Self::Record => 1,
+      Self::Batch { statements, .. } => *statements,
+    }
+  }
+
+  pub fn apply(self, allocation: &mut Stmt, mut following: impl Iterator<Item = Stmt>) {
+    let Stmt::Set(_, values) = allocation else {
+      unreachable!()
+    };
+    let [table] = values.as_mut_slice() else {
+      unreachable!()
+    };
+    match self {
+      Self::Record => append_record(table, &mut following.next().unwrap()),
+      Self::Batch {
+        entries, records, ..
+      } => {
+        let Table {
+          fields,
+          remaining_records,
+          ..
+        } = table
+        else {
+          unreachable!()
+        };
+        *remaining_records -= records;
+        for next in following {
+          match next {
+            Stmt::Set(mut to, mut from) => {
+              let key = match to.pop().unwrap() {
+                Reg(_) => None,
+                Field(_, key) => Some(*key),
+                _ => unreachable!(),
+              };
+              fields.push((key, from.pop().unwrap()));
+              fields.extend(to.into_iter().map(|_| (None, Nil)));
+            }
+            Stmt::List(_, _, values) => {
+              fields.extend(values.into_iter().skip(entries).map(|v| (None, v)));
+              return;
+            }
+            _ => unreachable!(),
+          }
+        }
+        unreachable!("constructor batch must end with a list write");
+      }
+    }
+  }
+}
+
+// Lua prepares positional operands before SETLIST and writes record fields immediately.
 pub(super) fn staged_constructor(
-  stmt: &mut Stmt,
-  tail: &mut Vec<(Stmt, Live)>,
+  stmt: &Stmt,
+  tail: &[(Stmt, Live)],
   pins: Live,
   constants: &[Constant],
-) -> Option<Live> {
+) -> Option<ConstructorPlan> {
   let Stmt::Set(to, from) = stmt else {
     return None;
   };
-  let ([Reg(owner)], [table]) = (to.as_slice(), from.as_mut_slice()) else {
+  let ([Reg(owner)], [table]) = (to.as_slice(), from.as_slice()) else {
     return None;
   };
   if pins.contains(*owner) {
     return None;
   }
-  // Backward propagation can finish a field's operands after the forward
-  // pass has run. When this is the table's last use, attach the field before
-  // inlining the table into its store.
-  if let Some((next, after)) = tail.last_mut() {
-    if !after.contains(*owner)
-      && append_constructor_record(table, *owner, next, constants, &mut None)
-    {
-      let after = *after;
-      tail.pop();
-      return Some(after);
+  // Backward propagation can finish a field's operands after the forward pass.
+  if let Some((next, after)) = tail.last() {
+    if !after.contains(*owner) && record_can_follow(table, *owner, next, constants, &mut None) {
+      return Some(ConstructorPlan::Record);
     }
   }
   let Table {
@@ -170,9 +242,7 @@ pub(super) fn staged_constructor(
   let mut used = Live::EMPTY;
   let mut entries = 0;
   let mut records = 0;
-  let mut scan = tail.iter().rev();
-  let after = loop {
-    let (next, after) = scan.next()?;
+  for (offset_in_suffix, (next, after)) in tail.iter().rev().enumerate() {
     match next {
       Stmt::Set(to, from) => match (to.as_slice(), from.as_slice()) {
         (slots, [value])
@@ -215,31 +285,16 @@ pub(super) fn staged_constructor(
         if used.contains(*owner) || (used | *after | pins) & staged != Live::EMPTY {
           return None;
         }
-        break *after;
+        return Some(ConstructorPlan::Batch {
+          statements: offset_in_suffix + 1,
+          entries,
+          records,
+        });
       }
       _ => return None,
     }
-  };
-  *remaining_records -= records;
-  while let Some((next, _)) = tail.pop() {
-    match next {
-      Stmt::Set(mut to, mut from) => {
-        let key = match to.pop().unwrap() {
-          Reg(_) => None,
-          Field(_, key) => Some(*key),
-          _ => unreachable!(),
-        };
-        fields.push((key, from.pop().unwrap()));
-        fields.extend(to.into_iter().map(|_| (None, Nil)));
-      }
-      Stmt::List(_, _, values) => {
-        fields.extend(values.into_iter().skip(entries).map(|v| (None, v)));
-        break;
-      }
-      _ => unreachable!(),
-    }
   }
-  Some(after)
+  None
 }
 
 pub(crate) fn constructor_frame(

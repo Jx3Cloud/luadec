@@ -5,20 +5,18 @@ mod binding_layout;
 mod bindings;
 mod children;
 mod constructors;
+mod iterator_setup;
+mod rewrite;
 mod scopes;
 
 pub(super) use assignments::{
   assignment_constants_in_order, parallel_assignment, retained_staged_stores,
 };
 use assignments::{
-  assignment_setup_start, copied_results, is_staged_result, single_store, staged_assignment,
-  staged_field_assignment, staged_indexed_assignment, staged_local_field_pair,
-  staged_nonlocal_assignment, store_field_function,
+  assignment_setup_start, copied_results, is_staged_result, single_store, store_field_function,
 };
-use bindings::{BindingChange, BindingWindow};
 use children::simplify_children;
 pub(super) use constructors::constructor_frame;
-use constructors::{constructors, list_literals, staged_constructor};
 pub(super) use scopes::{
   count_scoped_nil, recover_close_scopes, restore_literal_initializers, scope_initializers,
   scope_terminal_captures, ScopeReservations,
@@ -1170,7 +1168,7 @@ pub fn block(
     // Once the nested values have been simplified, adjacent writes can
     // finish the outer constructor across the original window boundaries.
     let captured = captures(body) | cells;
-    constructors(body, captured, constants);
+    constructors::fold_adjacent_fields(body, captured, constants);
     if captured == Live::EMPTY {
       attach_exported_table(body);
     }
@@ -1723,123 +1721,5 @@ fn simplify_with_prepared_suffix(
   suffix: usize,
 ) {
   simplify_children(body, exit, on_break, pins, settings, suffix);
-  rewrite_block(body, exit, on_break, pins, settings);
-}
-
-fn rewrite_block(
-  body: &mut Vec<Stmt>,
-  exit: Live,
-  on_break: Live,
-  pins: Live,
-  settings: &Simplification<'_>,
-) {
-  let Simplification {
-    cells, constants, ..
-  } = *settings;
-  for _ in 0..12 {
-    let mut changed = constructors(body, pins, constants);
-    let mut rev: Vec<(Stmt, Live)> = Vec::with_capacity(body.len());
-    let mut live = exit;
-    let mut remaining = std::mem::take(body);
-    let mut recovered_call_base = None;
-    while !remaining.is_empty() {
-      // Once a field assignment is recovered, its destinations are fields
-      // and no longer expose the call's original result registers.
-      let following_call_base = recovered_call_base.take();
-      let mut call_base = None;
-      let assignment = staged_indexed_assignment(&remaining, &rev, live | pins, settings)
-        .or_else(|| staged_assignment(&remaining, live | pins))
-        .or_else(|| staged_nonlocal_assignment(&remaining, live | pins))
-        .or_else(|| {
-          staged_field_assignment(
-            &remaining,
-            &rev,
-            live | pins,
-            settings,
-            following_call_base,
-            false,
-          )
-          .map(|(start, assignment, base)| {
-            call_base = Some(base);
-            (start, assignment)
-          })
-        })
-        .or_else(|| staged_local_field_pair(&remaining, &rev, live | pins, cells));
-      let mut s = if let Some((start, assignment)) = assignment {
-        remaining.truncate(start);
-        changed = true;
-        assignment
-      } else {
-        remaining.pop().unwrap()
-      };
-      operands(&mut s, |e| changed |= simplify_expr(e, pins, constants));
-      if let Some(after) = staged_constructor(&mut s, &mut rev, pins, constants) {
-        live = after;
-        changed = true;
-      }
-      if let (Stmt::Set(to, from), Some((Stmt::Each(i, _, iter, b, _), after))) =
-        (&s, rev.last_mut())
-      {
-        let base = *i - 3;
-        let hidden = bit(base) | bit(base + 1) | bit(base + 2);
-        if matches!(&to[..],[Reg(a),Reg(b),Reg(c)] if *a==base && *b==base+1 && *c==base+2)
-          && matches!(&iter[..],[Reg(a),Reg(b),Reg(c)] if *a==base && *b==base+1 && *c==base+2)
-          && matches!(&from[..], [Call(..) | Method(..) | Varargs])
-          && (before(b, *after, *after) | pins) & hidden == Live::EMPTY
-        {
-          *iter = vec![Spread(Box::new(from[0].clone()))];
-          let (next, after) = rev.last().unwrap();
-          live = live_in(next, *after, on_break) | pins;
-          changed = true;
-          continue;
-        }
-      }
-      let binding = BindingWindow {
-        prefix: &remaining,
-        live,
-        on_break,
-        pins,
-        settings,
-      };
-      match binding.rewrite(&mut s, &mut rev) {
-        BindingChange::Unchanged => {}
-        BindingChange::Trimmed(updated) => {
-          live = updated;
-          changed = true;
-        }
-        BindingChange::Remove(updated) => {
-          live = updated;
-          changed = true;
-          continue;
-        }
-      }
-      let after = live;
-      live = live_in(&s, after, on_break) | pins;
-      rev.push((s, after));
-      recovered_call_base = call_base;
-    }
-    body.extend(rev.into_iter().rev().map(|(s, _)| s));
-    if !changed {
-      // Give staged constructors a chance to preserve where each list
-      // operand was evaluated before folding literals into a later flush.
-      if list_literals(body, pins) {
-        continue;
-      }
-      // Keep the next call's original slots available to earlier assignments
-      // until the main pass has finished. At block end, field ordering can
-      // recover a final snapshot without reserving slots for later statements.
-      let (end, live) = match body.last() {
-        Some(ret @ Stmt::Return { values, .. }) if values.is_empty() => {
-          (body.len() - 1, live_in(ret, exit, on_break))
-        }
-        _ => (body.len(), exit),
-      };
-      if let Some((start, assignment, _)) =
-        staged_field_assignment(&body[..end], &[], live | pins, settings, None, true)
-      {
-        body.splice(start..end, [assignment]);
-      }
-      break;
-    }
-  }
+  rewrite::block(body, exit, on_break, pins, settings);
 }

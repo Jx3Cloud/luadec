@@ -1,12 +1,75 @@
 //! Recover assignments and preserve the order of staged operands and stores.
 
-use super::{following_call_at, guard_call_at, reads, simplify, Simplification};
+use super::{following_call_at, guard_call_at, live_in, reads, simplify, Simplification};
 use crate::func::Constant;
 use crate::ir::{Expr, LocalScopeEnd, Stmt};
 use crate::registers::{range, slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
 use std::collections::HashSet;
 use Expr::*;
+
+pub(super) struct RecoveredAssignment {
+  pub start: usize,
+  pub statement: Stmt,
+  pub call_result_base: Option<usize>,
+}
+
+pub(super) fn recover_staged_assignment(
+  prefix: &[Stmt],
+  suffix: &[(Stmt, Live)],
+  live: Live,
+  following_call_base: Option<usize>,
+  settings: &Simplification<'_>,
+) -> Option<RecoveredAssignment> {
+  let assignment = staged_indexed_assignment(prefix, suffix, live, settings)
+    .or_else(|| staged_assignment(prefix, live))
+    .or_else(|| staged_nonlocal_assignment(prefix, live));
+  if let Some((start, statement)) = assignment {
+    return Some(RecoveredAssignment {
+      start,
+      statement,
+      call_result_base: None,
+    });
+  }
+  if let Some((start, statement, base)) =
+    staged_field_assignment(prefix, suffix, live, settings, following_call_base, false)
+  {
+    return Some(RecoveredAssignment {
+      start,
+      statement,
+      call_result_base: Some(base),
+    });
+  }
+  staged_local_field_pair(prefix, suffix, live, settings.cells).map(|(start, statement)| {
+    RecoveredAssignment {
+      start,
+      statement,
+      call_result_base: None,
+    }
+  })
+}
+
+pub(super) fn recover_final_field_assignment(
+  body: &mut Vec<Stmt>,
+  exit: Live,
+  on_break: Live,
+  pins: Live,
+  settings: &Simplification<'_>,
+) {
+  // The earlier sweep keeps call slots visible to neighbouring assignments.
+  // A final store can use them after the other rewrites have converged.
+  let (end, live) = match body.last() {
+    Some(ret @ Stmt::Return { values, .. }) if values.is_empty() => {
+      (body.len() - 1, live_in(ret, exit, on_break))
+    }
+    _ => (body.len(), exit),
+  };
+  if let Some((start, assignment, _)) =
+    staged_field_assignment(&body[..end], &[], live | pins, settings, None, true)
+  {
+    body.splice(start..end, [assignment]);
+  }
+}
 
 // Lua creates the closure before SETTABLE reads the receiver and key.
 // A literal key or a local key below the closure's result can still use
@@ -70,7 +133,7 @@ pub(super) fn is_staged_result(body: &[Stmt], result: usize, roundtrip: bool) ->
 // Lua evaluates parallel assignment values from left to right and copies
 // them to their destinations from right to left. Recover that assignment
 // once each temporary is independent of the other values and dead afterward.
-pub(super) fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
+fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   fn assignment(stmt: &Stmt) -> Option<(usize, &Expr, &Expr)> {
     let (target @ (Reg(dst) | RetainedLocal(dst)), value) = single_store(stmt)? else {
       return None;
@@ -145,7 +208,7 @@ pub(super) fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stm
 // SETUPVAL and SETGLOBAL also store staged results from right to left.
 // Keep every store, including repeated writes that can invoke a global
 // setter and observe the state of the other destinations.
-pub(super) fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
+fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   let mut base = None;
   let mut targets = Vec::new();
   let mut has_nonlocal = false;
@@ -182,7 +245,7 @@ pub(super) fn staged_nonlocal_assignment(body: &[Stmt], live: Live) -> Option<(u
 // With local receivers, Lua can stage the first value and write the second
 // directly. The next expression must reuse the staging slot to establish
 // where the temporary ends.
-pub(super) fn staged_local_field_pair(
+fn staged_local_field_pair(
   body: &[Stmt],
   following: &[(Stmt, Live)],
   live: Live,
@@ -765,7 +828,7 @@ pub(crate) fn parallel_assignment(
   Some((setup_start, Stmt::Set(targets, values)))
 }
 
-pub(super) fn staged_indexed_assignment(
+fn staged_indexed_assignment(
   body: &[Stmt],
   following: &[(Stmt, Live)],
   live: Live,
@@ -949,7 +1012,7 @@ fn ordered_method_fields(targets: &[&Expr], values: &[Expr], constants: &[Consta
 
 // Recover calls and stores without moving any receiver read past the call
 // or changing the right-to-left order of the stores.
-pub(super) fn staged_field_assignment(
+fn staged_field_assignment(
   body: &[Stmt],
   following: &[(Stmt, Live)],
   live: Live,
