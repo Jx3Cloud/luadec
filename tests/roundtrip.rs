@@ -4471,6 +4471,70 @@ fn closes_a_call_result_and_preceding_locals_after_their_first_capture() -> Resu
 }
 
 #[test]
+fn recovers_a_literal_true_choice_with_a_single_result_fallback() -> Result<()> {
+  let lua = Lua::new();
+  let sample = "function Choose(flag, fallback) return flag and true or fallback() end";
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let foreign = Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 2,
+    size_t: 4,
+    instruction: 8,
+    ..chunk.layout
+  };
+  let jump = |distance: u32| 22 | ((131_071 + distance) << 14);
+  for (sense, accepts, rejects) in [(0, "true", "false"), (1, "false", "true")] {
+    // Lua 5.1.2 jumps over the fallback to the true load. The bundled
+    // compiler emits the literal before the fallback, so supply the older layout.
+    let child = &mut chunk.main.children[0];
+    child.code = vec![
+      abc(26, 0, 0, sense),
+      jump(1),
+      jump(4),
+      abc(0, 2, 1, 0),
+      abc(28, 2, 1, 2),
+      jump(2),
+      abc(2, 2, 0, 1),
+      abc(2, 2, 1, 0),
+      abc(30, 2, 2, 0),
+      abc(30, 0, 1, 0),
+    ];
+    let exercise = format!(
+      r#"
+      local calls = 0
+      local marker = {{}}
+      local function fallback(value)
+        return function()
+          calls = calls + 1
+          return value, "extra"
+        end
+      end
+      assert(Choose({accepts}, fallback(marker)) == true and calls == 0)
+      assert(Choose({rejects}, fallback(marker)) == marker)
+      assert(Choose({rejects}, fallback(false)) == false)
+      assert(select('#', Choose({rejects}, fallback(nil))) == 1)
+      assert(Choose({rejects}, fallback(nil)) == nil and calls == 4)
+      return tostring(calls)
+      "#
+    );
+    let expected = run(&chunk.encode(chunk.layout)?, &exercise)?;
+    for layout in [chunk.layout, foreign] {
+      let decoded = Chunk::decode(&chunk.encode(layout)?)?;
+      let mut recovered = Vec::new();
+      reconstruct(&decoded, &mut recovered)?;
+      let recovered = String::from_utf8(recovered)?;
+      assert!(recovered.contains(" and true or "), "{recovered}");
+      assert_eq!(run(recovered.as_bytes(), &exercise)?, expected);
+      let mut readable = Vec::new();
+      reconstruct_with_optimization(&decoded, &mut readable, OptimizationLevel::Readable)?;
+      assert_eq!(run(&readable, &exercise)?, expected);
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn callback_call_frames_end_before_later_locals_reuse_their_slots() -> Result<()> {
   let mut sample = String::from(
     r#"

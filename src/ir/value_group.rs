@@ -143,6 +143,7 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
       captured: lift.captured_at(first),
       depth,
       fallback: &region.fallback,
+      literal_true: region.literal_true.as_ref().map(|operand| operand.start),
     };
     let mut groups = Vec::new();
     for term in &region.terms {
@@ -150,6 +151,18 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
       context
         .plan_operand(lift, term, retained)?
         .merge(&mut groups);
+    }
+    if let Some(instructions) = region.literal_true {
+      // The jump contributes a true value to its preceding test. The other
+      // edge is where that test can still select the fallback.
+      ValueGroup {
+        no: instructions.end,
+        instructions,
+        yes: join,
+        value: Expr::Bool(true),
+        live_hidden_writes: Registers::EMPTY,
+      }
+      .merge(&mut groups);
     }
     context
       .plan_fallback(lift, keeps_old_value)?
@@ -172,6 +185,7 @@ struct ValueGroupContext<'a> {
   captured: Registers,
   depth: usize,
   fallback: &'a Range<usize>,
+  literal_true: Option<usize>,
 }
 
 impl ValueGroupContext<'_> {
@@ -187,8 +201,16 @@ impl ValueGroupContext<'_> {
       captured,
       depth,
       fallback,
+      ..
     } = *self;
-    let (operand, jump_on_true) = lift.value_test_operand(term, dst, fallback, join, retained)?;
+    let (mut operand, mut jump_on_true) =
+      lift.value_test_operand(term, dst, fallback, join, retained)?;
+    if let Some(truth) = self.literal_guard_truth(term) {
+      if jump_on_true != truth {
+        operand = negate(operand);
+        jump_on_true = truth;
+      }
+    }
     let (value, writes) = lift.inline_operand(term.setup.start, term.setup.end, operand, depth)?;
     let copied = match term.test {
       ValueTest::Register {
@@ -225,6 +247,28 @@ impl ValueGroupContext<'_> {
       value,
       live_hidden_writes,
     })
+  }
+
+  fn literal_guard_truth(&self, term: &ValueTerm) -> Option<bool> {
+    let literal = self.literal_true?;
+    // These edges select the literal or its fallback. A TESTSET edge can
+    // instead return the tested value, so preserve its original polarity.
+    if matches!(
+      term.test,
+      ValueTest::Register {
+        on_jump_copy: Some(_),
+        ..
+      }
+    ) {
+      return None;
+    }
+    if term.taken == literal {
+      Some(true)
+    } else if term.taken == self.fallback.start {
+      Some(false)
+    } else {
+      None
+    }
   }
 
   fn plan_fallback(&self, lift: &mut Lift<'_>, keeps_old_value: bool) -> Option<ValueGroup> {

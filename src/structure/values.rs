@@ -26,10 +26,18 @@ pub(crate) struct ValueTerm {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ValueRegion {
   pub terms: Vec<ValueTerm>,
+  pub literal_true: Option<Range<usize>>,
   pub fallback: Range<usize>,
   pub result: usize,
   pub continuation: usize,
   pub has_boolean_tail: bool,
+}
+
+struct BooleanTail {
+  result: usize,
+  fallback_end: usize,
+  continuation: usize,
+  literal_true: Option<Range<usize>>,
 }
 
 pub(crate) struct AnalyzeValueRegion<'graph, 'code> {
@@ -77,25 +85,35 @@ impl Analyze<Range<usize>> for AnalyzeValueRegion<'_, '_> {
       if test_pc == join {
         break None;
       }
-      if let Some((result, exit)) = self.boolean_tail(test_pc, end) {
-        if join > exit {
+      if let Some(tail) = self.boolean_tail(test_pc, end).or_else(|| {
+        if test_pc == start {
+          self.literal_true_tail(test_pc, end)
+        } else {
+          None
+        }
+      }) {
+        if join > tail.continuation {
           return None;
         }
-        join = exit;
-        break Some((result, test_pc));
+        join = tail.continuation;
+        break Some(tail);
       }
     };
 
-    let (result, fallback_end) = if let Some((result, skip)) = tail {
+    let has_boolean_tail = tail.is_some();
+    let (result, fallback_end, literal_true) = if let Some(tail) = tail {
       for term in &mut terms {
-        if term.taken == skip + 1 || term.taken == skip + 2 {
-          term.literal_on_jump = Some(term.taken == skip + 2);
+        if (tail.fallback_end + 1..join).contains(&term.taken) {
+          term.literal_on_jump = Some(term.taken + 1 == join);
         }
       }
-      if terms.iter().all(|term| term.literal_on_jump.is_none()) {
+      if tail.literal_true.is_none() && terms.iter().all(|term| term.literal_on_jump.is_none()) {
         return None;
       }
-      (result, skip)
+      if let Some(literal) = &tail.literal_true {
+        start = literal.end;
+      }
+      (tail.result, tail.fallback_end, tail.literal_true)
     } else {
       let term = terms.iter().find(|term| term.taken == join)?;
       match term.test {
@@ -103,16 +121,21 @@ impl Analyze<Range<usize>> for AnalyzeValueRegion<'_, '_> {
           source,
           on_jump_copy,
           ..
-        } => (on_jump_copy.map_or(source, |copy| copy.destination), join),
+        } => (
+          on_jump_copy.map_or(source, |copy| copy.destination),
+          join,
+          None,
+        ),
         ValueTest::Comparison => return None,
       }
     };
     Some(ValueRegion {
       terms,
+      literal_true,
       fallback: start..fallback_end,
       result,
       continuation: join,
-      has_boolean_tail: tail.is_some(),
+      has_boolean_tail,
     })
   }
 }
@@ -237,7 +260,7 @@ impl AnalyzeValueRegion<'_, '_> {
     None
   }
 
-  fn boolean_tail(&self, skip_pc: usize, end: usize) -> Option<(usize, usize)> {
+  fn boolean_tail(&self, skip_pc: usize, end: usize) -> Option<BooleanTail> {
     let skip = self.instructions.lift(skip_pc).ok()?;
     if !matches!(skip.operation, Operation::Jump) {
       return None;
@@ -246,12 +269,10 @@ impl AnalyzeValueRegion<'_, '_> {
     let false_value = self.instructions.lift(skip.end).ok()?;
     let result = false_value.boolean_load(false, true)?;
     let true_value = self.instructions.lift(false_value.end).ok()?;
-    if true_value.boolean_load(true, false) != Some(result) {
-      return None;
-    }
     let join = true_value.end;
     // The skip can be threaded through a jump at the continuation.
-    if join > end
+    if true_value.boolean_load(true, false) != Some(result)
+      || join > end
       || target != join
         && !self
           .instructions
@@ -260,7 +281,29 @@ impl AnalyzeValueRegion<'_, '_> {
     {
       return None;
     }
-    Some((result, join))
+    Some(BooleanTail {
+      result,
+      fallback_end: skip_pc,
+      continuation: join,
+      literal_true: None,
+    })
+  }
+
+  fn literal_true_tail(&self, pc: usize, end: usize) -> Option<BooleanTail> {
+    // In `test and true or fallback`, the truthy path jumps over the
+    // fallback to the literal. The fallback itself skips the boolean loads.
+    let jump = self.instructions.lift(pc).ok()?;
+    if !jump.has_zero_jump_operand() {
+      return None;
+    }
+    let skip = jump.exit.jump()?.checked_sub(2)?;
+    if skip <= jump.end {
+      return None;
+    }
+    Some(BooleanTail {
+      literal_true: Some(pc..jump.end),
+      ..self.boolean_tail(skip, end)?
+    })
   }
 }
 
