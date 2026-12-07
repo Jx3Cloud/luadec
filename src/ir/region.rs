@@ -1,5 +1,6 @@
 //! Lift a single-entry bytecode region into structured statements.
 
+use super::origins::{StatementOrigin, StatementOrigins};
 use super::prototype::entry_local_slots;
 use super::{
   binary, has_free_break, negate, regs, retain_local_operand, retained_repeat_test_base, rk,
@@ -112,12 +113,7 @@ impl Lift<'_> {
     let threaded_arm_join = self.threaded_arm_join(end, loop_exit);
     // Identify the start of repeated condition evaluation, including its operands.
     let mut offsets = std::collections::BTreeMap::new();
-    // Associate statement boundaries with their bytecode positions.
-    // SELF emits two statements, and an open call emits none yet.
-    let mut assignment_origins = Vec::new();
-    let mut assignment_end = (start, 0);
-    // An inner SETLIST ends assignment setup but leaves its outer table open.
-    let mut table_origins = std::collections::BTreeMap::new();
+    let mut origins = StatementOrigins::new(start);
     while pc < end {
       if let Some(remaining) = &mut self.graph_budget {
         *remaining = remaining.checked_sub(1)?;
@@ -212,19 +208,12 @@ impl Lift<'_> {
         return None;
       }
       let statement_start = body.len();
-      if assignment_end != (pc, statement_start) {
-        assignment_origins.clear();
-        table_origins.clear();
-      }
       let operand_setup = matches!(op, 0..=21 | 28 | 36 | 37);
-      if self.optimization == OptimizationLevel::Roundtrip
-        && operand_setup
-        && assignment_origins
-          .last()
-          .is_none_or(|&(index, _)| index != statement_start)
-      {
-        assignment_origins.push((statement_start, pc));
-      }
+      origins.begin_instruction(
+        pc,
+        statement_start,
+        operand_setup && self.optimization == OptimizationLevel::Roundtrip,
+      );
       if open.is_some() && instruction.operation.open_input().is_none() {
         return None;
       }
@@ -363,8 +352,7 @@ impl Lift<'_> {
               regs(a, count - 1),
               vec![Expr::RetainedLiteral(Box::new(Expr::Nil))],
             ));
-            assignment_origins.clear();
-            assignment_origins.push((body.len(), pc));
+            origins.restart_operands(body.len(), pc);
             Stmt::Set(vec![Reg(b)], vec![Expr::Nil])
           } else {
             Stmt::Set(regs(a, count), vec![Expr::Nil])
@@ -484,7 +472,7 @@ impl Lift<'_> {
           let follows_nil_operands = self.optimization == OptimizationLevel::Roundtrip
             && matches!(body.last(), Some(Stmt::Set(_, values)) if matches!(values.as_slice(), [Expr::Nil]));
           if follows_nil_operands || self.all_captures & !Registers::below(a) != Registers::EMPTY {
-            table_origins.insert(a, (statement_start, pc));
+            origins.record_constructor(a, statement_start, pc);
           }
           assign(Expr::Table {
             base: a,
@@ -591,8 +579,7 @@ impl Lift<'_> {
             if roundtrip && matches!(&value, Stmt::Set(..)) {
               // A materialized result can belong to the same operand
               // frame as the statements before and after its test.
-              assignment_origins.push((body.len(), first));
-              assignment_end = (join, body.len() + 1);
+              origins.materialized_operand(first, join, body.len());
             }
             body.push(value);
           };
@@ -853,9 +840,9 @@ impl Lift<'_> {
                   if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [_]) if *dst == slot))
                 });
               if staged
-                && assignment_origins
-                  .binary_search_by_key(&index, |&(at, _)| at)
-                  .is_ok_and(|origin| assignment_origins[origin].1 == first)
+                && origins
+                  .operand_at(index)
+                  .is_some_and(|origin| origin.instruction == first)
                 && frame & self.captured_at(first) == Registers::EMPTY
                 && !self.has_external_entry(first, next)
               {
@@ -865,8 +852,7 @@ impl Lift<'_> {
                     call = value;
                     body.truncate(index);
                     offsets.retain(|&head, _| head <= first);
-                    table_origins.retain(|_, (at, _)| *at < index);
-                    assignment_origins.retain(|&(at, _)| at <= index);
+                    origins.replace_suffix(index, false);
                   }
                 }
               }
@@ -895,7 +881,7 @@ impl Lift<'_> {
             }
             Some(Arity::Open) => {
               open = Some((callee, call));
-              assignment_end = (next, body.len());
+              origins.advance(next, body.len());
               pc = next;
               continue;
             }
@@ -955,29 +941,33 @@ impl Lift<'_> {
           // A sibling scope can capture these registers without exposing
           // their contents while this constructor is being evaluated.
           // Finish the frame before the enclosing scope combines its captures.
-          let candidate = table_origins.get(&a).and_then(|&(index, first)| {
-            if next > end
-              || matches!(entries.count, Arity::Fixed(count) if count > FIELDS_PER_SETLIST)
-              || body.get(index)?.table_destination()? != a
-            {
-              return None;
-            }
-            let constructor = crate::simplify::constructor_frame(
-              a,
-              &body[index..],
-              Some(&list),
-              self.live_at(next),
-              self.captured_at(first) | self.captured_at(pc),
-              &self.f.constants,
-            )?;
-            (!self.has_external_entry(first, next)).then_some((index, first, constructor))
-          });
+          let candidate = origins.constructor_at(a).and_then(
+            |StatementOrigin {
+               statement: index,
+               instruction: first,
+             }| {
+              if next > end
+                || matches!(entries.count, Arity::Fixed(count) if count > FIELDS_PER_SETLIST)
+                || body.get(index)?.table_destination()? != a
+              {
+                return None;
+              }
+              let constructor = crate::simplify::constructor_frame(
+                a,
+                &body[index..],
+                Some(&list),
+                self.live_at(next),
+                self.captured_at(first) | self.captured_at(pc),
+                &self.f.constants,
+              )?;
+              (!self.has_external_entry(first, next)).then_some((index, first, constructor))
+            },
+          );
           candidate.map_or(list, |(index, first, constructor)| {
             completed_constructor = true;
             body.truncate(index);
             offsets.retain(|&head, _| head <= first);
-            table_origins.retain(|_, (at, _)| *at <= index);
-            assignment_origins.retain(|&(at, _)| at <= index);
+            origins.replace_suffix(index, true);
             constructor
           })
         }
@@ -1054,7 +1044,7 @@ impl Lift<'_> {
           match results.count {
             Arity::Open => {
               open = Some((results.first, Expr::Varargs));
-              assignment_end = (next, body.len());
+              origins.advance(next, body.len());
               pc = next;
               continue;
             }
@@ -1105,8 +1095,7 @@ impl Lift<'_> {
           .retain_discarded_assignment_values(pc, end, &mut body, &mut stmt)
           .is_some()
         {
-          assignment_origins.clear();
-          table_origins.retain(|_, (at, _)| *at < body.len());
+          origins.complete_assignment(body.len());
         }
       }
       let returns = matches!(stmt, Stmt::Return { .. });
@@ -1114,116 +1103,11 @@ impl Lift<'_> {
       let raw_setup = (operand_setup || completed_constructor) && matches!(stmt, Stmt::Set(..));
       let raw_assignment = self.optimization == OptimizationLevel::Roundtrip && raw_setup;
       self.push_statement(&mut body, stmt, next, end);
-      if raw_assignment
-        && matches!(op, 0 | 7..=9)
-        && matches!(body.last(), Some(Stmt::Set(_, values)) if matches!(values.as_slice(), [Reg(_)]))
-      {
-        let (following, reads, constant_stores) = self.assignment_successor(next, end);
-        let eligible = |base: &usize| reads & !Registers::below(*base) == Registers::EMPTY;
-        let reused = (following < end)
-          .then(|| {
-            // The next assignment can prepare a field operand in the
-            // same frame even when no stores separate the assignments.
-            self
-              .assignment_reuse_base(following, end, false)
-              .or_else(|| self.prepared_assignment_base(following, end))
-              .or_else(|| self.guarded_assignment_reuse_base(following, end))
-          })
-          .flatten()
-          .filter(eligible);
-        let ordered_stores = || {
-          // Without a following allocation, register-valued stores may
-          // still be consuming earlier results of this same assignment.
-          constant_stores
-            .then(|| self.terminal_assignment_base(pc, following, end))
-            .flatten()
-            .or_else(|| {
-              if following >= end {
-                return None;
-              }
-              self
-                .assignment_reuse_base(following, end, true)
-                .or_else(|| self.prepared_assignment_base(following, end))
-                .or_else(|| match self.ins(following)? {
-                  (36, base, ..) => Some(base),
-                  _ => None,
-                })
-            })
-            .filter(eligible)
-        };
-        if let Some(base) = reused.or_else(ordered_stores) {
-          if let Some((start, stores)) =
-            reused.and_then(|base| crate::simplify::retained_staged_stores(&body, base))
-          {
-            if let Ok(origin) = assignment_origins.binary_search_by_key(&start, |&(index, _)| index)
-            {
-              if !self.has_external_entry(assignment_origins[origin].1, next) {
-                for stmt in &mut body[stores..] {
-                  let Stmt::Set(_, values) = stmt else {
-                    unreachable!();
-                  };
-                  if let [Reg(source)] = values.as_mut_slice() {
-                    values[0] = Expr::RetainedLocal(*source);
-                  }
-                }
-              }
-            }
-          }
-          let at_entry = assignment_origins.first() == Some(&(0, 0))
-            && base >= self.f.signature[1] as usize + usize::from(self.f.signature[2] & 4 != 0);
-          if let Some((start, assignment)) = crate::simplify::parallel_assignment(
-            &body,
-            base,
-            at_entry,
-            || (self.live_at(next), self.captured_at(pc)),
-            &self.f.constants,
-          ) {
-            if let Ok(origin) = assignment_origins.binary_search_by_key(&start, |&(index, _)| index)
-            {
-              let first = assignment_origins[origin].1;
-              // A key can already be interned by a test in an enclosing
-              // branch, outside the statements lifted for this arm.
-              if !self.has_external_entry(first, next)
-                && match &assignment {
-                  Stmt::Set(targets, values) => {
-                    let references = self.first_constant_references();
-                    (reused.is_some() || self.reversed_assignment_names(first, next))
-                      && crate::simplify::assignment_constants_in_order(
-                        &body[..start],
-                        targets,
-                        values,
-                        &self.f.constants,
-                        |index| references.get(index).is_some_and(|&pc| pc < first),
-                      )
-                  }
-                  Stmt::Locals(..) => reused.is_some(),
-                  _ => unreachable!(),
-                }
-              {
-                // These LOADNIL writes supplied assignment operands.
-                // Their slots do not reserve locals in sibling regions.
-                self
-                  .assignment_nils
-                  .extend((first..next).filter(|&at| self.f.code[at] & 63 == 3));
-                body.truncate(start);
-                body.push(assignment);
-                table_origins.retain(|_, (at, _)| *at < start);
-                if first == 0 {
-                  self.entry_assignment_base = Some(base);
-                }
-                assignment_origins.clear();
-              }
-            }
-          }
-        }
+      if raw_assignment && matches!(op, 0 | 7..=9) {
+        self.recover_parallel_assignment(pc, next, end, &mut body, &mut origins);
       }
-      if !raw_assignment {
-        assignment_origins.clear();
-      }
-      if !raw_setup && op != 34 {
-        table_origins.clear();
-      }
-      assignment_end = (next, body.len());
+      // An inner SETLIST ends assignment setup but leaves its outer table open.
+      origins.finish_instruction(next, body.len(), raw_assignment, raw_setup || op == 34);
       pc = next;
       if returns && self.optimization == OptimizationLevel::Roundtrip {
         let terminal_end = pc;
