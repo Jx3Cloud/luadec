@@ -1005,6 +1005,79 @@ fn retains_a_while_latch_after_a_threaded_break() -> Result<()> {
 }
 
 #[test]
+fn groups_break_operands_when_the_final_test_restarts_the_loop() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(value) trace[#trace + 1] = value end
+    local cases = {{false, 5}, {3, nil}, {0, 5}, {3, 0}, {3, 5}}
+    for row, stop in ipairs(cases) do
+      local function read(key, index)
+        record(key .. index)
+        assert(index <= 2, "loop continued after a failed term")
+        local values = index == 1 and stop or {false, 0}
+        return values[key == "kind" and 1 or 2]
+      end
+      local function accept(id) record("accept" .. id); return id ~= 0 end
+      assert(Scan(read, accept) == (row == #cases and 1 or 0))
+    end
+    return table.concat(trace, ",")
+  "#;
+  for guard in [
+    "if not (kind and id and kind ~= 0 and id ~= 0) then break end",
+    "if not (kind and id and kind ~= 0) then break end\nif id == 0 then break end",
+    "if not (kind and id and kind ~= 0 and accept(id)) then break end",
+    "if not (kind and id and kind ~= 0 and id ~= 0) then break end\nif accept(id) then index = index + 1; break end",
+  ] {
+    let sample = format!(
+      r#"
+        function Scan(read, accept)
+          local index = 0
+          while true do
+            index = index + 1
+            local kind = read("kind", index)
+            local id = read("id", index)
+            {guard}
+          end
+          return index - 1
+        end
+      "#
+    );
+    check_executable_roundtrip(&sample).with_context(|| guard)?;
+    check(&sample, exercise, &["break"]).with_context(|| guard)?;
+  }
+  Ok(())
+}
+
+#[test]
+fn retains_a_while_condition_before_a_break_that_shares_its_exit() -> Result<()> {
+  let sample = r#"
+    function Advance(state, item, step)
+      while state.item == item and item.done < item.limit do
+        if not step(item) then break end
+      end
+      return item.done
+    end
+  "#;
+  let exercise = r#"
+    local calls = {}
+    local function step(item)
+      calls[#calls + 1] = item.done
+      if item.done == 2 then return false end
+      item.done = item.done + 1
+      return true
+    end
+    local item = {done = 0, limit = 4}
+    assert(Advance({}, item, step) == 0 and #calls == 0)
+    assert(Advance({item = item}, item, step) == 2 and #calls == 3)
+    item.limit = 2
+    assert(Advance({item = item}, item, step) == 2 and #calls == 3)
+    return table.concat(calls, ",")
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &["while ", "break"])
+}
+
+#[test]
 fn retains_else_break_after_a_nested_loop() -> Result<()> {
   let sample = r#"
     function Scan(root)

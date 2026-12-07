@@ -2,6 +2,7 @@
 //! Operand preparation can move into a short-circuit expression only if its
 //! temporary writes cannot be observed after either edge.
 pub(super) mod bindings;
+pub(super) mod loop_break;
 
 use super::frames::{AnalyzeFrameFrontier, AnalyzeInitializerFrame};
 use super::{binary, negate, Constant, Expr, Lift, OptimizationLevel, Stmt};
@@ -1098,56 +1099,6 @@ impl Lift<'_> {
       reserve_condition_inputs(&mut condition, base);
     }
     Some((condition, base))
-  }
-
-  // Lua emits direct jumps to the loop exit for the early terms of a
-  // negated conjunction. Its last term skips the explicit break jump.
-  pub(super) fn compound_break(
-    &mut self,
-    first: usize,
-    end: usize,
-    exit: usize,
-    depth: usize,
-    local_target: impl Fn(usize) -> usize,
-  ) -> Option<(usize, Expr)> {
-    if local_target(self.target(first + 1)?) != exit {
-      return None;
-    }
-    let mut test = first;
-    for _ in 1..24 {
-      let fallthrough = test + 2;
-      let jump = local_target(self.target(test + 1)?);
-      if self.crosses_loop_header(first, fallthrough) {
-        return None;
-      }
-      if jump == fallthrough + 1
-        && jump <= end
-        && matches!(self.ins(fallthrough), Some((22, ..)))
-        && local_target(self.target(fallthrough)?) == exit
-      {
-        // Use the explicit break as the fallthrough destination when
-        // joining operands that can jump straight to the loop exit.
-        let (last, condition) = self.join_guard_terms(
-          first,
-          fallthrough,
-          self.branch_predicate(first)?,
-          |target| {
-            let target = local_target(target);
-            if target == exit {
-              fallthrough
-            } else {
-              target
-            }
-          },
-          jump,
-          |lift, start, test| lift.guard_operand(start, test, depth),
-        )?;
-        return (last == test && !self.has_external_entry(first, jump))
-          .then_some((jump, condition));
-      }
-      test = self.next_guard_test(fallthrough, end)?;
-    }
-    None
   }
 
   pub(super) fn terminal_else_break(

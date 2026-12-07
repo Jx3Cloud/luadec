@@ -1,4 +1,5 @@
 //! Lift verified branch boundaries while preserving lexical arm scopes.
+use super::guards::loop_break::PlanLoopBreakGuard;
 use super::lowering::{LowerRegion, LowerRetainedRange, RegionBounds, RegionInput, RegionOutput};
 use super::value_group::{
   AnalyzeTestSetBinding, LiftValueGroup, LiftedValueGroup, PlanValueGroup, ValueGroupInput,
@@ -232,7 +233,6 @@ impl Lift<'_> {
   ) -> Option<BranchStep> {
     let first = instruction.pc;
     let RegionBounds {
-      start,
       end,
       depth,
       loop_exit,
@@ -272,24 +272,17 @@ impl Lift<'_> {
       return Some(BranchStep::scoped(continuation, statement));
     }
 
-    // At a while head the first break guard becomes the loop condition.
-    // Keep it separate from a break in the body.
-    let probing_while_head = self
-      .loop_headers()
-      .get(&start)
-      .is_some_and(|&latch| self.unconditional_back_edge(latch) == Some(start))
-      && body
-        .iter()
-        .all(|stmt| matches!(stmt, Stmt::Set(..) | Stmt::Call { .. }));
-    if let Some(exit) = loop_exit.filter(|_| !probing_while_head) {
-      let budget = self.graph_budget;
-      if let Some((after, test)) = self.compound_break(first, end, exit, depth, local_target) {
-        return Some(BranchStep::plain(
-          after,
-          Stmt::If(test, vec![Stmt::Break], Vec::new()),
-        ));
-      }
-      self.graph_budget = budget;
+    if let Some((after, test)) = (PlanLoopBreakGuard {
+      first,
+      bounds,
+      prefix: body,
+    })
+    .plan(self)
+    {
+      return Some(BranchStep::plain(
+        after,
+        Stmt::If(test, vec![Stmt::Break], Vec::new()),
+      ));
     }
     let (last, predicate) = match self.compound_guard(first, end, depth, local_target, loop_exit) {
       Some(compound) => compound,
