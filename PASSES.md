@@ -70,7 +70,7 @@ Large blocks are simplified in bounded windows. Once constructor folding reduces
 
 | Transform | Input and result | Implementation |
 | --- | --- | --- |
-| Capture scope recovery | Group local declarations and their closing boundaries into lexical scopes. Plan the bindings that start in a terminal arm separately from wrapping their scopes. | [PlanTerminalBindings](src/simplify/scopes.rs#L241) · [RecoverCloseScopes](src/simplify/scopes.rs#L299) |
+| Capture scope recovery | Group local declarations and closing boundaries into lexical scopes, including scopes inside an already recovered block. Use bytecode liveness at each `CLOSE` to determine which register values reach the continuation. | [PlanTerminalBindings](src/simplify/scopes.rs#L241) · [RecoverCloseScopes](src/simplify/scopes.rs#L299) |
 | Captured call setup | Fold a prepared call in the window where its new capture and the operands that create it can be handled together. | [Captured calls](src/simplify/capture_setup.rs#L293) |
 | Staged assignment folding | Recover parallel field, indexed, or other staged stores in structured IR using live slots and operand order. | [PlanStagedAssignment](src/simplify/assignments.rs#L19) |
 | Record and list constructor folding | Merge compatible field stores and list batches into a table expression while preserving field order and captured reads. | [Constructor rewrites](src/simplify/constructors.rs#L11) |

@@ -4222,6 +4222,60 @@ fn restores_captures_that_close_inside_branches_and_iterations() -> Result<()> {
 }
 
 #[test]
+fn recovers_branch_callbacks_with_nested_closes() -> Result<()> {
+  let exercise = r#"
+    local pending, calls = {}, 0
+    local function present(kind, label, enabled)
+      local detail = {label = label, enabled = enabled}
+      Present(kind, function() return detail end, function() return 2, 7 end,
+        function() calls = calls + 1; return 'unused' end, function(row)
+          pending[#pending + 1] = row
+        end)
+      detail.label = label .. ':edited'
+    end
+    present(1, 'first', true)
+    present(1, 'disabled', false)
+    present(1, 'last', true)
+    assert(#pending == 3 and pending[2].label == 'disabled:edited')
+    present(2, 'sibling', true)
+    if pending[4] then assert(pending[4].label == 'sibling:edited') end
+    assert(pending[1].a == 2 and pending[1].b == 7)
+    assert(pending[3][1].apply() == 'last:edited')
+    assert(pending[1][1].apply() == 'first:edited')
+    return pending[3][1].apply() .. ':' .. #pending .. ':' .. calls
+  "#;
+  let lua = Lua::new();
+  for sibling in ["", "elseif kind == 2 then sink(make())"] {
+    for initializer in ["", "local unused = fetch()", "local unused = 0"] {
+      let sample = format!(
+        "function Present(kind, make, next_data, fetch, sink)
+           if kind == 1 then
+             local detail = make()
+             if not detail.enabled then
+               sink(detail)
+             else
+               local a, b = next_data()
+               {initializer}
+               local function action() return detail.label end
+               sink({{a = a, b = b, {{apply = function() return action() end}}}})
+             end
+           {sibling}
+           end
+         end"
+      );
+      check_executable_roundtrip(&sample)?;
+      check(&sample, exercise, &["local function "])?;
+      let optimized = Chunk::decode(&lua.load(&sample).into_function()?.dump(true))?;
+      let mut source = Vec::new();
+      reconstruct_with_optimization(&optimized, &mut source, OptimizationLevel::Readable)?;
+      let source = String::from_utf8(source)?;
+      assert!(!source.contains("Cell"), "{source}");
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn releases_the_entry_method_receiver_copy_before_branch_captures() -> Result<()> {
   let template = r#"
     function ShowMenu(PARAMETER)

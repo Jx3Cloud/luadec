@@ -322,13 +322,7 @@ impl Transform<&mut Vec<Stmt>> for RecoverCloseScopes<'_> {
     }
     trim_closes(body, Live::EMPTY, Live::EMPTY, None, &settings);
     if optimization == OptimizationLevel::Roundtrip {
-      scope_closes(
-        body,
-        incoming,
-        Live::EMPTY,
-        ClosePosition::Function,
-        &settings,
-      );
+      scope_closes(body, incoming, ClosePosition::Function, &settings);
     }
   }
 }
@@ -365,8 +359,8 @@ fn trim_closes(
         open |= expression_captures(test);
         let from_yes = trim_closes(yes, open, after, iteration, settings);
         let from_no = trim_closes(no, open, after, iteration, settings);
-        scope_branch(yes, open, after, iteration, settings);
-        scope_branch(no, open, after, iteration, settings);
+        scope_branch(yes, open, iteration, settings);
+        scope_branch(no, open, iteration, settings);
         open = from_yes | from_no;
       }
       Stmt::ElseIf(arms, tail) => {
@@ -374,11 +368,16 @@ fn trim_closes(
         for (test, b) in arms {
           open |= expression_captures(test);
           joined |= trim_closes(b, open, after, iteration, settings);
-          scope_branch(b, open, after, iteration, settings);
+          scope_branch(b, open, iteration, settings);
         }
         let from_tail = trim_closes(tail, open, after, iteration, settings);
-        scope_branch(tail, open, after, iteration, settings);
+        scope_branch(tail, open, iteration, settings);
         open = joined | from_tail;
+      }
+      Stmt::Locals(slots, nested, _) => {
+        // A declaration can reuse a register whose outer binding is still open.
+        let inner = trim_closes(nested, open & !*slots, after & !*slots, iteration, settings);
+        open = (open & *slots) | (inner & !*slots);
       }
       Stmt::While(setup, test, b, Some(scope)) => {
         open |= trim_closes(
@@ -434,7 +433,6 @@ fn scope_iteration(
   scope_closes(
     body,
     open | scope.reserved,
-    after,
     ClosePosition::Iteration(scope),
     settings,
   );
@@ -890,7 +888,6 @@ fn split_nil_initializer_at_close(body: &mut Vec<Stmt>, close: usize) -> Option<
 fn scope_closes(
   body: &mut Vec<Stmt>,
   open: Live,
-  after: Live,
   position: ClosePosition,
   settings: &Simplification<'_>,
 ) {
@@ -917,9 +914,7 @@ fn scope_closes(
       close += 1;
       next += 1;
     }
-    if let Some(plan) =
-      analyze_close_scope(body, close, nil_prefix, open, after, position, settings)
-    {
+    if let Some(plan) = analyze_close_scope(body, close, nil_prefix, open, position, settings) {
       next = plan.start + 1;
       plan.apply(body, settings.optimization);
     }
@@ -941,7 +936,6 @@ fn analyze_close_scope(
   close: usize,
   nil_prefix: Option<(usize, Live)>,
   open: Live,
-  after: Live,
   position: ClosePosition,
   settings: &Simplification<'_>,
 ) -> Option<CloseScopePlan> {
@@ -959,7 +953,7 @@ fn analyze_close_scope(
     live_after,
     kind,
     ..
-  }, tail @ ..] = rest
+  }, ..] = rest
   else {
     unreachable!()
   };
@@ -974,12 +968,9 @@ fn analyze_close_scope(
   let nested = prefix.iter().fold(open, |registers, stmt| {
     registers | crate::ir::explicit_closes(stmt, in_iteration)
   });
-  let continuation = if in_iteration {
-    *live_after
-  } else {
-    before(tail, after, on_break)
-  };
-  let outside = nested | before(prefix, Live::EMPTY, on_break) | continuation;
+  // A later CLOSE in the enclosing scope may still list these slots as
+  // potential captures. Only live register values can cross this boundary.
+  let outside = nested | before(prefix, Live::EMPTY, on_break) | *live_after;
   if slots == Live::EMPTY || slots & outside != Live::EMPTY {
     return None;
   }
@@ -1153,7 +1144,6 @@ impl CloseScopePlan {
 fn scope_branch(
   body: &mut Vec<Stmt>,
   open: Live,
-  after: Live,
   iteration: Option<IterationScope>,
   settings: &Simplification<'_>,
 ) {
@@ -1161,15 +1151,20 @@ fn scope_branch(
     scope_closes(
       body,
       open | scope.reserved,
-      after,
       ClosePosition::Iteration(scope),
       settings,
     );
   } else {
-    scope_closes(body, open, after, ClosePosition::BeforeEnd, settings);
-    scope_closes(body, open, after, ClosePosition::BranchEnd, settings);
+    scope_closes(body, open, ClosePosition::BeforeEnd, settings);
+    scope_closes(body, open, ClosePosition::BranchEnd, settings);
   }
-  let Some((Stmt::Close { slots, .. }, prefix)) = body.split_last() else {
+  let Some((
+    Stmt::Close {
+      slots, live_after, ..
+    },
+    prefix,
+  )) = body.split_last()
+  else {
     return;
   };
   // A branch-local binding starts unobserved, is assigned before use,
@@ -1177,7 +1172,7 @@ fn scope_branch(
   let nested = prefix
     .iter()
     .fold(Live::EMPTY, |m, s| m | crate::ir::closed_slots(s));
-  let private = *slots & !(open | after | nested | before(body, Live::EMPTY, Live::ALL));
+  let private = *slots & !(open | *live_after | nested | before(prefix, Live::EMPTY, Live::ALL));
   if private == Live::EMPTY || crate::ir::has_free_break(prefix) {
     return;
   }
