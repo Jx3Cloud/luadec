@@ -235,14 +235,38 @@ impl PlanFrameScopes {
       }
       _ => false,
     };
-    if !owns_frame
+    let computed_frame = self.roundtrip
+      && !owns_frame
+      && matches!(
+        values.as_slice(),
+        [Expr::Nil
+          | Expr::Bool(_)
+          | Expr::K(_)
+          | Expr::Unary(..)
+          | Expr::Binary(..)
+          | Expr::Field(..)
+          | Expr::RetainedInitializer(..)]
+      );
+    if (!owns_frame && !computed_frame)
       || captures(&body[span.clone()]) & reused != Live::EMPTY
       || before(&body[span.clone()], Live::EMPTY, Live::ALL) & reused != Live::EMPTY
     {
       return None;
     }
-    let later_bindings = if self.table_reuse.is_some() {
-      table_frame_declarations(declaration, top, uses)?
+    let later_bindings = if computed_frame || self.table_reuse.is_some() {
+      let declarations = frame_declarations(declaration, top, uses)?;
+      // Computed initializers can occupy registers that look like
+      // temporary writes. Require an allocation above all the inferred
+      // locals before placing their scope around the earlier statements.
+      let frame_top = top
+        + declarations
+          .iter()
+          .map(|(_, slots)| slots.count())
+          .sum::<usize>();
+      if computed_frame && !uses.iter().any(|stmt| uses_higher_frame(stmt, frame_top)) {
+        return None;
+      }
+      declarations
     } else {
       if !uses
         .iter()
@@ -261,7 +285,7 @@ impl PlanFrameScopes {
   }
 }
 
-fn table_frame_declarations(
+fn frame_declarations(
   first: Declaration,
   mut top: usize,
   uses: &[Stmt],
@@ -273,8 +297,8 @@ fn table_frame_declarations(
     if !preserves_declaration_frame(statement, locals, top, false, false) {
       return None;
     }
-    // A first write to the next free slot can extend the old table's
-    // frame. All later allocations must still fit above that declaration.
+    // A first write to the next free slot can extend the frame. All
+    // later allocations must still fit above that declaration.
     if let Some((_, bindings)) = declaration_slots(statement, used).filter(|(base, _)| *base == top)
     {
       top += bindings.count();

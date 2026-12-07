@@ -21403,6 +21403,78 @@ fn keeps_the_frame_when_a_guard_jumps_past_an_else_arm() -> Result<()> {
 }
 
 #[test]
+fn ends_computed_local_scopes_before_operand_slots_are_reused() -> Result<()> {
+  let sample = r#"
+    function ReleaseBoth(state, delta, time, emit)
+      do
+        local goal = state.start + delta
+        local spare = 0
+        if delta and time then
+          state.speed, state.value = delta / (time * 0.125), state.value + 1
+          if goal > 0 then
+            spare = delta
+            emit(spare)
+          end
+        end
+      end
+      return state.value
+    end
+
+    function ReleaseOne(state, delta, time, emit)
+      local goal = state.start + delta
+      do
+        local spare = 0
+        if delta and time then
+          state.speed, state.value = delta / (time * 0.125), state.value + 1
+          if goal > 0 then
+            spare = delta
+            emit(spare)
+          end
+        end
+      end
+      return goal + state.value
+    end
+
+    function KeepBoth(state, delta, time, emit)
+      local goal = state.start + delta
+      local spare = 0
+      if delta and time then
+        state.speed, state.value = delta / (time * 0.125), state.value + 1
+        if goal > 0 then
+          spare = delta
+          emit(spare)
+        end
+      end
+      return goal + state.value + spare
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function state()
+      local fields = {start = -1, value = 7}
+      return setmetatable({}, {
+        __index = function(_, key)
+          trace[#trace + 1] = "read " .. key
+          return fields[key]
+        end,
+        __newindex = function(_, key, value)
+          trace[#trace + 1] = "write " .. key .. " " .. value
+          fields[key] = value
+        end,
+      })
+    end
+    local function emit(value) trace[#trace + 1] = "emit " .. value end
+    assert(ReleaseBoth(state(), 2, 4, emit) == 8)
+    assert(ReleaseOne(state(), 2, 4, emit) == 9)
+    assert(KeepBoth(state(), 2, 4, emit) == 11)
+    assert(ReleaseOne(state(), -2, nil, emit) == 4)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
   let sample = r#"
     function Choose(actor)
