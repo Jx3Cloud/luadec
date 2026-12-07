@@ -1,6 +1,7 @@
 //! Preserve local allocation evidence carried by literal initializers.
-use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt};
-use crate::bytecode::{BlockInstruction, Exit, Operation, RegisterValue};
+use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
+use crate::bytecode::{BlockInstruction, Exit, Operation, RegisterValue, Test};
+use crate::pass::{Analyze, Transform};
 use crate::registers::{slot, Registers};
 use crate::source::OptimizationLevel;
 
@@ -8,6 +9,68 @@ enum InitializerLayout {
   Ordinary,
   RetainValue,
   EndBeforeReuse(usize),
+}
+
+pub(super) struct AnalyzeGuardLocal {
+  pub continuation: usize,
+  pub end: usize,
+}
+
+impl Analyze<(&Lift<'_>, BlockInstruction<'_>)> for AnalyzeGuardLocal {
+  type Facts = Option<usize>;
+
+  fn analyze(&self, (lift, test): (&Lift<'_>, BlockInstruction<'_>)) -> Self::Facts {
+    let join = self.continuation;
+    let Operation::Test(Test::Truth { register, .. }) = test.operation else {
+      return None;
+    };
+    let jump = lift.graph.lift(test.end).ok()?;
+    if lift.optimization != OptimizationLevel::Roundtrip
+      || join >= self.end
+      || !matches!(jump.operation, Operation::Jump)
+      || jump.exit != Exit::Jump(join)
+      || jump.end >= join
+      || lift.graph.value_destination(test.pc.checked_sub(1)?) != Some(register)
+    {
+      return None;
+    }
+    // The skipped arm reaches a fresh operand frame. A temporary used
+    // only for a truth test would be released before this allocation.
+    let next = register + 1;
+    let allocation = lift.graph.lift(join).ok()?;
+    let closure =
+      matches!(allocation.operation, Operation::Closure { target, .. } if target == next);
+    let iterator = (join + 3 < self.end)
+      && (0..3).all(|offset| lift.graph.value_destination(join + offset) == Some(next + offset))
+      && lift.graph.lift(join + 3).is_ok_and(
+        |instruction| matches!(instruction.operation, Operation::ForPrepare(base) if base == next),
+      );
+    let reserves_slot =
+      closure || iterator || lift.assignment_reuse_base(join, self.end, false) == Some(next);
+    (reserves_slot && !lift.live_at(join).contains(register)).then_some(register)
+  }
+}
+
+pub(super) struct PreserveGuardLocal(pub usize);
+
+impl Transform<&mut Stmt> for PreserveGuardLocal {
+  type Output = ();
+
+  fn apply(&self, statement: &mut Stmt) {
+    let Stmt::If(condition, yes, no) = statement else {
+      return;
+    };
+    if !no.is_empty() || !matches!(yes.as_slice(), [Stmt::Return { .. } | Stmt::Break]) {
+      return;
+    }
+    let tested = match condition {
+      Expr::Unary(UnaryOp::Not | UnaryOp::MaterializedNot, inner) => inner.as_mut(),
+      condition => condition,
+    };
+    if matches!(*tested, Expr::Reg(register) if register == self.0) {
+      *tested = Expr::RetainedLocal(self.0);
+    }
+  }
 }
 
 impl Lift<'_> {

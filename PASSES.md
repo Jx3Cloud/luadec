@@ -32,6 +32,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Structured liveness | Live registers at a statement boundary, including loop back edges and `break` continuations. The rewrite sweep maintains these facts for its suffix. | [Structured liveness](src/simplify/liveness.rs#L32) · [Suffix facts](src/simplify/suffix.rs#L7) |
 | Capture windows | Block cuts and protected slots for simplifying regions with different sets of open captures. The rewrite consumes the analysis and carries liveness back from each window's exit. | [AnalyzeCaptureWindows](src/simplify/windows.rs#L28) · [SimplifyCaptureWindows](src/simplify/windows.rs#L78) |
 | Local allocation evidence | Whether a literal or nil initializer reserves space that a later call, guard, closure, or assignment expects. | [Lift-time initializer analysis](src/ir/local_layout.rs) · [Binding layout](src/simplify/binding_layout.rs) |
+| Guard local evidence | A truth test can consume the last read of a local whose slot is still reserved on the continuing edge. The following operand frame supplies the slot boundary. | [AnalyzeGuardLocal](src/ir/local_layout.rs#L14) |
 | Nil and copied-result reservations | Enclosing slots reserved by nil clears and temporary groups fed by fixed call or vararg results. Used during declaration recovery. | [AnalyzeNilReservations](src/ir/prototype/reservations.rs#L16) |
 
 ## Lifting transforms
@@ -54,7 +55,8 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Closure binding | Lift a closure with its child prototype index and ordered local or enclosing upvalue bindings. | [Closure lifting](src/ir/lowering/linear.rs#L161) |
 | Close boundaries | Represent a `CLOSE` with the affected local bindings and lifetime information for later scope recovery. | [Local close lifting](src/ir/local_layout.rs#L88) |
 | Parallel assignment recovery | Replace staged register moves and stores with a parallel assignment while instruction origins and evaluation order are available. | [PlanParallelAssignment](src/ir/assignments.rs#L187) |
-| Initializer layout preservation | Keep a literal explicit or end its scope before reuse when `-O0` finds evidence of the original allocation. | [Initializer layout](src/ir/local_layout.rs#L14) |
+| Initializer layout preservation | Keep a literal explicit or end its scope before reuse when `-O0` finds evidence of the original allocation. | [Initializer layout](src/ir/local_layout.rs#L71) |
+| Guard local preservation | Keep the tested binding explicit when the allocation on the continuing edge shows its slot stays occupied. | [PreserveGuardLocal](src/ir/local_layout.rs#L54) |
 | Unreachable suffix recovery | At `-O0`, recover suitable regions after a terminal statement when incoming edges and the enclosing region allow it. | [RetainDeadBlock](src/ir/lowering/retained.rs#L8) · [LowerRetainedRange](src/ir/lowering/retained.rs#L137) |
 
 ## Scope recovery and IR rewrites

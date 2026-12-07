@@ -110,6 +110,44 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn preserves_guard_bindings_across_allocations_on_the_continuing_edge() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(value) trace[#trace + 1] = value end
+    local function visit(result)
+      local function probe()
+        record("probe")
+        return result
+      end
+      local receiver = setmetatable({ Probe = probe }, { __index = probe })
+      Exercise("captured", probe, receiver, record)
+    end
+    visit(false)
+    visit(nil)
+    visit("truthy")
+    return table.concat(trace, ",")
+  "#;
+  for producer in ["probe()", "receiver:Probe()", "receiver.ready"] {
+    for continuation in [
+      r#"local function emit() record(prefix) end; emit()"#,
+      r#"local values = { prefix, "tail" }; record(values[1]); record(values[2])"#,
+      r#"for index = 1, 2 do record(prefix .. index) end"#,
+    ] {
+      for guard in [
+        format!("local ready = {producer}; if not ready then return end"),
+        format!("if not {producer} then return end"),
+      ] {
+        let sample =
+          format!("function Exercise(prefix, probe, receiver, record) {guard}; {continuation} end");
+        check_executable_roundtrip(&sample)?;
+        check(&sample, exercise, &[])?;
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_arithmetic_operands_together_across_a_new_capture() -> Result<()> {
   let sample = r#"
     local output = {}

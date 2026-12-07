@@ -1,12 +1,13 @@
 //! Apply control-flow passes at block boundaries.
 
 use super::super::branches::{BranchOutput, JumpStep};
+use super::super::local_layout::{AnalyzeGuardLocal, PreserveGuardLocal};
 use super::super::Stmt;
 use super::linear::LowerStack;
 use super::schedule::ScheduledInstruction;
 use super::{Boundary, GroupInput, PublishStatement, StatementEdit};
 use crate::bytecode::Operation;
-use crate::pass::Transform;
+use crate::pass::{Analyze, Transform};
 use crate::source::OptimizationLevel;
 
 pub(super) struct LowerControlTransfer;
@@ -49,7 +50,15 @@ impl<'code> Transform<(GroupInput<'_, 'code>, ScheduledInstruction<'code>)>
         let continuation = branch.continuation;
         match branch.output {
           BranchOutput::Statement(statement) => state.body.push(statement),
-          BranchOutput::Scoped(statement) => {
+          BranchOutput::Scoped(mut statement) => {
+            if let Some(register) = (AnalyzeGuardLocal {
+              continuation,
+              end: bounds.end,
+            })
+            .analyze((&*lift, instruction))
+            {
+              PreserveGuardLocal(register).apply(&mut statement);
+            }
             lift.push_statement(&mut state.body, statement, continuation, bounds.end)
           }
           BranchOutput::OperandValue(statement) => {
