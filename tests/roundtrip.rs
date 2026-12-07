@@ -210,6 +210,108 @@ fn recovers_iterator_locals_updated_by_a_guard_and_read_by_callbacks() -> Result
 }
 
 #[test]
+fn folds_one_use_callee_aliases_at_readable_optimization() -> Result<()> {
+  let sample = r#"
+    function Immediate(argument)
+      local callable = Invoke
+      return callable(argument())
+    end
+
+    function ImmediateField(object, argument)
+      local callable = object.run
+      return callable(argument())
+    end
+
+    function LeftEffect(object, effect)
+      local callable = object.run
+      return effect(), callable()
+    end
+
+    function Snapshot(object, change)
+      local callable = object.run
+      change()
+      return callable()
+    end
+
+    function Optional(object, enabled)
+      local callable = object.run
+      return enabled and callable()
+    end
+
+    function Repeated(object)
+      local callable = object.run
+      return callable(1), callable(2)
+    end
+
+    function Captured(object)
+      local callable = object.run
+      return function(...) return callable(...) end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(value) trace[#trace + 1] = value end
+    local function argument()
+      note("argument")
+      Invoke = error
+      return "first", "second"
+    end
+    local original = setmetatable({}, { __call = function(_, first, second)
+      note("invoke:" .. first .. ":" .. second)
+      return 1, 2
+    end })
+    Invoke = original
+    local first, second = Immediate(argument)
+    assert(first == 1 and second == 2)
+    local object = setmetatable({}, { __index = function(_, key)
+      note("lookup:" .. key)
+      return function(value)
+        note("old:" .. tostring(value))
+        return 3, 4
+      end
+    end })
+    assert(ImmediateField(object, function()
+      note("field argument")
+      return 0
+    end) == 3)
+    assert(Optional(object, false) == false)
+    local a, b, c = Repeated(object)
+    assert(a == 3 and b == 3 and c == 4)
+    local later = Captured(object)
+    local before = Snapshot(object, function()
+      note("replace")
+      object.run = error
+    end)
+    assert(before == 3 and later(5) == 3)
+    object.run = nil
+    local earlier, after = LeftEffect(object, function()
+      note("left return operand")
+      object.run = error
+      return 0
+    end)
+    assert(earlier == 0 and after == 3)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)?;
+
+  let lua = Lua::new();
+  let mut chunk = Chunk::decode(&lua.load(sample).into_function()?.dump(false))?;
+  strip_debug(&mut chunk.main);
+  let mut exact = Vec::new();
+  reconstruct(&chunk, &mut exact)?;
+  let exact = String::from_utf8(exact)?;
+  assert!(exact.contains("local invoke = Invoke"), "{exact}");
+  let mut readable = Vec::new();
+  reconstruct_with_optimization(&chunk, &mut readable, OptimizationLevel::Readable)?;
+  let readable = String::from_utf8(readable)?;
+  assert!(readable.contains("return Invoke("), "{readable}");
+  assert!(readable.contains("return arg1.run(arg2())"), "{readable}");
+  assert!(!readable.contains("local invoke = Invoke"), "{readable}");
+  Ok(())
+}
+
+#[test]
 fn recovers_while_branches_that_jump_back_to_the_same_test() -> Result<()> {
   let exercise = r#"
     local trace = {}

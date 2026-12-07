@@ -1,5 +1,6 @@
 //! Update register assignments using an already-simplified suffix.
 use super::binding_layout::{keeps_consumed_binding, keeps_nil_group, keeps_unread_binding};
+use super::propagation::substitute_callee_alias;
 use super::suffix::{Consumer, SuffixEdit};
 use super::{store_field_function, substitute, substitute_with_cells, through, Simplification};
 use crate::ir::{Expr, Stmt};
@@ -82,21 +83,65 @@ pub(super) struct RewriteScalar<'window, 'settings> {
   pub window: &'window BindingWindow<'settings>,
 }
 
+pub(super) struct FoldCalleeAlias<'window, 'settings> {
+  pub window: &'window BindingWindow<'settings>,
+}
+
+impl Transform<(&Stmt, SuffixEdit<'_>)> for FoldCalleeAlias<'_, '_> {
+  type Output = bool;
+
+  fn apply(&self, (statement, mut suffix): (&Stmt, SuffixEdit<'_>)) -> bool {
+    let window = self.window;
+    if window.settings.optimization != OptimizationLevel::Readable {
+      return false;
+    }
+    let Some((register, value @ (Global(_) | Field(..)))) = scalar_binding(statement) else {
+      return false;
+    };
+    if (window.pins | window.settings.parameters | window.settings.cells).contains(register) {
+      return false;
+    }
+    let Some(Consumer {
+      statement,
+      live_out,
+      ..
+    }) = suffix.consumer()
+    else {
+      return false;
+    };
+    !through(statement, live_out, window.on_break).contains(register)
+      && substitute_callee_alias(
+        statement,
+        register,
+        value,
+        window.pins,
+        window.settings.cells,
+      )
+  }
+}
+
+fn scalar_binding(statement: &Stmt) -> Option<(usize, &Expr)> {
+  let Stmt::Set(targets, values) = statement else {
+    return None;
+  };
+  match (targets.as_slice(), values.as_slice()) {
+    ([Reg(register)], [value]) => Some((*register, value)),
+    _ => None,
+  }
+}
+
 impl Transform<(&Stmt, SuffixEdit<'_>)> for RewriteScalar<'_, '_> {
   type Output = ScalarChange;
 
   fn apply(&self, (statement, mut suffix): (&Stmt, SuffixEdit<'_>)) -> Self::Output {
     let window = self.window;
-    let Stmt::Set(targets, values) = statement else {
+    let Some((register, value)) = scalar_binding(statement) else {
       return ScalarChange::Unchanged;
     };
-    let ([Reg(register)], [value]) = (targets.as_slice(), values.as_slice()) else {
-      return ScalarChange::Unchanged;
-    };
-    if (window.pins | window.settings.parameters).contains(*register) {
+    if (window.pins | window.settings.parameters).contains(register) {
       return ScalarChange::Unchanged;
     }
-    if !window.live.contains(*register) {
+    if !window.live.contains(register) {
       let disposable = value.inert() || matches!(value, Table { fields, .. } if fields.is_empty());
       if !disposable {
         return ScalarChange::Unchanged;
@@ -105,7 +150,7 @@ impl Transform<(&Stmt, SuffixEdit<'_>)> for RewriteScalar<'_, '_> {
         && matches!(value, K(_) | Bool(_) | Nil);
       return if unused_scalar
         || !keeps_unread_binding(
-          register,
+          &register,
           value,
           window.prefix,
           suffix.entries(),
@@ -124,9 +169,9 @@ impl Transform<(&Stmt, SuffixEdit<'_>)> for RewriteScalar<'_, '_> {
     else {
       return ScalarChange::Unchanged;
     };
-    if through(consumer, live_out, window.on_break).contains(*register)
+    if through(consumer, live_out, window.on_break).contains(register)
       || keeps_consumed_binding(
-        register,
+        &register,
         value,
         window.prefix,
         consumer,
@@ -137,8 +182,8 @@ impl Transform<(&Stmt, SuffixEdit<'_>)> for RewriteScalar<'_, '_> {
       return ScalarChange::Unchanged;
     }
     let cells = window.settings.cells;
-    if store_field_function(consumer, *register, value, cells)
-      || substitute_with_cells(consumer, *register, value, window.pins, cells)
+    if store_field_function(consumer, register, value, cells)
+      || substitute_with_cells(consumer, register, value, window.pins, cells)
     {
       ScalarChange::Substituted
     } else {

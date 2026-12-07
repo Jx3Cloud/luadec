@@ -316,7 +316,8 @@ impl Render<'_> {
     }
     let mut inferred = HashMap::new();
     if let Some(body) = &node.body {
-      infer_names(node, body, &mut inferred)
+      let callees = names::AnalyzeCalleeReads.analyze(body);
+      infer_names(node, body, callees, &mut inferred);
     }
     let mut generated_names = Registers::EMPTY;
     let regs: Vec<_> = (0..f.signature[3] as usize)
@@ -2131,13 +2132,16 @@ fn call_result_name(name: &str) -> Option<String> {
     });
   }
   let suffix = name.strip_prefix("Get")?;
-  let capitals = suffix.bytes().take_while(u8::is_ascii_uppercase).count();
-  if capitals == 0 {
-    return None;
-  }
-  // Lowercase the initial word or acronym: GetName, GetID, GetUIScale.
+  suffix
+    .as_bytes()
+    .first()
+    .filter(|c| c.is_ascii_uppercase())?;
+  Some(lower_initial_word(suffix))
+}
+fn lower_initial_word(name: &str) -> String {
+  let capitals = name.bytes().take_while(u8::is_ascii_uppercase).count();
   let word = if capitals > 1
-    && suffix
+    && name
       .as_bytes()
       .get(capitals)
       .is_some_and(u8::is_ascii_lowercase)
@@ -2146,15 +2150,16 @@ fn call_result_name(name: &str) -> Option<String> {
   } else {
     capitals
   };
-  Some(format!(
-    "{}{}",
-    suffix[..word].to_ascii_lowercase(),
-    &suffix[word..]
-  ))
+  format!("{}{}", name[..word].to_ascii_lowercase(), &name[word..])
 }
 // Use a call or field as a hint only when every surviving assignment to
 // this slot agrees. Reused VM slots otherwise keep a neutral name.
-fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String>>) {
+fn infer_names(
+  n: &Node,
+  body: &[Stmt],
+  callees: Registers,
+  hints: &mut HashMap<usize, Option<String>>,
+) {
   fn record(hints: &mut HashMap<usize, Option<String>>, r: usize, hint: Option<String>) {
     hints
       .entry(r)
@@ -2169,7 +2174,7 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
     match stmt {
       Stmt::Set(to, v) => {
         for (i, lhs) in to.iter().enumerate() {
-          if let Expr::Reg(r) = lhs {
+          if let Expr::Reg(r) | Expr::RetainedLocal(r) = lhs {
             let hint = match v.get(i) {
               Some(Expr::Call(f, _, _)) => match f.as_ref() {
                 Expr::Global(k) => global_name(n.f, *k).and_then(call_result_name),
@@ -2178,6 +2183,9 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
               },
               Some(Expr::Method(_, name, _, _)) => call_result_name(name),
               Some(Expr::Field(_, k)) => key(n, k).map(str::to_owned),
+              Some(Expr::Global(k)) if callees.contains(*r) => {
+                global_name(n.f, *k).map(lower_initial_word)
+              }
               _ => None,
             };
             record(hints, *r, hint);
@@ -2186,24 +2194,24 @@ fn infer_names(n: &Node, body: &[Stmt], hints: &mut HashMap<usize, Option<String
       }
       Stmt::For(r, _, b, _) => {
         record(hints, *r, Some("index".into()));
-        infer_names(n, b, hints)
+        infer_names(n, b, callees, hints)
       }
       Stmt::Each(r, count, _, b, _) => {
         for i in *r..r + count {
           record(hints, i, None);
         }
-        infer_names(n, b, hints)
+        infer_names(n, b, callees, hints)
       }
-      Stmt::Repeat(b, _, ..) | Stmt::Locals(_, b, ..) => infer_names(n, b, hints),
+      Stmt::Repeat(b, _, ..) | Stmt::Locals(_, b, ..) => infer_names(n, b, callees, hints),
       Stmt::If(_, a, b) | Stmt::While(a, _, b, ..) => {
-        infer_names(n, a, hints);
-        infer_names(n, b, hints)
+        infer_names(n, a, callees, hints);
+        infer_names(n, b, callees, hints)
       }
       Stmt::ElseIf(arms, tail) => {
         for (_, b) in arms {
-          infer_names(n, b, hints);
+          infer_names(n, b, callees, hints);
         }
-        infer_names(n, tail, hints);
+        infer_names(n, tail, callees, hints);
       }
       _ => {}
     }

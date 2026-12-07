@@ -46,9 +46,19 @@ struct UseSite {
   count: usize,
   earlier_effect: bool,
   ordered: bool,
+  fold_callee_alias: bool,
+  found_callee_alias: bool,
   replacement: Option<Expr>,
 }
 impl UseSite {
+  fn use_value(&mut self, expr: &mut Expr) {
+    self.count += 1;
+    self.ordered &= !self.earlier_effect;
+    if let Some(value) = self.replacement.take() {
+      *expr = value;
+    }
+  }
+
   fn native_register(&self, value: &Expr) -> Option<usize> {
     match value {
       Reg(slot) | RetainedLocal(slot) if !self.cells.contains(*slot) => Some(*slot),
@@ -93,11 +103,7 @@ impl UseSite {
       return;
     }
     if matches!(e,Reg(r) if *r==self.reg) {
-      self.count += 1;
-      self.ordered &= !self.earlier_effect;
-      if let Some(value) = self.replacement.take() {
-        *e = value
-      }
+      self.use_value(e);
       return;
     }
     match e {
@@ -144,7 +150,18 @@ impl UseSite {
         }
       }
       Call(f, args, _) => {
-        self.visit(f, level + 1);
+        if self.fold_callee_alias
+          && level + 1 < crate::render::MAX_EXPRESSION_HEIGHT
+          && matches!(f.as_ref(), RetainedLocal(r) if *r == self.reg)
+        {
+          // Readability mode can drop a binding used only as a callable.
+          // A direct callee still evaluates before all its arguments.
+          self.use_value(f);
+          self.found_callee_alias = true;
+          self.earlier_effect = true;
+        } else {
+          self.visit(f, level + 1);
+        }
         for v in args {
           self.visit(v, level + 1)
         }
@@ -178,7 +195,12 @@ pub(crate) fn substitute_operand(
   captured: Live,
   proven_inert: bool,
 ) -> bool {
-  substitute_in(s, reg, value, captured, Live::ALL, proven_inert)
+  let mode = if proven_inert {
+    Substitution::InertOperand
+  } else {
+    Substitution::Temporary
+  };
+  substitute_in(s, reg, value, captured, Live::ALL, mode)
 }
 
 pub(super) fn substitute_with_cells(
@@ -188,7 +210,24 @@ pub(super) fn substitute_with_cells(
   captured: Live,
   cells: Live,
 ) -> bool {
-  substitute_in(s, reg, value, captured, cells, false)
+  substitute_in(s, reg, value, captured, cells, Substitution::Temporary)
+}
+
+pub(super) fn substitute_callee_alias(
+  s: &mut Stmt,
+  reg: usize,
+  value: &Expr,
+  captured: Live,
+  cells: Live,
+) -> bool {
+  substitute_in(s, reg, value, captured, cells, Substitution::CalleeAlias)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Substitution {
+  Temporary,
+  InertOperand,
+  CalleeAlias,
 }
 
 fn substitute_in(
@@ -197,7 +236,7 @@ fn substitute_in(
   value: &Expr,
   captured: Live,
   cells: Live,
-  proven_inert: bool,
+  mode: Substitution,
 ) -> bool {
   if let Stmt::List(table, ..) = s {
     // SETLIST reads the destination after the VM has evaluated its elements.
@@ -216,13 +255,18 @@ fn substitute_in(
     count: 0,
     earlier_effect: false,
     ordered: true,
+    fold_callee_alias: mode == Substitution::CalleeAlias,
+    found_callee_alias: false,
     replacement: None,
   };
   site.statement(s);
-  let stable = (value.inert() || proven_inert)
+  let stable = (value.inert() || mode == Substitution::InertOperand)
     && value.reads() & captured == Live::EMPTY
     && !matches!(value, Up(_));
-  if site.count != 1 || (!site.ordered && !stable) {
+  if site.count != 1
+    || (site.fold_callee_alias && !site.found_callee_alias)
+    || (!site.ordered && !stable)
+  {
     return false;
   }
   if !crate::render::fits_expression(value) {

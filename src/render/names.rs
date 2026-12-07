@@ -5,14 +5,21 @@ use crate::pass::Analyze;
 use crate::registers::{slot, Registers};
 
 pub(super) struct AnalyzeLocalReads;
+pub(super) struct AnalyzeCalleeReads;
 
 impl Analyze<&[Stmt]> for AnalyzeLocalReads {
   type Facts = Registers;
 
   fn analyze(&self, body: &[Stmt]) -> Registers {
-    body.iter().fold(Registers::EMPTY, |reads, statement| {
-      reads | statement_reads(statement)
-    })
+    ReadKind::All.block(body)
+  }
+}
+
+impl Analyze<&[Stmt]> for AnalyzeCalleeReads {
+  type Facts = Registers;
+
+  fn analyze(&self, body: &[Stmt]) -> Registers {
+    ReadKind::Callee.block(body)
   }
 }
 
@@ -22,44 +29,95 @@ impl AnalyzeLocalReads {
       .iter()
       .rev()
       .scan(Registers::EMPTY, |reads, statement| {
-        *reads |= statement_reads(statement);
+        *reads |= ReadKind::All.statement(statement);
         Some(*reads)
       })
       .collect()
   }
 }
 
-fn expression_reads(values: &[Expr]) -> Registers {
-  values
-    .iter()
-    .fold(Registers::EMPTY, |reads, value| reads | value.reads())
+#[derive(Clone, Copy)]
+enum ReadKind {
+  All,
+  Callee,
 }
 
-fn statement_reads(statement: &Stmt) -> Registers {
-  let block = |body: &[Stmt]| AnalyzeLocalReads.analyze(body);
-  match statement {
-    Stmt::Set(targets, values) => {
-      let target_reads = targets
-        .iter()
-        .filter(|target| !matches!(target, Expr::Reg(_) | Expr::RetainedLocal(_)))
-        .fold(Registers::EMPTY, |reads, target| reads | target.reads());
-      target_reads | expression_reads(values)
+impl ReadKind {
+  fn block(self, body: &[Stmt]) -> Registers {
+    body
+      .iter()
+      .fold(Registers::EMPTY, |reads, stmt| reads | self.statement(stmt))
+  }
+
+  fn statement(self, stmt: &Stmt) -> Registers {
+    let block = |body: &[Stmt]| self.block(body);
+    let read = |value: &Expr| self.expression(value);
+    let values = |values: &[Expr]| values.iter().map(read).fold(Registers::EMPTY, |a, b| a | b);
+    match stmt {
+      Stmt::Set(targets, source) => {
+        let target_reads = targets
+          .iter()
+          .filter(|target| !matches!(target, Expr::Reg(_) | Expr::RetainedLocal(_)))
+          .map(read)
+          .fold(Registers::EMPTY, |a, b| a | b);
+        target_reads | values(source)
+      }
+      Stmt::Return { values: source, .. } => values(source),
+      Stmt::Call { expression, .. } => read(expression),
+      Stmt::List(table, _, source) => {
+        let receiver = match self {
+          Self::All => slot(*table),
+          Self::Callee => Registers::EMPTY,
+        };
+        receiver | values(source)
+      }
+      Stmt::If(test, yes, no) => read(test) | block(yes) | block(no),
+      Stmt::ElseIf(arms, tail) => arms.iter().fold(block(tail), |reads, (test, arm)| {
+        reads | read(test) | block(arm)
+      }),
+      Stmt::For(_, bounds, body, _) | Stmt::Each(_, _, bounds, body, _) => {
+        values(bounds) | block(body)
+      }
+      Stmt::Repeat(body, test, ..) => block(body) | read(test),
+      Stmt::While(setup, test, body, _) => block(setup) | read(test) | block(body),
+      Stmt::Locals(_, body, _) => block(body),
+      Stmt::Break | Stmt::Empty | Stmt::Close { .. } => Registers::EMPTY,
     }
-    Stmt::Return { values, .. } => expression_reads(values),
-    Stmt::Call { expression, .. } => expression.reads(),
-    Stmt::List(table, _, values) => slot(*table) | expression_reads(values),
-    Stmt::If(test, yes, no) => test.reads() | block(yes) | block(no),
-    Stmt::ElseIf(arms, tail) => arms.iter().fold(block(tail), |reads, (test, arm)| {
-      reads | test.reads() | block(arm)
+  }
+
+  fn expression(self, expr: &Expr) -> Registers {
+    match self {
+      Self::All => expr.reads(),
+      Self::Callee => callee_reads(expr),
+    }
+  }
+}
+
+fn callee_reads(expr: &Expr) -> Registers {
+  let arguments = |first, args: &[Expr]| {
+    args
+      .iter()
+      .fold(first, |reads, arg| reads | callee_reads(arg))
+  };
+  match expr {
+    Expr::Call(callee, args, _) => {
+      let read = match callee.as_ref() {
+        Expr::Reg(r) | Expr::RetainedLocal(r) => slot(*r),
+        _ => callee_reads(callee),
+      };
+      arguments(read, args)
+    }
+    Expr::Method(receiver, _, args, _) => arguments(callee_reads(receiver), args),
+    Expr::Field(left, right) | Expr::Binary(_, left, right, _) => {
+      callee_reads(left) | callee_reads(right)
+    }
+    Expr::Unary(_, value)
+    | Expr::Spread(value)
+    | Expr::SingleResult(value)
+    | Expr::RetainedLiteral(value) => callee_reads(value),
+    Expr::Table { fields, .. } => fields.iter().fold(Registers::EMPTY, |reads, (key, value)| {
+      reads | key.as_ref().map_or(Registers::EMPTY, callee_reads) | callee_reads(value)
     }),
-    Stmt::For(_, bounds, body, _) | Stmt::Each(_, _, bounds, body, _) => {
-      expression_reads(bounds) | block(body)
-    }
-    Stmt::Repeat(body, test, ..) => block(body) | test.reads(),
-    Stmt::While(setup, test, body, _) => block(setup) | test.reads() | block(body),
-    // Keep reads inside nested plans as well. Some layouts rebind a slot
-    // while others keep the surrounding declaration in scope.
-    Stmt::Locals(_, body, _) => block(body),
-    Stmt::Break | Stmt::Empty | Stmt::Close { .. } => Registers::EMPTY,
+    _ => Registers::EMPTY,
   }
 }

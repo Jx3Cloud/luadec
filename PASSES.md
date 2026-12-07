@@ -88,6 +88,7 @@ Large blocks are simplified in bounded windows. Once constructor folding reduces
 | Iterator setup folding | Move an iterator-producing call or vararg into the generic `for` header when its control slots can be released. | [FoldIteratorSetup](src/simplify/iterator_setup.rs#L9) |
 | Grouped nil trimming | Remove redundant destinations from a multi-register nil assignment. Substitute a provably nil value into the immediate consumer where allowed. | [Nil group rewrite](src/simplify/bindings.rs#L30) |
 | Scalar substitution | Inline a temporary into its consumer when liveness, evaluation order, and captures allow the slot to be released. Indexed reads of native tables observe the table register after key preparation. | [Scalar binding rewrite](src/simplify/bindings.rs) · [Propagation](src/simplify/propagation.rs) |
+| Callable alias folding | At `-O3`, fold a private global or field lookup into its sole use as a call target. Keep lookups that run before intervening effects, must run unconditionally, or are needed by another use. | [FoldCalleeAlias](src/simplify/bindings.rs) |
 | Unused scalar initializer removal | Discard a dead, inert binding when permitted by the profile. `-O3` allows additional removal of unused literal initializers. | [Scalar binding rewrite](src/simplify/bindings.rs) |
 | Expression simplification | Fold known truthiness, simplify selected negations, and recover a method call where receiver evaluation is preserved. | [Expression rewrites](src/simplify/expressions.rs#L35) |
 | Branch assignments to values | Replace eligible arms writing the same slot with a short-circuit or boolean expression that yields the same value on each path. | [PlanAssignedChoice](src/simplify/choices.rs#L9) |
@@ -113,6 +114,7 @@ The renderer's planners consume the structured IR and the registers declared in 
 | Loop layout | Choose a direct `while` header or explicit condition setup, and plan captured `repeat` tests. | [PlanWhile](src/render/loops.rs#L27) |
 | Terminal return layout | Choose an explicit terminal `else`, a shortcut return, or a loop layout that places a return inside the loop. | [PlanTerminal](src/render/terminal.rs#L40) · [PlanReturningLoop](src/render/terminal.rs#L115) |
 | Call, return, and literal spelling | Plan value materialization for returns and call arguments. Choose signed-zero spelling using the chunk's declared number model. | [PlanReturn](src/render/value.rs#L27) · [Signed zero](src/render/value.rs) |
+| Callable alias names | Use direct call targets as naming evidence. Give a surviving global alias a name derived from that global when its assignments agree. Existing debug names and collision checks apply. | [AnalyzeCalleeReads](src/render/names.rs) |
 | Compiler-checked alternatives | With `--solve`, compile alternate layouts and selected lifts. Accept only trials that fix at least one differing prototype and preserve previously exact prototypes. | [Layout solver](src/source/solve.rs) |
 
 ## Regression examples
