@@ -190,8 +190,24 @@ fn structured_and_fallback_sources_execute_the_same_block_operations() -> Result
     end
     local first, second = from_scope(4), from_scope(9)
     local list = {first(), values(20, 30)}
+    local function counter(total)
+      return function(delta)
+        total = total + delta
+        return total
+      end
+    end
+    local add = counter(0)
+    local sum, count = 0, 0
+    for i = 1, 3 do sum = sum + i end
+    for i, value in ipairs(list) do count = add(value + i) end
+    local object = {factor = 2}
+    function object:calculate(value)
+      self.result = -(value * self.factor) + sum
+      return self.result
+    end
+    BlockOperationResult = object:calculate(count)
     if second() == 9 and #list == 3 then
-      return string.format("%d/%d/%d", list[1], list[2], list[3])
+      return string.format("%d/%d/%d", list[1], list[2], list[3]) .. "/" .. BlockOperationResult
     end
     return "wrong"
   "#;
@@ -212,7 +228,12 @@ fn structured_and_fallback_sources_execute_the_same_block_operations() -> Result
   for source in [sample.as_slice(), &structured, &fallback] {
     let lua = Lua::new();
     let result: String = lua.load(source).eval()?;
-    assert_eq!(result, "4/20/30", "{}", String::from_utf8_lossy(source));
+    assert_eq!(
+      result,
+      "4/20/30/-114",
+      "{}",
+      String::from_utf8_lossy(source)
+    );
   }
   Ok(())
 }

@@ -2,7 +2,9 @@
 use super::origins::{StatementOrigin, StatementOrigins};
 use super::stack::OpenValues;
 use super::{Expr, Lift, Stmt};
-use crate::bytecode::{Arity, BlockInstruction, ListBatch, Operation, FIELDS_PER_SETLIST};
+use crate::bytecode::{
+  Arity, BlockInstruction, ListBatch, Operation, RegisterValue, FIELDS_PER_SETLIST,
+};
 use crate::registers::Registers;
 use crate::source::OptimizationLevel;
 use Expr::Reg;
@@ -104,7 +106,10 @@ impl Lift<'_> {
         .ok()
         .map(|instruction| instruction.operation)
       {
-        Some(Operation::Instruction(0)) => {}
+        Some(Operation::Load {
+          value: RegisterValue::Copy(_),
+          ..
+        }) => {}
         Some(Operation::List(batch)) => return batch.reads_fixed_operand(destination),
         _ => return false,
       }

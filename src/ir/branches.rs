@@ -1,7 +1,7 @@
 //! Lift verified branch boundaries while preserving lexical arm scopes.
 use super::region::RegionBounds;
 use super::{binary, has_free_break, negate, retained_repeat_test_base, Expr, Lift, Stmt};
-use crate::bytecode::{BlockInstruction, Operation, RegisterCopy, TestSet};
+use crate::bytecode::{BlockInstruction, Comparison, Operation, RegisterCopy, Test, TestSet};
 use crate::func::Constant;
 use crate::source::OptimizationLevel;
 use crate::structure::{BranchElse, BranchRegion};
@@ -275,15 +275,18 @@ impl Lift<'_> {
 
     // Lua can intern a truthy literal after an equality test even when
     // both edges reach the same instruction.
-    let (op, a, b, c, _) = instruction.operands;
-    if self.optimization == OptimizationLevel::Roundtrip
-      && op == 23
-      && a == 1
-      && test.is_single()
-      && b.max(c) >= 256
-      && raw_jump == fall
-    {
-      let index = b.max(c) - 256;
+    let equality_constant = match instruction.operation {
+      Operation::Test(Test::Compare {
+        operator: Comparison::Equal,
+        left,
+        right,
+        sense: 1,
+      }) => left.constant().max(right.constant()),
+      _ => None,
+    };
+    if let Some(index) = equality_constant.filter(|_| {
+      self.optimization == OptimizationLevel::Roundtrip && test.is_single() && raw_jump == fall
+    }) {
       let references = self.first_constant_references();
       let unused = index + 1;
       if references.get(index) == Some(&last)

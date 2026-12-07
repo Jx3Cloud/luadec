@@ -1,16 +1,15 @@
 //! Lift a single-entry bytecode region into structured statements.
 
 use super::branches::{BranchOutput, JumpStep};
+use super::linear::field;
 use super::origins::StatementOrigins;
 use super::stack::{OpenValues, StackOutput};
 use super::{
-  binary, regs, retain_local_operand, retained_repeat_test_base, rk, while_loop, Capture, Expr,
-  Lift, Stmt, UnaryOp,
+  regs, retain_local_operand, retained_repeat_test_base, rk, while_loop, Capture, Expr, Lift, Stmt,
 };
-use crate::bytecode::Operation;
-use crate::func::Constant;
+use crate::bytecode::{Exit, Operation, RegisterValue};
 use crate::source::OptimizationLevel;
-use Expr::{Reg, K};
+use Expr::Reg;
 
 pub(super) struct RegionBounds {
   pub start: usize,
@@ -38,15 +37,6 @@ impl RegionBounds {
     }
     target
   }
-}
-
-fn field(t: Expr, k: Expr) -> Expr {
-  Expr::Field(Box::new(t), Box::new(k))
-}
-
-enum FieldArithmetic {
-  Temporaries,
-  ResultLocal,
 }
 
 impl Lift<'_> {
@@ -81,45 +71,6 @@ impl Lift<'_> {
       back_edge,
       exit_targets,
     }
-  }
-
-  fn field_arithmetic(&self, pc: usize, start: usize, end: usize) -> Option<FieldArithmetic> {
-    let (12..=17, base, left, right, _) = self.ins(pc)? else {
-      return None;
-    };
-    let setup = pc.checked_sub(3)?;
-    if setup < start || pc + 1 >= end || left != base || right <= base || right >= 256 {
-      return None;
-    }
-    let (6, loaded, receiver, key, _) = self.ins(setup)? else {
-      return None;
-    };
-    if loaded != base
-      || receiver >= base
-      || key < 256
-      || !matches!(self.ins(setup + 1), Some((4 | 5, dst, ..)) if dst == right)
-      || !matches!(self.ins(setup + 2), Some((6, dst, table, member, _))
-        if dst == right && table == right && member >= 256)
-      || !matches!(self.ins(pc + 1), Some((9, table, member, value, _))
-        if table == receiver && member == key && value == base)
-    {
-      return None;
-    }
-    // Both arithmetic operands occupy the slots just used by the field
-    // results. Otherwise a call may have reserved both as result locals.
-    if right == base + 1 {
-      return Some(FieldArithmetic::Temporaries);
-    }
-    let count = right - base;
-    let call = setup.checked_sub(count + 1)?;
-    (call >= start
-      && matches!(self.ins(call), Some((28, result, _, results, _))
-        if result == base && results == count + 1)
-      && (call + 1..setup).rev().zip(base..right).all(|(pc, slot)| {
-        matches!(self.ins(pc), Some((9, table, member, value, _))
-          if table < base && member >= 256 && value == slot)
-      }))
-    .then_some(FieldArithmetic::ResultLocal)
   }
 
   pub(super) fn region_with_end(
@@ -201,12 +152,22 @@ impl Lift<'_> {
         offsets.insert(pc, body.len());
       }
       let instruction = self.graph.lift(pc).ok()?;
-      let (op, a, b, c, bx) = instruction.operands;
+      let operation = instruction.operation;
       if !instruction.has_structured_operands(self.f) {
         return None;
       }
       let statement_start = body.len();
-      let operand_setup = matches!(op, 0..=21 | 28 | 36 | 37);
+      let operand_setup = matches!(
+        operation,
+        Operation::Load { .. }
+          | Operation::Clear { .. }
+          | Operation::Store(_)
+          | Operation::Method { .. }
+          | Operation::NewTable { .. }
+          | Operation::Call { .. }
+          | Operation::Closure { .. }
+          | Operation::Vararg(_)
+      );
       origins.begin_instruction(
         pc,
         statement_start,
@@ -215,155 +176,40 @@ impl Lift<'_> {
       if !operands.accepts(instruction.operation) {
         return None;
       }
-      if self.optimization == OptimizationLevel::Roundtrip && op == 3 && a < b {
-        if let Some((after, assignment)) = self.scoped_field_assignment(pc, end, a, b) {
-          body.extend(assignment);
-          pc = after;
-          continue;
-        }
-      }
       let mut next = instruction.end;
       let mut completed_constructor = false;
-      let assign = |e| Stmt::Set(vec![Reg(a)], vec![e]);
-      let stmt = match op {
-        0 => {
-          // A copy from below its destination can identify a lexical local.
-          // Keep copies into a SETLIST batch available to constructor folding.
-          let list_slot = b < a && self.copy_feeds_list_batch(pc, a);
-          assign(if list_slot {
-            Reg(b)
-          } else {
-            retain_local_operand(b, a)
-          })
+      let stmt = match operation {
+        Operation::Load { destination, value } => {
+          if let Exit::Jump(target) = instruction.exit {
+            next = target;
+          }
+          self.lift_register_load(destination, value, pc, &bounds)?
         }
-        1 => assign(K(bx)),
-        2 => {
-          next += usize::from(c != 0);
-          assign(Expr::Bool(b != 0))
-        }
-        3 => {
-          let count = b.checked_sub(a)? + 1;
-          if count > 1
-            && self.optimization == OptimizationLevel::Roundtrip
-            && self.nil_store_reuses_top_slot(pc, end, b)
-          {
-            // Lua can merge the local initialization and the nil temporary
-            // used by the next store into one LOADNIL range.
-            body.push(Stmt::Set(
-              regs(a, count - 1),
-              vec![Expr::RetainedLiteral(Box::new(Expr::Nil))],
-            ));
-            origins.restart_operands(body.len(), pc);
-            Stmt::Set(vec![Reg(b)], vec![Expr::Nil])
+        Operation::Clear { first, last } => {
+          let count = last.checked_sub(first)? + 1;
+          if count > 1 && self.optimization == OptimizationLevel::Roundtrip {
+            if let Some((after, assignment)) = self.scoped_field_assignment(pc, end, first, last) {
+              body.extend(assignment);
+              pc = after;
+              continue;
+            }
+            if self.nil_store_reuses_top_slot(pc, end, last) {
+              // The last slot supplies the next store's nil.
+              body.push(Stmt::Set(
+                regs(first, count - 1),
+                vec![Expr::RetainedLiteral(Box::new(Expr::Nil))],
+              ));
+              origins.restart_operands(body.len(), pc);
+              Stmt::Set(vec![Reg(last)], vec![Expr::Nil])
+            } else {
+              Stmt::Set(regs(first, count), vec![Expr::Nil])
+            }
           } else {
-            Stmt::Set(regs(a, count), vec![Expr::Nil])
+            Stmt::Set(regs(first, count), vec![Expr::Nil])
           }
         }
-        4 => assign(Expr::Up(b)),
-        5 => assign(Expr::Global(bx)),
-        6 => {
-          // A value read from the call result is stored in a lower local.
-          // The return then starts above both locals when it concatenates it.
-          let table_is_local = self.optimization == OptimizationLevel::Roundtrip
-            && b == a + 1
-            && pc > start
-            && matches!(self.ins(pc - 1), Some((28, base, _, 2, _)) if base == b)
-            && matches!(self.ins(pc + 1), Some((0, dst, src, ..)) if dst == b + 1 && src == a)
-            && matches!(self.ins(pc + 2), Some((1, dst, ..)) if dst == b + 2)
-            && matches!(self.ins(pc + 3), Some((21, dst, first, last, _))
-              if dst == b + 1 && first == b + 1 && last == b + 2)
-            && matches!(self.ins(pc + 4), Some((30, base, 2, ..)) if base == b + 1);
-          let table = if table_is_local {
-            Expr::RetainedLocal(b)
-          } else {
-            retain_local_operand(b, a)
-          };
-          assign(field(table, retain_local_operand(c, a)))
-        }
-        7 => {
-          let value = if self.assigned_call_result_before_store(pc) == Some(a)
-            || self.retain_call_before_global_store(pc, a, bx)
-          {
-            Expr::RetainedLocal(a)
-          } else {
-            Reg(a)
-          };
-          Stmt::Set(vec![Expr::Global(bx)], vec![value])
-        }
-        8 => {
-          let value = if self.assigned_call_result_before_store(pc) == Some(a)
-            || self.staged_store_operand(pc, start, a)
-          {
-            Expr::RetainedLocal(a)
-          } else {
-            Reg(a)
-          };
-          Stmt::Set(vec![Expr::Up(b)], vec![value])
-        }
-        9 => {
-          let assigned_call = self.assigned_call_result_before_store(pc);
-          let before_method = self.optimization == OptimizationLevel::Roundtrip
-            && pc
-              .checked_sub(1)
-              .and_then(|prev| self.ins(prev))
-              .is_some_and(|(op, dest, _, _, _)| op == 6 && dest == a)
-            && matches!(self.ins(pc + 1), Some((11, base, receiver, _, _)) if base == a + 1 && receiver < a);
-          // The guard's branch still allocates above the field receiver.
-          let before_guard = self.optimization == OptimizationLevel::Roundtrip
-            && b >= 256
-            && c == a + 1
-            && pc >= 3
-            && matches!(self.ins(pc - 3), Some((28, base, _, 2, _)) if base == a)
-            && matches!(self.ins(pc - 2), Some((4 | 5, base, ..)) if base == c)
-            && matches!(self.ins(pc - 1), Some((28, base, 1, 2, _)) if base == c)
-            && matches!(self.ins(pc + 1), Some((23..=26, ..)))
-            && matches!(self.ins(pc + 2), Some((22, ..)))
-            && self.branch_value_base(pc + 1) == Some(a + 1);
-          let receiver = if before_method
-            || before_guard
-            || assigned_call == Some(a)
-            || self.retains_assigned_field_receiver(pc, a, c)
-            || self.retains_constructor_receiver(&body, a, pc, end)
-          {
-            Expr::RetainedLocal(a)
-          } else {
-            Reg(a)
-          };
-          let key = if assigned_call == Some(b) || self.retains_key_before_next_store(pc, a, b, c) {
-            Expr::RetainedLocal(b)
-          } else {
-            retain_local_operand(b, a)
-          };
-          // The first declaration after a close can reuse that slot. Keep
-          // the declaration if the following guard still allocates above it.
-          let table_after_close = self.optimization == OptimizationLevel::Roundtrip
-            && a < c
-            && c < 256
-            && b >= 256
-            && pc >= 2
-            && matches!(self.ins(pc - 2), Some((35, closed, ..)) if closed == c)
-            && matches!(self.ins(pc - 1), Some((10, dst, 0, 0, _)) if dst == c)
-            && matches!(self.ins(pc + 1), Some((23..=26, ..)))
-            && matches!(self.ins(pc + 2), Some((22, ..)))
-            && self.branch_value_base(pc + 1) == Some(c + 1);
-          let value = if table_after_close
-            || assigned_call == Some(c)
-            || self.staged_store_operand(pc, start, c)
-            || self.retain_call_before_direct_field_store(pc, a, b, c)
-            || self.retain_field_read_before_next_store(pc, a, c)
-            || pc.checked_sub(1).is_some_and(|arithmetic| {
-              matches!(
-                self.field_arithmetic(arithmetic, start, end),
-                Some(FieldArithmetic::ResultLocal)
-              )
-            }) {
-            Expr::RetainedLocal(c)
-          } else {
-            retain_local_operand(c, a)
-          };
-          Stmt::Set(vec![field(receiver, key)], vec![value])
-        }
-        10 | 34 => {
+        Operation::Store(store) => self.lift_store(store, pc, &bounds, &body),
+        Operation::NewTable { .. } | Operation::List(_) => {
           let step = self.lift_constructor(instruction, end, &mut operands, &body, &mut origins)?;
           if let Some(prefix) = step.replaced_prefix {
             completed_constructor = true;
@@ -373,7 +219,11 @@ impl Lift<'_> {
           }
           step.statement
         }
-        11 => {
+        Operation::Method {
+          destination,
+          receiver,
+          key,
+        } => {
           let budget = self.graph_budget;
           if let Some((after, call)) = self.method_before_capture(pc, end, depth, &mut body) {
             body.push(call);
@@ -381,73 +231,15 @@ impl Lift<'_> {
             continue;
           }
           self.graph_budget = budget;
-          // Lua releases a temporary receiver before reserving the call
-          // slots. A receiver below the call base retains its local slot.
-          let receiver = retain_local_operand(b, a);
-          body.push(Stmt::Set(vec![Reg(a + 1)], vec![receiver]));
-          assign(field(Reg(a + 1), rk(c)))
+          // A receiver below the call base retains its local slot.
+          let receiver = retain_local_operand(receiver, destination);
+          body.push(Stmt::Set(vec![Reg(destination + 1)], vec![receiver]));
+          Stmt::Set(
+            vec![Reg(destination)],
+            vec![field(Reg(destination + 1), rk(key.encoded()))],
+          )
         }
-        12..=17 => {
-          let layout = self.field_arithmetic(pc, start, end);
-          // A numeric literal that fits in RK would be encoded directly as
-          // an arithmetic operand. LOADK into the result slot followed by
-          // a self-read preserves a separate initializer and assignment.
-          let initializes_result = self.optimization == OptimizationLevel::Roundtrip
-            && pc > start
-            && ((b == a && c >= 256) || (c == a && b >= 256))
-            && matches!(self.ins(pc - 1), Some((1, dst, _, _, constant))
-              if dst == a && constant < 256
-                && matches!(self.f.constants.get(constant), Some(Constant::Number(_))))
-            && !self.enters_span_after_start(pc - 1, pc);
-          // A computation in a higher temporary can assign back to a local
-          // before a second expression reads it into a lower destination.
-          let reassigned = match self.ins(pc.saturating_sub(1)) {
-            Some((12..=17, local, temporary, constant, _))
-              if self.optimization == OptimizationLevel::Roundtrip
-                && pc >= start + 2
-                && local > a
-                && temporary > local
-                && temporary < 256
-                && constant >= 256
-                && matches!(self.ins(pc - 2), Some((12..=17, dst, left, right, _))
-                  if dst == temporary && (left == local || right == local)) =>
-            {
-              Some(local)
-            }
-            _ => None,
-          };
-          let operand = |slot| {
-            if ((initializes_result || matches!(layout, Some(FieldArithmetic::ResultLocal)))
-              && slot == a)
-              || reassigned == Some(slot)
-            {
-              Expr::RetainedLocal(slot)
-            } else {
-              retain_local_operand(slot, a)
-            }
-          };
-          assign(Expr::Binary(
-            ["+", "-", "*", "/", "%", "^"][op - 12],
-            Box::new(operand(b)),
-            Box::new(operand(c)),
-            matches!(layout, Some(FieldArithmetic::Temporaries)).then_some(a),
-          ))
-        }
-        18..=20 => {
-          let mut operator = [UnaryOp::Minus, UnaryOp::Not, UnaryOp::Length][op - 18];
-          if operator == UnaryOp::Not && self.optimization == OptimizationLevel::Roundtrip {
-            operator = UnaryOp::MaterializedNot;
-          }
-          assign(Expr::Unary(operator, Box::new(retain_local_operand(b, a))))
-        }
-        21 if c > b => {
-          let mut e = Reg(c);
-          for i in (b..c).rev() {
-            e = binary("..", Reg(i), e)
-          }
-          assign(e)
-        }
-        22 => match self.lift_jump(instruction, &bounds, &mut body, &mut offsets)? {
+        Operation::Jump => match self.lift_jump(instruction, &bounds, &mut body, &mut offsets)? {
           JumpStep::End => break,
           JumpStep::Forward(target) => {
             pc = target;
@@ -463,7 +255,7 @@ impl Lift<'_> {
           }
           JumpStep::Break => Stmt::Break,
         },
-        23..=27 => {
+        Operation::Test(_) | Operation::TestSet(_) => {
           let branch = self.lift_conditional(instruction, &bounds, &mut body, &mut offsets)?;
           let continuation = branch.continuation;
           match branch.output {
@@ -484,7 +276,10 @@ impl Lift<'_> {
           pc = continuation;
           continue;
         }
-        28..=30 | 37 => {
+        Operation::Call { .. }
+        | Operation::TailCall { .. }
+        | Operation::Return(_)
+        | Operation::Vararg(_) => {
           let step =
             self.lift_stack_operation(instruction, &bounds, &mut operands, &body, &origins)?;
           if let Some(prefix) = step.consumed_prefix {
@@ -506,25 +301,18 @@ impl Lift<'_> {
             }
           }
         }
-        35 => {
-          let Operation::Close(base) = instruction.operation else {
-            return None;
-          };
+        Operation::Close(base) => {
           let Some(close) = self.lift_local_close(pc, next, end, base, &body) else {
             pc = next;
             continue;
           };
           close
         }
-        36 => {
-          let Operation::Closure {
-            target,
-            prototype,
-            bindings,
-          } = instruction.operation
-          else {
-            return None;
-          };
+        Operation::Closure {
+          target,
+          prototype,
+          bindings,
+        } => {
           let captures = bindings
             .iter()
             .map(|binding| match binding.ok()? {
@@ -547,13 +335,17 @@ impl Lift<'_> {
             }],
           )
         }
-        _ => return None,
+        Operation::ForPrepare(_) | Operation::ForStep(_) | Operation::IteratorStep { .. } => {
+          return None
+        }
       };
       if next > end {
         return None;
       }
-      let mut stmt = self.preserve_initializer_layout(pc, end, stmt);
-      if self.optimization == OptimizationLevel::Roundtrip && matches!(op, 7..=9) {
+      let mut stmt = self.preserve_initializer_layout(&instruction, end, stmt);
+      if self.optimization == OptimizationLevel::Roundtrip
+        && matches!(operation, Operation::Store(_))
+      {
         if self
           .retain_discarded_assignment_values(pc, end, &mut body, &mut stmt)
           .is_some()
@@ -566,11 +358,24 @@ impl Lift<'_> {
       let raw_setup = (operand_setup || completed_constructor) && matches!(stmt, Stmt::Set(..));
       let raw_assignment = self.optimization == OptimizationLevel::Roundtrip && raw_setup;
       self.push_statement(&mut body, stmt, next, end);
-      if raw_assignment && matches!(op, 0 | 7..=9) {
+      if raw_assignment
+        && matches!(
+          operation,
+          Operation::Load {
+            value: RegisterValue::Copy(_),
+            ..
+          } | Operation::Store(_)
+        )
+      {
         self.recover_parallel_assignment(pc, next, end, &mut body, &mut origins);
       }
       // An inner SETLIST ends assignment setup but leaves its outer table open.
-      origins.finish_instruction(next, body.len(), raw_assignment, raw_setup || op == 34);
+      origins.finish_instruction(
+        next,
+        body.len(),
+        raw_assignment,
+        raw_setup || matches!(operation, Operation::List(_)),
+      );
       pc = next;
       if returns && self.optimization == OptimizationLevel::Roundtrip {
         let terminal_end = pc;

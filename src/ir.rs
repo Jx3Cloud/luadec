@@ -6,6 +6,7 @@ pub(crate) mod compare;
 mod constructors;
 pub(crate) mod flow;
 mod guards;
+mod linear;
 mod local_layout;
 mod loops;
 mod names;

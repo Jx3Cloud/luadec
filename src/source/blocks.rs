@@ -1,7 +1,8 @@
 //! Emit the register-based Lua fallback from lifted bytecode blocks.
 use super::{identifier, lua_literal, TextEncoding};
 use crate::bytecode::{
-  Arity, BlockInstruction, Capture, Exit, InstructionGraph, ListBatch, Operation, Values,
+  Arity, BlockInstruction, Capture, Exit, InstructionGraph, ListBatch, Operand, Operation,
+  RegisterValue, Store, Test, Unary, Values,
 };
 use crate::func::{Constant, Function, Layout};
 use crate::listing::quoted;
@@ -48,12 +49,11 @@ impl BlockRenderer<'_> {
       .with_context(|| format!("unknown constant K{index} in {}", self.id))
   }
 
-  fn operand(&self, operand: usize) -> Result<String> {
-    Ok(if operand < 256 {
-      format!("r[{operand}]")
-    } else {
-      self.constant(operand - 256)?.into()
-    })
+  fn operand(&self, operand: Operand) -> Result<String> {
+    match operand {
+      Operand::Register(register) => Ok(format!("r[{register}]")),
+      Operand::Constant(index) => Ok(self.constant(index)?.into()),
+    }
   }
 
   fn global(&self, i: usize) -> Result<String> {
@@ -85,22 +85,63 @@ impl BlockRenderer<'_> {
     })
   }
 
-  fn field(&self, base: usize, key: usize) -> Result<String> {
-    if let Some(Constant::String(s)) = key
-      .checked_sub(256)
-      .and_then(|k| self.function.constants.get(k))
-    {
-      if let Some(name) = identifier(s) {
-        return Ok(format!("r[{base}].{name}"));
+  fn field(&self, base: usize, key: Operand) -> Result<String> {
+    if let Operand::Constant(index) = key {
+      if let Some(Constant::String(name)) = self.function.constants.get(index) {
+        if let Some(name) = identifier(name) {
+          return Ok(format!("r[{base}].{name}"));
+        }
       }
     }
     Ok(format!("r[{base}][{}]", self.operand(key)?))
   }
 
+  fn register_value(&self, value: RegisterValue) -> Result<String> {
+    Ok(match value {
+      RegisterValue::Copy(source) => format!("r[{source}]"),
+      RegisterValue::Constant(index) => self.constant(index)?.into(),
+      RegisterValue::Boolean(value) => value.to_string(),
+      RegisterValue::Upvalue(index) => format!("H.get(s.up[{index}])"),
+      RegisterValue::Global(index) => self.global(index)?,
+      RegisterValue::Field { table, key } => self.field(table, key)?,
+      RegisterValue::Arithmetic {
+        operator,
+        left,
+        right,
+      } => format!(
+        "{} {} {}",
+        self.operand(left)?,
+        operator.symbol(),
+        self.operand(right)?
+      ),
+      RegisterValue::Unary { operator, register } => {
+        let prefix = match operator {
+          Unary::Minus => "-",
+          Unary::Not => "not ",
+          Unary::Length => "#",
+        };
+        format!("{prefix}r[{register}]")
+      }
+      RegisterValue::Concat { first, last } => (first..=last)
+        .map(|register| format!("r[{register}]"))
+        .collect::<Vec<_>>()
+        .join(" .. "),
+    })
+  }
+
+  fn store(&self, store: Store) -> Result<String> {
+    Ok(match store {
+      Store::Global { name, source } => format!("{} = r[{source}]", self.global(name)?),
+      Store::Upvalue { index, source } => format!("H.set(s.up[{index}], r[{source}])"),
+      Store::Field { table, key, value } => {
+        format!("{} = {}", self.field(table, key)?, self.operand(value)?)
+      }
+    })
+  }
+
   fn operation(&self, instruction: BlockInstruction<'_>) -> Result<String> {
     let id = self.id;
     let pc = instruction.pc;
-    let (_, a, b, c, bx) = instruction.operands;
     let dest = || {
       instruction
         .exit
@@ -118,76 +159,78 @@ impl BlockRenderer<'_> {
       format!("if {pred} then return {yes} else return {no} end")
     };
     Ok(match instruction.operation {
-      Operation::Instruction(op) => match op {
-        0 => format!("r[{a}] = r[{b}]"),
-        1 => format!("r[{a}] = {}", self.constant(bx)?),
-        2 => {
-          let assign = format!("r[{a}] = {}", b != 0);
-          if let Exit::Jump(target) = instruction.exit {
-            format!("{assign}\n    return {target}")
-          } else {
-            assign
+      Operation::Load { destination, value } => {
+        let assign = format!("r[{destination}] = {}", self.register_value(value)?);
+        match instruction.exit {
+          Exit::Jump(target) => format!("{assign}\n    return {target}"),
+          _ => assign,
+        }
+      }
+      Operation::Clear { first, last } => format!("for i = {first}, {last} do r[i] = nil end"),
+      Operation::Store(store) => self.store(store)?,
+      Operation::Method {
+        destination,
+        receiver,
+        key,
+      } => {
+        let method = self.field(receiver, key)?;
+        format!(
+          "r[{}], r[{destination}] = r[{receiver}], {method}",
+          destination + 1
+        )
+      }
+      Operation::Jump => format!("return {}", dest()?),
+      Operation::Test(test) => {
+        let (taken, skipped) = branch()?;
+        match test {
+          Test::Compare {
+            operator,
+            left,
+            right,
+            sense,
+          } => {
+            let pred = format!(
+              "{} {} {}",
+              self.operand(left)?,
+              operator.symbol(),
+              self.operand(right)?
+            );
+            let (yes, no) = if sense == 0 {
+              (skipped, taken)
+            } else {
+              (taken, skipped)
+            };
+            choose(pred, yes, no)
+          }
+          Test::Truth {
+            register,
+            jump_on_truthy,
+          } => {
+            let prefix = if jump_on_truthy { "" } else { "not " };
+            choose(format!("{prefix}r[{register}]"), taken, skipped)
           }
         }
-        3 => format!("for i = {a}, {b} do r[i] = nil end"),
-        4 => format!("r[{a}] = H.get(s.up[{b}])"),
-        5 => format!("r[{a}] = {}", self.global(bx)?),
-        6 => format!("r[{a}] = {}", self.field(b, c)?),
-        7 => format!("{} = r[{a}]", self.global(bx)?),
-        8 => format!("H.set(s.up[{b}], r[{a}])"),
-        9 => format!("{} = {}", self.field(a, b)?, self.operand(c)?),
-        11 => format!("r[{}], r[{a}] = r[{b}], {}", a + 1, self.field(b, c)?),
-        12..=17 => format!(
-          "r[{a}] = {} {} {}",
-          self.operand(b)?,
-          ["+", "-", "*", "/", "%", "^"][op - 12],
-          self.operand(c)?
-        ),
-        18..=20 => format!("r[{a}] = {}r[{b}]", ["-", "not ", "#"][op - 18]),
-        21 => format!(
-          "r[{a}] = {}",
-          (b..=c)
-            .map(|i| format!("r[{i}]"))
-            .collect::<Vec<_>>()
-            .join(" .. ")
-        ),
-        22 | 32 => {
-          let target = dest()?;
-          if op == 22 {
-            format!("return {target}")
-          } else {
-            format!("for i = {a}, {} do r[i] = H.assert(H.tonumber(r[i]), \"numeric for operand\") end\n    r[{a}] = r[{a}] - r[{}]\n    return {target}",a+2,a+2)
-          }
-        }
-        23..=25 => {
-          let pred = format!(
-            "{} {} {}",
-            self.operand(b)?,
-            ["==", "<", "<="][op - 23],
-            self.operand(c)?
-          );
-          let (taken, skipped) = branch()?;
-          let (yes, no) = if a == 0 {
-            (skipped, taken)
-          } else {
-            (taken, skipped)
-          };
-          choose(pred, yes, no)
-        }
-        26 => {
-          let pred = format!("{}r[{a}]", if c == 0 { "not " } else { "" });
-          let (taken, skipped) = branch()?;
-          choose(pred, taken, skipped)
-        }
-        31 => {
-          format!("local step = r[{}]\n    local index = r[{a}] + step\n    if (step > 0 and index <= r[{}]) or (step <= 0 and index >= r[{}]) then\n      r[{a}], r[{}] = index, index\n      return {}\n    end\n    return {}",a+2,a+1,a+1,a+3,dest()?,branch()?.1)
-        }
-        33 => {
-          let (taken, skipped) = branch()?;
-          format!("H.results(s, {}, {c}, r[{a}](r[{}], r[{}]))\n    if r[{}] ~= nil then r[{}] = r[{}] return {} end\n    return {}",a+3,a+1,a+2,a+3,a+2,a+3,taken,skipped)
-        }
-        _ => bail!("unknown instruction at {id}:{pc}"),
-      },
+      }
+      Operation::ForPrepare(base) => {
+        let step = base + 2;
+        let target = dest()?;
+        format!("for i = {base}, {step} do r[i] = H.assert(H.tonumber(r[i]), \"numeric for operand\") end\n    r[{base}] = r[{base}] - r[{step}]\n    return {target}")
+      }
+      Operation::ForStep(base) => {
+        let limit = base + 1;
+        let step = base + 2;
+        let variable = base + 3;
+        let taken = dest()?;
+        let (_, skipped) = branch()?;
+        format!("local step = r[{step}]\n    local index = r[{base}] + step\n    if (step > 0 and index <= r[{limit}]) or (step <= 0 and index >= r[{limit}]) then\n      r[{base}], r[{variable}] = index, index\n      return {taken}\n    end\n    return {skipped}")
+      }
+      Operation::IteratorStep { base, results } => {
+        let state = base + 1;
+        let control = base + 2;
+        let first = base + 3;
+        let (taken, skipped) = branch()?;
+        format!("H.results(s, {first}, {results}, r[{base}](r[{state}], r[{control}]))\n    if r[{first}] ~= nil then r[{control}] = r[{first}] return {taken} end\n    return {skipped}")
+      }
       Operation::NewTable { target, .. } => format!("r[{target}] = {{}}"),
       Operation::TestSet(test) => {
         let (taken, skipped) = branch()?;

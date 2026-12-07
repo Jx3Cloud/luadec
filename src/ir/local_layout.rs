@@ -1,5 +1,6 @@
 //! Preserve local allocation evidence carried by literal initializers.
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt};
+use crate::bytecode::{BlockInstruction, Exit, Operation, RegisterValue};
 use crate::registers::{slot, Registers};
 use crate::source::OptimizationLevel;
 
@@ -10,11 +11,16 @@ enum InitializerLayout {
 }
 
 impl Lift<'_> {
-  pub(super) fn preserve_initializer_layout(&self, pc: usize, end: usize, statement: Stmt) -> Stmt {
+  pub(super) fn preserve_initializer_layout(
+    &self,
+    instruction: &BlockInstruction<'_>,
+    end: usize,
+    statement: Stmt,
+  ) -> Stmt {
     if self.optimization != OptimizationLevel::Roundtrip {
       return statement;
     }
-    match self.initializer_layout(pc, end) {
+    match self.initializer_layout(instruction, end) {
       InitializerLayout::Ordinary => statement,
       InitializerLayout::EndBeforeReuse(register) => {
         Stmt::Locals(slot(register), vec![statement], LocalScopeEnd::BeforeReuse)
@@ -29,11 +35,20 @@ impl Lift<'_> {
     }
   }
 
-  fn initializer_layout(&self, pc: usize, end: usize) -> InitializerLayout {
-    let Some((op, base, last, skip, _)) = self.ins(pc) else {
-      return InitializerLayout::Ordinary;
+  fn initializer_layout(
+    &self,
+    instruction: &BlockInstruction<'_>,
+    end: usize,
+  ) -> InitializerLayout {
+    let (base, scalar, nil_end) = match instruction.operation {
+      Operation::Load {
+        destination,
+        value: RegisterValue::Constant(_) | RegisterValue::Boolean(_),
+      } if instruction.exit == Exit::Next => (destination, true, None),
+      Operation::Clear { first, last } => (first, first == last, Some(last)),
+      _ => return InitializerLayout::Ordinary,
     };
-    let scalar = op == 1 || op == 2 && skip == 0 || op == 3 && base == last;
+    let pc = instruction.pc;
     if scalar {
       if self.releases_literal_slot(pc, end, base) {
         return InitializerLayout::EndBeforeReuse(base);
@@ -42,7 +57,7 @@ impl Lift<'_> {
         return InitializerLayout::RetainValue;
       }
     }
-    if op == 3 && self.nil_initializer_reserves_slots(pc, end, base, last) {
+    if nil_end.is_some_and(|last| self.nil_initializer_reserves_slots(pc, end, base, last)) {
       return InitializerLayout::RetainValue;
     }
     InitializerLayout::Ordinary

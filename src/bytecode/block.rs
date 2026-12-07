@@ -60,11 +60,26 @@ impl ListBatch {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Operation<'a> {
-  Instruction(usize),
+  Load {
+    destination: usize,
+    value: RegisterValue,
+  },
+  Clear {
+    first: usize,
+    last: usize,
+  },
+  Store(Store),
+  Method {
+    destination: usize,
+    receiver: usize,
+    key: Operand,
+  },
   NewTable {
     target: usize,
     record_capacity: u64,
   },
+  Jump,
+  Test(Test),
   TestSet(TestSet),
   Call {
     callee: usize,
@@ -76,6 +91,12 @@ pub(crate) enum Operation<'a> {
     arguments: Values,
   },
   Return(Values),
+  ForStep(usize),
+  ForPrepare(usize),
+  IteratorStep {
+    base: usize,
+    results: usize,
+  },
   List(ListBatch),
   Close(usize),
   Closure {
@@ -84,6 +105,140 @@ pub(crate) enum Operation<'a> {
     bindings: ClosureBindings<'a>,
   },
   Vararg(Values),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Operand {
+  Register(usize),
+  Constant(usize),
+}
+
+impl Operand {
+  fn decode(encoded: usize) -> Self {
+    match encoded.checked_sub(256) {
+      Some(index) => Self::Constant(index),
+      None => Self::Register(encoded),
+    }
+  }
+
+  // Bytecode layout recognizers still compare nearby encoded operands.
+  pub fn encoded(self) -> usize {
+    match self {
+      Self::Register(register) => register,
+      Self::Constant(index) => 256 + index,
+    }
+  }
+
+  pub fn constant(self) -> Option<usize> {
+    match self {
+      Self::Constant(index) => Some(index),
+      Self::Register(_) => None,
+    }
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arithmetic {
+  Add,
+  Subtract,
+  Multiply,
+  Divide,
+  Modulo,
+  Power,
+}
+
+impl Arithmetic {
+  pub fn symbol(self) -> &'static str {
+    match self {
+      Self::Add => "+",
+      Self::Subtract => "-",
+      Self::Multiply => "*",
+      Self::Divide => "/",
+      Self::Modulo => "%",
+      Self::Power => "^",
+    }
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unary {
+  Minus,
+  Not,
+  Length,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegisterValue {
+  Copy(usize),
+  Constant(usize),
+  Boolean(bool),
+  Upvalue(usize),
+  Global(usize),
+  Field {
+    table: usize,
+    key: Operand,
+  },
+  Arithmetic {
+    operator: Arithmetic,
+    left: Operand,
+    right: Operand,
+  },
+  Unary {
+    operator: Unary,
+    register: usize,
+  },
+  Concat {
+    first: usize,
+    last: usize,
+  },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Store {
+  Global {
+    name: usize,
+    source: usize,
+  },
+  Upvalue {
+    index: usize,
+    source: usize,
+  },
+  Field {
+    table: usize,
+    key: Operand,
+    value: Operand,
+  },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Comparison {
+  Equal,
+  Less,
+  LessEqual,
+}
+
+impl Comparison {
+  pub fn symbol(self) -> &'static str {
+    match self {
+      Self::Equal => "==",
+      Self::Less => "<",
+      Self::LessEqual => "<=",
+    }
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Test {
+  Compare {
+    operator: Comparison,
+    left: Operand,
+    right: Operand,
+    sense: usize,
+  },
+  Truth {
+    register: usize,
+    jump_on_truthy: bool,
+  },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +352,7 @@ impl Exit {
   }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct BlockInstruction<'a> {
   pub pc: usize,
   pub end: usize,
@@ -256,7 +412,35 @@ impl<'a> InstructionGraph<'a> {
       first: a + 1,
       count: Arity::biased(b),
     };
+    let load = |value| Operation::Load {
+      destination: a,
+      value,
+    };
+    let rk = Operand::decode;
     let operation = match op {
+      0 => load(RegisterValue::Copy(b)),
+      1 => load(RegisterValue::Constant(bx)),
+      2 => load(RegisterValue::Boolean(b != 0)),
+      3 => Operation::Clear { first: a, last: b },
+      4 => load(RegisterValue::Upvalue(b)),
+      5 => load(RegisterValue::Global(bx)),
+      6 => load(RegisterValue::Field {
+        table: b,
+        key: rk(c),
+      }),
+      7 => Operation::Store(Store::Global {
+        name: bx,
+        source: a,
+      }),
+      8 => Operation::Store(Store::Upvalue {
+        index: b,
+        source: a,
+      }),
+      9 => Operation::Store(Store::Field {
+        table: a,
+        key: rk(b),
+        value: rk(c),
+      }),
       10 => Operation::NewTable {
         target: a,
         // NEWTABLE's C operand uses Lua's floating-byte size encoding.
@@ -265,6 +449,39 @@ impl<'a> InstructionGraph<'a> {
           exponent => (1u64 << (exponent - 1)).saturating_mul((8 + (c & 7)) as u64),
         },
       },
+      11 => Operation::Method {
+        destination: a,
+        receiver: b,
+        key: rk(c),
+      },
+      12..=17 => load(RegisterValue::Arithmetic {
+        operator: [
+          Arithmetic::Add,
+          Arithmetic::Subtract,
+          Arithmetic::Multiply,
+          Arithmetic::Divide,
+          Arithmetic::Modulo,
+          Arithmetic::Power,
+        ][op - 12],
+        left: rk(b),
+        right: rk(c),
+      }),
+      18..=20 => load(RegisterValue::Unary {
+        operator: [Unary::Minus, Unary::Not, Unary::Length][op - 18],
+        register: b,
+      }),
+      21 => load(RegisterValue::Concat { first: b, last: c }),
+      22 => Operation::Jump,
+      23..=25 => Operation::Test(Test::Compare {
+        operator: [Comparison::Equal, Comparison::Less, Comparison::LessEqual][op - 23],
+        left: rk(b),
+        right: rk(c),
+        sense: a,
+      }),
+      26 => Operation::Test(Test::Truth {
+        register: a,
+        jump_on_truthy: c != 0,
+      }),
       27 => Operation::TestSet(decode_test_set(operands).ok_or("invalid TESTSET")?),
       28 => Operation::Call {
         callee: a,
@@ -279,6 +496,12 @@ impl<'a> InstructionGraph<'a> {
         first: a,
         count: Arity::biased(b),
       }),
+      31 => Operation::ForStep(a),
+      32 => Operation::ForPrepare(a),
+      33 => Operation::IteratorStep {
+        base: a,
+        results: c,
+      },
       34 => Operation::List(ListBatch {
         table: a,
         block: if c == 0 {
@@ -301,7 +524,7 @@ impl<'a> InstructionGraph<'a> {
         first: a,
         count: Arity::biased(b),
       }),
-      _ => Operation::Instruction(op),
+      _ => return Err("unknown instruction"),
     };
     let [first, second] = instruction.flow.successors;
     let target =
