@@ -1,6 +1,6 @@
 //! Partition decoded instructions into ordered blocks and standalone transfers.
 
-use super::super::Lift;
+use super::super::{local_layout::AnalyzeIteratorLocals, Lift};
 use crate::bytecode::{BlockInstruction, Exit, Operation};
 use crate::pass::Analyze;
 
@@ -9,6 +9,7 @@ pub(super) struct ScheduledInstruction<'code> {
   pub instruction: BlockInstruction<'code>,
   pub structured_operands: bool,
   pub operand_setup: bool,
+  pub iterator_continuation: Option<usize>,
 }
 
 pub(super) enum Group<'code> {
@@ -46,6 +47,7 @@ impl<'code> Analyze<&Lift<'code>> for AnalyzeLoweringSchedule {
 
   fn analyze(&self, lift: &Lift<'code>) -> Self::Facts {
     let starts = lift.graph.block_boundaries();
+    let iterator_locals = AnalyzeIteratorLocals.analyze((lift, &starts));
     let heads = lift.loop_headers();
     let mut groups = Vec::new();
     let mut positions = vec![None; lift.f.code.len()];
@@ -57,6 +59,7 @@ impl<'code> Analyze<&Lift<'code>> for AnalyzeLoweringSchedule {
       let entry = ScheduledInstruction {
         instruction,
         structured_operands: instruction.has_structured_operands(lift.f),
+        iterator_continuation: iterator_locals.get(&pc).copied(),
         operand_setup: matches!(
           instruction.operation,
           Operation::Load { .. }

@@ -4,11 +4,86 @@ use crate::bytecode::{BlockInstruction, Exit, Operation, RegisterValue, Test};
 use crate::pass::{Analyze, Transform};
 use crate::registers::{slot, Registers};
 use crate::source::OptimizationLevel;
+use crate::structure::{IteratorRegion, LoopRegion};
+use std::collections::{BTreeMap, BTreeSet};
 
 enum InitializerLayout {
   Ordinary,
   RetainValue,
   EndBeforeReuse(usize),
+}
+
+pub(super) struct AnalyzeIteratorLocals;
+
+impl Analyze<(&Lift<'_>, &BTreeSet<usize>)> for AnalyzeIteratorLocals {
+  // Literal instruction to the continuation of the loop that needs its slot.
+  type Facts = BTreeMap<usize, usize>;
+
+  fn analyze(&self, (lift, block_starts): (&Lift<'_>, &BTreeSet<usize>)) -> Self::Facts {
+    if lift.optimization != OptimizationLevel::Roundtrip {
+      return BTreeMap::new();
+    }
+    lift
+      .loop_regions
+      .values()
+      .flatten()
+      .filter_map(|region| {
+        let LoopRegion::Iterator(iterator) = region else {
+          return None;
+        };
+        let start = *block_starts.range(..=iterator.entry).next_back()?;
+        let initializer = literal_below_iterator(lift, iterator, start)?;
+        Some((initializer, iterator.continuation))
+      })
+      .collect()
+  }
+}
+
+fn literal_below_iterator(
+  lift: &Lift<'_>,
+  iterator: &IteratorRegion,
+  start: usize,
+) -> Option<usize> {
+  // Lua starts the control frame at the first slot above its active locals.
+  // Track the scalar write to the slot immediately below it across the
+  // straight-line instructions that can share the iterator's entry block.
+  let register = iterator.base.checked_sub(1)?;
+  let incoming = usize::from(lift.f.signature[1]) + usize::from(lift.f.signature[2] & 4 != 0);
+  if register < incoming {
+    return None;
+  }
+  let mut initializer = None;
+  let mut pc = start;
+  while pc < iterator.entry {
+    let instruction = lift.graph.lift(pc).ok()?;
+    let flow = lift.graph.at(pc)?.flow;
+    let [Some((next, writes)), None] = flow.successors else {
+      return None;
+    };
+    if instruction.exit != Exit::Next || next > iterator.entry {
+      return None;
+    }
+    match instruction.operation {
+      Operation::Load {
+        destination,
+        value: RegisterValue::Constant(_) | RegisterValue::Boolean(_),
+      } if destination == register => initializer = Some(pc),
+      Operation::Clear { first, last } if first == register && last == register => {
+        initializer = Some(pc);
+      }
+      Operation::Close(base) if base <= register => initializer = None,
+      operation
+        if flow.reads.contains(register)
+          || writes.contains(register)
+          || operation.open_result().is_some_and(|base| base <= register) =>
+      {
+        initializer = None;
+      }
+      _ => {}
+    }
+    pc = next;
+  }
+  initializer
 }
 
 pub(super) struct AnalyzeGuardLocal {
@@ -78,12 +153,18 @@ impl Lift<'_> {
     &self,
     instruction: &BlockInstruction<'_>,
     end: usize,
+    iterator_local: bool,
     statement: Stmt,
   ) -> Stmt {
     if self.optimization != OptimizationLevel::Roundtrip {
       return statement;
     }
-    match self.initializer_layout(instruction, end) {
+    let layout = if iterator_local {
+      InitializerLayout::RetainValue
+    } else {
+      self.initializer_layout(instruction, end)
+    };
+    match layout {
       InitializerLayout::Ordinary => statement,
       InitializerLayout::EndBeforeReuse(register) => {
         Stmt::Locals(slot(register), vec![statement], LocalScopeEnd::BeforeReuse)

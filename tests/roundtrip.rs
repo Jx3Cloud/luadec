@@ -4912,6 +4912,47 @@ fn retains_an_unused_scalar_before_an_iterator() -> Result<()> {
 }
 
 #[test]
+fn retains_unused_literal_below_iterator_controls_after_a_store() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local row = setmetatable({}, {__newindex = function(_, key, value)
+      trace[#trace + 1] = key .. ':' .. value
+    end})
+    local out = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      return row
+    end})
+    assert(Summarize({{4, 7}, {}, {2}}, out) == 13)
+    local result = table.concat(trace, ',')
+    assert(result == '1,sum:0,2,sum:11,3,sum:11')
+    return result
+  "#;
+  for initializer in ["0", "nil", "false"] {
+    for (header, value) in [
+      ("k = 1, #rows[j]", "rows[j][k]"),
+      ("_, item in ipairs(rows[j])", "item"),
+    ] {
+      let sample = format!(
+        "function Summarize(rows, out)
+           local sum = 0
+           for j = 1, #rows do
+             local unused = {initializer}
+             out[j].sum = sum
+             for {header} do
+               sum = sum + {value}
+             end
+           end
+           return sum
+         end"
+      );
+      check_executable_roundtrip(&sample)?;
+      check(&sample, exercise, &["for "])?;
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn retains_a_copy_from_a_visible_iterator_to_an_outer_local() -> Result<()> {
   let sample = r#"
     function FindRecord(rows)

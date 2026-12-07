@@ -291,8 +291,15 @@ impl<'code> Transform<(GroupInput<'_, 'code>, StatementEdit<'code>)> for Publish
     let pc = instruction.instruction.pc;
     let operation = instruction.instruction.operation;
     let roundtrip = lift.optimization == OptimizationLevel::Roundtrip;
-    let mut statement =
-      lift.preserve_initializer_layout(&instruction.instruction, bounds.end, statement);
+    let iterator_local = instruction
+      .iterator_continuation
+      .is_some_and(|continuation| continuation <= bounds.end);
+    let mut statement = lift.preserve_initializer_layout(
+      &instruction.instruction,
+      bounds.end,
+      iterator_local,
+      statement,
+    );
     if roundtrip
       && matches!(operation, Operation::Store(_))
       && lift
