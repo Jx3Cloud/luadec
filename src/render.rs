@@ -1,15 +1,16 @@
 //! Render structured IR in lexical scopes. A prototype with unstructured
 //! edges shares upvalue cells with its surrounding lexical functions.
 mod assignment;
+mod conditional;
 mod continuation;
 mod fallback;
 mod guard;
 mod lifetime;
 mod operand;
+mod value;
 
-use crate::bytecode::fields;
 use crate::func::{Chunk, Constant, Layout};
-use crate::ir::{binary, global_name, invert_guard, negate, Capture, Expr, Node, Stmt, UnaryOp};
+use crate::ir::{binary, global_name, invert_guard, Capture, Expr, Node, Stmt, UnaryOp};
 use crate::registers::{range, slot, Registers};
 use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
 use anyhow::{Context, Result};
@@ -100,6 +101,12 @@ struct Materialization<'a> {
   local: bool,
 }
 
+struct RegisterFrame {
+  locals: Registers,
+  cells: Registers,
+  register_count: usize,
+}
+
 pub(crate) struct RenderChoice {
   pub site: RenderSite,
   pub prototype: String,
@@ -133,6 +140,14 @@ impl Binding {
   }
 }
 impl Scope {
+  fn register_frame(&self) -> RegisterFrame {
+    RegisterFrame {
+      locals: self.locals,
+      cells: self.cell_registers(),
+      register_count: self.regs.len(),
+    }
+  }
+
   fn cell_registers(&self) -> Registers {
     self
       .cells
@@ -239,74 +254,6 @@ fn logical_terms<'a>(value: &'a Expr, operator: &str, out: &mut Vec<&'a Expr>) {
   out.push(value);
 }
 
-fn whole_boolean(
-  value: &Expr,
-  base: usize,
-  code: &[u32],
-  consumes_result: impl Fn(u32) -> bool,
-) -> Option<Expr> {
-  fn strip(value: &Expr, changed: &mut bool) -> Expr {
-    match value {
-      Expr::Binary(op @ ("and" | "or"), left, right, _) => {
-        binary(op, strip(left, changed), strip(right, changed))
-      }
-      Expr::Unary(UnaryOp::Not | UnaryOp::MaterializedNot, inner) => match inner.as_ref() {
-        Expr::Unary(UnaryOp::Not | UnaryOp::MaterializedNot, operand) => {
-          *changed = true;
-          operand.as_ref().clone()
-        }
-        _ => value.clone(),
-      },
-      _ => value.clone(),
-    }
-  }
-
-  // Lua can leave the final operand's two NOTs before the short-circuit
-  // boolean loads. Rebuild that source form when all outcomes are booleans.
-  if !matches!(value, Expr::Binary("and" | "or", ..))
-    || !value.is_boolean()
-    || !code.windows(6).any(|words| {
-      matches!(fields(words[0]), (19, intermediate, ..)
-        if matches!(fields(words[1]), (19, result, from, ..)
-          if intermediate == from && result == base))
-        && words[2] & 63 == 22
-        && operand::boolean_result(words[3], words[4]) == Some(base)
-        && consumes_result(words[5])
-    })
-  {
-    return None;
-  }
-  let mut changed = false;
-  let inner = strip(value, &mut changed);
-  // Each and/or edge only tests truthiness. One outer conversion preserves
-  // both the short-circuit order and the strict boolean result.
-  let result = Expr::Unary(
-    UnaryOp::Not,
-    Box::new(Expr::Unary(UnaryOp::Not, Box::new(inner))),
-  );
-  (changed && fits_expression(&result)).then_some(result)
-}
-
-fn boolean_call_argument(call: &Expr, code: &[u32]) -> Option<Expr> {
-  let (arguments, base, first_arg) = match call {
-    Expr::Call(_, args, base) => (args, *base, *base + 1),
-    Expr::Method(_, _, args, base) => (args, *base, *base + 2),
-    _ => return None,
-  };
-  let (last, earlier) = arguments.split_last()?;
-  let argument = first_arg + earlier.len();
-  let boolean = whole_boolean(last, argument, code, |word| {
-    matches!(fields(word), (28, callee, count, ..)
-      if callee == base && callee + count == argument + 1)
-  })?;
-  let args = earlier.iter().cloned().chain([boolean]).collect();
-  Some(match call {
-    Expr::Call(callee, _, _) => Expr::Call(callee.clone(), args, base),
-    Expr::Method(receiver, name, _, _) => Expr::Method(receiver.clone(), name.clone(), args, base),
-    _ => unreachable!(),
-  })
-}
-
 fn guarded_assignment(stmt: &Stmt) -> Option<(usize, &'static str, &Expr, bool)> {
   use Expr::{Binary, Reg, RetainedLocal, Unary};
   match stmt {
@@ -341,40 +288,6 @@ fn guarded_assignment(stmt: &Stmt) -> Option<(usize, &'static str, &Expr, bool)>
     }
     _ => None,
   }
-}
-
-fn return_local_write(code: &[u32], dst: usize, value: &Expr) -> bool {
-  if matches!(value, Expr::Binary(..)) && value.is_boolean() {
-    return code.windows(3).any(|words| {
-      operand::boolean_result(words[0], words[1]) == Some(dst)
-        && matches!(fields(words[2]), (30, slot, 2, ..) if slot == dst)
-    });
-  }
-  if !matches!(
-    value,
-    Expr::Reg(_)
-      | Expr::RetainedLocal(_)
-      | Expr::K(_)
-      | Expr::Bool(_)
-      | Expr::Nil
-      | Expr::PaddedNil
-  ) {
-    return false;
-  }
-  code.windows(2).any(|words| {
-    if !matches!(fields(words[1]), (30, slot, 2, _, _) if slot == dst) {
-      return false;
-    }
-    match (fields(words[0]), value) {
-      ((0, to, from, _, _), Expr::Reg(r) | Expr::RetainedLocal(r)) => {
-        to == dst && from == *r && to != from
-      }
-      ((1, to, _, _, k), Expr::K(index)) => to == dst && k == *index,
-      ((2, to, bit, 0, _), Expr::Bool(value)) => to == dst && bit == usize::from(*value),
-      ((3, to, end, _, _), Expr::Nil | Expr::PaddedNil) => to == dst && end == dst,
-      _ => false,
-    }
-  })
 }
 
 fn arithmetic_opcode(op: &str) -> Option<usize> {
@@ -424,101 +337,6 @@ fn first_call_slot(body: &[Stmt]) -> Option<usize> {
       }
       Stmt::Empty => {}
       _ => break,
-    }
-  }
-  None
-}
-
-fn shared_guard(stmt: &Stmt) -> Option<(Expr, &[Stmt], &[Stmt])> {
-  let Stmt::If(test, yes, no) = stmt else {
-    return None;
-  };
-  // Follow the path that bypasses the repeated block. Combining the
-  // tests preserves their order and evaluates each test at most once.
-  for (positive, mut next, shared) in [
-    (true, yes.as_slice(), no.as_slice()),
-    (false, no.as_slice(), yes.as_slice()),
-  ] {
-    if !matches!(next, [Stmt::If(..)]) {
-      continue;
-    }
-    let mut merged = false;
-    let mut condition = if positive {
-      test.clone()
-    } else {
-      invert_guard(test.clone())
-    };
-    while let [Stmt::If(test, yes, no)] = next {
-      let test = if no == shared {
-        next = yes;
-        test.clone()
-      } else if yes == shared {
-        next = no;
-        invert_guard(test.clone())
-      } else {
-        break;
-      };
-      condition = binary("and", condition, test);
-      merged = true;
-    }
-    if merged {
-      return Some(if next.is_empty() {
-        (invert_guard(condition), shared, next)
-      } else {
-        (condition, next, shared)
-      });
-    }
-  }
-  None
-}
-
-fn shared_branch_value(stmt: &Stmt) -> Option<(usize, Expr)> {
-  fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
-    let [Stmt::Set(targets, values)] = arm else {
-      return None;
-    };
-    let ([Expr::Reg(dst) | Expr::RetainedLocal(dst)], [value]) =
-      (targets.as_slice(), values.as_slice())
-    else {
-      return None;
-    };
-    Some((*dst, value))
-  }
-  let Stmt::If(test, yes, no) = stmt else {
-    return None;
-  };
-  let (dst, yes) = assignment(yes)?;
-  let (other, no) = assignment(no)?;
-  if dst != other {
-    return None;
-  }
-  // A shared fallback can be reached directly or after evaluating a
-  // prefix of the other arm. Keep that prefix short-circuited by the test.
-  for (positive, extended, shared) in [(true, yes, no), (false, no, yes)] {
-    let Expr::Binary(operator @ ("or" | "and"), ..) = extended else {
-      continue;
-    };
-    let mut whole = Vec::new();
-    let mut suffix = Vec::new();
-    logical_terms(extended, operator, &mut whole);
-    logical_terms(shared, operator, &mut suffix);
-    if let Some((head, rest)) = whole
-      .strip_suffix(suffix.as_slice())
-      .and_then(<[_]>::split_first)
-    {
-      let prefix = rest.iter().fold((*head).clone(), |left, right| {
-        binary(operator, left, (*right).clone())
-      });
-      let gate = if (*operator == "or") == positive {
-        test.clone()
-      } else {
-        negate(test.clone())
-      };
-      let op = if *operator == "or" { "and" } else { "or" };
-      return Some((
-        dst,
-        binary(operator, binary(op, gate, prefix), shared.clone()),
-      ));
     }
   }
   None
@@ -1058,7 +876,7 @@ impl Render<'_> {
     if self.choices.is_none() || occupied.contains(*ret) {
       return Ok(false);
     }
-    if let Some((dst, value)) = shared_branch_value(branch) {
+    if let Some((dst, value)) = conditional::shared_branch_value(branch) {
       if dst == *ret
         && self
           .choose(branch, LayoutChoice::ShortcutReturn, id)
@@ -1089,7 +907,7 @@ impl Render<'_> {
     {
       return Ok(false);
     }
-    let Some((test, yes @ [Stmt::Return { .. }], [])) = shared_guard(guard) else {
+    let Some((test, yes @ [Stmt::Return { .. }], [])) = conditional::shared_guard(guard) else {
       return Ok(false);
     };
     if self
@@ -1638,19 +1456,53 @@ impl Render<'_> {
     Ok(())
   }
 
-  fn render_guard_local(
+  fn write_conditional(
     &mut self,
     stmt: &Stmt,
     n: &Node,
     s: &Scope,
     id: &str,
     level: usize,
-  ) -> Result<bool> {
-    let Some(plan) = guard::local_guard(stmt, n, s.locals, s.regs.len(), |choice| {
-      self.choose(stmt, choice, id).is_some()
-    }) else {
-      return Ok(false);
+  ) -> Result<()> {
+    use conditional::Plan;
+    let plan = if self.choices.is_some() {
+      conditional::plan(stmt, n, s.locals, s.regs.len(), |choice| {
+        self.choose(stmt, choice, id).is_some()
+      })
+    } else {
+      None
     };
+    match plan {
+      Some(Plan::LocalGuard(guard)) => self.write_local_guard(guard, n, s, id, level),
+      Some(Plan::SharedContinuation {
+        shared,
+        explicit_exit,
+      }) => self.write_shared_continuation(shared, explicit_exit, n, s, id, level),
+      Some(Plan::Arms { arms, otherwise }) => {
+        let arms = arms.iter().map(|(test, body)| (test.as_ref(), *body));
+        self.write_if(arms, otherwise, n, s, id, level)
+      }
+      Some(Plan::Value { target, value }) => {
+        let value = self.expr(&value, n, s, id, level)?;
+        let target = s.register(target)?.read();
+        self.line(level, &format!("{target} = {value}"));
+        Ok(())
+      }
+      None => {
+        let (arms, tail) = branch_arms(stmt);
+        self.write_if(arms.into_iter(), tail, n, s, id, level)
+      }
+    }
+  }
+
+  fn write_local_guard(
+    &mut self,
+    plan: guard::LocalGuard<'_>,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<()> {
     let nested_else = !plan.earlier_arms.is_empty();
     let level = if nested_else {
       self.write_if_arms(plan.earlier_arms.into_iter(), true, n, s, id, level)?;
@@ -1684,7 +1536,7 @@ impl Render<'_> {
     if nested_else {
       self.line(level - 1, "end");
     }
-    Ok(true)
+    Ok(())
   }
 
   // A selected guard renders this statement, and can also render the
@@ -1895,49 +1747,15 @@ impl Render<'_> {
     self.branch(local_tail, n, &scope, id, level)
   }
 
-  fn render_shared_continuation(
+  fn write_shared_continuation(
     &mut self,
-    stmt: &Stmt,
+    shared: continuation::SharedContinuation<'_>,
+    explicit_exit: bool,
     n: &Node,
     s: &Scope,
     id: &str,
     level: usize,
-  ) -> Result<bool> {
-    let Some(shared) = continuation::find(stmt, n.captured) else {
-      return Ok(false);
-    };
-    if shared.local_guards == 1 && shared.local_tail.is_empty() {
-      let (guard, setup) = shared.arms[shared.setup_arm];
-      if let [nested] = setup {
-        if let Some(&(test, branch)) = branch_arms(nested).0.first() {
-          if self
-            .choose(stmt, LayoutChoice::SharedContinuationGuard, id)
-            .is_some()
-          {
-            let condition = binary("and", guard.clone(), test.clone());
-            let arms = shared.arms.into_iter().enumerate().map(|(index, arm)| {
-              if index == shared.setup_arm {
-                (&condition, branch)
-              } else {
-                arm
-              }
-            });
-            self.write_if(arms, shared.otherwise, n, s, id, level)?;
-            return Ok(true);
-          }
-        }
-      }
-    }
-    let explicit_exit = self
-      .choose(stmt, LayoutChoice::SharedContinuation(true), id)
-      .is_some();
-    let implicit_exit = continuation::empty(shared.otherwise)
-      && self
-        .choose(stmt, LayoutChoice::SharedContinuation(false), id)
-        .is_some();
-    if !explicit_exit && !implicit_exit {
-      return Ok(false);
-    }
+  ) -> Result<()> {
     // Each successful arm skips the rest of the tests. Branch-local setup
     // can still fall through to the single copy of the shared continuation.
     self.line(level, "repeat");
@@ -1970,7 +1788,7 @@ impl Render<'_> {
     }
     self.branch(shared.otherwise, n, s, id, inner)?;
     self.line(level, "until true");
-    Ok(true)
+    Ok(())
   }
 
   fn render_stored_operand(
@@ -2089,70 +1907,49 @@ impl Render<'_> {
     Ok(())
   }
 
-  fn render_returned_array(
+  fn write_return_plan(
     &mut self,
-    stmt: &Stmt,
-    dst: usize,
-    value: &Expr,
+    plan: value::ReturnPlan<'_>,
     n: &Node,
     s: &Scope,
     id: &str,
     level: usize,
-  ) -> Result<bool> {
-    let Expr::Table { base, fields, .. } = value else {
-      return Ok(false);
-    };
-    if *base != dst || fields.is_empty() {
-      return Ok(false);
+  ) -> Result<()> {
+    match plan {
+      value::ReturnPlan::Materialized(operand) => {
+        self.write_materialized_consumer(&operand, None, n, s, id, level)?;
+      }
+      value::ReturnPlan::Array { first, fields } => {
+        let mut names = Vec::with_capacity(fields.len());
+        for (offset, (_, item)) in fields.iter().enumerate() {
+          let name = s.register(first + offset)?.read();
+          let initializer = self.expr(item, n, s, id, level)?;
+          self.line(level, &format!("local {name} = {initializer}"));
+          names.push(name);
+        }
+        self.line(level, &format!("return {{ {} }}", names.join(", ")));
+      }
+      value::ReturnPlan::Value(value) => {
+        let value = self.expr(&value, n, s, id, level)?;
+        self.line(level, &format!("return {value}"));
+      }
+      value::ReturnPlan::Local {
+        target,
+        value,
+        declare,
+      } => {
+        let prefix = if declare { "local " } else { "" };
+        let name = s.register(target)?.read();
+        let value = self.expr(value, n, s, id, level)?;
+        self.line(level, &format!("{prefix}{name} = {value}"));
+        self.line(level, &format!("return {name}"));
+      }
+      value::ReturnPlan::Values(values) => {
+        let values = self.values(&values, n, s, id, level, false)?.join(", ");
+        self.line(level, &format!("return {values}"));
+      }
     }
-    let Some(first) = operand::returned_array_base(&n.f.code, dst, fields.len()) else {
-      return Ok(false);
-    };
-    let locals = s.locals | n.cells;
-    let staged = range(first, dst);
-    if locals != Registers::below(first)
-      || n.captured & staged != Registers::EMPTY
-      || fields.iter().any(|(key, item)| {
-        key.is_some()
-          || matches!(item, Expr::Spread(_))
-          || item.reads() & !locals != Registers::EMPTY
-      })
-      || self.choose(stmt, LayoutChoice::ReturnedArray, id).is_none()
-    {
-      return Ok(false);
-    }
-    let mut names = Vec::with_capacity(fields.len());
-    for (slot, (_, item)) in (first..dst).zip(fields) {
-      let name = s.register(slot)?.read();
-      let initializer = self.expr(item, n, s, id, level)?;
-      self.line(level, &format!("local {name} = {initializer}"));
-      names.push(name);
-    }
-    self.line(level, &format!("return {{ {} }}", names.join(", ")));
-    Ok(true)
-  }
-
-  fn render_fallback_consumer(
-    &mut self,
-    stmt: &Stmt,
-    value: &Expr,
-    target: Option<&Expr>,
-    n: &Node,
-    s: &Scope,
-    id: &str,
-    level: usize,
-  ) -> Result<bool> {
-    let Some(prepared) = fallback::for_consumer(stmt, value, target, n, s.locals) else {
-      return Ok(false);
-    };
-    if self
-      .choose(stmt, LayoutChoice::MaterializeFallback(0), id)
-      .is_none()
-    {
-      return Ok(false);
-    }
-    self.write_materialized_consumer(&prepared, target, n, s, id, level)?;
-    Ok(true)
+    Ok(())
   }
 
   fn write_materialized_consumer(
@@ -2270,22 +2067,6 @@ impl Render<'_> {
     Ok(())
   }
 
-  fn false_fallback_values(&mut self, stmt: &Stmt, values: &[Expr], id: &str) -> Option<Vec<Expr>> {
-    self.choices.as_ref()?;
-    let mut alternatives = None;
-    for (index, value) in values.iter().enumerate() {
-      if let Some(value) = guard::false_fallback(value) {
-        if self
-          .choose(stmt, LayoutChoice::FalseFallback(index), id)
-          .is_some()
-        {
-          alternatives.get_or_insert_with(|| values.to_vec())[index] = value;
-        }
-      }
-    }
-    alternatives
-  }
-
   fn statement(
     &mut self,
     stmt: &Stmt,
@@ -2300,14 +2081,11 @@ impl Render<'_> {
       Stmt::Set(lhs, rhs) => {
         let local = local || s.initializes_here(stmt);
         if self.choices.is_some() {
-          let frame = assignment::Frame {
-            locals: s.locals,
-            cells: s.cell_registers(),
-            register_count: s.regs.len(),
-          };
-          if let Some(plan) = assignment::plan(stmt, lhs, rhs, n, &frame, local, |choice| {
-            self.choose(stmt, choice, id)
-          }) {
+          if let Some(plan) =
+            assignment::plan(stmt, lhs, rhs, n, &s.register_frame(), local, |choice| {
+              self.choose(stmt, choice, id)
+            })
+          {
             return self.write_assignment_plan(plan, n, s, id, d, local);
           }
         }
@@ -2349,7 +2127,11 @@ impl Render<'_> {
             return Ok(());
           }
         }
-        let alternatives = self.false_fallback_values(stmt, rhs, id);
+        let alternatives = if self.choices.is_some() {
+          value::false_fallback_values(rhs, |choice| self.choose(stmt, choice, id).is_some())
+        } else {
+          None
+        };
         let values = alternatives.as_deref().unwrap_or(rhs);
         let rhs_text = self.values(values, n, s, id, d, true)?.join(", ");
         format!(
@@ -2358,19 +2140,14 @@ impl Render<'_> {
         )
       }
       Stmt::Call { expression, .. } => {
-        if self.choices.is_some() {
-          if let Some(call) = boolean_call_argument(expression, &n.f.code) {
-            if self
-              .choose(stmt, LayoutChoice::BooleanCallArgument, id)
-              .is_some()
-            {
-              let result = self.expr(&call, n, s, id, d)?;
-              self.line(d, &result);
-              return Ok(());
-            }
-          }
-        }
-        self.expr(expression, n, s, id, d)?
+        let call = if self.choices.is_some() {
+          value::call(expression, &n.f.code, |choice| {
+            self.choose(stmt, choice, id).is_some()
+          })
+        } else {
+          None
+        };
+        self.expr(call.as_ref().unwrap_or(expression), n, s, id, d)?
       }
       Stmt::Break => "break".into(),
       Stmt::Empty => return Ok(()),
@@ -2392,53 +2169,19 @@ impl Render<'_> {
         }
         return Ok(());
       }
-      Stmt::Return { base, values: v } => {
-        if let [value] = v.as_slice() {
-          if self.choices.is_some()
-            && self.render_fallback_consumer(stmt, value, None, n, s, id, d)?
+      Stmt::Return { base, values } => {
+        if self.choices.is_some() {
+          if let Some(plan) =
+            value::returned(stmt, *base, values, n, &s.register_frame(), |choice| {
+              self.choose(stmt, choice, id).is_some()
+            })
           {
-            return Ok(());
+            return self.write_return_plan(plan, n, s, id, d);
           }
         }
-        if let (Some(dst), [value]) = (base, v.as_slice()) {
-          if self.choices.is_some() {
-            if self.render_returned_array(stmt, *dst, value, n, s, id, d)? {
-              return Ok(());
-            }
-            if let Some(coerced) = whole_boolean(
-              value,
-              *dst,
-              &n.f.code,
-              |word| matches!(fields(word), (30, result, 2, ..) if result == *dst),
-            ) {
-              if self.choose(stmt, LayoutChoice::BooleanReturn, id).is_some() {
-                let result = self.expr(&coerced, n, s, id, d)?;
-                self.line(d, &format!("return {result}"));
-                return Ok(());
-              }
-            }
-          }
-          let bound = s.locals.contains(*dst);
-          if self.choices.is_some()
-            && (bound || matches!(value, Reg(_) | RetainedLocal(_)))
-            && !n.captured.contains(*dst)
-            && !s.cells.contains_key(dst)
-            && return_local_write(&n.f.code, *dst, value)
-            && self.choose(stmt, LayoutChoice::ReturnLocal, id).is_some()
-          {
-            let declaration = if bound { "" } else { "local " };
-            let name = s.register(*dst)?.read();
-            let value = self.expr(value, n, s, id, d)?;
-            self.line(d, &format!("{declaration}{name} = {value}"));
-            self.line(d, &format!("return {name}"));
-            return Ok(());
-          }
-        }
-        if v.is_empty() {
+        if values.is_empty() {
           "return".into()
         } else {
-          let alternatives = self.false_fallback_values(stmt, v, id);
-          let values = alternatives.as_deref().unwrap_or(v);
           format!(
             "return {}",
             self.values(values, n, s, id, d, false)?.join(", ")
@@ -2454,67 +2197,7 @@ impl Render<'_> {
         )
       }
       Stmt::If(..) | Stmt::ElseIf(..) => {
-        if self.choices.is_some() {
-          if self.render_guard_local(stmt, n, s, id, d)? {
-            return Ok(());
-          }
-          if self.render_shared_continuation(stmt, n, s, id, d)? {
-            return Ok(());
-          }
-          if let Some((dst, value)) = shared_branch_value(stmt) {
-            if self
-              .choose(stmt, LayoutChoice::ShortcutAssignment, id)
-              .is_some()
-            {
-              let value = self.expr(&value, n, s, id, d)?;
-              let target = s.register(dst)?.read();
-              self.line(d, &format!("{target} = {value}"));
-              return Ok(());
-            }
-          }
-        }
-        let shared = self
-          .choices
-          .is_some()
-          .then(|| shared_guard(stmt))
-          .flatten()
-          .and_then(|(test, yes, no)| {
-            let forward = self.choose(stmt, LayoutChoice::SharedGuard, id).is_some();
-            if !no.is_empty()
-              && self
-                .choose(stmt, LayoutChoice::SharedGuardSwapped, id)
-                .is_some()
-            {
-              Some((invert_guard(test), no, yes))
-            } else {
-              forward.then_some((test, yes, no))
-            }
-          });
-        let returned = self
-          .choices
-          .is_some()
-          .then(|| guard::shared_return(stmt))
-          .flatten()
-          .filter(|_| self.choose(stmt, LayoutChoice::SharedReturn, id).is_some());
-        let shared = returned.map(|(test, yes)| (test, yes, &[][..])).or(shared);
-        let (mut arms, tail) = match &shared {
-          Some((test, yes, no)) => (vec![(test, *yes)], *no),
-          None => branch_arms(stmt),
-        };
-        if self.choices.is_some() && shared.is_none() {
-          if let Some((test, continuation, exit)) = guard::terminal_break_arm(tail, &n.f.code) {
-            if self
-              .choose(stmt, LayoutChoice::TerminalBreakElse, id)
-              .is_some()
-            {
-              arms.push((&test, continuation));
-              self.write_if(arms.into_iter(), exit, n, s, id, d)?;
-              return Ok(());
-            }
-          }
-        }
-        self.write_if(arms.into_iter(), tail, n, s, id, d)?;
-        return Ok(());
+        return self.write_conditional(stmt, n, s, id, d);
       }
       Stmt::For(r, bounds, body, captures) => {
         let mut vals = self.values(bounds, n, s, id, d, false)?;

@@ -2,7 +2,7 @@
 
 use super::{
   arithmetic_opcode, fallback, guard, logical_terms, register_or_constant, LayoutChoice,
-  Materialization,
+  Materialization, RegisterFrame,
 };
 use crate::bytecode::fields;
 use crate::func::Function;
@@ -10,12 +10,6 @@ use crate::ir::{binary, invert_guard, Expr, Node, Stmt, UnaryOp};
 use crate::registers::{slot, Registers};
 use std::borrow::Cow;
 use Expr::*;
-
-pub(super) struct Frame {
-  pub locals: Registers,
-  pub cells: Registers,
-  pub register_count: usize,
-}
 
 pub(super) struct Write<'a> {
   pub target: Cow<'a, Expr>,
@@ -72,7 +66,7 @@ pub(super) fn plan<'a>(
   targets: &'a [Expr],
   values: &'a [Expr],
   n: &Node,
-  frame: &Frame,
+  frame: &RegisterFrame,
   local: bool,
   mut choose: impl FnMut(LayoutChoice) -> Option<usize>,
 ) -> Option<Plan<'a>> {
@@ -112,7 +106,7 @@ fn arithmetic<'a>(
   targets: &'a [Expr],
   value: &'a Expr,
   n: &Node,
-  frame: &Frame,
+  frame: &RegisterFrame,
   local: bool,
   choose: &mut impl FnMut(LayoutChoice) -> Option<usize>,
 ) -> Option<Plan<'a>> {
@@ -270,7 +264,7 @@ fn logical<'a>(
   operator: &'static str,
   value: &'a Expr,
   n: &Node,
-  frame: &Frame,
+  frame: &RegisterFrame,
   local: bool,
   choose: &mut impl FnMut(LayoutChoice) -> Option<usize>,
 ) -> Option<Plan<'a>> {
@@ -325,7 +319,7 @@ fn guarded_negation<'a>(
   operator: &'static str,
   terms: &[&'a Expr],
   n: &Node,
-  frame: &Frame,
+  frame: &RegisterFrame,
   choose: &mut impl FnMut(LayoutChoice) -> Option<usize>,
 ) -> Option<Plan<'a>> {
   let scratch = target + 1;
