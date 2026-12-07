@@ -1,9 +1,9 @@
 use anyhow::{ensure, Context, Result};
-use mlua::Lua;
 use luadec::{
   func::{Chunk, Function, LUA},
   source::{compare_ir, render_source, solve_roundtrip, OptimizationLevel, BUNDLED_COMPILER},
 };
+use mlua::Lua;
 use serde_json::{json, Value};
 use std::{
   fs::{self, File},

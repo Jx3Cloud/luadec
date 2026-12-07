@@ -2123,7 +2123,7 @@ pub(super) fn fits_expression(value: &Expr) -> bool {
   fits(value, 1, 0)
 }
 fn call_result_name(name: &str) -> Option<String> {
-  // Keep the verb for predicates, including package APIs such as UI_IsDrawerOpen.
+  // Keep the verb in prefixed predicate names such as UI_IsDrawerOpen.
   let (namespace, predicate) = name.split_once('_').unwrap_or(("", name));
   if namespace.bytes().all(|b| b.is_ascii_uppercase())
     && !name.starts_with('_')
@@ -2327,7 +2327,7 @@ end
       r.line(0, "return __lua_main(...)");
     }
     out.write_all(factories.as_bytes())?;
-    // Isolate helper locals from package globals such as 'type' and 'unpack'.
+    // Isolate helper locals from script globals such as 'type' and 'unpack'.
     writeln!(out, "do")?;
     out.write_all(include_bytes!("source_runtime.lua"))?;
     writeln!(out, "end\n")?;

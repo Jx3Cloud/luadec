@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use mlua::Lua;
 use luadec::func::{Chunk, Constant, Function, Layout};
 use luadec::source::{
   reconstruct, reconstruct_with_optimization, solve_roundtrip, OptimizationLevel,
 };
+use mlua::Lua;
 
 #[path = "roundtrip/operand_frames.rs"]
 mod operand_frames;

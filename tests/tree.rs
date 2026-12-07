@@ -1,7 +1,7 @@
 use anyhow::Result;
-use mlua::Lua;
 use luadec::func::{Chunk, Layout};
 use luadec::source::{compare_ir, OptimizationLevel};
+use mlua::Lua;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -489,10 +489,7 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
     "{interacting}"
   );
   let rebuilt = Chunk::decode(&lua.load(&source.stdout).into_function()?.dump(true))?;
-  fn same_function(
-    a: &luadec::func::Function,
-    b: &luadec::func::Function,
-  ) {
+  fn same_function(a: &luadec::func::Function, b: &luadec::func::Function) {
     assert_eq!(a.signature, b.signature);
     assert_eq!(a.code, b.code);
     assert!(a.constants == b.constants);

@@ -1,9 +1,9 @@
-# Lua 5.1 decompiler
+# luadec
 
-To read one local compiled script, run the decompiler from the repository root.
+`luadec` disassembles Lua 5.1 bytecode and reconstructs Lua source. The bundled Lua compiler builds with a C toolchain. To install the CLI, run `cargo install --path .`. The following command reconstructs one compiled script directly from the checkout.
 
 ```sh
-cargo run -p luadec -- --source script.luac > recovered.lua
+cargo run -- --source script.luac > recovered.lua
 ```
 
 Omit `--source` for the instruction listing. The reader takes endianness, integer widths, instruction width and number format from each chunk header. The decompiler lifts functions into an intermediate representation, follows register uses and renders structured Lua. A function with unrecognized control flow uses explicit basic blocks. Its neighbors can still use ordinary Lua syntax.
@@ -18,10 +18,10 @@ Each reconstructed chunk starts with a Lua comment that records the original bin
 
 Printable UTF-8 appears directly in string literals. For GB18030, the renderer keeps the original byte escapes and adds a readable comment. When a byte sequence is valid in both encodings, the renderer uses the other strings in the chunk as evidence.
 
-To reconstruct an already extracted directory, run the same tool on the local files.
+To reconstruct a directory of scripts, run the same tool on the local files.
 
 ```sh
-cargo run --release -p luadec -- --source extracted/scripts --output-dir recovered
+cargo run --release -- --source scripts --output-dir recovered
 ```
 
 The command identifies compiled chunks by their Lua signature, including chunks with unusual extensions. It preserves relative paths and copies text scripts and supporting assets byte for byte. Choose a new output directory outside the input tree, with an existing parent. An unreadable chunk or a symbolic link inside the tree reports the input path and discards the partial output.
@@ -29,7 +29,7 @@ The command identifies compiled chunks by their Lua signature, including chunks 
 ## Round-trip samples
 
 ```sh
-cargo run --release -p luadec -- --roundtrip extracted/scripts > roundtrip.jsonl
+cargo run --release -- --roundtrip scripts > roundtrip.jsonl
 ```
 
 The command reconstructs and recompiles each local Lua 5.1 chunk. Each report row records whether decoding and re-encoding reproduced the input bytes and whether the recompiled executable structure matches. The source comparison uses the layouts declared by the two chunks, ignores debug metadata, and compares function signatures, instructions, constants, and child prototypes. `unreachable_suffix_only` identifies differences confined to code that control flow cannot reach. Add `--require-identical` to make any executable difference fail the command. A chunk using a different Lua number model receives its own status.
@@ -61,8 +61,8 @@ target/release/luadec -O0 --source --solve \
 To run the bytecode produced from the recovered source, write it to a new tree.
 
 ```sh
-cargo run --release -p luadec -- --roundtrip --roundtrip-details \
-  --recompiled-dir lua-output/recompiled lua-output/scripts > roundtrip.jsonl
+cargo run --release -- --roundtrip --roundtrip-details \
+  --recompiled-dir recompiled scripts > roundtrip.jsonl
 ```
 
 The export preserves each original chunk's serialized layout and copies accompanying files byte for byte. If the compiler uses a different Lua number model or a chunk cannot fit its original layout, the export reports the error and removes the partial tree.
@@ -70,7 +70,7 @@ The export preserves each original chunk's serialized layout and copies accompan
 The iteration-local sample checks that a temporary introduced inside a loop stays in the loop even when a later assignment reuses its register. It compares the original register assignments and verifies that callbacks retain the shared value of a local captured across iterations. [Sample source](tests/fixtures/iteration_locals.lua)
 
 ```sh
-cargo test -p luadec
+cargo test
 ```
 
 The tests compile small Lua programs with the bundled Lua 5.1 compiler and execute the original bytecode and recovered source in separate VMs. The [sample programs](tests/fixtures) cover short-circuit guards, branches that share an exit, unreachable statements and exits from nested loops. The [test harness](tests/roundtrip.rs) checks call order, return values and the expected source constructs. It also reconstructs each sample with debug names stripped and with an alternate serialized layout.

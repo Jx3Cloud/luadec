@@ -2,8 +2,7 @@
 name = "luadec"
 version = "0.1.0"
 edition = "2021"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+description = "Disassemble and reconstruct Lua 5.1 bytecode"
 
 [dependencies]
 clap = { version = "4.3.19", features = ["derive"] }
@@ -13,6 +12,5 @@ mlua = { version = "0.9.9", features = ["lua51", "vendored"] }
 serde_json = "1"
 tempfile = "3"
 
-[[bin]]
-name = "luadec"
-path = "src/main.rs"
+[profile.test]
+opt-level = 2

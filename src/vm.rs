@@ -1,4 +1,4 @@
-//! Load Lua chunks into the bundled Lua VM using its own serialized layout.
+//! Load Lua chunks into the bundled VM using its own serialized layout.
 
 use crate::func::{Chunk, Layout, LUA};
 use anyhow::Result;
