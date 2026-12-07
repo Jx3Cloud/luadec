@@ -11,7 +11,7 @@ use crate::registers::{slot, Registers as Live};
 use crate::source::OptimizationLevel;
 use Expr::*;
 
-const OPTIMIZATION_WINDOW: usize = 2048;
+pub(super) const OPTIMIZATION_WINDOW: usize = 2048;
 
 struct CaptureWindow {
   start: usize,

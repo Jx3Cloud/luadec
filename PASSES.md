@@ -64,6 +64,8 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 
 [`simplify::block`](src/simplify.rs#L121) prepares capture windows, simplifies their child blocks, and schedules bounded backward sweeps. [`rewrite::block`](src/simplify/rewrite.rs#L13) coordinates the local rewrites and refreshes suffix liveness when a rewrite changes it. Prototype-level passes also run before and after those sweeps.
 
+Large blocks are simplified in bounded windows. Once constructor folding reduces a capture-free block to one window, a final sweep can rejoin enclosing tables and assignments that straddled the original cuts.
+
 | Transform | Input and result | Implementation |
 | --- | --- | --- |
 | Capture scope recovery | Group local declarations and their closing boundaries into lexical scopes. Plan the bindings that start in a terminal arm separately from wrapping their scopes. | [PlanTerminalBindings](src/simplify/scopes.rs#L241) · [RecoverCloseScopes](src/simplify/scopes.rs#L299) |

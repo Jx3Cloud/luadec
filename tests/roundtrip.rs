@@ -16074,6 +16074,60 @@ fn option_constructors_preserve_callbacks_and_nil_arguments() -> Result<()> {
 }
 
 #[test]
+fn rejoins_nested_constructors_after_large_windows_shrink() -> Result<()> {
+  use std::fmt::Write;
+
+  let mut sample = String::from("ResultValues = {\n");
+  for group in 0..3 {
+    writeln!(sample, "[{}] = {{", group + 6)?;
+    for row in 0..2200 {
+      let id = 10000 * (group + 2) + row * 3;
+      writeln!(sample, "[{id}] = {{ {id}, {} }},", id + 1)?;
+    }
+    sample.push_str("},\n");
+  }
+  sample.push_str("}\nFallback = { false, true }");
+  let exercise = r#"
+      local ordered_keys = {}
+      for group = 0, 2 do
+        local resultValues = ResultValues[group + 6]
+        for row = 0, 2199 do
+          local id = 10000 * (group + 2) + row * 3
+          assert(resultValues[id][1] == id and resultValues[id][2] == id + 1)
+        end
+        for id in pairs(resultValues) do ordered_keys[#ordered_keys + 1] = id end
+      end
+      assert(#ordered_keys == 6600 and Fallback[1] == false and Fallback[2] == true)
+      return table.concat(ordered_keys, ",")
+    "#;
+  let lua = Lua::new();
+  let original = lua.load(&sample).into_function()?.dump(true);
+  let expected = run(&original, exercise)?;
+  let chunk = Chunk::decode(&original)?;
+  let foreign = Layout {
+    little_endian: !chunk.layout.little_endian,
+    int: 4,
+    size_t: 4,
+    instruction: 8,
+    ..chunk.layout
+  };
+  for layout in [chunk.layout, foreign] {
+    let input = Chunk::decode(&chunk.encode(layout)?)?;
+    for profile in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+      let mut recovered = Vec::new();
+      reconstruct_with_optimization(&input, &mut recovered, profile)?;
+      assert_eq!(run(&recovered, exercise)?, expected);
+      assert!(String::from_utf8_lossy(&recovered).contains("ResultValues = {\n  [6] = {"));
+      if profile == OptimizationLevel::Roundtrip {
+        let rebuilt = Chunk::decode(&lua.load(&recovered).into_function()?.dump(true))?;
+        compare_executable(&input.main, &rebuilt.main, "large nested constructors");
+      }
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn mixed_record_fields_preserve_staged_values_and_list_flushes() -> Result<()> {
   let mut sample = String::from(
     r#"

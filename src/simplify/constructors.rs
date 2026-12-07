@@ -1,5 +1,6 @@
 //! Reconstruct table constructors from staged register and field writes.
 
+use super::assignments::assignment_constants_in_order;
 use super::{captures, reads, simplify, Simplification};
 use crate::bytecode::FIELDS_PER_SETLIST;
 use crate::func::Constant;
@@ -350,6 +351,42 @@ pub(crate) fn constructor_frame(
   (matches!((to.as_slice(), from.as_slice()), ([Reg(slot)], [Table { .. }]) if *slot == owner)
     && reads(from) & !Live::below(owner) == Live::EMPTY)
     .then(|| frame.pop().unwrap())
+}
+
+pub(super) struct PreserveConstructorStoreOrder<'a>(pub &'a [Constant]);
+
+impl Transform<&mut [Stmt]> for PreserveConstructorStoreOrder<'_> {
+  type Output = ();
+
+  fn apply(&self, body: &mut [Stmt]) {
+    for index in 1..body.len() {
+      let (prefix, store) = body.split_at_mut(index);
+      let Some((Stmt::Set(allocated, initializer), prior)) = prefix.split_last() else {
+        continue;
+      };
+      let ([Reg(slot)], [Table { .. }]) = (allocated.as_slice(), initializer.as_slice()) else {
+        continue;
+      };
+      let Stmt::Set(targets, values) = &mut store[0] else {
+        continue;
+      };
+      if !matches!(values.as_slice(), [Reg(source)] if source == slot) {
+        continue;
+      }
+      let named_target = match targets.as_slice() {
+        [Global(_)] => true,
+        [Field(_, key)] => matches!(key.as_ref(), K(_)),
+        _ => false,
+      };
+      // Lua interns a destination's name before reading an inline RHS.
+      // Preserve explicit setup when a new name belongs after the literal.
+      if named_target
+        && !assignment_constants_in_order(prior, targets, initializer, self.0, |_| false)
+      {
+        values[0] = RetainedLocal(*slot);
+      }
+    }
+  }
 }
 
 pub(super) fn fold_exported_table(body: &mut Vec<Stmt>) {

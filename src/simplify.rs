@@ -150,6 +150,14 @@ pub fn block(
     let captured = captures(body) | cells;
     constructors::fold_adjacent_fields(body, captured, constants);
     if captured == Live::EMPTY {
+      // Coalescing fields can shrink a long block enough for one window.
+      // Let the same rewrites see setup and consumers that were split apart.
+      if body.len() <= windows::OPTIMIZATION_WINDOW {
+        if optimization == OptimizationLevel::Roundtrip {
+          constructors::PreserveConstructorStoreOrder(constants).apply(body);
+        }
+        rewrite::block(body, Live::EMPTY, Live::EMPTY, captured, &settings);
+      }
       constructors::fold_exported_table(body);
     }
   }
