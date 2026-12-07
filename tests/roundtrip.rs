@@ -20901,6 +20901,83 @@ fn closed_locals_keep_sibling_writes_and_separate_loop_iterations() -> Result<()
 }
 
 #[test]
+fn scopes_callbacks_in_slots_reused_after_an_iterator() -> Result<()> {
+  let exercise = r#"
+    local alpha = {name = 'alpha', value = 1}
+    local beta = {name = 'beta', value = 2, enabled = true}
+    local gamma = {name = 'gamma', value = 3}
+    local delta = {name = 'delta', value = 4, enabled = true}
+    local inspected, updates = {}, {}
+    local callbacks = Build({{options = {alpha, beta, gamma}}, {options = {gamma}},
+                             {options = {delta}}}, function(option)
+      inspected[#inspected + 1] = option.name
+      return option.enabled
+    end, function(name, value)
+      updates[#updates + 1] = name .. ':' .. value
+    end)
+    assert(table.concat(inspected, ',') == 'alpha,beta,gamma,delta')
+    assert(#callbacks == 4)
+    assert(callbacks[4].set(8) == 8 and callbacks[1].set(5) == 5)
+    local name, value = callbacks[1].get()
+    assert(name == 'alpha' and value == 5 and alpha.value == 5)
+    name, value = callbacks[4].get()
+    assert(name == 'delta' and value == 8 and delta.value == 8)
+    return table.concat(updates, ',')
+  "#;
+  let lua = Lua::new();
+  for (header, option) in [
+    ("_, option in ipairs(group.options)", "option"),
+    ("index = 1, #group.options", "group.options[index]"),
+  ] {
+    for (initial, selected, test) in [
+      ("false", "true", "selected"),
+      ("nil", "7", "selected"),
+      ("0", "1", "selected == 1"),
+    ] {
+      let sample = format!(
+        "function Build(groups, enabled, record)
+           local callbacks = {{}}
+           for _, group in ipairs(groups) do
+             local selected = {initial}
+             for {header} do
+               if enabled({option}) then
+                 selected = {selected}
+                 break
+               end
+             end
+             local function set(option, value)
+               record(option.name, value)
+               option.value = value
+               return option.value
+             end
+             local function get(option)
+               return option.name, option.value
+             end
+             if {test} then
+               for _, option in ipairs(group.options) do
+                 callbacks[#callbacks + 1] = {{
+                   set = function(value) return set(option, value) end,
+                   get = function() return get(option) end,
+                 }}
+               end
+             end
+           end
+           return callbacks
+         end"
+      );
+      check_executable_roundtrip(&sample)?;
+      check(&sample, exercise, &["local function "])?;
+      let chunk = Chunk::decode(&lua.load(&sample).into_function()?.dump(true))?;
+      let mut source = Vec::new();
+      reconstruct_with_optimization(&chunk, &mut source, OptimizationLevel::Readable)?;
+      let source = String::from_utf8(source)?;
+      assert!(!source.contains("Cell"), "{source}");
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn loop_exits_preserve_captured_iterator_lifetimes() -> Result<()> {
   for iterator in [
     "item = 1, #items",

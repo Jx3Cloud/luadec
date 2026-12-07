@@ -512,13 +512,14 @@ fn preserves_declaration_frame(
   stmt: &Stmt,
   locals: Live,
   end: usize,
+  inside_iterator: bool,
   try_capture_scopes: bool,
 ) -> bool {
   let above = |value: &Expr| allocates_above(value, end);
   let block = |body: &[Stmt]| {
-    body
-      .iter()
-      .all(|stmt| preserves_declaration_frame(stmt, locals, end, try_capture_scopes))
+    body.iter().all(|stmt| {
+      preserves_declaration_frame(stmt, locals, end, inside_iterator, try_capture_scopes)
+    })
   };
   match stmt {
     Stmt::Set(to, values) => {
@@ -528,6 +529,9 @@ fn preserves_declaration_frame(
           to.len() == values.len()
             && match values.get(index) {
               Some(Reg(src)) => *src >= end,
+              // The iterator's controls already occupy the slots above
+              // this local. A scalar literal can be written in place.
+              Some(K(_) | Bool(_) | Nil) => inside_iterator && to.len() == 1,
               // GETTABLE can update an active local directly when its
               // operands already occupy registers or constant slots.
               Some(Field(table, key)) if try_capture_scopes => {
@@ -549,7 +553,11 @@ fn preserves_declaration_frame(
     }
     Stmt::Locals(slots, body, ..) => *slots & Live::below(end) == Live::EMPTY && block(body),
     Stmt::For(first, bounds, body, _) | Stmt::Each(first, _, bounds, body, _) => {
-      *first >= end + 3 && bounds.iter().all(above) && block(body)
+      *first >= end + 3
+        && bounds.iter().all(above)
+        && body
+          .iter()
+          .all(|stmt| preserves_declaration_frame(stmt, locals, end, true, try_capture_scopes))
     }
     Stmt::While(setup, test, body, _) => block(setup) && above(test) && block(body),
     Stmt::Repeat(body, test, ..) => above(test) && block(body),
@@ -597,8 +605,7 @@ fn prepare_adjacent_locals(
         !matches!(stmt, Stmt::Set(to, values)
           if to.iter().all(local_destination)
             && (operand_captures(values) == Live::EMPTY
-              || settings.optimization == OptimizationLevel::Roundtrip
-                && (matches!(values.as_slice(), [Closure { .. }])
+              || (matches!(values.as_slice(), [Closure { .. }])
                   || settings.try_capture_scopes && matches!(values.as_slice(), [Call(..) | Method(..)]))
                 && operand_captures(values) & !(open | Live::below(base)) == Live::EMPTY))
       })
@@ -631,11 +638,8 @@ fn prepare_adjacent_locals(
   };
   let adjacent = complete.then(|| prepare(prefix.len())).flatten();
   adjacent.or_else(|| {
-    if settings.optimization != OptimizationLevel::Roundtrip {
-      return None;
-    }
     let last = prefix.iter().rposition(|stmt| {
-      !preserves_declaration_frame(stmt, locals, end, settings.try_capture_scopes)
+      !preserves_declaration_frame(stmt, locals, end, false, settings.try_capture_scopes)
     })?
       + 1;
     // Uses before the first capture still read this binding. Fold only
@@ -698,12 +702,7 @@ fn prepare_close_declarations(
       };
       // One closure can first capture several locals with the same close,
       // even when earlier effects separate their declarations.
-      let first_limit = if settings.optimization == OptimizationLevel::Roundtrip {
-        next_slot + 1
-      } else {
-        end
-      };
-      let (limit, mut group) = (first_limit..=end)
+      let (limit, mut group) = (next_slot + 1..=end)
         .rev()
         .find_map(|limit| prepare(limit).map(|group| (limit, group)))?;
       next_slot = limit;
@@ -993,6 +992,7 @@ fn analyze_close_scope(
             &prefix[start],
             slots,
             slots_end,
+            false,
             settings.try_capture_scopes,
           )
       })
