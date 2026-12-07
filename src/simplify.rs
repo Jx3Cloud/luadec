@@ -15,6 +15,7 @@ mod liveness;
 mod propagation;
 mod rewrite;
 mod scopes;
+mod suffix;
 mod windows;
 
 pub(super) use assignments::{

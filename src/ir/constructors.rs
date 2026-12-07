@@ -1,39 +1,54 @@
 //! Recover table allocations and list writes while their origins are known.
-use super::origins::{StatementOrigin, StatementOrigins};
+use super::origins::{OperandGroup, StatementOrigin, StatementOrigins};
 use super::stack::OpenValues;
 use super::{Expr, Lift, Stmt};
 use crate::bytecode::{
   Arity, BlockInstruction, ListBatch, Operation, RegisterValue, FIELDS_PER_SETLIST,
 };
+use crate::pass::{Plan, Transform};
 use crate::registers::Registers;
 use crate::source::OptimizationLevel;
 use Expr::Reg;
 
 pub(super) struct ConstructorStep {
   pub statement: Stmt,
-  pub replaced_prefix: Option<StatementOrigin>,
+  pub replaced_prefix: Option<OperandGroup>,
+  pub starts_constructor: Option<usize>,
 }
 
-impl Lift<'_> {
-  pub(super) fn lift_constructor(
-    &self,
-    instruction: BlockInstruction<'_>,
-    end: usize,
-    operands: &mut OpenValues,
-    body: &[Stmt],
-    origins: &mut StatementOrigins,
-  ) -> Option<ConstructorStep> {
+pub(super) struct ConstructorInput<'state, 'code> {
+  pub lift: &'state Lift<'code>,
+  pub instruction: BlockInstruction<'code>,
+  pub end: usize,
+  pub operands: &'state mut OpenValues,
+  pub body: &'state [Stmt],
+  pub origins: &'state StatementOrigins,
+}
+
+pub(super) struct LiftConstructor;
+
+impl Transform<ConstructorInput<'_, '_>> for LiftConstructor {
+  type Output = Option<ConstructorStep>;
+
+  fn apply(&self, input: ConstructorInput<'_, '_>) -> Self::Output {
+    let ConstructorInput {
+      lift,
+      instruction,
+      end,
+      operands,
+      body,
+      origins,
+    } = input;
     match instruction.operation {
       Operation::NewTable {
         target,
         record_capacity,
       } => {
-        let follows_nil_operands = self.optimization == OptimizationLevel::Roundtrip
+        let follows_nil_operands = lift.optimization == OptimizationLevel::Roundtrip
           && matches!(body.last(), Some(Stmt::Set(_, values)) if matches!(values.as_slice(), [Expr::Nil]));
-        if follows_nil_operands || self.all_captures & !Registers::below(target) != Registers::EMPTY
-        {
-          origins.record_constructor(target, body.len(), instruction.pc);
-        }
+        let starts_constructor = (follows_nil_operands
+          || lift.all_captures & !Registers::below(target) != Registers::EMPTY)
+          .then_some(target);
         Some(ConstructorStep {
           statement: Stmt::Set(
             vec![Reg(target)],
@@ -44,58 +59,90 @@ impl Lift<'_> {
             }],
           ),
           replaced_prefix: None,
+          starts_constructor,
         })
       }
       Operation::List(batch) => {
         let list = Stmt::List(batch.table, batch.offset()?, operands.take(batch.values)?);
-        if let Some(origin) = origins.constructor_at(batch.table) {
-          if let Some(statement) =
-            self.fold_constructor_batch(&instruction, end, batch, body, origin, &list)
-          {
-            return Some(ConstructorStep {
-              statement,
-              replaced_prefix: Some(origin),
-            });
-          }
+        if let Some(step) = origins.constructor_at(batch.table).and_then(|origin| {
+          PlanListBatch.plan(ListBatchInput {
+            lift,
+            instruction,
+            end,
+            batch,
+            body,
+            origin,
+            list: &list,
+          })
+        }) {
+          return Some(step);
         }
         Some(ConstructorStep {
           statement: list,
           replaced_prefix: None,
+          starts_constructor: None,
         })
       }
       _ => None,
     }
   }
+}
 
-  fn fold_constructor_batch(
-    &self,
-    instruction: &BlockInstruction<'_>,
-    end: usize,
-    batch: ListBatch,
-    body: &[Stmt],
-    origin: StatementOrigin,
-    list: &Stmt,
-  ) -> Option<Stmt> {
-    let next = instruction.end;
-    if next > end
+struct PlanListBatch;
+
+struct ListBatchInput<'state, 'code> {
+  lift: &'state Lift<'code>,
+  instruction: BlockInstruction<'code>,
+  end: usize,
+  batch: ListBatch,
+  body: &'state [Stmt],
+  origin: StatementOrigin,
+  list: &'state Stmt,
+}
+
+impl Plan<ListBatchInput<'_, '_>> for PlanListBatch {
+  type Edit = ConstructorStep;
+
+  fn plan(&self, input: ListBatchInput<'_, '_>) -> Option<Self::Edit> {
+    let ListBatchInput {
+      lift,
+      instruction,
+      end,
+      batch,
+      body,
+      origin,
+      list,
+    } = input;
+    let continuation = instruction.end;
+    if continuation > end
       || matches!(batch.values.count, Arity::Fixed(count) if count > FIELDS_PER_SETLIST)
       || body.get(origin.statement)?.table_destination()? != batch.table
-      || self.has_external_entry(origin.instruction, next)
+      || lift.has_external_entry(origin.instruction, continuation)
     {
       return None;
     }
     // Finish the frame before an enclosing scope combines captures
     // that never observed this allocation.
-    crate::simplify::constructor_frame(
+    let statement = crate::simplify::constructor_frame(
       batch.table,
       &body[origin.statement..],
       Some(list),
-      self.live_at(next),
-      self.captured_at(origin.instruction) | self.captured_at(instruction.pc),
-      &self.f.constants,
-    )
+      lift.live_at(continuation),
+      lift.captured_at(origin.instruction) | lift.captured_at(instruction.pc),
+      &lift.f.constants,
+    )?;
+    Some(ConstructorStep {
+      statement,
+      replaced_prefix: Some(OperandGroup {
+        origin,
+        continuation,
+      }),
+      starts_constructor: None,
+    })
   }
+}
 
+impl Lift<'_> {
   pub(super) fn copy_feeds_list_batch(&self, pc: usize, destination: usize) -> bool {
     // An unbroken run of MOVE instructions prepares the list registers.
     // Keep these copies available to the constructor pass.

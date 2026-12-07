@@ -4,6 +4,8 @@
 
 The [pass traits](src/pass.rs) give analysis, planning, and transformation distinct typed results. For short-circuit values, the analysis identifies operand ranges and edges. The planner groups operands in execution order and carries forward any live register writes the new expression would hide. The transform returns the statement with its original instruction span, which the walker uses for subsequent operand and assignment recovery. During simplification, nil trimming returns a change to the scheduler, which refreshes the suffix's liveness before the scalar rewrite reads it.
 
+Call frames, constructor batches, and parallel assignments use an [operand group](src/ir/origins.rs#L11) to identify the consumed statement prefix and its bytecode continuation. Their plans read the prototype's cached register liveness. In the backward sweep, the [analyzed suffix](src/simplify/suffix.rs#L7) pairs each statement with its live-out set, gives consumer rewrites access to the nearest statement, and hands grouped statements back in execution order.
+
 ## Analyses
 
 | Analysis | Fact produced | Implementation |
@@ -21,7 +23,7 @@ The [pass traits](src/pass.rs) give analysis, planning, and transformation disti
 | Bytecode liveness | Registers that may still be read from an instruction or outgoing edge. Used to check whether lifting can absorb a write into an expression. | [AnalyzeRegisterLiveness](src/ir/flow.rs#L16) |
 | Open captures | Locals that an existing closure can observe at a bytecode position. | [Capture data flow](src/ir/flow.rs#L255) |
 | Statement origins | Bytecode ranges behind pending call operands, assignment setup, and unfinished table constructors. | [Statement origins](src/ir/origins.rs#L10) |
-| Structured liveness | Live registers at a statement boundary, including loop back edges and `break` continuations. The rewrite sweep maintains these facts for its suffix. | [Structured liveness](src/simplify/liveness.rs#L32) · [Suffix facts](src/simplify/rewrite.rs#L152) |
+| Structured liveness | Live registers at a statement boundary, including loop back edges and `break` continuations. The rewrite sweep maintains these facts for its suffix. | [Structured liveness](src/simplify/liveness.rs#L32) · [Suffix facts](src/simplify/suffix.rs#L7) |
 | Capture windows | Block cuts and protected slots for simplifying regions with different sets of open captures. | [Window analysis](src/simplify/windows.rs#L28) |
 | Local allocation evidence | Whether a literal or nil initializer reserves space that a later call, guard, closure, or assignment expects. | [Lift-time initializer analysis](src/ir/local_layout.rs) · [Binding layout](src/simplify/binding_layout.rs) |
 | Nil and copied-result reservations | Enclosing slots reserved by nil clears and temporary groups fed by fixed call or vararg results. Used during declaration recovery. | [Prototype reservations](src/ir/prototype/reservations.rs) |
@@ -39,12 +41,12 @@ The [pass traits](src/pass.rs) give analysis, planning, and transformation disti
 | `TESTSET` with an explicit branch | Represent the copy on the proper branch when it remains a separate statement. | [Edge-copy lifting](src/ir/branches.rs#L525) |
 | Loop statements | Lift a loop candidate into `While`, `Repeat`, `For`, or `Each`, retaining iteration-local capture boundaries. | [Loop lifting](src/ir/loops.rs#L187) |
 | Loop exits | Lift jumps targeting the enclosing loop's exit into `break`, including conditional exits. | [Jump lifting](src/ir/branches.rs#L84) · [Conditional break](src/ir/branches.rs#L332) |
-| Call operand folding | Fold a prepared callee and its arguments into a call, consuming the corresponding setup only when admissible. | [Call lifting](src/ir/stack.rs#L105) |
+| Call operand folding | Fold a prepared callee and its arguments into a call, consuming the corresponding setup only when admissible. | [PlanCallFrame](src/ir/stack.rs#L230) |
 | Fixed and open result handling | Keep a call or `...` with open results pending until an open-arity consumer consumes it. Lift a tail call into a return of its results. | [Stack lifting](src/ir/stack.rs#L21) |
-| Table allocation and list batches | Lift `NEWTABLE` and `SETLIST`. Fold a list batch into its originating table when the setup and register effects permit it. | [Constructor lifting](src/ir/constructors.rs#L18) |
+| Table allocation and list batches | Lift `NEWTABLE` and `SETLIST`. Fold a list batch into its originating table when the setup and register effects permit it. | [LiftConstructor](src/ir/constructors.rs#L28) · [PlanListBatch](src/ir/constructors.rs#L91) |
 | Closure binding | Lift a closure with its child prototype index and ordered local or enclosing upvalue bindings. | [Closure lifting](src/ir/region.rs#L284) |
 | Close boundaries | Represent a `CLOSE` with the affected local bindings and lifetime information for later scope recovery. | [Local close lifting](src/ir/local_layout.rs#L88) |
-| Parallel assignment recovery | Replace staged register moves and stores with a parallel assignment while instruction origins and evaluation order are available. | [Lift-time assignment recovery](src/ir/assignments.rs#L70) |
+| Parallel assignment recovery | Replace staged register moves and stores with a parallel assignment while instruction origins and evaluation order are available. | [PlanParallelAssignment](src/ir/assignments.rs#L187) |
 | Initializer layout preservation | Keep a literal explicit or end its scope before reuse when `-O0` finds evidence of the original allocation. | [Initializer layout](src/ir/local_layout.rs#L14) |
 | Unreachable suffix recovery | At `-O0`, recover suitable regions after a terminal statement when incoming edges and the enclosing region allow it. | [Dead blocks and function suffixes](src/ir.rs#L883) |
 
@@ -56,9 +58,9 @@ The [pass traits](src/pass.rs) give analysis, planning, and transformation disti
 | --- | --- | --- |
 | Capture scope recovery | Group local declarations and their closing boundaries into lexical scopes. Carry a cell for bindings that require shared mutation across paths. | [Capture preparation](src/ir/prototype.rs#L241) · [Close scope recovery](src/simplify/scopes.rs#L243) |
 | Captured call setup | Fold a prepared call in the window where its new capture and the operands that create it can be handled together. | [Captured calls](src/simplify/capture_setup.rs#L293) |
-| Staged assignment folding | Recover parallel field, indexed, or other staged stores in structured IR using live slots and operand order. | [Staged assignments](src/simplify/assignments.rs#L18) |
+| Staged assignment folding | Recover parallel field, indexed, or other staged stores in structured IR using live slots and operand order. | [PlanStagedAssignment](src/simplify/assignments.rs#L19) |
 | Record and list constructor folding | Merge compatible field stores and list batches into a table expression while preserving field order and captured reads. | [Constructor rewrites](src/simplify/constructors.rs#L11) |
-| Iterator setup folding | Move an iterator-producing call or vararg into the generic `for` header when its control slots can be released. | [Iterator setup](src/simplify/iterator_setup.rs#L7) |
+| Iterator setup folding | Move an iterator-producing call or vararg into the generic `for` header when its control slots can be released. | [FoldIteratorSetup](src/simplify/iterator_setup.rs#L9) |
 | Grouped nil trimming | Remove redundant destinations from a multi-register nil assignment. Substitute a provably nil value into the immediate consumer where allowed. | [Nil group rewrite](src/simplify/bindings.rs#L30) |
 | Scalar substitution | Inline a temporary into its consumer when liveness, evaluation order, and captures allow the slot to be released. | [Scalar binding rewrite](src/simplify/bindings.rs) · [Propagation](src/simplify/propagation.rs) |
 | Unused scalar initializer removal | Discard a dead, inert binding when permitted by the profile. `-O3` allows additional removal of unused literal initializers. | [Scalar binding rewrite](src/simplify/bindings.rs) |

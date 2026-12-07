@@ -1,9 +1,10 @@
 //! Lift calls and returns with explicit ownership of open result windows.
-use super::origins::{StatementOrigin, StatementOrigins};
+use super::origins::{OperandGroup, StatementOrigins};
 use super::prototype::entry_local_slots;
 use super::region::RegionBounds;
 use super::{regs, Expr, Lift, Stmt};
 use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, Values};
+use crate::pass::{Plan, Transform};
 use crate::registers::{range, Registers};
 use crate::source::OptimizationLevel;
 use Expr::Reg;
@@ -48,7 +49,7 @@ impl OpenValues {
 
 pub(super) struct StackStep {
   pub continuation: usize,
-  pub consumed_prefix: Option<StatementOrigin>,
+  pub consumed_prefix: Option<OperandGroup>,
   pub output: StackOutput,
 }
 
@@ -58,23 +59,37 @@ pub(super) enum StackOutput {
   Empty,
 }
 
-impl Lift<'_> {
-  pub(super) fn lift_stack_operation(
-    &mut self,
-    instruction: BlockInstruction<'_>,
-    bounds: &RegionBounds,
-    operands: &mut OpenValues,
-    body: &[Stmt],
-    origins: &StatementOrigins,
-  ) -> Option<StackStep> {
+pub(super) struct StackInput<'state, 'code> {
+  pub lift: &'state mut Lift<'code>,
+  pub instruction: BlockInstruction<'code>,
+  pub bounds: &'state RegionBounds,
+  pub operands: &'state mut OpenValues,
+  pub body: &'state [Stmt],
+  pub origins: &'state StatementOrigins,
+}
+
+pub(super) struct LiftStackOperation;
+
+impl Transform<StackInput<'_, '_>> for LiftStackOperation {
+  type Output = Option<StackStep>;
+
+  fn apply(&self, input: StackInput<'_, '_>) -> Self::Output {
+    let StackInput {
+      lift,
+      instruction,
+      bounds,
+      operands,
+      body,
+      origins,
+    } = input;
     match instruction.operation {
       Operation::Call { .. } | Operation::TailCall { .. } => {
-        self.lift_call(instruction, bounds, operands, body, origins)
+        lift.lift_call(instruction, bounds, operands, body, origins)
       }
       Operation::Return(returned) => Some(StackStep {
         continuation: instruction.end,
         consumed_prefix: None,
-        output: StackOutput::Statement(self.lift_return(
+        output: StackOutput::Statement(lift.lift_return(
           instruction.pc,
           returned,
           operands,
@@ -101,10 +116,12 @@ impl Lift<'_> {
       _ => None,
     }
   }
+}
 
+impl<'code> Lift<'code> {
   fn lift_call(
     &mut self,
-    instruction: BlockInstruction<'_>,
+    instruction: BlockInstruction<'code>,
     bounds: &RegionBounds,
     operands: &mut OpenValues,
     body: &[Stmt],
@@ -120,11 +137,17 @@ impl Lift<'_> {
       _ => return None,
     };
     let call = Expr::Call(Box::new(Reg(callee)), operands.take(arguments)?, callee);
-    let (call, consumed_prefix) =
-      match self.fold_call_frame(&instruction, &call, bounds.depth, body, origins) {
-        Some((folded, prefix)) => (folded, Some(prefix)),
-        None => (call, None),
-      };
+    let (call, consumed_prefix) = match PlanCallFrame.plan(CallFrameInput {
+      lift: self,
+      instruction,
+      call: &call,
+      depth: bounds.depth,
+      body,
+      origins,
+    }) {
+      Some((folded, prefix)) => (folded, Some(prefix)),
+      None => (call, None),
+    };
     let mut continuation = instruction.end;
     let output = match results {
       None => {
@@ -166,58 +189,6 @@ impl Lift<'_> {
     })
   }
 
-  fn fold_call_frame(
-    &mut self,
-    instruction: &BlockInstruction<'_>,
-    call: &Expr,
-    depth: usize,
-    body: &[Stmt],
-    origins: &StatementOrigins,
-  ) -> Option<(Expr, StatementOrigin)> {
-    let Operation::Call {
-      callee,
-      arguments: Values {
-        count: Arity::Fixed(arguments),
-        ..
-      },
-      results: Arity::Fixed(results),
-    } = instruction.operation
-    else {
-      return None;
-    };
-    let width = arguments + 1;
-    let frame = range(callee, callee + width);
-    let next = instruction.end;
-    if self.optimization != OptimizationLevel::Roundtrip
-      || results <= 1
-      || width <= 1
-      || frame & self.all_captures == Registers::EMPTY
-      || self.live_at(next) & frame & !range(callee, callee + results) != Registers::EMPTY
-    {
-      return None;
-    }
-    let first = instruction.pc.checked_sub(width)?;
-    let index = body.len().checked_sub(width)?;
-    let origin = origins.operand_at(index)?;
-    // A later capture can make the result frame observable. Keep the
-    // operand setup together when its writes are all confined to the call.
-    if origin.instruction != first
-      || frame & self.captured_at(first) != Registers::EMPTY
-      || self.has_external_entry(first, next)
-      || !body[index..]
-        .iter()
-        .zip(callee..callee + width)
-        .all(|(stmt, slot)| {
-          matches!(stmt, Stmt::Set(to, from)
-          if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [_]) if *dst == slot))
-        })
-    {
-      return None;
-    }
-    let (value, written) = self.inline_operand(first, instruction.pc, call.clone(), depth)?;
-    (written == frame).then_some((value, origin))
-  }
-
   fn lift_return(
     &self,
     pc: usize,
@@ -253,6 +224,81 @@ impl Lift<'_> {
         operands.take(returned)?
       },
     })
+  }
+}
+
+struct PlanCallFrame;
+
+struct CallFrameInput<'state, 'code> {
+  lift: &'state mut Lift<'code>,
+  instruction: BlockInstruction<'code>,
+  call: &'state Expr,
+  depth: usize,
+  body: &'state [Stmt],
+  origins: &'state StatementOrigins,
+}
+
+impl Plan<CallFrameInput<'_, '_>> for PlanCallFrame {
+  type Edit = (Expr, OperandGroup);
+
+  fn plan(&self, input: CallFrameInput<'_, '_>) -> Option<Self::Edit> {
+    let CallFrameInput {
+      lift,
+      instruction,
+      call,
+      depth,
+      body,
+      origins,
+    } = input;
+    let Operation::Call {
+      callee,
+      arguments: Values {
+        count: Arity::Fixed(arguments),
+        ..
+      },
+      results: Arity::Fixed(results),
+    } = instruction.operation
+    else {
+      return None;
+    };
+    let width = arguments + 1;
+    let frame = range(callee, callee + width);
+    let continuation = instruction.end;
+    let hidden = frame & !range(callee, callee + results);
+    if lift.optimization != OptimizationLevel::Roundtrip
+      || results <= 1
+      || width <= 1
+      || frame & lift.all_captures == Registers::EMPTY
+      || lift.live_subset(continuation, hidden) != Registers::EMPTY
+    {
+      return None;
+    }
+    let first = instruction.pc.checked_sub(width)?;
+    let index = body.len().checked_sub(width)?;
+    let origin = origins.operand_at(index)?;
+    // Keep operand evaluation ordered when a later capture makes a result
+    // frame observable. The original operand frame must be private here.
+    if origin.instruction != first
+      || frame & lift.captured_at(first) != Registers::EMPTY
+      || lift.has_external_entry(first, continuation)
+      || !body[index..]
+        .iter()
+        .zip(callee..callee + width)
+        .all(|(stmt, slot)| {
+          matches!(stmt, Stmt::Set(to, from)
+          if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [_]) if *dst == slot))
+        })
+    {
+      return None;
+    }
+    let (value, written) = lift.inline_operand(first, instruction.pc, call.clone(), depth)?;
+    (written == frame).then_some((
+      value,
+      OperandGroup {
+        origin,
+        continuation,
+      },
+    ))
   }
 }
 

@@ -4,6 +4,7 @@ use super::allocation::{following_call_at, guard_call_at};
 use super::{live_in, reads, simplify, Simplification};
 use crate::func::Constant;
 use crate::ir::{Expr, LocalScopeEnd, Stmt};
+use crate::pass::Plan;
 use crate::registers::{range, slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
 use std::collections::HashSet;
@@ -15,39 +16,48 @@ pub(super) struct RecoveredAssignment {
   pub call_result_base: Option<usize>,
 }
 
-pub(super) fn recover_staged_assignment(
-  prefix: &[Stmt],
-  suffix: &[(Stmt, Live)],
-  live: Live,
-  following_call_base: Option<usize>,
-  settings: &Simplification<'_>,
-) -> Option<RecoveredAssignment> {
-  let assignment = staged_indexed_assignment(prefix, suffix, live, settings)
-    .or_else(|| staged_assignment(prefix, live))
-    .or_else(|| staged_nonlocal_assignment(prefix, live));
-  if let Some((start, statement)) = assignment {
-    return Some(RecoveredAssignment {
-      start,
-      statement,
-      call_result_base: None,
-    });
-  }
-  if let Some((start, statement, base)) =
-    staged_field_assignment(prefix, suffix, live, settings, following_call_base, false)
-  {
-    return Some(RecoveredAssignment {
-      start,
-      statement,
-      call_result_base: Some(base),
-    });
-  }
-  staged_local_field_pair(prefix, suffix, live, settings.cells).map(|(start, statement)| {
-    RecoveredAssignment {
-      start,
-      statement,
-      call_result_base: None,
+pub(super) struct PlanStagedAssignment<'settings, 'constants> {
+  pub live_in: Live,
+  pub following_call_base: Option<usize>,
+  pub settings: &'settings Simplification<'constants>,
+}
+
+impl Plan<(&[Stmt], &[(Stmt, Live)])> for PlanStagedAssignment<'_, '_> {
+  type Edit = RecoveredAssignment;
+
+  fn plan(&self, (prefix, suffix): (&[Stmt], &[(Stmt, Live)])) -> Option<Self::Edit> {
+    let Self {
+      live_in: live,
+      following_call_base,
+      settings,
+    } = *self;
+    let assignment = staged_indexed_assignment(prefix, suffix, live, settings)
+      .or_else(|| staged_assignment(prefix, live))
+      .or_else(|| staged_nonlocal_assignment(prefix, live));
+    if let Some((start, statement)) = assignment {
+      return Some(RecoveredAssignment {
+        start,
+        statement,
+        call_result_base: None,
+      });
     }
-  })
+    if let Some((start, statement, base)) =
+      staged_field_assignment(prefix, suffix, live, settings, following_call_base, false)
+    {
+      return Some(RecoveredAssignment {
+        start,
+        statement,
+        call_result_base: Some(base),
+      });
+    }
+    staged_local_field_pair(prefix, suffix, live, settings.cells).map(|(start, statement)| {
+      RecoveredAssignment {
+        start,
+        statement,
+        call_result_base: None,
+      }
+    })
+  }
 }
 
 pub(super) fn recover_final_field_assignment(

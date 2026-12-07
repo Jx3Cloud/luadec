@@ -4,6 +4,7 @@ use super::{captures, reads, simplify, Simplification};
 use crate::bytecode::FIELDS_PER_SETLIST;
 use crate::func::Constant;
 use crate::ir::{Expr, Stmt};
+use crate::pass::{Plan, Transform};
 use crate::registers::Registers as Live;
 use crate::source::OptimizationLevel;
 use Expr::*;
@@ -159,8 +160,12 @@ impl ConstructorPlan {
       Self::Batch { statements, .. } => *statements,
     }
   }
+}
 
-  pub fn apply(self, allocation: &mut Stmt, mut following: impl Iterator<Item = Stmt>) {
+impl<I: Iterator<Item = Stmt>> Transform<(&mut Stmt, I)> for ConstructorPlan {
+  type Output = ();
+
+  fn apply(&self, (allocation, mut following): (&mut Stmt, I)) {
     let Stmt::Set(_, values) = allocation else {
       unreachable!()
     };
@@ -180,7 +185,7 @@ impl ConstructorPlan {
         else {
           unreachable!()
         };
-        *remaining_records -= records;
+        *remaining_records -= *records;
         for next in following {
           match next {
             Stmt::Set(mut to, mut from) => {
@@ -193,7 +198,7 @@ impl ConstructorPlan {
               fields.extend(to.into_iter().map(|_| (None, Nil)));
             }
             Stmt::List(_, _, values) => {
-              fields.extend(values.into_iter().skip(entries).map(|v| (None, v)));
+              fields.extend(values.into_iter().skip(*entries).map(|v| (None, v)));
               return;
             }
             _ => unreachable!(),
@@ -206,95 +211,100 @@ impl ConstructorPlan {
 }
 
 // Lua prepares positional operands before SETLIST and writes record fields immediately.
-pub(super) fn staged_constructor(
-  stmt: &Stmt,
-  tail: &[(Stmt, Live)],
-  pins: Live,
-  constants: &[Constant],
-) -> Option<ConstructorPlan> {
-  let Stmt::Set(to, from) = stmt else {
-    return None;
-  };
-  let ([Reg(owner)], [table]) = (to.as_slice(), from.as_slice()) else {
-    return None;
-  };
-  if pins.contains(*owner) {
-    return None;
-  }
-  // Backward propagation can finish a field's operands after the forward pass.
-  if let Some((next, after)) = tail.last() {
-    if !after.contains(*owner) && record_can_follow(table, *owner, next, constants, &mut None) {
-      return Some(ConstructorPlan::Record);
+pub(super) struct PlanStagedConstructor<'a> {
+  pub pins: Live,
+  pub constants: &'a [Constant],
+}
+
+impl Plan<(&Stmt, &[(Stmt, Live)])> for PlanStagedConstructor<'_> {
+  type Edit = ConstructorPlan;
+
+  fn plan(&self, (stmt, tail): (&Stmt, &[(Stmt, Live)])) -> Option<Self::Edit> {
+    let Self { pins, constants } = *self;
+    let Stmt::Set(to, from) = stmt else {
+      return None;
+    };
+    let ([Reg(owner)], [table]) = (to.as_slice(), from.as_slice()) else {
+      return None;
+    };
+    if pins.contains(*owner) {
+      return None;
     }
-  }
-  let Table {
-    fields,
-    remaining_records,
-    ..
-  } = table
-  else {
-    return None;
-  };
-  if matches!(fields.last(), Some((None, Spread(_)))) {
-    return None;
-  }
-  let mut staged = Live::EMPTY;
-  let mut used = Live::EMPTY;
-  let mut entries = 0;
-  let mut records = 0;
-  for (offset_in_suffix, (next, after)) in tail.iter().rev().enumerate() {
-    match next {
-      Stmt::Set(to, from) => match (to.as_slice(), from.as_slice()) {
-        (slots, [value])
-          if !slots.is_empty()
-            && (slots.len() == 1 || matches!(value, Nil))
-            && entries + slots.len() <= FIELDS_PER_SETLIST
-            && slots
+    // Backward propagation can finish a field's operands after the forward pass.
+    if let Some((next, after)) = tail.last() {
+      if !after.contains(*owner) && record_can_follow(table, *owner, next, constants, &mut None) {
+        return Some(ConstructorPlan::Record);
+      }
+    }
+    let Table {
+      fields,
+      remaining_records,
+      ..
+    } = table
+    else {
+      return None;
+    };
+    if matches!(fields.last(), Some((None, Spread(_)))) {
+      return None;
+    }
+    let mut staged = Live::EMPTY;
+    let mut used = Live::EMPTY;
+    let mut entries = 0;
+    let mut records = 0;
+    for (offset_in_suffix, (next, after)) in tail.iter().rev().enumerate() {
+      match next {
+        Stmt::Set(to, from) => match (to.as_slice(), from.as_slice()) {
+          (slots, [value])
+            if !slots.is_empty()
+              && (slots.len() == 1 || matches!(value, Nil))
+              && entries + slots.len() <= FIELDS_PER_SETLIST
+              && slots
+                .iter()
+                .enumerate()
+                .all(|(i, slot)| matches!(slot, Reg(r) if *r == *owner + 1 + entries + i)) =>
+          {
+            let first = *owner + 1 + entries;
+            staged |= crate::registers::range(first, first + slots.len());
+            entries += slots.len();
+            used |= value.reads();
+          }
+          ([Field(base, key)], [value])
+            if matches!(**base, Reg(r) if r == *owner)
+              && entries < FIELDS_PER_SETLIST
+              && records < *remaining_records =>
+          {
+            records += 1;
+            used |= key.reads() | value.reads();
+          }
+          _ => return None,
+        },
+        Stmt::List(r, offset, values)
+          if r == owner
+            && entries > 0
+            && values.len() <= FIELDS_PER_SETLIST
+            && values.len() >= entries
+            && values[..entries]
               .iter()
               .enumerate()
-              .all(|(i, slot)| matches!(slot, Reg(r) if *r == *owner + 1 + entries + i)) =>
+              .all(|(i, v)| matches!(v, Reg(r) if *r == *owner + 1 + i))
+            && *offset == fields.iter().filter(|(k, _)| k.is_none()).count()
+            && offset % FIELDS_PER_SETLIST == 0 =>
         {
-          let first = *owner + 1 + entries;
-          staged |= crate::registers::range(first, first + slots.len());
-          entries += slots.len();
-          used |= value.reads();
-        }
-        ([Field(base, key)], [value])
-          if matches!(**base, Reg(r) if r == *owner)
-            && entries < FIELDS_PER_SETLIST
-            && records < *remaining_records =>
-        {
-          records += 1;
-          used |= key.reads() | value.reads();
+          used |= reads(&values[entries..]);
+          if used.contains(*owner) || (used | *after | pins) & staged != Live::EMPTY {
+            return None;
+          }
+          return Some(ConstructorPlan::Batch {
+            statements: offset_in_suffix + 1,
+            entries,
+            records,
+          });
         }
         _ => return None,
-      },
-      Stmt::List(r, offset, values)
-        if r == owner
-          && entries > 0
-          && values.len() <= FIELDS_PER_SETLIST
-          && values.len() >= entries
-          && values[..entries]
-            .iter()
-            .enumerate()
-            .all(|(i, v)| matches!(v, Reg(r) if *r == *owner + 1 + i))
-          && *offset == fields.iter().filter(|(k, _)| k.is_none()).count()
-          && offset % FIELDS_PER_SETLIST == 0 =>
-      {
-        used |= reads(&values[entries..]);
-        if used.contains(*owner) || (used | *after | pins) & staged != Live::EMPTY {
-          return None;
-        }
-        return Some(ConstructorPlan::Batch {
-          statements: offset_in_suffix + 1,
-          entries,
-          records,
-        });
       }
-      _ => return None,
     }
+    None
   }
-  None
 }
 
 pub(crate) fn constructor_frame(

@@ -1,5 +1,6 @@
 //! Update register assignments using an already-simplified suffix.
 use super::binding_layout::{keeps_consumed_binding, keeps_nil_group, keeps_unread_binding};
+use super::suffix::{Consumer, SuffixEdit};
 use super::{store_field_function, substitute, substitute_with_cells, through, Simplification};
 use crate::ir::{Expr, Stmt};
 use crate::pass::Transform;
@@ -31,10 +32,10 @@ pub(super) struct TrimNilGroup<'window, 'settings> {
   pub window: &'window BindingWindow<'settings>,
 }
 
-impl Transform<(&mut Stmt, &mut [(Stmt, Live)])> for TrimNilGroup<'_, '_> {
+impl Transform<(&mut Stmt, SuffixEdit<'_>)> for TrimNilGroup<'_, '_> {
   type Output = NilGroupChange;
 
-  fn apply(&self, (statement, suffix): (&mut Stmt, &mut [(Stmt, Live)])) -> Self::Output {
+  fn apply(&self, (statement, mut suffix): (&mut Stmt, SuffixEdit<'_>)) -> Self::Output {
     let window = self.window;
     let Stmt::Set(targets, values) = statement else {
       return NilGroupChange::Unchanged;
@@ -42,7 +43,12 @@ impl Transform<(&mut Stmt, &mut [(Stmt, Live)])> for TrimNilGroup<'_, '_> {
     if targets.len() < 2 || !matches!(values.as_slice(), [Nil]) {
       return NilGroupChange::Unchanged;
     }
-    let Some(((consumer, after), later)) = suffix.split_last_mut() else {
+    let Some(Consumer {
+      statement: consumer,
+      live_out,
+      later,
+    }) = suffix.consumer()
+    else {
       return NilGroupChange::Unchanged;
     };
     if window.settings.optimization == OptimizationLevel::Roundtrip
@@ -52,7 +58,7 @@ impl Transform<(&mut Stmt, &mut [(Stmt, Live)])> for TrimNilGroup<'_, '_> {
       return NilGroupChange::Unchanged;
     }
     let across =
-      through(consumer, *after, window.on_break) | window.pins | window.settings.parameters;
+      through(consumer, live_out, window.on_break) | window.pins | window.settings.parameters;
     let count = targets.len();
     targets.retain(|target| match target {
       Reg(register) => {
@@ -72,43 +78,67 @@ impl Transform<(&mut Stmt, &mut [(Stmt, Live)])> for TrimNilGroup<'_, '_> {
   }
 }
 
-impl BindingWindow<'_> {
-  pub fn rewrite_scalar(&self, statement: &Stmt, suffix: &mut [(Stmt, Live)]) -> ScalarChange {
+pub(super) struct RewriteScalar<'window, 'settings> {
+  pub window: &'window BindingWindow<'settings>,
+}
+
+impl Transform<(&Stmt, SuffixEdit<'_>)> for RewriteScalar<'_, '_> {
+  type Output = ScalarChange;
+
+  fn apply(&self, (statement, mut suffix): (&Stmt, SuffixEdit<'_>)) -> Self::Output {
+    let window = self.window;
     let Stmt::Set(targets, values) = statement else {
       return ScalarChange::Unchanged;
     };
     let ([Reg(register)], [value]) = (targets.as_slice(), values.as_slice()) else {
       return ScalarChange::Unchanged;
     };
-    if (self.pins | self.settings.parameters).contains(*register) {
+    if (window.pins | window.settings.parameters).contains(*register) {
       return ScalarChange::Unchanged;
     }
-    if !self.live.contains(*register) {
+    if !window.live.contains(*register) {
       let disposable = value.inert() || matches!(value, Table { fields, .. } if fields.is_empty());
       if !disposable {
         return ScalarChange::Unchanged;
       }
-      let unused_scalar = self.settings.optimization != OptimizationLevel::Roundtrip
+      let unused_scalar = window.settings.optimization != OptimizationLevel::Roundtrip
         && matches!(value, K(_) | Bool(_) | Nil);
       return if unused_scalar
-        || !keeps_unread_binding(register, value, self.prefix, suffix, self.settings)
-      {
+        || !keeps_unread_binding(
+          register,
+          value,
+          window.prefix,
+          suffix.entries(),
+          window.settings,
+        ) {
         ScalarChange::Discarded
       } else {
         ScalarChange::Unchanged
       };
     }
-    let Some(((consumer, after), later)) = suffix.split_last_mut() else {
+    let Some(Consumer {
+      statement: consumer,
+      live_out,
+      later,
+    }) = suffix.consumer()
+    else {
       return ScalarChange::Unchanged;
     };
-    if through(consumer, *after, self.on_break).contains(*register)
-      || keeps_consumed_binding(register, value, self.prefix, consumer, later, self.settings)
+    if through(consumer, live_out, window.on_break).contains(*register)
+      || keeps_consumed_binding(
+        register,
+        value,
+        window.prefix,
+        consumer,
+        later,
+        window.settings,
+      )
     {
       return ScalarChange::Unchanged;
     }
-    let cells = self.settings.cells;
+    let cells = window.settings.cells;
     if store_field_function(consumer, *register, value, cells)
-      || substitute_with_cells(consumer, *register, value, self.pins, cells)
+      || substitute_with_cells(consumer, *register, value, window.pins, cells)
     {
       ScalarChange::Substituted
     } else {

@@ -2,14 +2,16 @@
 
 use super::assignments::{LiftNilAssignment, NilAssignment};
 use super::branches::{BranchOutput, JumpStep};
+use super::constructors::{ConstructorInput, LiftConstructor};
 use super::linear::field;
 use super::loops::LoopEntry;
-use super::origins::StatementOrigins;
-use super::stack::{OpenValues, StackOutput};
+use super::origins::{OperandGroup, StatementOrigins};
+use super::stack::{LiftStackOperation, OpenValues, StackInput, StackOutput};
 use super::{retain_local_operand, rk, Capture, Expr, Lift, Stmt};
 use crate::bytecode::{Exit, Operation, RegisterValue};
 use crate::pass::Transform;
 use crate::source::OptimizationLevel;
+use std::collections::BTreeMap;
 use Expr::Reg;
 
 pub(super) struct RegionBounds {
@@ -89,7 +91,7 @@ impl Lift<'_> {
     let mut operands = OpenValues::default();
     let bounds = self.region_bounds(start, end, depth, loop_exit);
     // Identify the start of repeated condition evaluation, including its operands.
-    let mut offsets = std::collections::BTreeMap::new();
+    let mut offsets = BTreeMap::new();
     let mut origins = StatementOrigins::new(start);
     while pc < end {
       if let Some(remaining) = &mut self.graph_budget {
@@ -173,12 +175,20 @@ impl Lift<'_> {
         }
         Operation::Store(store) => self.lift_store(store, pc, &bounds, &body),
         Operation::NewTable { .. } | Operation::List(_) => {
-          let step = self.lift_constructor(instruction, end, &mut operands, &body, &mut origins)?;
-          if let Some(prefix) = step.replaced_prefix {
+          let step = LiftConstructor.apply(ConstructorInput {
+            lift: self,
+            instruction,
+            end,
+            operands: &mut operands,
+            body: &body,
+            origins: &origins,
+          })?;
+          if let Some(slot) = step.starts_constructor {
+            origins.record_constructor(slot, body.len(), pc);
+          }
+          if let Some(group) = step.replaced_prefix {
             completed_constructor = true;
-            body.truncate(prefix.statement);
-            offsets.retain(|&head, _| head <= prefix.instruction);
-            origins.replace_suffix(prefix.statement, true);
+            next = replace_operand_group(group, &mut body, &mut offsets, &mut origins, true);
           }
           step.statement
         }
@@ -253,14 +263,18 @@ impl Lift<'_> {
         | Operation::TailCall { .. }
         | Operation::Return(_)
         | Operation::Vararg(_) => {
-          let step =
-            self.lift_stack_operation(instruction, &bounds, &mut operands, &body, &origins)?;
-          if let Some(prefix) = step.consumed_prefix {
-            body.truncate(prefix.statement);
-            offsets.retain(|&head, _| head <= prefix.instruction);
-            origins.replace_suffix(prefix.statement, false);
-          }
+          let step = LiftStackOperation.apply(StackInput {
+            lift: self,
+            instruction,
+            bounds: &bounds,
+            operands: &mut operands,
+            body: &body,
+            origins: &origins,
+          })?;
           next = step.continuation;
+          if let Some(group) = step.consumed_prefix {
+            next = replace_operand_group(group, &mut body, &mut offsets, &mut origins, false);
+          }
           match step.output {
             StackOutput::Statement(statement) => statement,
             StackOutput::OpenResult => {
@@ -366,4 +380,18 @@ impl Lift<'_> {
     }
     (!operands.is_pending()).then_some((body, pc))
   }
+}
+
+fn replace_operand_group(
+  group: OperandGroup,
+  body: &mut Vec<Stmt>,
+  offsets: &mut BTreeMap<usize, usize>,
+  origins: &mut StatementOrigins,
+  continues_constructor: bool,
+) -> usize {
+  let origin = group.origin;
+  body.truncate(origin.statement);
+  offsets.retain(|&head, _| head <= origin.instruction);
+  origins.replace_suffix(origin.statement, continues_constructor);
+  group.continuation
 }

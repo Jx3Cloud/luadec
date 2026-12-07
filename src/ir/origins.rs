@@ -7,6 +7,12 @@ pub(super) struct StatementOrigin {
   pub instruction: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct OperandGroup {
+  pub origin: StatementOrigin,
+  pub continuation: usize,
+}
+
 pub(super) struct StatementOrigins {
   next: (usize, usize),
   operands: Vec<StatementOrigin>,

@@ -1,7 +1,8 @@
 //! Recover assignment windows from their operand origins and register uses.
-use super::origins::{StatementOrigin, StatementOrigins};
+use super::origins::{OperandGroup, StatementOrigins};
 use super::{regs, Expr, Lift, OptimizationLevel, Stmt};
-use crate::pass::Transform;
+use crate::bytecode::Operation;
+use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{range, slot, Registers};
 
 pub(super) struct LiftNilAssignment<'lift, 'code> {
@@ -61,7 +62,7 @@ struct AssignmentFrame {
 }
 
 struct AssignmentRewrite {
-  origin: StatementOrigin,
+  group: OperandGroup,
   base: usize,
   statement: Stmt,
 }
@@ -79,33 +80,51 @@ impl Lift<'_> {
     {
       return;
     }
-    let Some(frame) = self.following_assignment_frame(pc, next, end) else {
+    let Some(frame) = (AnalyzeAssignmentFrame {
+      lift: self,
+      pc,
+      end,
+    })
+    .analyze(next) else {
       return;
     };
     if frame.reused {
       self.retain_ordered_store_operands(body, origins, frame.base, next);
     }
-    if let Some(rewrite) = self.plan_parallel_assignment(body, origins, frame, pc, next) {
-      self.apply_parallel_assignment(rewrite, next, body, origins);
+    if let Some(rewrite) = (PlanParallelAssignment {
+      lift: self,
+      frame,
+      pc,
+      next,
+    })
+    .plan((body, origins))
+    {
+      ApplyParallelAssignment.apply((self, rewrite, body, origins));
     }
   }
+}
 
-  fn following_assignment_frame(
-    &self,
-    pc: usize,
-    next: usize,
-    end: usize,
-  ) -> Option<AssignmentFrame> {
-    let (following, reads, constant_stores) = self.assignment_successor(next, end);
+struct AnalyzeAssignmentFrame<'lift, 'code> {
+  lift: &'lift Lift<'code>,
+  pc: usize,
+  end: usize,
+}
+
+impl Analyze<usize> for AnalyzeAssignmentFrame<'_, '_> {
+  type Facts = Option<AssignmentFrame>;
+
+  fn analyze(&self, next: usize) -> Self::Facts {
+    let Self { lift, pc, end } = *self;
+    let (following, reads, constant_stores) = lift.assignment_successor(next, end);
     let eligible = |base: &usize| reads & !Registers::below(*base) == Registers::EMPTY;
     let reused = (following < end)
       .then(|| {
         // A following assignment can prepare a field operand at the same
         // base even when no statements separate the two operand windows.
-        self
+        lift
           .assignment_reuse_base(following, end, false)
-          .or_else(|| self.prepared_assignment_base(following, end))
-          .or_else(|| self.guarded_assignment_reuse_base(following, end))
+          .or_else(|| lift.prepared_assignment_base(following, end))
+          .or_else(|| lift.guarded_assignment_reuse_base(following, end))
       })
       .flatten()
       .filter(eligible);
@@ -115,16 +134,16 @@ impl Lift<'_> {
     // Even without another allocation, the last store can consume a
     // staged register. Check its base and the intervening reads.
     let base = constant_stores
-      .then(|| self.terminal_assignment_base(pc, following, end))
+      .then(|| lift.terminal_assignment_base(pc, following, end))
       .flatten()
       .or_else(|| {
         if following >= end {
           return None;
         }
-        self
+        lift
           .assignment_reuse_base(following, end, true)
-          .or_else(|| self.prepared_assignment_base(following, end))
-          .or_else(|| match self.ins(following)? {
+          .or_else(|| lift.prepared_assignment_base(following, end))
+          .or_else(|| match lift.ins(following)? {
             (36, base, ..) => Some(base),
             _ => None,
           })
@@ -135,7 +154,9 @@ impl Lift<'_> {
       reused: false,
     })
   }
+}
 
+impl Lift<'_> {
   fn retain_ordered_store_operands(
     &self,
     body: &mut [Stmt],
@@ -161,40 +182,50 @@ impl Lift<'_> {
       }
     }
   }
+}
 
-  fn plan_parallel_assignment(
-    &self,
-    body: &[Stmt],
-    origins: &StatementOrigins,
-    frame: AssignmentFrame,
-    pc: usize,
-    next: usize,
-  ) -> Option<AssignmentRewrite> {
-    let incoming = usize::from(self.f.signature[1]) + usize::from(self.f.signature[2] & 4 != 0);
+struct PlanParallelAssignment<'lift, 'code> {
+  lift: &'lift Lift<'code>,
+  frame: AssignmentFrame,
+  pc: usize,
+  next: usize,
+}
+
+impl Plan<(&[Stmt], &StatementOrigins)> for PlanParallelAssignment<'_, '_> {
+  type Edit = AssignmentRewrite;
+
+  fn plan(&self, (body, origins): (&[Stmt], &StatementOrigins)) -> Option<Self::Edit> {
+    let Self {
+      lift,
+      ref frame,
+      pc,
+      next,
+    } = *self;
+    let incoming = usize::from(lift.f.signature[1]) + usize::from(lift.f.signature[2] & 4 != 0);
     let at_entry = origins.starts_at_function_entry() && frame.base >= incoming;
     let (start, statement) = crate::simplify::parallel_assignment(
       body,
       frame.base,
       at_entry,
-      || (self.live_at(next), self.captured_at(pc)),
-      &self.f.constants,
+      || (lift.live_at(next), lift.captured_at(pc)),
+      &lift.f.constants,
     )?;
     let origin = origins.operand_at(start)?;
     let first = origin.instruction;
-    if self.has_external_entry(first, next) {
+    if lift.has_external_entry(first, next) {
       return None;
     }
     // A key may already be interned by an enclosing branch, outside these
     // statements. Check the reconstructed assignment in that name order.
     let preserves_layout = match &statement {
       Stmt::Set(targets, values) => {
-        let references = self.first_constant_references();
-        (frame.reused || self.reversed_assignment_names(first, next))
+        let references = lift.first_constant_references();
+        (frame.reused || lift.reversed_assignment_names(first, next))
           && crate::simplify::assignment_constants_in_order(
             &body[..start],
             targets,
             values,
-            &self.f.constants,
+            &lift.f.constants,
             |index| references.get(index).is_some_and(|&pc| pc < first),
           )
       }
@@ -202,32 +233,58 @@ impl Lift<'_> {
       _ => false,
     };
     preserves_layout.then_some(AssignmentRewrite {
-      origin,
+      group: OperandGroup {
+        origin,
+        continuation: next,
+      },
       base: frame.base,
       statement,
     })
   }
+}
 
-  fn apply_parallel_assignment(
-    &mut self,
-    rewrite: AssignmentRewrite,
-    next: usize,
-    body: &mut Vec<Stmt>,
-    origins: &mut StatementOrigins,
+struct ApplyParallelAssignment;
+
+impl
+  Transform<(
+    &mut Lift<'_>,
+    AssignmentRewrite,
+    &mut Vec<Stmt>,
+    &mut StatementOrigins,
+  )> for ApplyParallelAssignment
+{
+  type Output = ();
+
+  fn apply(
+    &self,
+    (lift, rewrite, body, origins): (
+      &mut Lift<'_>,
+      AssignmentRewrite,
+      &mut Vec<Stmt>,
+      &mut StatementOrigins,
+    ),
   ) {
     // LOADNIL writes absorbed into assignment operands no longer reserve
     // locals for sibling regions or later iterations.
-    self
-      .assignment_nils
-      .extend((rewrite.origin.instruction..next).filter(|&at| self.f.code[at] & 63 == 3));
-    body.truncate(rewrite.origin.statement);
+    let origin = rewrite.group.origin;
+    lift.assignment_nils.extend(
+      (origin.instruction..rewrite.group.continuation).filter(|&pc| {
+        lift
+          .graph
+          .lift(pc)
+          .is_ok_and(|ins| matches!(ins.operation, Operation::Clear { .. }))
+      }),
+    );
+    body.truncate(origin.statement);
     body.push(rewrite.statement);
-    origins.complete_assignment(rewrite.origin.statement);
-    if rewrite.origin.instruction == 0 {
-      self.entry_assignment_base = Some(rewrite.base);
+    origins.complete_assignment(origin.statement);
+    if origin.instruction == 0 {
+      lift.entry_assignment_base = Some(rewrite.base);
     }
   }
+}
 
+impl Lift<'_> {
   pub(super) fn assignment_reuse_base(
     &self,
     pc: usize,
