@@ -1,14 +1,15 @@
 //! Lift a function and its children, then recover lexical scope and entry locals.
 
 use super::{closed_slots, global_name, names, Expr, Lift, Node, Stmt};
-use crate::bytecode::fields;
-use crate::bytecode::InstructionGraph;
+use crate::bytecode::{fields, InstructionGraph, Operation, RegisterValue, Store};
 use crate::func::Function;
 use crate::registers::{range, slot, Registers};
 use crate::source::OptimizationLevel;
 use crate::structure::{recover_loop_regions, ControlFlowGraph};
 use std::collections::HashSet;
 use Expr::Reg;
+
+mod reservations;
 
 pub(crate) struct LiftAlternatives<'a> {
   pub terminal_assignments: &'a HashSet<String>,
@@ -43,92 +44,36 @@ impl<'a> Node<'a> {
       .iter()
       .flat_map(|child| child.globals.iter().copied())
       .collect();
-    for word in &f.code {
-      let (op, _, _, _, k) = fields(*word);
-      if matches!(op, 5 | 7) {
-        globals.extend(global_name(f, k));
+    let mut lift = Lift::new(f, optimization);
+    for (pc, _) in lift.graph.iter() {
+      if let Ok(instruction) = lift.graph.lift(pc) {
+        match instruction.operation {
+          Operation::Load {
+            value: RegisterValue::Global(name),
+            ..
+          }
+          | Operation::Store(Store::Global { name, .. }) => globals.extend(global_name(f, name)),
+          _ => {}
+        }
       }
     }
-    let mut lift = Lift::new(f, optimization);
-    let incoming = f.signature[1] as usize + usize::from(f.signature[2] & 4 != 0);
-    let lifted = if f.signature[1] <= f.signature[3]
-      && (f.signature[2] & 4 == 0 || (f.signature[2] & 7 == 7 && f.signature[1] < f.signature[3]))
-      && f.signature[1] <= 200
-      // Large data initializers often contain only a handful of branches.
-      && (f.code.len() <= 12000
-        || f
-          .code
-          .iter()
-          .filter(|word| matches!(**word & 63,22..=27|31..=33))
-          .take(12001)
-          .count()
-          <= 12000)
-    {
-      if let Some(blocks) = ControlFlowGraph::for_regions(&lift.graph) {
-        lift.loop_regions = recover_loop_regions(&blocks);
-        lift.blocks = Some(blocks);
-      }
-      lift.function_region().or_else(|| {
-        // Shared branch tails may need to appear in more than one arm.
-        // Bound the work and output when the graph is deeply interleaved.
-        lift.graph_budget = Some(256 + 8 * f.code.len());
-        lift.function_region()
-      })
-    } else {
-      None
-    };
-    let (mut body, retained_suffix) = match lifted {
+    let incoming = usize::from(f.signature[1]) + usize::from(f.signature[2] & 4 != 0);
+    let (mut body, retained_suffix) = match recover_function_body(&mut lift) {
       Some((body, retained)) => (Some(body), retained),
       None => (None, false),
     };
-    // A straight-line close can shadow the old local. A close on one
-    // branch must also change which storage subsequent branches capture.
-    let mut cells = Registers::EMPTY;
-    if let Some(body) = &mut body {
-      if f.signature[2] & 4 != 0 {
-        body.insert(
-          0,
-          Stmt::Set(vec![Reg(f.signature[1] as usize)], vec![Expr::LegacyArgs]),
-        );
-      }
-      if lift.all_captures != Registers::EMPTY && f.code.iter().any(|word| word & 63 == 35) {
-        // Recover the nested local declarations before close trimming can
-        // wrap a whole arm in the scope of its innermost capture.
-        if matches!(f.code.as_slice(), [.., inner, outer, ret]
-          if matches!((fields(*inner), fields(*outer), fields(*ret)),
-            ((35, nested, ..), (35, enclosing, ..), (30, _, 1, _, _)) if nested > enclosing))
-        {
-          crate::simplify::scope_terminal_captures(
-            body,
-            Registers::below(incoming),
-            &f.constants,
-            optimization,
-          );
-        }
-        crate::simplify::recover_close_scopes(
-          body,
-          Registers::below(incoming),
-          &f.constants,
-          optimization,
-          choices.is_some_and(|(enabled, path)| enabled.capture_scopes.contains(path)),
-        );
-      }
-      let mut shadows = 0;
-      for stmt in body.iter() {
-        if let Stmt::Close { slots: bits, .. } = stmt {
-          shadows += bits.count();
-        } else {
-          cells |= closed_slots(stmt);
-        }
-      }
-      // Leave room below Lua 5.1's 200-local limit for parameters with
-      // cells, hidden loop controls and the chunk prelude.
-      if shadows + f.signature[3] as usize > 145 {
-        cells |= body
-          .iter()
-          .fold(Registers::EMPTY, |m, s| m | closed_slots(s));
-      }
-    }
+    let layout = PrototypeLayout {
+      incoming,
+      optimization,
+      terminal_assignments: choices
+        .is_some_and(|(enabled, path)| enabled.terminal_assignments.contains(path)),
+      capture_scopes: choices.is_some_and(|(enabled, path)| enabled.capture_scopes.contains(path)),
+      register_lifetimes: choices
+        .is_some_and(|(enabled, path)| enabled.register_lifetimes.contains(path)),
+    };
+    let cells = body.as_mut().map_or(Registers::EMPTY, |body| {
+      layout.prepare_captures(&lift, body)
+    });
     // Record field stores while constructors still consist of individual writes.
     let parameter_names = body
       .as_deref()
@@ -148,190 +93,7 @@ impl<'a> Node<'a> {
       returned_entry_locals(f, body, optimization)
     });
     if let Some(body) = &mut node.body {
-      if let Some(length) = entry_method_setup(f, incoming).filter(|&length| {
-        lift.all_captures.contains(incoming + 1)
-          && matches!(body.get(length - 3..length), Some([
-            Stmt::Set(saved, _), Stmt::Set(lookup, field), Stmt::Set(to, from)
-          ]) if matches!((saved.as_slice(), lookup.as_slice(), field.as_slice(), to.as_slice(), from.as_slice()),
-              ([Reg(receiver)], [Reg(callee)], [Expr::Field(object, _)], [Reg(result)], [Expr::Call(method, args, _)])
-              if *receiver == incoming + 1 && *callee == incoming && *result == incoming
-                && matches!(object.as_ref(), Reg(r) if r == receiver)
-                && matches!(method.as_ref(), Reg(r) if r == callee)
-                && matches!(args.as_slice(), [Reg(r)] if r == receiver)))
-      }) {
-        // Fold the receiver copy before scoping branches that reuse its slot.
-        let mut setup = body.drain(..length).collect();
-        crate::simplify::block(
-          &mut setup,
-          &f.constants,
-          cells,
-          Registers::below(incoming),
-          optimization,
-          false,
-          false,
-        );
-        body.splice(..0, setup);
-      }
-      // Close trimming can already have put a capture inside a lexical
-      // scope. A sibling arm is free to reuse that register.
-      let unscoped_captures = crate::simplify::captures(body);
-      let branch_captures = crate::simplify::scope_terminal_captures(
-        body,
-        Registers::below(incoming),
-        &f.constants,
-        optimization,
-      );
-      let count = unused_entry_locals(f, body, incoming, optimization);
-      let initial = body.drain(..count).collect::<Vec<_>>();
-      crate::simplify::block(
-        body,
-        &f.constants,
-        cells,
-        Registers::below(f.signature[1] as usize) | returned_local,
-        optimization,
-        choices.is_some_and(|(enabled, path)| enabled.terminal_assignments.contains(path)),
-        choices.is_some_and(|(enabled, path)| enabled.register_lifetimes.contains(path)),
-      );
-      body.splice(..0, initial);
-      crate::simplify::restore_literal_initializers(body);
-      // At entry Lua clears every non-argument stack slot. A captured slot
-      // can be changed indirectly and the legacy vararg table is an input.
-      crate::simplify::initial_nil(
-        body,
-        range(incoming, f.signature[3] as usize) & !lift.all_captures,
-      );
-      // A reserved slot can mark an outer local even when its initial value
-      // is dead. Lua clears entry locals implicitly and later locals explicitly.
-      // An entry comparison can precede the first temporary allocation.
-      let mut prefix = 0;
-      while matches!(f.code.get(prefix..prefix + 2), Some([test, jump])
-        if matches!(test & 63, 23..=26) && jump & 63 == 22)
-      {
-        prefix += 2;
-      }
-      let entry_base = (prefix == 0)
-        .then_some(lift.entry_assignment_base)
-        .flatten();
-      let entry_nil = range(
-        incoming,
-        entry_base
-          .or_else(|| f.initial_write_base(prefix))
-          .unwrap_or(incoming),
-      );
-      let missing_entry = if prefix == 0 {
-        Registers::EMPTY
-      } else {
-        body
-          .iter()
-          .fold(entry_nil, |missing, stmt| missing & !stmt.free_registers())
-      };
-      let mut implicit_nil = entry_nil;
-      let mut nil_writes = [0; 256];
-      let explicit_nil = f
-        .code
-        .iter()
-        .enumerate()
-        .fold(Registers::EMPTY, |slots, (pc, word)| {
-          let (op, a, b, _, _) = fields(*word);
-          match op {
-            3 if lift.assignment_nils.contains(&pc) || lift.nil_expression_operands(pc, a, b) => {
-              slots
-            }
-            // Nil values passed directly to a return or a single store
-            // are temporary operands. Other branches can reuse their slots.
-            3 if f.code.get(pc + 1).is_some_and(|next| {
-              let (op, start, count, ..) = fields(*next);
-              start == a
-                && ((a == b && matches!(op, 7 | 8))
-                  || (op == 30
-                    && b >= a
-                    && count == b - a + 2
-                    && (a == b || optimization == OptimizationLevel::Roundtrip)))
-            }) =>
-            {
-              slots
-            }
-            3 => {
-              if let Some(writes) = nil_writes.get_mut(a..=b.min(255)) {
-                writes.iter_mut().for_each(|count| *count += 1);
-              }
-              slots | range(a, b + 1)
-            }
-            // A propagated move can leave only its source register in the IR.
-            0 if missing_entry.contains(a) => {
-              implicit_nil |= slot(b);
-              slots
-            }
-            _ => slots,
-          }
-        });
-      let reserved_nil = explicit_nil | implicit_nil;
-      // Parallel writes to outer locals take multiple results from a
-      // higher temporary range. Keep that range distinguishable from
-      // a declaration, even after simplification propagates the moves.
-      let copied_results = f
-        .code
-        .iter()
-        .enumerate()
-        .fold(Registers::EMPTY, |slots, (pc, word)| {
-          let (op, base, b, c, _) = fields(*word);
-          let results = match op {
-            28 if c > 2 => c - 1,
-            37 if b > 2 => b - 1,
-            _ => return slots,
-          };
-          let copied = f.code.get(pc + 1..pc + 1 + results).is_some_and(|moves| {
-            moves.iter().enumerate().all(|(index, word)| {
-              let (op, dst, src, _, _) = fields(*word);
-              op == 0
-                && dst < base
-                && reserved_nil.contains(dst)
-                && src == base + results - 1 - index
-            })
-          });
-          if copied {
-            slots | range(base, base + results)
-          } else {
-            slots
-          }
-        });
-      let outer = Registers::below(incoming)
-        | (unscoped_captures & !branch_captures)
-        | cells
-        | returned_local;
-      let reservations = crate::simplify::ScopeReservations {
-        nil: reserved_nil,
-        copied_results,
-        captured: lift.all_captures,
-        keep_nil_declarations: optimization == OptimizationLevel::Roundtrip,
-      };
-      crate::simplify::scope_initializers(body, outer, reservations);
-      if explicit_nil & !implicit_nil != Registers::EMPTY {
-        // A slot whose nil writes all became lexical declarations can
-        // be reused outside those scopes. Keep any implicit entry slots.
-        let mut scoped_nil = [0; 256];
-        crate::simplify::count_scoped_nil(body, &mut scoped_nil);
-        let reusable = nil_writes.iter().zip(scoped_nil).enumerate().fold(
-          Registers::EMPTY,
-          |slots, (reg, (writes, scoped))| {
-            if *writes > 0 && *writes == scoped && !implicit_nil.contains(reg) {
-              slots | slot(reg)
-            } else {
-              slots
-            }
-          },
-        );
-        if reusable != Registers::EMPTY {
-          crate::simplify::scope_initializers(
-            body,
-            outer,
-            crate::simplify::ScopeReservations {
-              nil: reserved_nil & !reusable,
-              ..reservations
-            },
-          );
-        }
-      }
+      layout.simplify_body(&lift, body, cells, returned_local);
     }
     if let Some(body) = &node.body {
       node.entry_locals = node.entry_nil_slots(
@@ -419,6 +181,179 @@ impl<'a> Node<'a> {
     } else {
       Registers::EMPTY
     }
+  }
+}
+
+fn recover_function_body(lift: &mut Lift<'_>) -> Option<(Vec<Stmt>, bool)> {
+  let f = lift.f;
+  if f.signature[1] > f.signature[3]
+    || (f.signature[2] & 4 != 0 && (f.signature[2] & 7 != 7 || f.signature[1] >= f.signature[3]))
+    || f.signature[1] > 200
+  {
+    return None;
+  }
+  // Large data initializers can contain thousands of words and few branches.
+  if f.code.len() > 12000
+    && lift
+      .graph
+      .iter()
+      .filter(|(pc, _)| {
+        lift.graph.lift(*pc).is_ok_and(|instruction| {
+          matches!(
+            instruction.operation,
+            Operation::Jump
+              | Operation::Test(_)
+              | Operation::TestSet(_)
+              | Operation::ForStep(_)
+              | Operation::ForPrepare(_)
+              | Operation::IteratorStep { .. },
+          )
+        })
+      })
+      .take(12001)
+      .count()
+      > 12000
+  {
+    return None;
+  }
+  if let Some(blocks) = ControlFlowGraph::for_regions(&lift.graph) {
+    lift.loop_regions = recover_loop_regions(&blocks);
+    lift.blocks = Some(blocks);
+  }
+  lift.function_region().or_else(|| {
+    // Shared branch tails can need more than one copy. Bound that work.
+    lift.graph_budget = Some(256 + 8 * f.code.len());
+    lift.function_region()
+  })
+}
+
+struct PrototypeLayout {
+  incoming: usize,
+  optimization: OptimizationLevel,
+  terminal_assignments: bool,
+  capture_scopes: bool,
+  register_lifetimes: bool,
+}
+
+impl PrototypeLayout {
+  fn prepare_captures(&self, lift: &Lift<'_>, body: &mut Vec<Stmt>) -> Registers {
+    let f = lift.f;
+    if f.signature[2] & 4 != 0 {
+      body.insert(
+        0,
+        Stmt::Set(
+          vec![Reg(usize::from(f.signature[1]))],
+          vec![Expr::LegacyArgs],
+        ),
+      );
+    }
+    if lift.all_captures != Registers::EMPTY
+      && lift.graph.iter().any(|(pc, _)| {
+        lift
+          .graph
+          .lift(pc)
+          .is_ok_and(|instruction| matches!(instruction.operation, Operation::Close(_)))
+      })
+    {
+      let parameters = Registers::below(self.incoming);
+      // Trim nested close scopes only after locating their local declarations.
+      if matches!(f.code.as_slice(), [.., inner, outer, ret]
+        if matches!((fields(*inner), fields(*outer), fields(*ret)),
+          ((35, nested, ..), (35, enclosing, ..), (30, _, 1, _, _)) if nested > enclosing))
+      {
+        crate::simplify::scope_terminal_captures(body, parameters, &f.constants, self.optimization);
+      }
+      crate::simplify::recover_close_scopes(
+        body,
+        parameters,
+        &f.constants,
+        self.optimization,
+        self.capture_scopes,
+      );
+    }
+    let (shadows, mut cells) = body
+      .iter()
+      .fold((0, Registers::EMPTY), |(shadows, cells), stmt| match stmt {
+        Stmt::Close { slots, .. } => (shadows + slots.count(), cells),
+        _ => (shadows, cells | closed_slots(stmt)),
+      });
+    // Keep room beneath Lua's local limit for hidden controls and the prelude.
+    if shadows + usize::from(f.signature[3]) > 145 {
+      cells |= body
+        .iter()
+        .fold(Registers::EMPTY, |cells, stmt| cells | closed_slots(stmt));
+    }
+    cells
+  }
+
+  fn simplify_body(
+    &self,
+    lift: &Lift<'_>,
+    body: &mut Vec<Stmt>,
+    cells: Registers,
+    returned_local: Registers,
+  ) {
+    let f = lift.f;
+    let Self {
+      incoming,
+      optimization,
+      ..
+    } = *self;
+    if let Some(length) = entry_method_setup(f, incoming).filter(|&length| {
+      lift.all_captures.contains(incoming + 1)
+        && matches!(body.get(length - 3..length), Some([
+          Stmt::Set(saved, _), Stmt::Set(lookup, field), Stmt::Set(to, from)
+        ]) if matches!((saved.as_slice(), lookup.as_slice(), field.as_slice(), to.as_slice(), from.as_slice()),
+            ([Reg(receiver)], [Reg(callee)], [Expr::Field(object, _)], [Reg(result)], [Expr::Call(method, args, _)])
+            if *receiver == incoming + 1 && *callee == incoming && *result == incoming
+              && matches!(object.as_ref(), Reg(r) if r == receiver)
+              && matches!(method.as_ref(), Reg(r) if r == callee)
+              && matches!(args.as_slice(), [Reg(r)] if r == receiver)))
+    }) {
+      // Fold the receiver copy before scoping branches that reuse its slot.
+      let mut setup = body.drain(..length).collect();
+      crate::simplify::block(
+        &mut setup,
+        &f.constants,
+        cells,
+        Registers::below(incoming),
+        optimization,
+        false,
+        false,
+      );
+      body.splice(..0, setup);
+    }
+    // Close trimming can already have put a capture inside a lexical
+    // scope. A sibling arm is free to reuse that register.
+    let unscoped_captures = crate::simplify::captures(body);
+    let branch_captures = crate::simplify::scope_terminal_captures(
+      body,
+      Registers::below(incoming),
+      &f.constants,
+      optimization,
+    );
+    let count = unused_entry_locals(f, body, incoming, optimization);
+    let initial = body.drain(..count).collect::<Vec<_>>();
+    crate::simplify::block(
+      body,
+      &f.constants,
+      cells,
+      Registers::below(f.signature[1] as usize) | returned_local,
+      optimization,
+      self.terminal_assignments,
+      self.register_lifetimes,
+    );
+    body.splice(..0, initial);
+    crate::simplify::restore_literal_initializers(body);
+    // At entry Lua clears every non-argument stack slot. A captured slot
+    // can be changed indirectly and the legacy vararg table is an input.
+    crate::simplify::initial_nil(
+      body,
+      range(incoming, f.signature[3] as usize) & !lift.all_captures,
+    );
+    let outer =
+      Registers::below(incoming) | (unscoped_captures & !branch_captures) | cells | returned_local;
+    reservations::recover(lift, body, incoming, outer);
   }
 }
 
