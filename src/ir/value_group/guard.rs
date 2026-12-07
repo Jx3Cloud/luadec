@@ -1,4 +1,4 @@
-//! Group tests that either supply false or reach a final value producer.
+//! Group tests that either supply a falsy value or reach a final value producer.
 
 use super::super::guards::join_predicates;
 use super::{binary, invert_guard, ValueGroup};
@@ -26,17 +26,27 @@ impl Plan<(&[ValueGroup], &ValueGroup)> for PlanGuardedFallback<'_> {
 
     let mut guard = GuardReducer::new();
     for (term, operand) in region.terms.iter().zip(operands) {
-      // This prefix can only choose the fallback or the false literal.
-      // A shortcut that supplies a copied value needs the value planner.
+      // A false test can deliver its own value to the join. This edge
+      // cannot become the left side of an OR reduction because it exits
+      // the prefix instead of entering another operand. Nil stays nil.
+      let selects_tested_value = term.taken == join
+        && matches!(
+          term.test,
+          ValueTest::Register {
+            source,
+            on_jump_copy,
+            jump_on_truthy: false,
+          } if on_jump_copy.map_or(source, |copy| copy.destination) == region.result
+        );
       if term.literal_on_jump == Some(true)
+        || term.taken == join && !selects_tested_value
         || matches!(
           term.test,
           ValueTest::Register {
             on_jump_copy: Some(_),
             ..
           }
-        )
-        || term.taken == join && term.literal_on_jump != Some(false)
+        ) && !selects_tested_value
         || operand.live_hidden_writes != Registers::EMPTY
       {
         return None;

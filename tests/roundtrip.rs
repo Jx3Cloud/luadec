@@ -23493,6 +23493,56 @@ fn groups_constructor_arguments_inside_boolean_value_guards() -> Result<()> {
 }
 
 #[test]
+fn preserves_a_falsy_guard_value_before_a_constructor_comparison() -> Result<()> {
+  let sample = r#"
+    function Store(out, blocked, ready, locked, limit)
+      out.disabled = not blocked
+        and (out.amount < limit or ready and Compare({ value = Read(limit), extra = 0 }) > 0)
+        and not locked
+      return out.disabled
+    end
+
+    function Result(out, blocked, ready, locked, limit)
+      return not blocked
+        and (out.amount < limit or ready and Compare({ value = Read(limit), extra = 0 }) > 0)
+        and not locked
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(value) trace[#trace + 1] = tostring(value) end
+    function Read(limit) note("read " .. limit); return limit end
+    function Compare(record)
+      assert(record.extra == 0)
+      note("compare " .. record.value)
+      return record.value
+    end
+    for _, fn in ipairs({Store, Result}) do
+      local out = setmetatable({}, {
+        __index = function(_, key)
+          note(key)
+          if key == "amount" then return 2 end
+        end,
+        __newindex = function(t, key, value)
+          note(key .. "=" .. tostring(value))
+          rawset(t, key, value)
+        end,
+      })
+      assert(fn(out, false, nil, false, 1) == nil)
+      assert(fn(out, false, false, false, 1) == false)
+      assert(fn(out, false, true, false, 1) == true)
+      assert(fn(out, false, true, true, 1) == false)
+      assert(fn(out, false, true, false, -1) == false)
+      assert(fn(out, false, nil, false, 3) == true)
+      assert(fn(out, true, true, false, 3) == false)
+    end
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn restores_boolean_assignments_that_share_a_jump_with_break() -> Result<()> {
   let sample = r#"
     function Neither(first, second)
