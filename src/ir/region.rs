@@ -1,19 +1,16 @@
 //! Lift a single-entry bytecode region into structured statements.
 
 use super::branches::{BranchOutput, JumpStep};
-use super::origins::{StatementOrigin, StatementOrigins};
+use super::origins::StatementOrigins;
 use super::stack::{OpenValues, StackOutput};
 use super::{
-  binary, regs, retain_local_operand, retained_repeat_test_base, rk, while_loop, Capture,
-  CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp,
+  binary, regs, retain_local_operand, retained_repeat_test_base, rk, while_loop, Capture, Expr,
+  Lift, Stmt, UnaryOp,
 };
-use crate::bytecode::{fields, Arity, Operation};
+use crate::bytecode::Operation;
 use crate::func::Constant;
-use crate::registers::{slot, Registers};
 use crate::source::OptimizationLevel;
 use Expr::{Reg, K};
-
-const FIELDS_PER_SETLIST: usize = 50;
 
 pub(super) struct RegionBounds {
   pub start: usize,
@@ -232,13 +229,7 @@ impl Lift<'_> {
         0 => {
           // A copy from below its destination can identify a lexical local.
           // Keep copies into a SETLIST batch available to constructor folding.
-          let list_slot = b < a
-            && self.f.code[pc + 1..]
-              .iter()
-              .take(FIELDS_PER_SETLIST)
-              .map(|word| fields(*word))
-              .find(|&(op, ..)| op != 0)
-              .is_some_and(|(op, first, count, ..)| op == 34 && first < a && a <= first + count);
+          let list_slot = b < a && self.copy_feeds_list_batch(pc, a);
           assign(if list_slot {
             Reg(b)
           } else {
@@ -372,23 +363,15 @@ impl Lift<'_> {
           };
           Stmt::Set(vec![field(receiver, key)], vec![value])
         }
-        10 => {
-          // Lua encodes the literal's record count as a floating-byte hash
-          // capacity in NEWTABLE's C operand.
-          let remaining_records = match c >> 3 {
-            0 => c as u64,
-            exponent => (1u64 << (exponent - 1)).saturating_mul((8 + (c & 7)) as u64),
-          };
-          let follows_nil_operands = self.optimization == OptimizationLevel::Roundtrip
-            && matches!(body.last(), Some(Stmt::Set(_, values)) if matches!(values.as_slice(), [Expr::Nil]));
-          if follows_nil_operands || self.all_captures & !Registers::below(a) != Registers::EMPTY {
-            origins.record_constructor(a, statement_start, pc);
+        10 | 34 => {
+          let step = self.lift_constructor(instruction, end, &mut operands, &body, &mut origins)?;
+          if let Some(prefix) = step.replaced_prefix {
+            completed_constructor = true;
+            body.truncate(prefix.statement);
+            offsets.retain(|&head, _| head <= prefix.instruction);
+            origins.replace_suffix(prefix.statement, true);
           }
-          assign(Expr::Table {
-            base: a,
-            fields: Vec::new(),
-            remaining_records,
-          })
+          step.statement
         }
         11 => {
           let budget = self.graph_budget;
@@ -523,89 +506,15 @@ impl Lift<'_> {
             }
           }
         }
-        34 => {
-          let Operation::List {
-            table,
-            block,
-            values: entries,
-          } = instruction.operation
-          else {
-            return None;
-          };
-          let list = Stmt::List(
-            table,
-            block.checked_sub(1)?.checked_mul(FIELDS_PER_SETLIST)?,
-            operands.take(entries)?,
-          );
-          // A sibling scope can capture these registers without exposing
-          // their contents while this constructor is being evaluated.
-          // Finish the frame before the enclosing scope combines its captures.
-          let candidate = origins.constructor_at(a).and_then(
-            |StatementOrigin {
-               statement: index,
-               instruction: first,
-             }| {
-              if next > end
-                || matches!(entries.count, Arity::Fixed(count) if count > FIELDS_PER_SETLIST)
-                || body.get(index)?.table_destination()? != a
-              {
-                return None;
-              }
-              let constructor = crate::simplify::constructor_frame(
-                a,
-                &body[index..],
-                Some(&list),
-                self.live_at(next),
-                self.captured_at(first) | self.captured_at(pc),
-                &self.f.constants,
-              )?;
-              (!self.has_external_entry(first, next)).then_some((index, first, constructor))
-            },
-          );
-          candidate.map_or(list, |(index, first, constructor)| {
-            completed_constructor = true;
-            body.truncate(index);
-            offsets.retain(|&head, _| head <= first);
-            origins.replace_suffix(index, true);
-            constructor
-          })
-        }
         35 => {
-          let Operation::Close(a) = instruction.operation else {
+          let Operation::Close(base) = instruction.operation else {
             return None;
           };
-          let closes = self.all_captures & !Registers::below(a);
-          // Keep a branch-local constructor's explicit close at the join.
-          // Its register may have held temporaries before the table existed.
-          let ends_lexical_arm = self.optimization == OptimizationLevel::Roundtrip
-            && next == end
-            && closes == slot(a)
-            && match self.ins(next) {
-              Some((30, _, 1, _, _))
-                if next + 1 == self.f.code.len()
-                  && body.first().and_then(Stmt::local_initializer) == Some(slot(a)) =>
-              {
-                true
-              }
-              Some((30, ..)) => {
-                self.dead_from(vec![(next, closes)])
-                  && body.iter().any(|stmt| stmt.table_destination() == Some(a))
-              }
-              _ => false,
-            };
-          if closes == Registers::EMPTY
-            || (self.ins(next).is_some_and(|i| i.0 == 30) && !ends_lexical_arm)
-          {
+          let Some(close) = self.lift_local_close(pc, next, end, base, &body) else {
             pc = next;
             continue;
-          }
-          Stmt::Close {
-            slots: closes,
-            pc,
-            base: a,
-            live_after: self.live_at(next),
-            kind: CloseKind::Scope(Registers::EMPTY),
-          }
+          };
+          close
         }
         36 => {
           let Operation::Closure {
@@ -643,36 +552,7 @@ impl Lift<'_> {
       if next > end {
         return None;
       }
-      let mut stmt = if self.optimization == OptimizationLevel::Roundtrip {
-        let single_literal = op == 1 || op == 2 && c == 0 || op == 3 && a == b;
-        if single_literal && self.releases_literal_slot(pc, end, a) {
-          Stmt::Locals(slot(a), vec![stmt], LocalScopeEnd::BeforeReuse)
-        } else if (single_literal
-          && (self.guard_reserves_literal_slot(pc, end, a)
-            || self.condition_reserves_slot(pc, end, a)
-            || self.lower_guard_reserves_slot(pc, end, a)
-            || self.calls_reserve_literal_slot(pc, end, a)
-            || self.literal_after_call_copy(pc, a)
-            || self.arithmetic_reassigns_below_literal(pc, end, a)))
-          || (op == 3
-            && ((a < b
-              && (self.call_reassigns_nil_group(pc, end, a, b)
-                || self.field_store_reuses_slot_above_nil_group(pc, end, a, b)))
-              || self.closures_reserve_nil_group(pc, end, a, b)))
-        {
-          let Stmt::Set(to, mut values) = stmt else {
-            unreachable!();
-          };
-          Stmt::Set(
-            to,
-            vec![Expr::RetainedLiteral(Box::new(values.pop().unwrap()))],
-          )
-        } else {
-          stmt
-        }
-      } else {
-        stmt
-      };
+      let mut stmt = self.preserve_initializer_layout(pc, end, stmt);
       if self.optimization == OptimizationLevel::Roundtrip && matches!(op, 7..=9) {
         if self
           .retain_discarded_assignment_values(pc, end, &mut body, &mut stmt)

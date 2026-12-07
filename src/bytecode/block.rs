@@ -1,5 +1,5 @@
 //! Ordered operations and exits that can be read without recovering Lua regions.
-use super::{fields, InstructionGraph};
+use super::{fields, InstructionGraph, FIELDS_PER_SETLIST};
 use crate::func::Function;
 use std::ops::Range;
 
@@ -39,8 +39,32 @@ pub(crate) struct Values {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct ListBatch {
+  pub table: usize,
+  pub block: usize,
+  pub values: Values,
+}
+
+impl ListBatch {
+  pub fn offset(self) -> Option<usize> {
+    self.block.checked_sub(1)?.checked_mul(FIELDS_PER_SETLIST)
+  }
+
+  pub fn reads_fixed_operand(self, register: usize) -> bool {
+    match self.values.count {
+      Arity::Fixed(count) => (self.values.first..self.values.first + count).contains(&register),
+      Arity::Open => false,
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Operation<'a> {
   Instruction(usize),
+  NewTable {
+    target: usize,
+    record_capacity: u64,
+  },
   TestSet(TestSet),
   Call {
     callee: usize,
@@ -52,11 +76,7 @@ pub(crate) enum Operation<'a> {
     arguments: Values,
   },
   Return(Values),
-  List {
-    table: usize,
-    block: usize,
-    values: Values,
-  },
+  List(ListBatch),
   Close(usize),
   Closure {
     target: usize,
@@ -107,13 +127,13 @@ impl Operation<'_> {
           count: Arity::Open, ..
         },
       } => Some(callee),
-      Self::List {
+      Self::List(ListBatch {
         table,
         values: Values {
           count: Arity::Open, ..
         },
         ..
-      } => Some(table),
+      }) => Some(table),
       Self::Return(Values {
         first,
         count: Arity::Open,
@@ -237,6 +257,14 @@ impl<'a> InstructionGraph<'a> {
       count: Arity::biased(b),
     };
     let operation = match op {
+      10 => Operation::NewTable {
+        target: a,
+        // NEWTABLE's C operand uses Lua's floating-byte size encoding.
+        record_capacity: match c >> 3 {
+          0 => c as u64,
+          exponent => (1u64 << (exponent - 1)).saturating_mul((8 + (c & 7)) as u64),
+        },
+      },
       27 => Operation::TestSet(decode_test_set(operands).ok_or("invalid TESTSET")?),
       28 => Operation::Call {
         callee: a,
@@ -251,7 +279,7 @@ impl<'a> InstructionGraph<'a> {
         first: a,
         count: Arity::biased(b),
       }),
-      34 => Operation::List {
+      34 => Operation::List(ListBatch {
         table: a,
         block: if c == 0 {
           self.code[pc + 1] as usize
@@ -262,7 +290,7 @@ impl<'a> InstructionGraph<'a> {
           first: a + 1,
           count: Arity::list(b),
         },
-      },
+      }),
       35 => Operation::Close(a),
       36 => Operation::Closure {
         target: a,

@@ -3,8 +3,10 @@
 mod assignments;
 mod branches;
 pub(crate) mod compare;
+mod constructors;
 pub(crate) mod flow;
 mod guards;
+mod local_layout;
 mod loops;
 mod names;
 mod nodes;
@@ -367,53 +369,6 @@ impl<'a> Lift<'a> {
       && matches!(self.ins(pc - 3), Some((0, dst, src, ..)) if dst == table && src == result)
       && matches!(self.ins(pc - 2), Some((4 | 5, slot, ..)) if slot == result)
       && matches!(self.ins(pc - 1), Some((28, slot, 1, 2, _)) if slot == result)
-  }
-
-  fn retains_constructor_receiver(
-    &self,
-    body: &[Stmt],
-    table: usize,
-    pc: usize,
-    end: usize,
-  ) -> bool {
-    if self.optimization != OptimizationLevel::Roundtrip
-      || !self
-        .prepared_value_base(pc + 1, end)
-        .is_some_and(|base| base > table)
-      || self.captured_at(pc).contains(table)
-    {
-      return false;
-    }
-
-    let mut records = 0;
-    for statement in body.iter().rev().take(64) {
-      match statement {
-        Stmt::Set(targets, values) => {
-          if targets
-            .iter()
-            .any(|target| matches!(target, Expr::Reg(slot) | Expr::RetainedLocal(slot) if *slot == table))
-          {
-            // NEWTABLE encodes an upper bound on the record count. A store
-            // beyond that count must follow the initializer, even for a mixed
-            // constructor whose list fields are flushed separately.
-            return matches!(
-              (targets.as_slice(), values.as_slice()),
-              ([Expr::Reg(slot)], [Expr::Table { base, remaining_records, .. }])
-                if *slot == table && *base == table && records >= *remaining_records
-            );
-          }
-          if matches!(targets.as_slice(), [Expr::Field(receiver, _)]
-            if matches!(&**receiver, Expr::Reg(slot) | Expr::RetainedLocal(slot) if *slot == table))
-          {
-            records += 1;
-          }
-        }
-        Stmt::List(..) => {}
-        Stmt::Call { base, .. } if *base > table => {}
-        _ => break,
-      }
-    }
-    false
   }
 
   fn retain_call_before_direct_field_store(

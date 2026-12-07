@@ -1,7 +1,7 @@
 //! Emit the register-based Lua fallback from lifted bytecode blocks.
 use super::{identifier, lua_literal, TextEncoding};
 use crate::bytecode::{
-  Arity, BlockInstruction, Capture, Exit, InstructionGraph, Operation, Values,
+  Arity, BlockInstruction, Capture, Exit, InstructionGraph, ListBatch, Operation, Values,
 };
 use crate::func::{Constant, Function, Layout};
 use crate::listing::quoted;
@@ -136,7 +136,6 @@ impl BlockRenderer<'_> {
         7 => format!("{} = r[{a}]", self.global(bx)?),
         8 => format!("H.set(s.up[{b}], r[{a}])"),
         9 => format!("{} = {}", self.field(a, b)?, self.operand(c)?),
-        10 => format!("r[{a}] = {{}}"),
         11 => format!("r[{}], r[{a}] = r[{b}], {}", a + 1, self.field(b, c)?),
         12..=17 => format!(
           "r[{a}] = {} {} {}",
@@ -189,6 +188,7 @@ impl BlockRenderer<'_> {
         }
         _ => bail!("unknown instruction at {id}:{pc}"),
       },
+      Operation::NewTable { target, .. } => format!("r[{target}] = {{}}"),
       Operation::TestSet(test) => {
         let (taken, skipped) = branch()?;
         let copy = format!("r[{}] = r[{}]", test.copy.destination, test.copy.source);
@@ -228,11 +228,11 @@ impl BlockRenderer<'_> {
           values.first
         )
       }
-      Operation::List {
+      Operation::List(ListBatch {
         table,
         block,
         values,
-      } => {
+      }) => {
         let count = match values.count {
           Arity::Open => 0,
           Arity::Fixed(count) => count,

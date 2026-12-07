@@ -6,8 +6,10 @@ use std::ops::Range;
 
 mod block;
 pub(crate) use block::{
-  Arity, BlockInstruction, Capture, Exit, Operation, RegisterCopy, TestSet, Values,
+  Arity, BlockInstruction, Capture, Exit, ListBatch, Operation, RegisterCopy, TestSet, Values,
 };
+
+pub(crate) const FIELDS_PER_SETLIST: usize = 50;
 
 #[cfg(test)]
 mod tests;

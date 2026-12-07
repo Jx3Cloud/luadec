@@ -92,6 +92,14 @@ fn payload_words_belong_to_their_instruction() -> Result<()> {
   assert_eq!(graph.at(list).unwrap().end, list + 2);
   assert!(graph.at(list + 1).is_none());
   assert!(graph.closure_bindings(list + 1).is_none());
+  let Operation::List(batch) = graph.lift(list).unwrap().operation else {
+    panic!("expected SETLIST with a payload block number");
+  };
+  assert_eq!(batch.offset(), Some(1750));
+  assert!(!batch.reads_fixed_operand(batch.table));
+  assert!(batch.reads_fixed_operand(batch.table + 1));
+  assert!(batch.reads_fixed_operand(batch.table + 2));
+  assert!(!batch.reads_fixed_operand(batch.table + 3));
   check_graph(&chunk.main);
   Ok(())
 }

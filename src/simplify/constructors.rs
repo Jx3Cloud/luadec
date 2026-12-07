@@ -1,6 +1,7 @@
 //! Reconstruct table constructors from staged register and field writes.
 
 use super::{captures, reads, simplify, Simplification};
+use crate::bytecode::FIELDS_PER_SETLIST;
 use crate::func::Constant;
 use crate::ir::{Expr, Stmt};
 use crate::registers::Registers as Live;
@@ -78,7 +79,7 @@ fn append_constructor_record(
       if matches!(constants.get(i), Some(Constant::String(_) | Constant::Bool(_))));
   if !non_numeric
     && *list_length.get_or_insert_with(|| fields.iter().filter(|(key, _)| key.is_none()).count())
-      % 50
+      % FIELDS_PER_SETLIST
       != 0
   {
     return false;
@@ -177,7 +178,7 @@ pub(super) fn staged_constructor(
         (slots, [value])
           if !slots.is_empty()
             && (slots.len() == 1 || matches!(value, Nil))
-            && entries + slots.len() <= 50
+            && entries + slots.len() <= FIELDS_PER_SETLIST
             && slots
               .iter()
               .enumerate()
@@ -190,7 +191,7 @@ pub(super) fn staged_constructor(
         }
         ([Field(base, key)], [value])
           if matches!(**base, Reg(r) if r == *owner)
-            && entries < 50
+            && entries < FIELDS_PER_SETLIST
             && records < *remaining_records =>
         {
           records += 1;
@@ -201,14 +202,14 @@ pub(super) fn staged_constructor(
       Stmt::List(r, offset, values)
         if r == owner
           && entries > 0
-          && values.len() <= 50
+          && values.len() <= FIELDS_PER_SETLIST
           && values.len() >= entries
           && values[..entries]
             .iter()
             .enumerate()
             .all(|(i, v)| matches!(v, Reg(r) if *r == *owner + 1 + i))
           && *offset == fields.iter().filter(|(k, _)| k.is_none()).count()
-          && offset % 50 == 0 =>
+          && offset % FIELDS_PER_SETLIST == 0 =>
       {
         used |= reads(&values[entries..]);
         if used.contains(*owner) || (used | *after | pins) & staged != Live::EMPTY {
