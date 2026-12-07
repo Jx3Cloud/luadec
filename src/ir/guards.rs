@@ -1,11 +1,12 @@
 //! Recognize a sequence of predicates with common true and false successors.
 //! Operand preparation can move into a short-circuit expression only if its
 //! temporary writes cannot be observed after either edge.
+use super::frames::{AnalyzeFrameFrontier, AnalyzeInitializerFrame};
 use super::{binary, negate, Constant, Expr, Lift, OptimizationLevel, Stmt};
 use crate::bytecode::{Comparison, Operand, Operation, Test};
+use crate::pass::Analyze;
 use crate::registers::{range, slot, Registers};
 use crate::structure::short_circuit::{GuardReducer, ShortCircuit, MAX_GUARD_TERMS};
-use std::collections::BTreeSet;
 
 pub(super) const MAX_GUARD_SETUP: usize = 32;
 
@@ -112,47 +113,27 @@ impl Lift<'_> {
     if self.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
-    let (26, tested, ..) = self.ins(test)? else {
-      return None;
+    let instruction = self.graph.lift(test).ok()?;
+    let register = |operand| match operand {
+      Operand::Register(register) => Some(register),
+      Operand::Constant(_) => None,
     };
-    let jump = self.target(test + 1)?;
-    if self.ins(test + 1)?.0 != 22 || jump < test + 2 {
+    let reserved = match instruction.operation {
+      Operation::Test(Test::Truth { register, .. }) => register,
+      Operation::Test(Test::Compare { left, right, .. }) => register(left).max(register(right))?,
+      _ => return None,
+    };
+    let (taken, skipped) = instruction.exit.branch()?;
+    let target = self.graph.lift(taken).ok()?;
+    let dest = target.exit.jump()?;
+    if !matches!(target.operation, Operation::Jump) || dest < skipped {
       return None;
     }
-    // A path through tests of existing values allocates no operand slots.
-    // Follow it to the first allocation while checking all sibling paths.
-    let native = |r| r < tested || r >= 256;
-    let mut pending = BTreeSet::from([test + 2, jump]);
-    let mut frame = None;
-    for _ in 0..MAX_GUARD_TERMS {
-      let Some(pc) = pending.pop_first() else {
-        return frame;
-      };
-      match self.ins(pc)? {
-        (30, _, 1, ..) => {}
-        (30, slot, 2, ..) if slot <= tested => {}
-        (22, ..) => {
-          pending.insert(self.target(pc).filter(|&target| target > pc)?);
-        }
-        (op @ 23..=26, a, b, c, _)
-          if (op == 26 && a < tested) || (op != 26 && native(b) && native(c)) =>
-        {
-          if self.ins(pc + 1)?.0 != 22 {
-            return None;
-          }
-          pending.insert(self.target(pc + 1).filter(|&target| target > pc + 1)?);
-          pending.insert(pc + 2);
-        }
-        _ => {
-          let base = self.prepared_value_base(pc, self.f.code.len())?;
-          if base <= tested {
-            return None;
-          }
-          frame = Some(frame.map_or(base, |prior: usize| prior.min(base)));
-        }
-      }
-    }
-    None
+    (AnalyzeFrameFrontier {
+      reserved,
+      end: self.f.code.len(),
+    })
+    .analyze((self, &[skipped, dest]))
   }
 
   // Expressions prepared for a call, return or store use free slots. If
@@ -184,6 +165,7 @@ impl Lift<'_> {
       if jump != start + 1 || !returns_existing_value {
         return self
           .prepared_value_base(start, jump)
+          .or_else(|| AnalyzeInitializerFrame { end: jump }.analyze((self, start)))
           .or_else(|| self.reassigned_guard_base(test, start, jump))
           .or_else(|| self.disjunction_value_base(test, start, jump))
           .or_else(|| self.comparison_base_after_update(test, start, jump))
@@ -191,7 +173,6 @@ impl Lift<'_> {
           .or_else(|| self.branch_base_after_writes(test, start, jump))
           .or_else(|| self.branch_base_after_nested_tests(test, start, jump))
           .or_else(|| self.branch_base_before_field_local(start, jump))
-          .or_else(|| self.branch_base_at_join(test, start, jump))
           .or_else(|| self.boolean_choice_base(test, start, jump));
       }
 
@@ -552,45 +533,6 @@ impl Lift<'_> {
     self
       .prepared_value_base(next, end)
       .filter(|&base| base == tested + 1)
-  }
-
-  fn branch_base_at_join(&self, test: usize, fall: usize, jump: usize) -> Option<usize> {
-    if self.optimization != OptimizationLevel::Roundtrip || fall >= jump {
-      return None;
-    }
-    let (28, result, _, 2, _) = self.ins(test.checked_sub(1)?)? else {
-      return None;
-    };
-    let ready = |operand| operand < result || operand >= 256;
-    let tests_result = match self.ins(test)? {
-      (26, input, ..) => input == result,
-      (23..=25, _, left, right, _) => {
-        (left == result && ready(right)) || (right == result && ready(left))
-      }
-      _ => false,
-    };
-    if !tests_result {
-      return None;
-    }
-
-    // Follow the arms through direct stores and nested guards that need no
-    // temporaries. The first allocation at their join shows the call result
-    // still occupied its slot after the test.
-    let end = self.f.code.len();
-    let join = self.forward_join(fall, jump, end.min(fall + 64), None, |target| target)?;
-    if !(fall..join).all(|pc| match self.ins(pc) {
-      Some((7 | 8, value, ..)) => value < result,
-      Some((9, table, key, value, _)) => table < result && ready(key) && ready(value),
-      Some((22, ..)) => self.target(pc).is_some_and(|to| pc < to && to <= join),
-      Some((23..=25, _, left, right, _)) => ready(left) && ready(right),
-      Some((26, slot, ..)) => slot < result,
-      _ => false,
-    }) {
-      return None;
-    }
-    self
-      .prepared_value_base(join, end)
-      .filter(|&base| base == result + 1)
   }
 
   fn comparison_base_after_reset(&self, test: usize, start: usize, join: usize) -> Option<usize> {

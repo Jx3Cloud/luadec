@@ -964,7 +964,7 @@ fn preserves_unread_fallback_results_above_stores_and_loop_controls() -> Result<
 }
 
 #[test]
-fn solver_reuses_a_tested_local_in_the_following_while_body() -> Result<()> {
+fn reuses_a_tested_local_in_the_following_while_body() -> Result<()> {
   let sample = r#"
     function Walk(input, last, read)
       local index = 1
@@ -997,7 +997,8 @@ fn solver_reuses_a_tested_local_in_the_following_while_body() -> Result<()> {
     assert(result == "1,2,record:a,3,record:b,4,1")
     return result
   "#;
-  check_solved_roundtrip(sample, exercise)
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]
@@ -1044,7 +1045,7 @@ fn recovers_the_break_arm_at_the_end_of_a_while_branch() -> Result<()> {
 }
 
 #[test]
-fn solver_combines_a_reused_loop_binding_with_a_terminal_break_arm() -> Result<()> {
+fn combines_a_reused_loop_binding_with_a_terminal_break_arm() -> Result<()> {
   let sample = r#"
     function Scan(input, first, last, read)
       local index = first
@@ -1090,7 +1091,8 @@ fn solver_combines_a_reused_loop_binding_with_a_terminal_break_arm() -> Result<(
     assert(result == "1,2,3,4,5,6,7,8,9,1,1,2,3")
     return result
   "#;
-  check_solved_roundtrip(sample, exercise)
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]
@@ -9737,6 +9739,81 @@ fn retains_a_stored_result_below_the_next_operand_frame() -> Result<()> {
       assert(not SaveValue(target, 'result', function() return nil end, {}))
       local result = table.concat(trace, ',')
       assert(result == 'callback=captured,ready,result=false,result=nil')
+      return result
+    "#,
+    &[],
+  )?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn guard_edges_preserve_local_slots_until_the_next_allocation() -> Result<()> {
+  let sample = r#"
+    function Inspect(target, read, report)
+      local difference = target.last - target.first
+      if difference == 0 then
+        target.ready = true
+      end
+      if target.first == 0 then
+        target.empty = true
+      end
+      report(target.ready)
+
+      local count = 0
+      do
+        local item = read()
+        count = item.count
+        if count >= 3 then
+          report(count)
+          return count
+        end
+      end
+      report("later")
+      return count
+    end
+
+    function Select(rank, selectItem, check, report)
+      if rank() == 1 then
+        local selected = selectItem()
+        if selected then
+          local count = 1
+          if check() then
+            count = count + 1
+          end
+          report(count)
+        end
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local function report(value) trace[#trace + 1] = tostring(value) end
+      local function inspect(first, last, count)
+        local target = setmetatable({}, {__index = function(_, key)
+          report(key)
+          if key == 'first' then return first end
+          if key == 'last' then return last end
+        end})
+        assert(Inspect(target, function()
+          report('read')
+          return setmetatable({}, {__index = function(_, key)
+            report(key)
+            return count
+          end})
+        end, report) == count)
+      end
+      local function probe(label, value)
+        return function() report(label); return value end
+      end
+      inspect(0, 0, 3)
+      inspect(1, 2, 2)
+      Select(probe('rank', 0), probe('select', true), probe('check', true), report)
+      Select(probe('rank', 1), probe('select', false), probe('check', true), report)
+      Select(probe('rank', 1), probe('select', {}), probe('check', true), report)
+      local result = table.concat(trace, ',')
+      assert(result == 'last,first,first,true,read,count,3,last,first,first,ready,nil,read,count,later,rank,rank,select,rank,select,check,2')
       return result
     "#,
     &[],

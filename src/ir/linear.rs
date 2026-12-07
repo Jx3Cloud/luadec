@@ -1,5 +1,5 @@
 //! Lift instructions that compute values or write to a destination.
-use super::local_layout::AnalyzeStoredBinding;
+use super::local_layout::{AnalyzeFieldReceiver, AnalyzeStoredBinding};
 use super::lowering::RegionBounds;
 use super::{binary, retain_local_operand, Expr, Lift, Stmt, UnaryOp};
 use crate::bytecode::{Arithmetic, Operand, RegisterValue, Store, Unary};
@@ -38,9 +38,7 @@ impl Lift<'_> {
       RegisterValue::Boolean(value) => Expr::Bool(value),
       RegisterValue::Upvalue(index) => Expr::Up(index),
       RegisterValue::Global(index) => Expr::Global(index),
-      RegisterValue::Field { table, key } => {
-        self.load_field(pc, bounds.start, destination, table, key)
-      }
+      RegisterValue::Field { table, key } => self.load_field(pc, bounds, destination, table, key),
       RegisterValue::Arithmetic {
         operator,
         left,
@@ -70,19 +68,12 @@ impl Lift<'_> {
     Some(Stmt::Set(vec![Reg(destination)], vec![value]))
   }
 
-  fn load_field(&self, pc: usize, start: usize, a: usize, b: usize, key: Operand) -> Expr {
-    // A value read from the call result is stored in a lower local.
-    // The return then starts above both locals when it concatenates it.
-    let table_is_local = self.optimization == OptimizationLevel::Roundtrip
-      && b == a + 1
-      && pc > start
-      && matches!(self.ins(pc - 1), Some((28, base, _, 2, _)) if base == b)
-      && matches!(self.ins(pc + 1), Some((0, dst, src, ..)) if dst == b + 1 && src == a)
-      && matches!(self.ins(pc + 2), Some((1, dst, ..)) if dst == b + 2)
-      && matches!(self.ins(pc + 3), Some((21, dst, first, last, _))
-        if dst == b + 1 && first == b + 1 && last == b + 2)
-      && matches!(self.ins(pc + 4), Some((30, base, 2, ..)) if base == b + 1);
-    let table = if table_is_local {
+  fn load_field(&self, pc: usize, bounds: &RegionBounds, a: usize, b: usize, key: Operand) -> Expr {
+    let receiver = AnalyzeFieldReceiver {
+      pc,
+      end: bounds.end,
+    };
+    let table = if pc > bounds.start && receiver.analyze((self, a, b)) {
       Expr::RetainedLocal(b)
     } else {
       retain_local_operand(b, a)
@@ -98,7 +89,7 @@ impl Lift<'_> {
     body: &[Stmt],
   ) -> Stmt {
     let RegionBounds { start, end, .. } = *bounds;
-    let stored_binding = AnalyzeStoredBinding { pc, end }.analyze((self, store, body));
+    let stored_binding = AnalyzeStoredBinding { pc, end }.analyze((self, body));
     match store {
       Store::Global {
         name: bx,
@@ -154,6 +145,7 @@ impl Lift<'_> {
           && self.branch_value_base(pc + 1) == Some(a + 1);
         let receiver = if before_method
           || before_guard
+          || stored_binding == Some(a)
           || assigned_call == Some(a)
           || self.retains_assigned_field_receiver(pc, a, c)
           || self.retains_constructor_receiver(body, a, pc, end)
@@ -162,7 +154,10 @@ impl Lift<'_> {
         } else {
           Reg(a)
         };
-        let key = if assigned_call == Some(b) || self.retains_key_before_next_store(pc, a, b, c) {
+        let key = if stored_binding == Some(b)
+          || assigned_call == Some(b)
+          || self.retains_key_before_next_store(pc, a, b, c)
+        {
           Expr::RetainedLocal(b)
         } else {
           retain_local_operand(b, a)

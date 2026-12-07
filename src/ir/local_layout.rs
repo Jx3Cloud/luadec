@@ -1,6 +1,7 @@
-//! Preserve local allocation evidence carried by literal initializers.
+//! Preserve bindings whose register slots affect subsequent allocations.
+use super::frames::AnalyzeFrameFrontier;
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
-use crate::bytecode::{BlockInstruction, Exit, Operand, Operation, RegisterValue, Store, Test};
+use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, RegisterValue, Test};
 use crate::pass::{Analyze, Transform};
 use crate::registers::{slot, Registers};
 use crate::source::OptimizationLevel;
@@ -18,42 +19,112 @@ pub(super) struct AnalyzeStoredBinding {
   pub end: usize,
 }
 
-impl Analyze<(&Lift<'_>, Store, &[Stmt])> for AnalyzeStoredBinding {
+impl Analyze<(&Lift<'_>, &[Stmt])> for AnalyzeStoredBinding {
   type Facts = Option<usize>;
 
-  fn analyze(&self, (lift, store, prefix): (&Lift<'_>, Store, &[Stmt])) -> Self::Facts {
+  fn analyze(&self, (lift, prefix): (&Lift<'_>, &[Stmt])) -> Self::Facts {
     if lift.optimization != OptimizationLevel::Roundtrip || self.pc + 1 >= self.end {
       return None;
     }
-    let source = match store {
-      Store::Global { source, .. } | Store::Upvalue { source, .. } => source,
-      Store::Field {
-        table,
-        key,
-        value: Operand::Register(source),
-      } if table < source && !matches!(key, Operand::Register(key) if key >= source) => source,
-      _ => return None,
-    };
     let Some(Stmt::Set(targets, values)) = prefix.last() else {
       return None;
     };
-    if !matches!((targets.as_slice(), values.as_slice()),
-      ([Expr::Reg(target)], [Expr::Call(..) | Expr::Method(..) | Expr::Closure { .. }])
-        if *target == source)
+    let (
+      [Expr::Reg(source)],
+      [Expr::Call(..)
+      | Expr::Method(..)
+      | Expr::Closure { .. }
+      | Expr::Field(..)
+      | Expr::Global(_)
+      | Expr::Up(_)],
+    ) = (targets.as_slice(), values.as_slice())
+    else {
+      return None;
+    };
+    let source = *source;
+    let reads = lift.graph.at(self.pc)?.flow.reads;
+    // The store is the local's last bytecode read. A subsequent operand
+    // frame above it is evidence that the source slot remains allocated.
+    if !reads.contains(source)
+      || reads & !Registers::below(source + 1) != Registers::EMPTY
+      || lift.live_at(self.pc + 1).contains(source)
     {
       return None;
     }
-    // The store is the local's last bytecode read. A subsequent operand
-    // frame above it is evidence that the source slot remains allocated.
-    let (next, _, _) = lift.assignment_successor(self.pc + 1, self.end);
-    if next >= self.end || lift.live_at(self.pc + 1).contains(source) {
-      return None;
+    let frontier = AnalyzeFrameFrontier {
+      reserved: source,
+      end: self.end,
+    };
+    (frontier.analyze((lift, &[self.pc + 1])) == Some(source + 1)).then_some(source)
+  }
+}
+
+pub(super) struct AnalyzeFieldReceiver {
+  pub pc: usize,
+  pub end: usize,
+}
+
+impl Analyze<(&Lift<'_>, usize, usize)> for AnalyzeFieldReceiver {
+  type Facts = bool;
+
+  fn analyze(&self, (lift, target, receiver): (&Lift<'_>, usize, usize)) -> Self::Facts {
+    if lift.optimization != OptimizationLevel::Roundtrip || target >= receiver {
+      return false;
     }
-    let base = source + 1;
-    (lift.graph.value_destination(next) == Some(base)
-      && (lift.prepared_value_base(next, self.end) == Some(base)
-        || lift.assignment_reuse_base(next, self.end, false) == Some(base)))
-    .then_some(source)
+    let next = self.pc + 1;
+    let Some(previous) = self
+      .pc
+      .checked_sub(1)
+      .and_then(|pc| lift.graph.lift(pc).ok())
+    else {
+      return false;
+    };
+    if !matches!(previous.operation, Operation::Call { callee, results: Arity::Fixed(1), .. }
+      if callee == receiver)
+      || next >= self.end
+      || lift.live_at(next).contains(receiver)
+    {
+      return false;
+    }
+    let base = receiver + 1;
+    let frontier = AnalyzeFrameFrontier {
+      reserved: receiver,
+      end: self.end,
+    };
+    if frontier.analyze((lift, &[next])) == Some(base) {
+      return true;
+    }
+    let Ok(test) = lift.graph.lift(next) else {
+      return false;
+    };
+    let Some((taken, skipped)) = test.exit.branch() else {
+      return false;
+    };
+    if !matches!(test.operation, Operation::Test(_))
+      || !lift
+        .graph
+        .at(next)
+        .is_some_and(|instruction| instruction.flow.reads.contains(target))
+    {
+      return false;
+    }
+    // A guard can leave the local reserved within the arm even if the
+    // alternate path releases it. Keep the field receiver through the test.
+    let Some(join) = lift
+      .graph
+      .lift(taken)
+      .ok()
+      .and_then(|jump| jump.exit.jump())
+    else {
+      return false;
+    };
+    skipped < join
+      && (AnalyzeFrameFrontier {
+        end: self.end.min(join),
+        ..frontier
+      })
+      .analyze((lift, &[skipped]))
+        == Some(base)
   }
 }
 

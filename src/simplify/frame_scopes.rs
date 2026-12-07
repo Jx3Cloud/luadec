@@ -106,10 +106,7 @@ impl PlanFrameScopes {
         base: allocated, ..
       }] => *allocated == base,
       [Expr::Call(_, _, allocated) | Expr::Method(_, _, _, allocated)] => {
-        *allocated == base
-          && uses
-            .iter()
-            .any(|stmt| operand_frame_base(stmt).is_some_and(|frame| frame >= top))
+        *allocated == base && uses.iter().any(|stmt| uses_higher_frame(stmt, top))
       }
       [Expr::Nil | Expr::Bool(_) | Expr::K(_) | Expr::Unary(..) | Expr::Binary(..)] => {
         uses.iter().any(
@@ -130,6 +127,17 @@ impl PlanFrameScopes {
         enclosing,
       })
   }
+}
+
+fn uses_higher_frame(statement: &Stmt, top: usize) -> bool {
+  let uses = |body: &[Stmt]| body.iter().any(|stmt| uses_higher_frame(stmt, top));
+  operand_frame_base(statement).is_some_and(|frame| frame >= top)
+    || match statement {
+      Stmt::If(_, yes, no) => uses(yes) || uses(no),
+      Stmt::ElseIf(arms, tail) => uses(tail) || arms.iter().any(|(_, arm)| uses(arm)),
+      Stmt::Locals(_, body, _) => uses(body),
+      _ => false,
+    }
 }
 
 fn declaration_slots(statement: &Stmt, occupied: Live) -> Option<(usize, Live)> {

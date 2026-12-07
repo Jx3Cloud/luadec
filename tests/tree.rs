@@ -408,6 +408,10 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
       third.kind = key
       peer:Check(key)
     end
+    function SetStatus(out, expected)
+      local matches = ReadLeader() == expected
+      out.action = matches and Labels.confirm or Labels.cancel
+    end
   "#,
     )
     .into_function()?
@@ -427,10 +431,13 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
       .arg(&chunk)
       .output()
   };
-  let baseline = run(&["--roundtrip", "--compare-ir"])?;
+  let baseline = run(&["--roundtrip", "--compare-ir", "--roundtrip-details"])?;
   let row: serde_json::Value = serde_json::from_slice(&baseline.stdout)?;
   assert_eq!(row["status"], "different");
-  assert_eq!(row["ir"]["first_difference"], "main.0");
+  let differing = row["prototype_differences"].as_array().unwrap();
+  assert_eq!(differing.len(), 1);
+  assert_eq!(differing[0]["prototype"], "main.4");
+  assert_eq!(row["ir"]["resolved_match"], true);
   let verified = run(&[
     "--roundtrip",
     "--compare-ir",
@@ -440,7 +447,7 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
   assert!(verified.status.success(), "{:?}", verified.stderr);
   let row: serde_json::Value = serde_json::from_slice(&verified.stdout)?;
   assert_eq!(row["solver"]["solved"], true);
-  assert!(row["solver"]["attempts"].as_u64().unwrap() > 1);
+  assert!(row["solver"]["attempts"].as_u64().unwrap() > 0);
   assert_eq!(row["ir"]["indexed_match"], true);
 
   let source = run(&["--source", "--solve"])?;
@@ -455,7 +462,10 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
   let rendered = std::str::from_utf8(&source.stdout)?;
   let interacting = rendered.split("function Interacting").nth(1).unwrap();
   assert_eq!(
-    interacting.matches("local receiver").count(),
+    interacting
+      .lines()
+      .filter(|line| line.trim_start().starts_with("local ") && line.contains(" = receiver:Lookup("))
+      .count(),
     3,
     "{interacting}"
   );
