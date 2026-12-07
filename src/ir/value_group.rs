@@ -56,6 +56,7 @@ pub(super) struct ValueGroupInput<'lift, 'code> {
   pub region: ValueRegion,
   pub end: usize,
   pub depth: usize,
+  pub operand_result: Option<usize>,
 }
 
 pub(super) struct ValueGroupPlan {
@@ -90,13 +91,15 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
       region,
       end,
       depth,
+      operand_result,
     } = input;
     let first = region.terms.first()?.setup.start;
     let dst = region.result;
     let join = region.continuation;
     let stored_test = matches!(lift.ins(join), Some((26, test, ..)) if test == dst);
-    let argument = matches!(lift.ins(join), Some((28 | 29, base, count, ..))
-      if base < dst && dst < base + count);
+    let argument = join == end && operand_result == Some(dst)
+      || matches!(lift.ins(join), Some((28 | 29, base, count, ..))
+        if base < dst && dst < base + count);
     let single_test_in_place = matches!(
       region.terms.as_slice(),
       [ValueTerm {
@@ -422,6 +425,7 @@ mod tests {
           region,
           end,
           depth: 0,
+          operand_result: None,
         })
         .map(|plan| LiftValueGroup.apply(plan)),
     )

@@ -2,9 +2,7 @@
 
 use super::super::assignments::{LiftNilAssignment, NilAssignment};
 use super::super::constructors::{ConstructorInput, LiftConstructor};
-use super::super::method::{
-  CapturedMethodInput, LiftMethodOperands, MethodSetup, PlanCapturedMethod,
-};
+use super::super::method::{LiftMethodOperands, MethodCallInput, MethodSetup, PlanMethodCall};
 use super::super::stack::{LiftStackOperation, StackInput, StackOutput};
 use super::super::{Capture, Expr, Stmt};
 use super::schedule::ScheduledInstruction;
@@ -125,7 +123,7 @@ fn lower_statement<'code>(
         receiver,
         key,
       };
-      if let Some(group) = PlanCapturedMethod.plan(CapturedMethodInput {
+      if let Some(group) = PlanMethodCall.plan(MethodCallInput {
         lift,
         setup,
         pc,

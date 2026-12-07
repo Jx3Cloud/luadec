@@ -20386,6 +20386,97 @@ fn restores_boolean_assignments_that_share_a_jump_with_break() -> Result<()> {
 }
 
 #[test]
+fn recovers_wide_method_calls_with_short_circuit_arguments() -> Result<()> {
+  let exercise = r#"
+    local trace, update = {}, nil
+    local function note(value) trace[#trace + 1] = value end
+    local replacement = setmetatable({}, {__index = function(_, key)
+      note('new:' .. key)
+      if key % 2 == 0 then return key end
+    end})
+    local initial = setmetatable({}, {__index = function(_, key)
+      note('old:' .. key)
+      if key == 2 then update(replacement) end
+      return false
+    end})
+    local target = {}
+    setmetatable(target, {__index = function(_, key)
+      note('method:' .. key)
+      return function(self, row, ...)
+        assert(self == target and (row == 0 or row == 1))
+        local values = {...}
+        assert(select('#', ...) == width and #values == width)
+        assert(values[1] == (row == 0 and 0 or 2))
+        note('row:' .. row .. ':' .. table.concat(values, ','))
+        return row + 10
+      end
+    end})
+    Display(target, initial, function(f) update = f end, function(value)
+      note('sink:' .. value)
+    end)
+    assert(trace[1] == 'method:emit' and trace[2] == 'old:1' and
+      trace[3] == 'old:2' and trace[4] == 'new:3')
+    assert(trace[#trace] == 'sink:11')
+    return table.concat(trace, '|')
+  "#;
+  for width in [3, 33, 64] {
+    let arguments = std::iter::once("active[index] or 0".to_owned())
+      .chain((1..width).map(|offset| format!("active[index + {offset}] or 0")))
+      .collect::<Vec<_>>()
+      .join(", ");
+    let sample = format!(
+      "function Display(target, initial, register, consume)
+         local active = initial
+         register(function(replacement) active = replacement end)
+         for index = 1, 2 do
+           consume((target:emit(index - 1, {arguments})))
+         end
+       end"
+    );
+    let exercise = format!("local width = {width}\n{exercise}");
+    check_executable_roundtrip(&sample)?;
+    check(&sample, &exercise, &[":emit("])?;
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_lookup_order_when_an_iterator_index_is_reassigned() -> Result<()> {
+  let sample = r#"
+    function Display(target, initial, replacement, make_index)
+      local active = initial
+      for index = 1, 1 do
+        index = make_index(function() active = replacement end)
+        target:emit(active[index + 1] or 0, active[index + 2] or 0)
+      end
+    end
+  "#;
+  check(
+    sample,
+    r#"
+      local trace = {}
+      local target = setmetatable({}, {__index = function(_, key)
+        trace[#trace + 1] = key
+        return function(_, first, second)
+          assert(first == 21 and second == 22)
+        end
+      end})
+      Display(target, {1, 2}, {21, 22}, function(update)
+        return setmetatable({}, {__add = function(_, key)
+          trace[#trace + 1] = 'key:' .. key
+          update()
+          return key
+        end})
+      end)
+      local result = table.concat(trace, ',')
+      assert(result == 'emit,key:1,key:2')
+      return result
+    "#,
+    &[],
+  )
+}
+
+#[test]
 fn keeps_an_unread_initializer_below_consecutive_method_calls() -> Result<()> {
   let sample = r#"
     function Send(view, ready)

@@ -170,12 +170,33 @@ pub(crate) fn substitute(s: &mut Stmt, reg: usize, value: &Expr, captured: Live)
   substitute_with_cells(s, reg, value, captured, Live::ALL)
 }
 
+pub(crate) fn substitute_operand(
+  s: &mut Stmt,
+  reg: usize,
+  value: &Expr,
+  captured: Live,
+  proven_inert: bool,
+) -> bool {
+  substitute_in(s, reg, value, captured, Live::ALL, proven_inert)
+}
+
 pub(super) fn substitute_with_cells(
   s: &mut Stmt,
   reg: usize,
   value: &Expr,
   captured: Live,
   cells: Live,
+) -> bool {
+  substitute_in(s, reg, value, captured, cells, false)
+}
+
+fn substitute_in(
+  s: &mut Stmt,
+  reg: usize,
+  value: &Expr,
+  captured: Live,
+  cells: Live,
+  proven_inert: bool,
 ) -> bool {
   if let Stmt::List(table, ..) = s {
     // SETLIST reads the destination after the VM has evaluated its elements.
@@ -197,7 +218,9 @@ pub(super) fn substitute_with_cells(
     replacement: None,
   };
   site.statement(s);
-  let stable = value.inert() && value.reads() & captured == Live::EMPTY && !matches!(value, Up(_));
+  let stable = (value.inert() || proven_inert)
+    && value.reads() & captured == Live::EMPTY
+    && !matches!(value, Up(_));
   if site.count != 1 || (!site.ordered && !stable) {
     return false;
   }

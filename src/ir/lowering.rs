@@ -27,6 +27,7 @@ pub(super) struct RegionBounds {
   pub end: usize,
   pub depth: usize,
   pub loop_exit: Option<usize>,
+  pub operand_result: Option<usize>,
   pub threaded_arm_join: Option<usize>,
   join: Option<usize>,
   back_edge: Option<(usize, usize)>,
@@ -98,6 +99,7 @@ impl Analyze<(&Lift<'_>, usize, usize, usize, Option<usize>)> for AnalyzeRegionB
       end,
       depth,
       loop_exit,
+      operand_result: None,
       threaded_arm_join: lift.threaded_arm_join(end, loop_exit),
       join,
       back_edge,
@@ -125,6 +127,28 @@ impl Transform<RegionInput<'_, '_>> for LowerRegion {
   type Output = Option<RegionOutput>;
 
   fn apply(&self, input: RegionInput<'_, '_>) -> Self::Output {
+    self.lower(input, None)
+  }
+}
+
+pub(super) struct LowerOperandRegion {
+  pub result: usize,
+}
+
+impl Transform<RegionInput<'_, '_>> for LowerOperandRegion {
+  type Output = Option<RegionOutput>;
+
+  fn apply(&self, input: RegionInput<'_, '_>) -> Self::Output {
+    LowerRegion.lower(input, Some(self.result))
+  }
+}
+
+impl LowerRegion {
+  fn lower(
+    &self,
+    input: RegionInput<'_, '_>,
+    operand_result: Option<usize>,
+  ) -> Option<RegionOutput> {
     let RegionInput {
       lift,
       start,
@@ -135,7 +159,8 @@ impl Transform<RegionInput<'_, '_>> for LowerRegion {
     if depth > 38 || end > lift.f.code.len() || end < start {
       return None;
     }
-    let bounds = AnalyzeRegionBounds.analyze((&*lift, start, end, depth, loop_exit));
+    let mut bounds = AnalyzeRegionBounds.analyze((&*lift, start, end, depth, loop_exit));
+    bounds.operand_result = operand_result;
     let schedule = Rc::clone(
       lift
         .lowering

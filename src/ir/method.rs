@@ -1,5 +1,7 @@
 //! Lift method operands and group a call when its scratch registers stay private.
 
+mod arguments;
+
 use super::linear::field;
 use super::lowering::RegionBounds;
 use super::{entry_method_setup, regs, retain_local_operand, rk, Expr, Lift, Stmt};
@@ -38,7 +40,7 @@ impl Transform<MethodSetup> for LiftMethodOperands {
   }
 }
 
-pub(super) struct CapturedMethodInput<'state, 'code> {
+pub(super) struct MethodCallInput<'state, 'code> {
   pub lift: &'state mut Lift<'code>,
   pub setup: MethodSetup,
   pub pc: usize,
@@ -46,20 +48,23 @@ pub(super) struct CapturedMethodInput<'state, 'code> {
   pub preceding: Option<&'state Stmt>,
 }
 
-pub(super) struct CapturedMethod {
+pub(super) struct GroupedMethodCall {
   pub continuation: usize,
   pub statement: Stmt,
   pub consumes_receiver: bool,
 }
 
-pub(super) struct PlanCapturedMethod;
+pub(super) struct PlanMethodCall;
 
-impl Plan<CapturedMethodInput<'_, '_>> for PlanCapturedMethod {
-  type Output = Option<CapturedMethod>;
+impl Plan<MethodCallInput<'_, '_>> for PlanMethodCall {
+  type Output = Option<GroupedMethodCall>;
 
-  fn plan(&self, mut input: CapturedMethodInput<'_, '_>) -> Self::Output {
+  fn plan(&self, mut input: MethodCallInput<'_, '_>) -> Self::Output {
     let budget = input.lift.graph_budget;
-    let group = self.group(&mut input);
+    let group = self.group_captured(&mut input).or_else(|| {
+      input.lift.graph_budget = budget;
+      arguments::PlanBranchedMethod.plan(&mut input)
+    });
     if group.is_none() {
       input.lift.graph_budget = budget;
     }
@@ -67,8 +72,8 @@ impl Plan<CapturedMethodInput<'_, '_>> for PlanCapturedMethod {
   }
 }
 
-impl PlanCapturedMethod {
-  fn group(&self, input: &mut CapturedMethodInput<'_, '_>) -> Option<CapturedMethod> {
+impl PlanMethodCall {
+  fn group_captured(&self, input: &mut MethodCallInput<'_, '_>) -> Option<GroupedMethodCall> {
     let lift = &mut *input.lift;
     let MethodSetup {
       destination: base,
@@ -142,32 +147,59 @@ impl PlanCapturedMethod {
     {
       return None;
     }
-    let preceding_receiver = input.preceding.and_then(|statement| match statement {
-      Stmt::Set(to, from)
-        if receiver == base && start > 0 && !lift.enters_span_after_start(start - 1, start) =>
-      {
-        match (to.as_slice(), from.as_slice()) {
-          ([Reg(dst)], [value]) if *dst == base => Some(value),
-          _ => None,
-        }
-      }
-      _ => None,
-    });
+    let preceding_receiver = preceding_receiver(lift, input.preceding, input.setup, start);
     if let Some(value) = preceding_receiver {
       **object = value.clone();
     }
-    let statement = if results == 0 {
-      Stmt::Call {
-        base,
-        expression: method,
+    Some(finish_method(
+      call.end,
+      base,
+      results,
+      method,
+      preceding_receiver.is_some(),
+    ))
+  }
+}
+
+fn preceding_receiver<'a>(
+  lift: &Lift<'_>,
+  preceding: Option<&'a Stmt>,
+  setup: MethodSetup,
+  start: usize,
+) -> Option<&'a Expr> {
+  preceding.and_then(|statement| match statement {
+    Stmt::Set(to, from)
+      if setup.receiver == setup.destination
+        && start > 0
+        && !lift.enters_span_after_start(start - 1, start) =>
+    {
+      match (to.as_slice(), from.as_slice()) {
+        ([Reg(dst)], [value]) if *dst == setup.destination => Some(value),
+        _ => None,
       }
-    } else {
-      Stmt::Set(regs(base, results), vec![method])
-    };
-    Some(CapturedMethod {
-      continuation: call.end,
-      statement,
-      consumes_receiver: preceding_receiver.is_some(),
-    })
+    }
+    _ => None,
+  })
+}
+
+fn finish_method(
+  continuation: usize,
+  base: usize,
+  results: usize,
+  method: Expr,
+  consumes_receiver: bool,
+) -> GroupedMethodCall {
+  let statement = if results == 0 {
+    Stmt::Call {
+      base,
+      expression: method,
+    }
+  } else {
+    Stmt::Set(regs(base, results), vec![method])
+  };
+  GroupedMethodCall {
+    continuation,
+    statement,
+    consumes_receiver,
   }
 }

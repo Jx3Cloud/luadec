@@ -258,6 +258,7 @@ impl Lift<'_> {
         region,
         end,
         depth,
+        operand_result: bounds.operand_result,
       })
     }) {
       let group = LiftValueGroup.apply(plan);

@@ -33,8 +33,8 @@ pub(super) use expressions::simplify_expr;
 pub(super) use initializers::{count_scoped_nil, scope_initializers, ScopeReservations};
 pub(super) use liveness::before;
 use liveness::{closure_destination, live_in, reads, through};
-pub(super) use propagation::substitute;
 use propagation::{operands, substitute_with_cells};
+pub(super) use propagation::{substitute, substitute_operand};
 pub(super) use scopes::{restore_literal_initializers, RecoverCloseScopes, ScopeTerminalCaptures};
 
 use crate::func::Constant;
