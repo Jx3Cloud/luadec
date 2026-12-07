@@ -35,7 +35,7 @@ pub(crate) use prototype::{LiftAlternatives, LiftOptions};
 use crate::bytecode::{fields, jump_target, InstructionGraph};
 use crate::func::{Constant, Function};
 use crate::pass::Transform;
-use crate::registers::{range, Registers};
+use crate::registers::Registers;
 use crate::source::OptimizationLevel;
 use crate::structure::{ControlFlowGraph, LoopRegion};
 use std::collections::HashSet;
@@ -364,107 +364,14 @@ impl<'a> Lift<'a> {
   fn target(&self, pc: usize) -> Option<usize> {
     jump_target(&self.f.code, pc)
   }
-  fn preserve_guard_bindings(
-    &self,
-    prefix: &mut [Stmt],
-    branch: &mut Stmt,
-    next: usize,
-    end: usize,
-  ) {
-    let Stmt::If(test, yes, no) = branch else {
-      return;
-    };
-    if next >= end {
-      return;
-    }
-    let allocation = self.assignment_reuse_base(next, end, false).or_else(|| {
-      // A following simple guard can return or call on its fallthrough.
-      // Its test does not release any of the active locals.
-      let (op, ..) = self.ins(next)?;
-      (matches!(op, 23..=26) && next + 2 < end && self.ins(next + 1)?.0 == 22)
-        .then(|| self.assignment_reuse_base(next + 2, end, false))
-        .flatten()
-    });
-    let Some(allocation) = allocation else {
-      return;
-    };
-    // Consecutive initializers below the join's temporary base can
-    // belong to the enclosing block even if both arms overwrite them.
-    let mut first = allocation;
-    let mut prefix_start = prefix.len();
-    for (index, stmt) in prefix.iter().enumerate().rev() {
-      let Stmt::Set(targets, values) = stmt else {
-        break;
-      };
-      let Some(start) = first
-        .checked_sub(targets.len())
-        .filter(|_| !targets.is_empty())
-      else {
-        break;
-      };
-      let slots = range(start, first);
-      if stmt.local_initializer() != Some(slots)
-        // The call can read its callee and arguments from the same
-        // slots that its results initialize.
-        && !(matches!(values.as_slice(), [Expr::Call(_, _, base) | Expr::Method(_, _, _, base)] if *base == start)
-          && targets
-            .iter()
-            .zip(start..first)
-            .all(|(target, reg)| matches!(target, Reg(r) if *r == reg)))
-      {
-        break;
-      }
-      first = start;
-      prefix_start = index;
-    }
-    // Value liveness and choice reconstruction already handle slots
-    // consumed by the test or by the code after the branch.
-    let locals = range(first, allocation) & !test.reads();
-    if locals == Registers::EMPTY {
-      return;
-    }
-    let locals = locals & !self.live_at(next);
-    if locals == Registers::EMPTY {
-      return;
-    }
-    fn retain_writes(body: &mut [Stmt], locals: Registers) {
-      for stmt in body {
-        match stmt {
-          Stmt::Set(targets, _) => {
-            for target in targets {
-              if let Reg(reg) = target {
-                if locals.contains(*reg) {
-                  *target = Expr::RetainedLocal(*reg);
-                }
-              }
-            }
-          }
-          Stmt::If(_, yes, no) => {
-            retain_writes(yes, locals);
-            retain_writes(no, locals);
-          }
-          _ => {}
-        }
-      }
-    }
-    retain_writes(yes, locals);
-    retain_writes(no, locals);
-    for stmt in &mut prefix[prefix_start..] {
-      if stmt
-        .local_initializer()
-        .is_some_and(|slots| slots & !locals == Registers::EMPTY)
-      {
-        if let Stmt::Set(_, values) = stmt {
-          if let [value @ (Expr::Nil | Expr::Bool(_) | Expr::K(_))] = values.as_mut_slice() {
-            *value = Expr::RetainedLiteral(Box::new(std::mem::replace(value, Expr::Nil)));
-          }
-        }
-      }
-    }
-  }
   fn push_statement(&self, body: &mut Vec<Stmt>, mut statement: Stmt, next: usize, end: usize) {
     if self.optimization == OptimizationLevel::Roundtrip {
-      self.preserve_guard_bindings(body, &mut statement, next, end);
+      guards::bindings::RetainGuardBindings {
+        lift: self,
+        next,
+        end,
+      }
+      .apply((body.as_mut_slice(), &mut statement));
     }
     body.push(statement);
   }

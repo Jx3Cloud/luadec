@@ -3,8 +3,8 @@
 use super::allocation::operand_frame_base;
 use super::scopes::preserves_declaration_frame;
 use super::{before, captures, live_in};
-use crate::ir::{Expr, Stmt};
-use crate::pass::{Plan, Transform};
+use crate::ir::{Expr, LocalScopeEnd, Stmt};
+use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{range, Registers as Live};
 use std::ops::Range;
 
@@ -31,18 +31,126 @@ struct FrameScopeExit {
   enclosing: Live,
 }
 
+pub(crate) struct RecoverLiteralFrameScopes {
+  pub incoming: Live,
+}
+
+struct AnalyzeLiteralFrameExits {
+  incoming: Live,
+}
+
+impl Analyze<&[Stmt]> for AnalyzeLiteralFrameExits {
+  type Facts = Vec<FrameScopeExit>;
+
+  fn analyze(&self, body: &[Stmt]) -> Self::Facts {
+    let live_at = initial_liveness(body);
+    let mut first_uses = [None; 256];
+    let mut exits: Vec<FrameScopeExit> = Vec::new();
+    for (end, (statement, live)) in body.iter().zip(live_at.into_iter().rev()).enumerate() {
+      if let Some(exit) = self.exit(body, &first_uses, end, live).filter(|exit| {
+        exits
+          .last()
+          .is_none_or(|earlier| earlier.span.end <= exit.span.start)
+      }) {
+        for register in exit.bindings.iter() {
+          first_uses[register] = None;
+        }
+        exits.push(exit);
+      }
+      for register in statement.free_registers().iter() {
+        first_uses[register].get_or_insert(end);
+      }
+    }
+    exits
+  }
+}
+
+impl AnalyzeLiteralFrameExits {
+  fn exit(
+    &self,
+    body: &[Stmt],
+    first_uses: &[Option<usize>; 256],
+    end: usize,
+    live: Live,
+  ) -> Option<FrameScopeExit> {
+    let Stmt::Set(targets, values) = &body[end] else {
+      return None;
+    };
+    let ([Expr::Global(_) | Expr::Up(_)], [Expr::Closure { base, .. }]) =
+      (targets.as_slice(), values.as_slice())
+    else {
+      return None;
+    };
+    // A store of a newly allocated closure can start below the preceding
+    // operand frame. The slots it reuses must be free at this point.
+    let base = *base;
+    let top = operand_frame_base(body.get(end.checked_sub(1)?)?)?;
+    if base >= top || top > first_uses.len() || live & !Live::below(base) != Live::EMPTY {
+      return None;
+    }
+    let start = first_uses[base]?;
+    let bindings = range(base, top);
+    let (initializers, uses) = body.get(start..end)?.split_at_checked(top - base)?;
+    if self.incoming & bindings != Live::EMPTY
+      || uses.is_empty()
+      || !initializers
+        .iter()
+        .zip(base..top)
+        .enumerate()
+        .all(|(offset, (stmt, slot))| {
+          first_uses[slot] == Some(start + offset) && stmt.literal_initializer() == Some(slot)
+        })
+      || !uses
+        .iter()
+        .all(|stmt| preserves_declaration_frame(stmt, bindings, top, false, false))
+      || captures(uses) & !Live::below(base) != Live::EMPTY
+      || before(&body[start..end], Live::EMPTY, Live::ALL) & !Live::below(base) != Live::EMPTY
+    {
+      return None;
+    }
+    Some(FrameScopeExit {
+      span: start..end,
+      bindings,
+      enclosing: Live::EMPTY,
+    })
+  }
+}
+
+impl Transform<&mut Vec<Stmt>> for RecoverLiteralFrameScopes {
+  type Output = ();
+
+  fn apply(&self, body: &mut Vec<Stmt>) {
+    let exits = AnalyzeLiteralFrameExits {
+      incoming: self.incoming,
+    }
+    .analyze(body);
+    for exit in exits.into_iter().rev() {
+      let start = exit.span.start;
+      let scope = body.drain(exit.span).collect();
+      body.insert(
+        start,
+        Stmt::Locals(exit.bindings, scope, LocalScopeEnd::BeforeReuse),
+      );
+    }
+  }
+}
+
+fn initial_liveness(body: &[Stmt]) -> Vec<Live> {
+  body
+    .iter()
+    .rev()
+    .scan(Live::EMPTY, |live, statement| {
+      *live = live_in(statement, *live, Live::ALL);
+      Some(*live)
+    })
+    .collect()
+}
+
 impl Plan<&[Stmt]> for PlanFrameScopes {
   type Output = Vec<FrameScopeExit>;
 
   fn plan(&self, body: &[Stmt]) -> Self::Output {
-    let live_at: Vec<_> = body
-      .iter()
-      .rev()
-      .scan(Live::EMPTY, |live, statement| {
-        *live = live_in(statement, *live, Live::ALL);
-        Some(*live)
-      })
-      .collect();
+    let live_at = initial_liveness(body);
     let mut occupied = self.occupied;
     let mut declarations = [None; 256];
     let mut exits = Vec::new();

@@ -1,6 +1,8 @@
 //! Recognize a sequence of predicates with common true and false successors.
 //! Operand preparation can move into a short-circuit expression only if its
 //! temporary writes cannot be observed after either edge.
+pub(super) mod bindings;
+
 use super::frames::{AnalyzeFrameFrontier, AnalyzeInitializerFrame};
 use super::{binary, negate, Constant, Expr, Lift, OptimizationLevel, Stmt};
 use crate::bytecode::{Arity, Comparison, Exit, Operand, Operation, RegisterValue, Store, Test};

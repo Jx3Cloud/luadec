@@ -70,6 +70,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Parallel assignment recovery | Replace staged register moves and stores with a parallel assignment while instruction origins and evaluation order are available. | [PlanParallelAssignment](src/ir/assignments.rs#L187) |
 | Initializer layout preservation | Keep a literal explicit or end its scope before reuse when `-O0` finds evidence of the original allocation. | [Initializer layout](src/ir/local_layout.rs#L71) |
 | Guard local preservation | Keep the tested binding explicit when the allocation on the continuing edge shows its slot stays occupied. | [PreserveGuardLocal](src/ir/local_layout.rs#L54) |
+| Enclosing writes across a guard | Read the join's operand frame and walk past the test's scratch writes to find initializers. Preserve arm writes into those slots even when the assigned values are unread. | [RetainGuardBindings](src/ir/guards/bindings.rs) |
 | Unreachable suffix recovery | At `-O0`, recover suitable regions after a terminal statement when incoming edges and the enclosing region allow it. | [RetainDeadBlock](src/ir/lowering/retained.rs#L8) · [LowerRetainedRange](src/ir/lowering/retained.rs#L137) |
 
 ## Scope recovery and IR rewrites
@@ -83,6 +84,7 @@ Large blocks are simplified in bounded windows. Once constructor folding reduces
 | Capture scope recovery | Group local declarations and closing boundaries into lexical scopes. Use bytecode liveness at each `CLOSE` and iterator control slots to distinguish active locals from registers reused by later declarations. Direct writes in conditional arms can update an iterator binding later read by a closure. | [PlanTerminalBindings](src/simplify/scopes.rs#L250) · [RecoverCloseScopes](src/simplify/scopes.rs#L308) |
 | Operand setup before capture | Simplify the straight-line prefix of an exiting branch while keeping every value needed by the capture or the remainder of the branch. Declaration recovery then sees completed call results and can distinguish them from earlier temporaries. | [FoldPrivateCaptureSetup](src/simplify/scopes/capture_prefix.rs) |
 | Captured call setup | Fold a prepared call in the window where its new capture and the operands that create it can be handled together. | [Captured calls](src/simplify/capture_setup.rs#L293) |
+| Capture window for a stored closure | Keep a field's large constant key with its closure and store when the receiver already occupies a lower register. | [Closure capture setup](src/simplify/capture_setup.rs) |
 | Staged assignment folding | Recover parallel field, indexed, or other staged stores in structured IR using live slots and operand order. | [PlanStagedAssignment](src/simplify/assignments.rs#L19) |
 | Record and list constructor folding | Merge compatible field stores and list batches into a table expression while preserving field order and captured reads. | [Constructor rewrites](src/simplify/constructors.rs#L11) |
 | Iterator setup folding | Move an iterator-producing call or vararg into the generic `for` header when its control slots can be released. | [FoldIteratorSetup](src/simplify/iterator_setup.rs#L9) |
@@ -99,6 +101,7 @@ Large blocks are simplified in bounded windows. Once constructor folding reduces
 | Branch-local nil reservations | Let an earlier branch reuse a slot when the later nil initializer belongs to another arm and its value stays private across the join. | [Initializer suffix facts](src/simplify/initializers.rs) |
 | Entry local scope exit | End an entry binding before a later call or iterator reuses its slot and the remaining statements have no free references in that register range. | [PlanEntryScopeExits](src/ir/prototype/reservations.rs#L92) |
 | Scope exit before operand reuse | Keep an initializer and its users together until a later operand frame reuses the slot. Track each successive binding using the same registers, including call results that occupy several slots. | [PlanFrameScopes](src/simplify/frame_scopes.rs#L16) · [RecoverFrameScopes](src/simplify/frame_scopes.rs#L11) |
+| Scope exit before a closure store | End a consecutive group of literal locals when a later closure store reuses their frame. Check each first use, intervening allocations, captures, and liveness at the store. | [RecoverLiteralFrameScopes](src/simplify/frame_scopes.rs) |
 | Redundant close removal | Prune close markers whose effects are already accounted for by the recovered scopes and cells. | [Close cleanup](src/simplify/scopes.rs#L1336) |
 
 ## Source layout decisions

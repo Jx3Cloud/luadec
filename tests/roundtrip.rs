@@ -312,6 +312,90 @@ fn folds_one_use_callee_aliases_at_readable_optimization() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_constructor_write_to_an_enclosing_local_below_guard_operands() -> Result<()> {
+  let sample = r#"
+    function Display(object)
+      local item = GetItem(object)
+      local image
+      if item.path and item.frame then
+        image = { path = item.path, frame = item.frame }
+      end
+      if Panel.enabled and Panel.current == item then
+        Notify(item)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(value) trace[#trace + 1] = value end
+    local item = setmetatable({}, { __index = function(_, key)
+      note("read-" .. key)
+      if key == "path" then return "icon" end
+      if key == "frame" then return 2 end
+    end })
+    function GetItem(object)
+      note("get")
+      return object
+    end
+    function Notify(object)
+      assert(object == item)
+      note("notify")
+    end
+    Panel = setmetatable({ current = item }, { __index = function()
+      note("check-panel")
+      return true
+    end })
+    Display(item)
+    Display({})
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn ends_a_literal_scope_before_a_named_closure_reuses_its_slots() -> Result<()> {
+  let sample = r#"
+    do
+      local root = "panel"
+      local path = "section"
+      Register(root, path .. "/first", { path, "list" })
+      Register(root, path .. "/second", { path, "list" })
+    end
+
+    function Global()
+      return 1
+    end
+
+    local function first(item)
+      return item.a
+    end
+    local function second(item)
+      return item.b
+    end
+    Save(first, second)
+  "#;
+  let exercise = r#"
+    return table.concat(trace, ",") .. ":" .. Global()
+  "#;
+  let initialized = format!(
+    r#"
+    trace = {{}}
+    function Register(root, path, parts)
+      trace[#trace + 1] = root .. ":" .. path .. ":" .. table.concat(parts, "/")
+    end
+    function Save(first, second)
+      local item = {{ a = "a", b = "b" }}
+      trace[#trace + 1] = first(item) .. second(item)
+    end
+    {sample}
+  "#
+  );
+  check(&initialized, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_while_branches_that_jump_back_to_the_same_test() -> Result<()> {
   let exercise = r#"
     local trace = {}

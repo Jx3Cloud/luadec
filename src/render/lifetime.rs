@@ -142,9 +142,24 @@ pub(super) fn local_initializers(
   if first.local_initializer() == Some(slots) && n.can_initialize(first, slots) {
     return 1;
   }
+  if let Some(initializers) = sequential_literal_initializers(body, slots) {
+    return initializers;
+  }
   sequential_call_initializers(body, slots)
     .filter(|_| choose(first, LayoutChoice::SequentialCallInitializers))
     .map_or(0, <[Stmt]>::len)
+}
+
+fn sequential_literal_initializers(body: &[Stmt], bindings: Registers) -> Option<usize> {
+  let count = bindings.count();
+  let initializers = body.get(..count)?;
+  let first = bindings.iter().next()?;
+  (bindings == range(first, first + count)
+    && initializers
+      .iter()
+      .zip(first..first + count)
+      .all(|(stmt, slot)| stmt.literal_initializer() == Some(slot)))
+  .then_some(count)
 }
 
 pub(super) enum ScopeStep<'a> {

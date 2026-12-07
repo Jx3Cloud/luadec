@@ -153,6 +153,16 @@ impl Stmt {
     .then_some(slots)
   }
 
+  pub(crate) fn literal_initializer(&self) -> Option<usize> {
+    let Self::Set(targets, values) = self else {
+      return None;
+    };
+    match (targets.as_slice(), values.as_slice()) {
+      ([Expr::Reg(slot)], [Expr::K(_) | Expr::Bool(_) | Expr::Nil]) => Some(*slot),
+      _ => None,
+    }
+  }
+
   pub(crate) fn table_destination(&self) -> Option<usize> {
     let Self::Set(to, from) = self else {
       return None;

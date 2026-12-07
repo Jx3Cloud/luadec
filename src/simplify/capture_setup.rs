@@ -41,11 +41,26 @@ fn loaded_field_closure_start(
   let Reg(receiver) = receiver.as_ref() else {
     return None;
   };
-  if closure != stored || pins.contains(*receiver) {
+  if closure != stored {
     return None;
   }
 
   let previous = capture.checked_sub(1)?;
+  if let Reg(key) = key.as_ref() {
+    if *receiver + 1 < *key && *closure == key + 1 && !pins.contains(*key) {
+      if matches!(single_store(&body[previous]),
+        Some((Reg(slot), K(constant))) if slot == key && *constant >= 256)
+      {
+        // The native receiver needs no setup. Keep the wide constant's
+        // LOADK with the closure and field store across the capture cut.
+        return Some(previous);
+      }
+    }
+  }
+  if pins.contains(*receiver) {
+    return None;
+  }
+
   let start = match key.as_ref() {
     K(_) => previous,
     // Keys beyond the constant operand limit are loaded before CLOSURE.
@@ -375,4 +390,45 @@ pub(super) fn retain_surplus_initializers(
   // belonged to the initializer list without introducing more locals.
   values.extend(surplus);
   body.drain(1..1 + count);
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::bytecode::Capture;
+
+  #[test]
+  fn keeps_the_wide_key_and_any_receiver_setup_with_the_closure() {
+    fn store(receiver: usize) -> [Stmt; 3] {
+      [
+        Stmt::Set(vec![Reg(4)], vec![K(260)]),
+        Stmt::Set(
+          vec![Reg(5)],
+          vec![Closure {
+            base: 5,
+            prototype: 0,
+            captures: vec![Capture::Local(1)],
+            recursive_declaration: false,
+          }],
+        ),
+        Stmt::Set(
+          vec![Field(Box::new(Reg(receiver)), Box::new(Reg(4)))],
+          vec![Reg(5)],
+        ),
+      ]
+    }
+
+    let captures = range(1, 2);
+    assert_eq!(
+      loaded_field_closure_start(&store(1), 1, captures, false),
+      Some(0)
+    );
+
+    let mut with_receiver_load = vec![Stmt::Set(vec![Reg(3)], vec![Global(0)])];
+    with_receiver_load.extend(store(3));
+    assert_eq!(
+      loaded_field_closure_start(&with_receiver_load, 2, captures, false),
+      Some(0)
+    );
+  }
 }

@@ -5,7 +5,9 @@ use crate::bytecode::{Arity, Exit, Operand, Operation, RegisterValue, Store, Tes
 use crate::ir::{Expr, Lift, LocalScopeEnd, Stmt};
 use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{range, slot, Registers};
-use crate::simplify::{count_scoped_nil, scope_initializers, ScopeReservations};
+use crate::simplify::{
+  count_scoped_nil, scope_initializers, RecoverLiteralFrameScopes, ScopeReservations,
+};
 use crate::source::OptimizationLevel;
 
 mod nil_operands;
@@ -278,13 +280,18 @@ impl NilReservations {
 pub(super) struct RecoverDeclarations<'lift, 'code> {
   pub lift: &'lift Lift<'code>,
   pub outer: Registers,
+  pub incoming: Registers,
 }
 
 impl Transform<(&mut Vec<Stmt>, NilReservations)> for RecoverDeclarations<'_, '_> {
   type Output = ();
 
   fn apply(&self, (body, nil): (&mut Vec<Stmt>, NilReservations)) {
-    let Self { lift, outer } = *self;
+    let Self {
+      lift,
+      outer,
+      incoming,
+    } = *self;
     let reserved = nil.implicit | nil.explicit;
     let reservations = ScopeReservations {
       entry: nil.implicit,
@@ -293,6 +300,12 @@ impl Transform<(&mut Vec<Stmt>, NilReservations)> for RecoverDeclarations<'_, '_
       captured: lift.all_captures,
       keep_nil_declarations: lift.optimization == OptimizationLevel::Roundtrip,
     };
+    if reservations.keep_nil_declarations {
+      RecoverLiteralFrameScopes {
+        incoming: incoming | nil.implicit,
+      }
+      .apply(body);
+    }
     scope_initializers(body, outer, reservations);
     // Slots whose writes all became lexical can be reused after those scopes.
     let reusable = nil.reusable_slots(body);

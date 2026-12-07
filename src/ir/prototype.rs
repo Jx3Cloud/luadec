@@ -371,15 +371,20 @@ impl PrototypeLayout {
       fresh: range(incoming, f.signature[3] as usize) & !(lift.all_captures | entry),
     }
     .apply(body);
-    let outer =
-      Registers::below(incoming) | (unscoped_captures & !branch_captures) | cells | returned_local;
+    let incoming_slots = Registers::below(incoming) | cells | returned_local;
+    let outer = incoming_slots | (unscoped_captures & !branch_captures);
     let reserved = reservations::AnalyzeNilReservations {
       lift,
       incoming,
       entry_after_prefix,
     }
     .analyze(body.as_slice());
-    reservations::RecoverDeclarations { lift, outer }.apply((body, reserved));
+    reservations::RecoverDeclarations {
+      lift,
+      outer,
+      incoming: incoming_slots,
+    }
+    .apply((body, reserved));
   }
 }
 

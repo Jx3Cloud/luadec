@@ -18,6 +18,22 @@ impl Registers {
   pub fn contains(self, r: usize) -> bool {
     self & slot(r) != Self::EMPTY
   }
+
+  pub fn iter(self) -> impl Iterator<Item = usize> {
+    [self.0, self.1]
+      .into_iter()
+      .enumerate()
+      .flat_map(|(word, mut bits)| {
+        std::iter::from_fn(move || {
+          if bits == 0 {
+            return None;
+          }
+          let slot = bits.trailing_zeros() as usize;
+          bits &= bits - 1;
+          Some(word * 128 + slot)
+        })
+      })
+  }
 }
 
 pub(crate) fn slot(r: usize) -> Registers {
