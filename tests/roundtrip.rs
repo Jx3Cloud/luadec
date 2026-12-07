@@ -1361,7 +1361,7 @@ fn solver_shares_early_returns_across_nested_guards() -> Result<()> {
 }
 
 #[test]
-fn solver_shares_nested_loop_breaks_after_setup() -> Result<()> {
+fn recovers_nested_loop_breaks_after_setup() -> Result<()> {
   let sample = r#"
     function Find(source, fallback)
       local name
@@ -1399,18 +1399,8 @@ fn solver_shares_nested_loop_breaks_after_setup() -> Result<()> {
     assert(result == "1,2,1,2,saved")
     return result
   "#;
-  check(sample, exercise, &[])?;
-  let lua = Lua::new();
-  let original = lua.load(sample).into_function()?.dump(true);
-  let chunk = Chunk::decode(&original)?;
-  let solved = solve_roundtrip(&chunk, |source| {
-    Chunk::decode(&lua.load(source).into_function()?.dump(true))
-  })?;
-  let source = String::from_utf8(solved.source)?;
-  assert!(solved.solved, "{source}");
-  compare_executable(&chunk.main, &solved.compiled.main, &source);
-  assert_eq!(run(source.as_bytes(), exercise)?, run(&original, exercise)?);
-  Ok(())
+  check(sample, exercise, &[" or "])?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]
@@ -12121,6 +12111,72 @@ fn recovers_parallel_fields_when_the_next_statement_hides_the_temporary_base() -
   "#;
   check_executable_roundtrip(sample)?;
   check(sample, exercise, &[])
+}
+
+#[test]
+fn scopes_loop_setup_before_compound_and_separate_breaks() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(value) trace[#trace + 1] = value end
+    local function fetch(lines, i)
+      record("fetch:" .. i)
+      return lines[i]
+    end
+    function Inspect(content) record("inspect:" .. content) end
+    local function format(_, i)
+      record("format:" .. i)
+      return "line " .. i
+    end
+    local function notify(_, count) record("notify:" .. count) end
+    local read = MakeReader(fetch, format, notify)
+    local line = setmetatable({}, { __index = function(_, key)
+      record("lookup:" .. key)
+      return "hello"
+    end })
+    local widget = {active = false, lines = {line, {text = ""}}}
+    assert(read(widget) == false and #trace == 0)
+    widget.active = true
+    assert(read(widget) == true and widget.last == line)
+    assert(widget.text == "hello" and widget.formatted == "line 1")
+    widget.lines = {}
+    assert(read(widget) == false and widget.last == nil)
+    return table.concat(trace, ",")
+  "#;
+  for guard in [
+    "if not content or content == '' then break end",
+    "if not content then break end\nif content == '' then break end",
+    "if not content then break end\nInspect(content)\nif content == '' then break end",
+  ] {
+    let sample = format!(
+      r#"
+        function MakeReader(fetch, format, notify)
+          return function(widget)
+            if not widget.active then return false end
+            local lines = widget.lines
+            local i = 1
+            local text, formatted = "", ""
+            local last
+            while true do
+              local line = fetch(lines, i)
+              local content = line and line.text
+              {guard}
+              text = content
+              formatted = format(lines, i)
+              last = line
+              i = i + 1
+            end
+            widget.text, widget.formatted = text, formatted
+            widget.last = last
+            if i > 1 then notify(lines, i - 1) end
+            return i - 1 == 1
+          end
+        end
+      "#
+    );
+    check(&sample, exercise, &[])?;
+    check_executable_roundtrip(&sample)?;
+  }
+  Ok(())
 }
 
 #[test]

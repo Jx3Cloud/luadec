@@ -147,7 +147,10 @@ fn scope_suffix(
   reservations: ScopeReservations,
 ) {
   scope_initializers(body, outside, reservations);
-  let declarations = plan_declarations(body, outside, kind, reservations);
+  apply_declarations(body, plan_declarations(body, outside, kind, reservations));
+}
+
+fn apply_declarations(body: &mut Vec<Stmt>, declarations: Vec<(usize, Live)>) {
   for (index, slots) in declarations.into_iter().rev() {
     let suffix = body.split_off(index);
     body.push(Stmt::locals(slots, suffix));
@@ -336,16 +339,20 @@ fn scope_while(
     ScopeKind::ConditionalLoop,
     reservations,
   );
-  if let Some(slots) = setup.first().and_then(Stmt::local_initializer) {
-    if slots & (earlier | after.surviving_values | reservations.nil) == Live::EMPTY {
-      // The lexical loop block includes its initializer and break condition.
-      let mut iteration = std::mem::take(setup);
-      let stop = negate(std::mem::replace(test, Bool(true)));
-      iteration.push(Stmt::If(stop, vec![Stmt::Break], vec![]));
-      iteration.append(body);
-      body.push(Stmt::locals(slots, iteration));
-    }
+  let outside = earlier | after.surviving_values | reservations.nil;
+  let declarations = plan_declarations(setup, outside, ScopeKind::ConditionalLoop, reservations);
+  if setup.is_empty() || (declarations.is_empty() && !matches!(test, Bool(true))) {
+    return;
   }
+  // Each declaration starts at its initializer and spans the rest of the iteration.
+  let mut iteration = std::mem::take(setup);
+  let condition = std::mem::replace(test, Bool(true));
+  if !matches!(condition, Bool(true)) {
+    iteration.push(Stmt::If(negate(condition), vec![Stmt::Break], vec![]));
+  }
+  iteration.append(body);
+  apply_declarations(&mut iteration, declarations);
+  *body = iteration;
 }
 
 pub(crate) fn count_scoped_nil(body: &[Stmt], counts: &mut [usize; 256]) {

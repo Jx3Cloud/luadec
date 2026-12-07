@@ -93,6 +93,22 @@ impl Transform<(&mut Lift<'_>, LoopRegion, usize)> for LiftLoopRegion {
   }
 }
 
+struct FoldSharedLoopBreak;
+
+impl Transform<(&mut Expr, &mut [Stmt])> for FoldSharedLoopBreak {
+  type Output = ();
+
+  fn apply(&self, (condition, body): (&mut Expr, &mut [Stmt])) {
+    if let [Stmt::If(stop, yes, no), ..] = body {
+      if matches!(yes.as_slice(), [Stmt::Break]) && no.is_empty() {
+        let entry = std::mem::replace(condition, Expr::Bool(true));
+        let stop_on_entry = guards::invert_guard(entry);
+        *stop = binary("or", stop_on_entry, std::mem::replace(stop, Expr::Nil));
+      }
+    }
+  }
+}
+
 impl Lift<'_> {
   fn lift_while_latch(&mut self, head: usize, latch: usize, depth: usize) -> Option<Stmt> {
     let exit = latch + 1;
@@ -395,7 +411,7 @@ impl Lift<'_> {
       GuardExpr::Test { .. } => self.predicate(first)?,
       GuardExpr::Join(..) => self.branch_predicate(first)?,
     };
-    let condition = raise_guard(&region.condition, &mut |start, test| {
+    let mut condition = raise_guard(&region.condition, &mut |start, test| {
       if test == first {
         Some(initial.clone())
       } else {
@@ -418,6 +434,11 @@ impl Lift<'_> {
     let mut body =
       self.complete_loop_range(region.body, region.latch, depth, region.continuation)?;
     let scope = self.conditional_scope(&mut body, region.entry, region.latch, region.continuation);
+    // A close boundary can keep the condition's operand frame separate
+    // from the locals captured in the rest of the iteration.
+    if region.shared_entry_break && scope.is_none() {
+      FoldSharedLoopBreak.apply((&mut condition, body.as_mut_slice()));
+    }
     Some(Stmt::While(setup, condition, body, scope))
   }
 
