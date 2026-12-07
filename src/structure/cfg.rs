@@ -1,4 +1,4 @@
-use crate::bytecode::{Exit, InstructionGraph};
+use crate::bytecode::{Exit, InstructionGraph, Operation};
 use crate::registers::Registers;
 use std::ops::Range;
 
@@ -9,6 +9,7 @@ pub(super) struct Block {
   pub terminator: usize,
   pub exit: Exit,
   pub exit_writes: Registers,
+  pub close_before_jump: Option<usize>,
   pub successors: [Option<BlockId>; 2],
   pub predecessors: Vec<BlockId>,
 }
@@ -41,10 +42,20 @@ impl ControlFlowGraph {
         map_target(targets[0], block_at)?,
         map_target(targets[1], block_at)?,
       ];
+      let close_before_jump =
+        if matches!(terminator.exit, Exit::Jump(_)) && terminator.pc == words.start + 1 {
+          match graph.lift(words.start).ok()?.operation {
+            Operation::Close(base) => Some(base),
+            _ => None,
+          }
+        } else {
+          None
+        };
       blocks.push(Block {
         words,
         terminator: terminator.pc,
         exit: terminator.exit,
+        close_before_jump,
         exit_writes: graph
           .at(terminator.pc)?
           .flow
@@ -68,6 +79,23 @@ impl ControlFlowGraph {
 
   pub fn block_at(&self, pc: usize) -> Option<BlockId> {
     self.starts.get(pc).copied().flatten()
+  }
+
+  pub fn test_pair(&self, test: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
+    let block = self.blocks.get(test)?;
+    let [Some(paired), Some(next)] = block.successors else {
+      return None;
+    };
+    let jump = &self.blocks[paired];
+    let (Exit::Jump(_), [Some(target), None]) = (jump.exit, jump.successors) else {
+      return None;
+    };
+    (block.exit_writes == Registers::EMPTY
+      && paired == test + 1
+      && next == paired + 1
+      && jump.predecessors.as_slice() == [test]
+      && jump.exit_writes == Registers::EMPTY)
+      .then_some((paired, next, target))
   }
 
   pub fn reverse_postorder(&self) -> Vec<BlockId> {

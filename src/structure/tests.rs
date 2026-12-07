@@ -1,4 +1,4 @@
-use super::{loops::LoopAnalysis, repeat, while_loop, GuardExpr, RepeatRegion};
+use super::{loops::LoopAnalysis, repeat, while_loop, GuardExpr, RepeatExit, RepeatRegion};
 use crate::bytecode::InstructionGraph;
 use crate::func::Chunk;
 use anyhow::{Context, Result};
@@ -13,6 +13,17 @@ const REPEAT_EARLY_EXIT: &[u8] = br#"
     Record(value)
   until value == 0
   return steps
+"#;
+
+const REPEAT_COMPOUND_CAPTURE: &[u8] = br#"
+  local step = 0
+  repeat
+    step = step + 1
+    local value = step
+    Save(function(amount) value = value + amount; return value end)
+    if Stop(step) then break end
+  until (First(value) and Second(value)) or Third(value)
+  return step
 "#;
 
 const WHILE_EARLY_EXIT: &[u8] = br#"
@@ -59,7 +70,7 @@ fn finds_the_post_test_and_early_exit_from_blocks_alone() -> Result<()> {
   let region = &regions[0];
   let cfg = &analysis.graph;
   let header = cfg.block_at(region.entry).unwrap();
-  let latch = cfg.block_at(region.condition + 1).unwrap();
+  let latch = cfg.block_at(region.condition.first_test() + 1).unwrap();
   let continuation = cfg.block_at(region.continuation).unwrap();
   assert_eq!(cfg.blocks[latch].successors, [Some(header), None]);
   assert_eq!(
@@ -74,7 +85,7 @@ fn finds_the_post_test_and_early_exit_from_blocks_alone() -> Result<()> {
 #[test]
 fn rejects_a_second_entry_into_the_repeat_body() -> Result<()> {
   let mut chunk = compile(REPEAT_EARLY_EXIT)?;
-  let condition = repeat_regions(&chunk)?[0].condition as u32;
+  let condition = repeat_regions(&chunk)?[0].condition.first_test() as u32;
   // Shift the original code by two words and give it a second entry at
   // the block containing the test. Existing relative jumps stay intact.
   chunk
@@ -88,7 +99,7 @@ fn rejects_a_second_entry_into_the_repeat_body() -> Result<()> {
 #[test]
 fn rejects_a_closing_test_with_a_conditional_register_write() -> Result<()> {
   let mut chunk = compile(REPEAT_EARLY_EXIT)?;
-  let test = repeat_regions(&chunk)?[0].condition;
+  let test = repeat_regions(&chunk)?[0].condition.first_test();
   // TESTSET has the same two control-flow edges as the comparison it replaces.
   // Its taken edge also writes R1, which a plain until condition cannot express.
   chunk.main.code[test] = 27 | (1 << 6) | (2 << 23);
@@ -97,11 +108,123 @@ fn rejects_a_closing_test_with_a_conditional_register_write() -> Result<()> {
 }
 
 #[test]
-fn a_later_back_edge_keeps_a_compound_test_out_of_the_single_test_pass() -> Result<()> {
+fn compound_repeat_groups_back_edges_at_the_same_header() -> Result<()> {
   let chunk = compile(b"repeat Record() until First() and Second()")?;
   let analysis = analyze(&chunk)?;
   assert_eq!(analysis.graph.blocks[0].predecessors.len(), 2);
-  assert_eq!(repeat::recover(&analysis).count(), 0);
+  let span = analysis.spans.first().unwrap();
+  assert_eq!(span.back_edges, 2);
+  let region = repeat::recover(&analysis)
+    .next()
+    .context("missing repeat")?;
+  assert!(matches!(region.condition, GuardExpr::Join(..)));
+  Ok(())
+}
+
+#[test]
+fn compound_repeat_keeps_both_close_paths_and_its_break() -> Result<()> {
+  use crate::source::{reconstruct_with_optimization, OptimizationLevel};
+  use mlua::Function;
+
+  let chunk = compile(REPEAT_COMPOUND_CAPTURE)?;
+  let analysis = analyze(&chunk)?;
+  let region = repeat::recover(&analysis)
+    .next()
+    .context("missing repeat")?;
+  assert!(matches!(region.condition, GuardExpr::Join(..)));
+  assert!(matches!(region.exit, RepeatExit::Close { .. }));
+  let lua = Lua::new();
+  let exercise: Function = lua
+    .load(
+      r#"
+    return function(loop, limit, finish)
+      local trace, callbacks = {}, {}
+      local function probe(label, value, result)
+        trace[#trace + 1] = label .. value
+        return result
+      end
+      function First(value) return probe("first", value, value % 2 == 0) end
+      function Second(value) return probe("second", value, value >= finish) end
+      function Third(value) return probe("third", value, value >= finish + 1) end
+      function Stop(value) return probe("stop", value, value == limit) end
+      function Save(callback) callbacks[#callbacks + 1] = callback end
+      local steps = loop()
+      for _, callback in ipairs(callbacks) do
+        probe("saved", callback(10))
+        probe("saved", callback(-2))
+      end
+      return steps, table.concat(trace, ":")
+    end
+  "#,
+    )
+    .eval()?;
+  let original = lua.load(REPEAT_COMPOUND_CAPTURE).into_function()?;
+  for mode in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+    let mut recovered = Vec::new();
+    reconstruct_with_optimization(&chunk, &mut recovered, mode)?;
+    let source = String::from_utf8(recovered)?;
+    assert!(
+      source.contains("until ") && source.contains(" and ") && source.contains(" or "),
+      "{source}"
+    );
+    let reconstructed = lua.load(&source).into_function()?;
+    for (limit, finish) in [(1, 2), (3, 4), (7, 2), (7, 4)] {
+      let expected: (usize, String) = exercise.call((original.clone(), limit, finish))?;
+      let actual: (usize, String) = exercise.call((reconstructed.clone(), limit, finish))?;
+      assert_eq!(actual, expected, "{source}");
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn a_wide_guard_keeps_its_iteration_local_through_the_last_test() -> Result<()> {
+  use super::short_circuit::MAX_GUARD_TERMS;
+  use crate::source::{reconstruct_with_optimization, OptimizationLevel};
+  use mlua::Function;
+
+  for terms in [MAX_GUARD_TERMS, MAX_GUARD_TERMS + 6] {
+    let guard = (1..=terms)
+      .map(|index| format!("Check(value, {index})"))
+      .collect::<Vec<_>>()
+      .join(" and ");
+    let sample = format!(
+      "local step = 0\nrepeat\nstep = step + 1\nlocal value = Read(step)\nuntil {guard}\nreturn step"
+    );
+    let chunk = compile(sample.as_bytes())?;
+    let analysis = analyze(&chunk)?;
+    if terms > MAX_GUARD_TERMS {
+      assert_eq!(repeat::recover(&analysis).count(), 0);
+    }
+    let lua = Lua::new();
+    let exercise: Function = lua
+      .load(
+        r#"
+      return function(loop, terms)
+        local step, checks = 0, 0
+        function Read(i)
+          step = i
+          assert(step <= 2)
+          return 10 * step
+        end
+        function Check(value, i)
+          assert(value == step * 10)
+          checks = checks + 1
+          return step == 2 or i ~= terms - 5
+        end
+        return loop(), checks
+      end
+    "#,
+      )
+      .eval()?;
+    for mode in [OptimizationLevel::Roundtrip, OptimizationLevel::Readable] {
+      let mut output = Vec::new();
+      reconstruct_with_optimization(&chunk, &mut output, mode)?;
+      let loop_chunk = lua.load(&output).into_function()?;
+      let result: (usize, usize) = exercise.call((loop_chunk, terms))?;
+      assert_eq!(result, (2, terms * 2 - 5));
+    }
+  }
   Ok(())
 }
 

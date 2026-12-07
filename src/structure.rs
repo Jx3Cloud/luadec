@@ -12,8 +12,9 @@ use crate::bytecode::InstructionGraph;
 use loops::LoopAnalysis;
 use std::collections::BTreeMap;
 
-pub(crate) use repeat::RepeatRegion;
-pub(crate) use while_loop::{GuardExpr, WhileRegion};
+pub(crate) use repeat::{RepeatExit, RepeatRegion};
+pub(crate) use short_circuit::GuardExpr;
+pub(crate) use while_loop::WhileRegion;
 
 #[derive(Clone, Debug)]
 pub(crate) enum LoopRegion {
@@ -30,12 +31,23 @@ impl LoopRegion {
   }
 }
 
-pub(crate) fn recover_loop_regions(graph: &InstructionGraph<'_>) -> BTreeMap<usize, LoopRegion> {
+pub(crate) fn recover_loop_regions(
+  graph: &InstructionGraph<'_>,
+) -> BTreeMap<usize, Vec<LoopRegion>> {
   let Some(analysis) = LoopAnalysis::build(graph) else {
     return BTreeMap::new();
   };
   let repeats = repeat::recover(&analysis).map(|region| (region.entry, LoopRegion::Repeat(region)));
   let whiles =
     while_loop::recover(&analysis).map(|region| (region.entry, LoopRegion::While(region)));
-  repeats.chain(whiles).collect()
+  let mut regions = BTreeMap::<_, Vec<_>>::new();
+  // A while with a final break can have the same closing edges as a
+  // repeat. Prefer its proven entry test when both span the same code.
+  for (entry, region) in whiles.chain(repeats) {
+    regions.entry(entry).or_default().push(region);
+  }
+  for candidates in regions.values_mut() {
+    candidates.sort_by_key(|region| std::cmp::Reverse(region.continuation()));
+  }
+  regions
 }

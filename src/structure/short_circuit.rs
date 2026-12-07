@@ -9,6 +9,29 @@ pub(crate) enum ShortCircuit {
   Or,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GuardExpr {
+  Test { start: usize, test: usize },
+  Join(ShortCircuit, Box<GuardExpr>, Box<GuardExpr>),
+}
+
+impl GuardExpr {
+  pub fn join(op: ShortCircuit, left: Self, right: Self) -> Self {
+    Self::Join(op, Box::new(left), Box::new(right))
+  }
+
+  pub fn first_operand(&self) -> (usize, usize) {
+    match self {
+      Self::Test { start, test } => (*start, *test),
+      Self::Join(_, left, _) => left.first_operand(),
+    }
+  }
+
+  pub fn first_test(&self) -> usize {
+    self.first_operand().1
+  }
+}
+
 /// Each operand describes its fallthrough outcome. The other outcome jumps.
 pub(crate) struct GuardReducer<T> {
   pending: Vec<(usize, T)>,

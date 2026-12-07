@@ -122,28 +122,19 @@ impl Lift<'_> {
       if let Some(remaining) = &mut self.graph_budget {
         *remaining = remaining.checked_sub(1)?;
       }
-      if let Some(plan) = self
-        .loop_regions
-        .get(&pc)
-        .filter(|plan| open.is_none() && plan.continuation() <= end)
-        .cloned()
+      if let Some((stmt, continuation)) = open
+        .is_none()
+        .then(|| self.raise_loop_at(pc, end, depth + 1))
+        .flatten()
       {
-        let continuation = plan.continuation();
-        if let Some(stmt) = self.raise_loop(plan, depth + 1) {
-          body.push(stmt);
-          pc = continuation;
-          continue;
-        }
+        body.push(stmt);
+        pc = continuation;
+        continue;
       }
       let loop_latch = self.loop_headers().get(&pc).copied();
       if let Some(latch) = loop_latch.filter(|&latch| {
         open.is_none() && latch < end && self.ins(latch).is_some_and(|i| i.0 == 22)
       }) {
-        if let Some(stmt) = self.compound_repeat(pc, latch, depth + 1) {
-          body.push(stmt);
-          pc = latch + 1;
-          continue;
-        }
         if self.graph_budget.is_some() {
           let repeated = if self.unconditional_back_edge(latch) == Some(pc) {
             let mut inner = self.region(pc, latch, depth + 1, Some(latch + 1))?;

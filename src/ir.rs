@@ -231,7 +231,7 @@ struct Lift<'a> {
   all_captures: Registers,
   open_at: std::cell::OnceCell<Vec<Registers>>,
   loop_headers: std::cell::OnceCell<std::collections::BTreeMap<usize, usize>>,
-  loop_regions: std::collections::BTreeMap<usize, LoopRegion>,
+  loop_regions: std::collections::BTreeMap<usize, Vec<LoopRegion>>,
   next_control: std::cell::OnceCell<Vec<usize>>,
   live_before: std::cell::OnceCell<Vec<Registers>>,
   first_references: std::cell::OnceCell<FirstReferences>,
@@ -1350,43 +1350,6 @@ impl<'a> Lift<'a> {
           repeated.extend(suffix);
           let scope = scope(self, &mut repeated);
           Some(Stmt::Repeat(repeated, condition, scope, base))
-        });
-      if recovered.is_some() {
-        return recovered;
-      }
-      self.graph_budget = budget;
-    }
-    None
-  }
-
-  fn compound_repeat(&mut self, head: usize, latch: usize, depth: usize) -> Option<Stmt> {
-    let exit = latch + 1;
-    let (test_jump, restart) = if self.closes_after_loop_test(latch, exit) {
-      (latch - 4, latch - 1)
-    } else {
-      (latch, head)
-    };
-    if test_jump <= head || !matches!(self.ins(test_jump - 1)?.0, 23..=26) {
-      return None;
-    }
-    for start in self.compound_repeat_starts(head, test_jump, restart)? {
-      let budget = self.graph_budget;
-      let recovered = self
-        .repeat_condition(start, restart, test_jump, depth)
-        .filter(|_| !self.has_external_entry(start, exit))
-        .and_then(|(condition, base)| {
-          let mut body = self.region(head, start, depth, Some(exit))?;
-          if test_jump == latch {
-            let scope = self.conditional_scope(&mut body, head, start, exit);
-            return Some(Stmt::Repeat(body, condition, scope, base));
-          }
-          // Keep both explicit closes for the existing iteration scope
-          // analysis. It can make the condition part of that lexical block.
-          let done = self.region(test_jump + 1, restart, depth, Some(exit))?;
-          body.push(Stmt::If(condition, done, Vec::new()));
-          body.extend(self.region(restart, latch, depth, Some(exit))?);
-          let scope = self.conditional_scope(&mut body, head, latch, exit);
-          Some(Stmt::While(Vec::new(), Expr::Bool(true), body, scope))
         });
       if recovered.is_some() {
         return recovered;

@@ -6,7 +6,7 @@ use crate::registers::{range, slot, Registers};
 use crate::structure::short_circuit::{GuardReducer, ShortCircuit, MAX_GUARD_TERMS};
 use std::collections::BTreeSet;
 
-const MAX_GUARD_SETUP: usize = 32;
+pub(super) const MAX_GUARD_SETUP: usize = 32;
 
 impl Lift<'_> {
   // An elseif ladder is a sequence of sibling arms. The compiler ends each
@@ -995,7 +995,7 @@ impl Lift<'_> {
     let (first_condition, written) = self.inline_guard_operand(start, first, depth)?;
     let first_written = |written: Registers| (0..256).find(|&slot| written.contains(slot));
     let mut base = first_written(written);
-    let mut condition = if first + 1 == latch {
+    let condition = if first + 1 == latch {
       first_condition
     } else {
       // False edges go to the header or to the CLOSE before reentry.
@@ -1029,6 +1029,14 @@ impl Lift<'_> {
       }
       condition
     };
+    self.finish_repeat_test(condition, base)
+  }
+
+  pub(super) fn finish_repeat_test(
+    &self,
+    mut condition: Expr,
+    base: Option<usize>,
+  ) -> Option<(Expr, Option<usize>)> {
     if base.is_some_and(|base| condition.reads() & !Registers::below(base) != Registers::EMPTY) {
       return None;
     }
@@ -1037,36 +1045,6 @@ impl Lift<'_> {
       reserve_condition_inputs(&mut condition, base);
     }
     Some((condition, base))
-  }
-
-  // Walk back over operand preparation and test/JMP pairs ending at the
-  // latch. A false until edge can return to the same header from any term.
-  pub(super) fn compound_repeat_starts(
-    &self,
-    head: usize,
-    latch: usize,
-    restart: usize,
-  ) -> Option<std::ops::RangeInclusive<usize>> {
-    let exit = latch + 1;
-    let mut start = latch.checked_sub(1)?;
-    let mut last_start = None;
-    while start > head && latch - start <= MAX_GUARD_TERMS * (MAX_GUARD_SETUP + 2) {
-      let pc = start - 1;
-      match self.ins(pc)?.0 {
-        22 if pc > head && matches!(self.ins(pc - 1)?.0, 23..=26) => {
-          let target = self.target(pc)?;
-          if target != restart && !(start..=exit).contains(&target) {
-            break;
-          }
-          start = pc - 1;
-          last_start.get_or_insert(start);
-        }
-        36 => start = pc,
-        _ if super::values::value_instruction(self.f.code[pc]) => start = pc,
-        _ => break,
-      }
-    }
-    Some(start..=last_start?)
   }
 
   // Lua emits direct jumps to the loop exit for the early terms of a

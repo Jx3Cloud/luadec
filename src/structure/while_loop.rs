@@ -1,24 +1,7 @@
 //! Recover pre-test loops with a short-circuit condition.
 use super::cfg::{BlockId, ControlFlowGraph};
 use super::loops::{LoopAnalysis, LoopSpan};
-use super::short_circuit::{GuardReducer, ShortCircuit, MAX_GUARD_TERMS};
-use crate::bytecode::Exit;
-use crate::registers::Registers;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum GuardExpr {
-  Test { start: usize, test: usize },
-  Join(ShortCircuit, Box<GuardExpr>, Box<GuardExpr>),
-}
-
-impl GuardExpr {
-  pub fn first_test(&self) -> usize {
-    match self {
-      Self::Test { test, .. } => *test,
-      Self::Join(_, left, _) => left.first_test(),
-    }
-  }
-}
+use super::short_circuit::{GuardExpr, GuardReducer, MAX_GUARD_TERMS};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WhileRegion {
@@ -42,7 +25,11 @@ fn while_region(graph: &ControlFlowGraph, span: LoopSpan) -> Option<WhileRegion>
     header,
     latch,
     continuation,
+    back_edges,
   } = span;
+  if back_edges != 1 {
+    return None;
+  }
   let back_edge = &graph.blocks[latch];
   // A paired jump belongs to the closing test of a post-test loop.
   if back_edge.predecessors.iter().any(|&pred| {
@@ -64,9 +51,7 @@ fn while_region(graph: &ControlFlowGraph, span: LoopSpan) -> Option<WhileRegion>
       start: block.words.start,
       test: block.terminator,
     };
-    reducer.push(next, jump, term, |op, left, right| {
-      GuardExpr::Join(op, Box::new(left), Box::new(right))
-    });
+    reducer.push(next, jump, term, GuardExpr::join);
     if let Some((exit, condition)) = reducer.reduced() {
       if exit == continuation {
         last_guard = Some((condition.clone(), next));
@@ -89,25 +74,13 @@ fn guard_edges(
   span: LoopSpan,
   test: BlockId,
 ) -> Option<(BlockId, BlockId)> {
-  let condition = &graph.blocks[test];
-  let [Some(paired_jump), Some(next)] = condition.successors else {
-    return None;
-  };
-  let jump = &graph.blocks[paired_jump];
-  let (Exit::Jump(_), [Some(target), None]) = (jump.exit, jump.successors) else {
-    return None;
-  };
-  if condition.exit_writes != Registers::EMPTY
-    || paired_jump != test + 1
-    || next != paired_jump + 1
-    || next > span.latch
+  let (_, next, target) = graph.test_pair(test)?;
+  if next > span.latch
     || target <= next
     || target > span.continuation
-    || jump.predecessors.as_slice() != [test]
-    || jump.exit_writes != Registers::EMPTY
     // Operand preparation can only be entered from earlier terms.
     || test != span.header
-      && condition.predecessors.iter().any(|&pred| !(span.header..test).contains(&pred))
+      && graph.blocks[test].predecessors.iter().any(|&pred| !(span.header..test).contains(&pred))
   {
     return None;
   }
