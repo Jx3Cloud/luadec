@@ -67,6 +67,28 @@ cargo run --release -- --roundtrip --roundtrip-details \
 
 The export preserves each original chunk's serialized layout and copies accompanying files byte for byte. If the compiler uses a different Lua number model or a chunk cannot fit its original layout, the export reports the error and removes the partial tree.
 
+## Regression corpus
+
+Run the [checked-in corpus](tests/corpus/samples/README.md) with Bun and a Lua 5.1.5 compiler.
+
+```sh
+bun tests/corpus/run.ts
+```
+
+The runner discovers Lua files under `tests/corpus/samples/` and compiles each with and without debug information. It checks bytecode decoding, serialization, and source recompilation. A newly differing prototype or an increase in any difference count fails the check. Known differences are recorded per sample and can disappear as reconstruction improves. Use `--luac /path/to/luac` if Lua 5.1.5 is installed under a name other than `luac5.1`. The report is `target/corpus/samples.jsonl`.
+
+For a local corpus, pass an already extracted directory or a single compiled chunk. Use the Lua 5.1 compiler release that produced the inputs. The default report is `target/corpus/external.jsonl`.
+
+```sh
+bun tests/corpus/run.ts --chunks /path/to/compiled-scripts --luac /path/to/luac
+bun tests/corpus/run.ts --chunks /path/to/compiled-scripts --luac /path/to/luac \
+  --baseline target/corpus/external.jsonl
+```
+
+Compare reports for the same inputs and compiler. A comparison checks that the chunk paths match and writes `target/corpus/external-current.jsonl`. Keep private inputs wherever they were extracted. The runner reads them in place and stores its reports under the ignored `target/` directory.
+
+## Small fixtures
+
 The iteration-local sample checks that a temporary introduced inside a loop stays in the loop even when a later assignment reuses its register. It compares the original register assignments and verifies that callbacks retain the shared value of a local captured across iterations. [Sample source](tests/fixtures/iteration_locals.lua)
 
 ```sh
