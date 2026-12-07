@@ -12538,6 +12538,136 @@ fn preserves_call_results_still_used_by_a_closure() -> Result<()> {
 }
 
 #[test]
+fn preserves_an_unread_literal_before_a_closure_frame() -> Result<()> {
+  let sample = r#"
+    function Make()
+      local snapshot = Enabled() and 48 or 64
+      local padding = 100000
+      local function get()
+        return snapshot
+      end
+      Register(get)
+      return get
+    end
+  "#;
+  let exercise = r#"
+    local enabled, callbacks = true, {}
+    function Enabled() return enabled end
+    function Register(callback) callbacks[#callbacks + 1] = callback end
+    local first = Make()
+    enabled = false
+    local second = Make()
+    assert(first == callbacks[1] and second == callbacks[2])
+    assert(#callbacks == 2 and first() == 48 and second() == 64)
+    return first() .. "," .. second()
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_repeat_test_bindings_at_their_original_scope() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    function BuildName(index)
+      trace[#trace + 1] = index
+      return "macro" .. index
+    end
+    assert(NextName({"macro2", "macro1"}) == "macro3")
+    assert(NextName({}) == "macro1")
+    assert(table.concat(trace, ",") == "1,2,3,1")
+    return table.concat(trace, ",")
+  "#;
+  for (declaration, binding) in [("", "local "), ("local unique", "")] {
+    let sample = format!(
+      r#"
+        function NextName(names)
+          local index = 1
+          local name = BuildName(index)
+          {declaration}
+          while true do
+            repeat
+              {binding}unique = true
+              for _, existing in pairs(names) do
+                if existing == name then
+                  index = index + 1
+                  name = BuildName(index)
+                  unique = false
+                  break
+                end
+              end
+            until unique
+            break
+          end
+          return name
+        end
+      "#
+    );
+    check(&sample, exercise, &[])?;
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+  }
+  Ok(())
+}
+
+#[test]
+fn keeps_a_branch_local_when_the_iterator_resets_it_to_nil() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    VIEW_MODE = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = "map:" .. key
+      return 1
+    end})
+    function IsActive() trace[#trace + 1] = "opened"; return true end
+    function MarkChanged() trace[#trace + 1] = "changed" end
+    local ids = {{id = 1}, {id = 3}}
+    CurrentID = 2
+    AddID(1, ids)
+    assert(#ids == 3 and ids[2].id == 2)
+    AddID(1, ids)
+    assert(#ids == 3)
+    CurrentID = 4
+    AddID(0, ids)
+    assert(#ids == 3)
+    AddID(1, ids)
+    assert(#ids == 4 and ids[4].id == 4)
+    return table.concat(trace, ",")
+  "#;
+  for (entry, binding, result) in [
+    ("", "local ", ""),
+    ("local position", "", "return position"),
+  ] {
+    let sample = format!(
+      r#"
+        function AddID(mode, ids)
+          {entry}
+          if mode == VIEW_MODE.DETAIL then
+            local target = CurrentID
+            {binding}position = 1
+            for _, item in pairs(ids) do
+              if item.id == target then
+                position = nil
+                break
+              elseif target < item.id then
+                break
+              end
+              position = position + 1
+            end
+            if position then
+              table.insert(ids, position, {{id = target}})
+            end
+            if IsActive() then MarkChanged() end
+          end
+          {result}
+        end
+      "#
+    );
+    check(&sample, exercise, &[])?;
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+  }
+  Ok(())
+}
+
+#[test]
 fn scopes_loop_setup_before_compound_and_separate_breaks() -> Result<()> {
   let exercise = r#"
     local trace = {}

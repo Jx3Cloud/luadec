@@ -5,7 +5,7 @@ use super::liveness::{before, live_in, reads};
 use super::scopes::{scope_before_slot_reuse, scope_reused_loop_slots};
 use crate::ir::{negate, Expr, Stmt};
 use crate::pass::Transform;
-use crate::registers::Registers as Live;
+use crate::registers::{slot, Registers as Live};
 use Expr::*;
 
 #[derive(Clone, Copy)]
@@ -127,15 +127,7 @@ fn scope_statement(
     Stmt::While(setup, test, body, ..) => {
       scope_while(setup, test, body, earlier, after, reservations)
     }
-    Stmt::Repeat(body, test, _, base) => {
-      let inputs = test.reads() & !base.map_or(Live::EMPTY, Live::below);
-      scope_suffix(
-        body,
-        live | inputs,
-        ScopeKind::ConditionalLoop,
-        reservations,
-      );
-    }
+    Stmt::Repeat(body, test, _, base) => scope_repeat(body, test, base, live, reservations),
     _ => {}
   }
 }
@@ -163,10 +155,13 @@ fn plan_declarations(
   kind: ScopeKind,
   reservations: ScopeReservations,
 ) -> Vec<(usize, Live)> {
-  let reserved = if kind == ScopeKind::Iterator {
-    Live::EMPTY
-  } else {
-    reservations.nil
+  let reserved = match kind {
+    ScopeKind::Iterator => Live::EMPTY,
+    ScopeKind::Arm => {
+      let private = reservations.nil & !(outside | reservations.entry | reservations.captured);
+      reservations.nil & !iterator_nil_updates(body, private)
+    }
+    ScopeKind::ConditionalLoop => reservations.nil,
   };
   let mut seen = outside;
   body
@@ -186,6 +181,52 @@ fn plan_declarations(
       local.map(|slots| (index, slots))
     })
     .collect()
+}
+
+fn iterator_nil_updates(body: &[Stmt], mut candidates: Live) -> Live {
+  let mut updates = Live::EMPTY;
+  for (index, statement) in body.iter().enumerate() {
+    if candidates == Live::EMPTY {
+      break;
+    }
+    let first_value = match statement {
+      Stmt::Set(to, from) => match (to.as_slice(), from.as_slice()) {
+        ([Reg(register)], [K(_) | Bool(_)]) if candidates.contains(*register) => Some(*register),
+        _ => None,
+      },
+      _ => None,
+    };
+    if let Some(register) = first_value {
+      let reset = slot(register);
+      if let [Stmt::For(first, _, iteration, _) | Stmt::Each(first, _, _, iteration, _), rest @ ..] =
+        &body[index + 1..]
+      {
+        // These controls allocate above the initialized local. The nil
+        // write updates that same binding if the suffix reads it after the loop.
+        if first.checked_sub(3) == Some(register + 1)
+          && before(rest, Live::EMPTY, Live::EMPTY).contains(register)
+          && writes_nil(iteration, register)
+        {
+          updates |= reset;
+        }
+      }
+    }
+    candidates &= !statement.free_registers();
+  }
+  updates
+}
+
+fn writes_nil(body: &[Stmt], register: usize) -> bool {
+  body.iter().any(|statement| match statement {
+    Stmt::Set(to, from) => matches!((to.as_slice(), from.as_slice()),
+      ([Reg(dst) | RetainedLocal(dst)], [Nil]) if *dst == register),
+    Stmt::If(_, yes, no) => writes_nil(yes, register) || writes_nil(no, register),
+    Stmt::ElseIf(arms, tail) => {
+      writes_nil(tail, register) || arms.iter().any(|(_, arm)| writes_nil(arm, register))
+    }
+    Stmt::Locals(slots, body, _) if !slots.contains(register) => writes_nil(body, register),
+    _ => false,
+  })
 }
 
 fn can_reuse_reserved_slots(
@@ -353,6 +394,32 @@ fn scope_while(
   iteration.append(body);
   apply_declarations(&mut iteration, declarations);
   *body = iteration;
+}
+
+fn scope_repeat(
+  body: &mut Vec<Stmt>,
+  test: &Expr,
+  base: &mut Option<usize>,
+  outside: Live,
+  reservations: ScopeReservations,
+) {
+  if let (None, Reg(register)) = (*base, test) {
+    let tested = slot(*register);
+    // The initializer runs before every test. A private binding can stay
+    // inside the repeat, including the until expression that reads it.
+    if tested & (outside | reservations.nil | reservations.captured) == Live::EMPTY
+      && body.first().and_then(Stmt::local_initializer) == Some(tested)
+    {
+      *base = Some(*register + 1);
+    }
+  }
+  let inputs = test.reads() & !base.map_or(Live::EMPTY, Live::below);
+  scope_suffix(
+    body,
+    outside | inputs,
+    ScopeKind::ConditionalLoop,
+    reservations,
+  );
 }
 
 pub(crate) fn count_scoped_nil(body: &[Stmt], counts: &mut [usize; 256]) {

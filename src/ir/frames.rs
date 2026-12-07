@@ -170,7 +170,29 @@ impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeDeadInitialize
         end: self.end,
       })
       .analyze((lift, &[next]))
+      .or_else(|| lift.closure_frame_base(next, self.end))
         == Some(slot + 1)
+  }
+}
+
+impl Lift<'_> {
+  pub(super) fn closure_frame_base(&self, pc: usize, end: usize) -> Option<usize> {
+    let instruction = self.graph.lift(pc).ok()?;
+    let Operation::Closure {
+      target, bindings, ..
+    } = instruction.operation
+    else {
+      return None;
+    };
+    // The closure can start a new frame when it only captures local
+    // bindings below its destination.
+    (instruction.end <= end
+      && bindings.iter().all(|binding| match binding {
+        Ok(Capture::Local(register)) => register < target,
+        Ok(Capture::Up(_)) => true,
+        Err(_) => false,
+      }))
+    .then_some(target)
   }
 }
 

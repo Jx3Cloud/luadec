@@ -5,7 +5,7 @@ pub(super) use order::AnalyzeStoredValueOrder;
 
 use super::origins::{OperandGroup, StatementOrigins};
 use super::{regs, Expr, Lift, OptimizationLevel, Stmt};
-use crate::bytecode::{Capture, Operation};
+use crate::bytecode::Operation;
 use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{range, slot, Registers};
 
@@ -129,7 +129,7 @@ impl Analyze<usize> for AnalyzeAssignmentFrame<'_, '_> {
           .assignment_reuse_base(following, end, false)
           .or_else(|| lift.prepared_assignment_base(following, end))
           .or_else(|| lift.guarded_assignment_reuse_base(following, end))
-          .or_else(|| lift.closure_reuse_base(following, end))
+          .or_else(|| lift.closure_frame_base(following, end))
       })
       .flatten()
       .filter(eligible);
@@ -162,25 +162,6 @@ impl Analyze<usize> for AnalyzeAssignmentFrame<'_, '_> {
 }
 
 impl Lift<'_> {
-  fn closure_reuse_base(&self, pc: usize, end: usize) -> Option<usize> {
-    let instruction = self.graph.lift(pc).ok()?;
-    let Operation::Closure {
-      target, bindings, ..
-    } = instruction.operation
-    else {
-      return None;
-    };
-    // The closure can start a new frame when it only captures bindings
-    // below that frame. Liveness at the stores checks for surviving results.
-    (instruction.end <= end
-      && bindings.iter().all(|binding| match binding {
-        Ok(Capture::Local(register)) => register < target,
-        Ok(Capture::Up(_)) => true,
-        Err(_) => false,
-      }))
-    .then_some(target)
-  }
-
   fn retain_ordered_store_operands(
     &self,
     body: &mut [Stmt],
