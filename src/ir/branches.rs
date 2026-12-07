@@ -1,10 +1,486 @@
 //! Lift verified branch boundaries while preserving lexical arm scopes.
-use super::{binary, negate, Expr, Lift, Stmt};
-use crate::bytecode::{RegisterCopy, TestSet};
+use super::region::RegionBounds;
+use super::{binary, has_free_break, negate, retained_repeat_test_base, Expr, Lift, Stmt};
+use crate::bytecode::{BlockInstruction, Operation, RegisterCopy, TestSet};
+use crate::func::Constant;
+use crate::source::OptimizationLevel;
 use crate::structure::{BranchElse, BranchRegion};
+use std::collections::BTreeMap;
+
+pub(super) struct BranchStep {
+  pub continuation: usize,
+  pub output: BranchOutput,
+}
+
+pub(super) enum BranchOutput {
+  Statement(Stmt),
+  Scoped(Stmt),
+  OperandValue(Stmt),
+  Pair([Stmt; 2]),
+}
+
+pub(super) enum JumpStep {
+  End,
+  Forward(usize),
+  Arm {
+    statement: Stmt,
+    continuation: usize,
+  },
+  Break,
+}
+
+impl BranchStep {
+  fn plain(continuation: usize, statement: Stmt) -> Self {
+    Self {
+      continuation,
+      output: BranchOutput::Statement(statement),
+    }
+  }
+
+  fn scoped(continuation: usize, statement: Stmt) -> Self {
+    Self {
+      continuation,
+      output: BranchOutput::Scoped(statement),
+    }
+  }
+
+  fn value(continuation: usize, statement: Stmt) -> Self {
+    Self {
+      continuation,
+      output: BranchOutput::OperandValue(statement),
+    }
+  }
+
+  fn pair(continuation: usize, statements: [Stmt; 2]) -> Self {
+    Self {
+      continuation,
+      output: BranchOutput::Pair(statements),
+    }
+  }
+}
+
+struct LiftedTest {
+  first: usize,
+  last: usize,
+  raw_jump: usize,
+  jump: usize,
+  predicate: Expr,
+}
+
+impl LiftedTest {
+  fn fallthrough(&self) -> usize {
+    self.last + 2
+  }
+
+  fn is_single(&self) -> bool {
+    self.first == self.last
+  }
+}
 
 impl Lift<'_> {
-  pub(super) fn raise_branch(
+  pub(super) fn lift_jump(
+    &mut self,
+    instruction: BlockInstruction<'_>,
+    bounds: &RegionBounds,
+    body: &mut Vec<Stmt>,
+    offsets: &mut BTreeMap<usize, usize>,
+  ) -> Option<JumpStep> {
+    let pc = instruction.pc;
+    let target = bounds.target(instruction.exit.jump()?);
+    if Some(target) == bounds.loop_exit {
+      return Some(JumpStep::Break);
+    }
+    if self.optimization == OptimizationLevel::Roundtrip {
+      if let Some((statement, continuation)) = self.lift_threaded_arm(pc, bounds, body, offsets) {
+        return Some(JumpStep::Arm {
+          statement,
+          continuation,
+        });
+      }
+    }
+    if target == bounds.end {
+      return Some(JumpStep::End);
+    }
+    (self.graph_budget.is_some() && pc < target && target < bounds.end)
+      .then_some(JumpStep::Forward(target))
+  }
+
+  fn lift_threaded_arm(
+    &mut self,
+    pc: usize,
+    bounds: &RegionBounds,
+    body: &mut Vec<Stmt>,
+    offsets: &mut BTreeMap<usize, usize>,
+  ) -> Option<(Stmt, usize)> {
+    let RegionBounds {
+      start,
+      end,
+      depth,
+      loop_exit,
+      threaded_arm_join,
+      ..
+    } = *bounds;
+    let arm_target = |target| {
+      if Some(target) == threaded_arm_join {
+        end
+      } else {
+        bounds.target(target)
+      }
+    };
+    let after = self.skipped_arm_end(pc, end, arm_target).filter(|&after| {
+      (after == end || !self.ins(after).is_some_and(|i| i.0 == 33)) && !self.cuts_loop(pc, after)
+    })?;
+    // Lua can thread a constant arm's skip through the enclosing join.
+    let budget = self.graph_budget;
+    let frame_start = self
+      .prepared_value_base(pc + 1, after)
+      .or_else(|| {
+        let test = self.next_guard_test(pc + 1, after)?;
+        self.branch_value_base(test)
+      })
+      .and_then(|base| {
+        let reference = self.folded_string_anchor(start..pc);
+        self.private_frame_start(start, pc, base, reference)
+      });
+    let split = frame_start.filter(|&at| at > start).and_then(|at| {
+      let (outer, split) = self.region_with_end(start, at, depth + 1, loop_exit)?;
+      if split != at {
+        return None;
+      }
+      let (taken, finish) = self.region_with_end(at, pc, depth + 1, loop_exit)?;
+      (finish == pc && !taken.is_empty()).then_some((at, outer, taken))
+    });
+    if split.is_none() {
+      self.graph_budget = budget;
+    }
+    let owns_prefix = frame_start == Some(start) || split.is_some();
+    let taken_start = split.as_ref().map_or(start, |(at, ..)| *at);
+    let literal_prefix = taken_start < pc
+      && (owns_prefix
+        || (start..pc).all(|at| self.ins(at).is_some_and(|i| matches!(i.0, 0..=21 | 28)))
+          && !self.cuts_loop(start, pc));
+    let prefix_condition = literal_prefix
+      .then(|| self.folded_string_condition(taken_start..pc))
+      .flatten();
+    let arm = if prefix_condition.is_some() {
+      self.else_region(pc + 1, after, depth + 1, loop_exit)
+    } else {
+      self.sequential_regions(pc + 1, after, depth + 1, loop_exit)
+    };
+    let Some(arm) = arm.filter(|arm| {
+      // A lone loop exit can belong to a preceding guard.
+      !arm.is_empty() && !matches!(arm.as_slice(), [Stmt::Break] if !body.is_empty())
+    }) else {
+      self.graph_budget = budget;
+      return None;
+    };
+    let (test, taken) = if let Some((at, outer, taken)) = split {
+      *body = outer;
+      offsets.retain(|&head, _| head <= at);
+      if let Some(index) = offsets.get_mut(&at) {
+        *index = body.len();
+      }
+      (prefix_condition.unwrap_or(Expr::Bool(true)), taken)
+    } else if owns_prefix || prefix_condition.is_some() {
+      (
+        prefix_condition.unwrap_or(Expr::Bool(true)),
+        std::mem::take(body),
+      )
+    } else {
+      let literal = self.folded_string_condition(pc + 1..self.f.code.len());
+      (literal.unwrap_or(Expr::Bool(true)), Vec::new())
+    };
+    Some((Stmt::If(test, taken, arm), after))
+  }
+
+  pub(super) fn lift_conditional(
+    &mut self,
+    instruction: BlockInstruction<'_>,
+    bounds: &RegionBounds,
+    body: &mut Vec<Stmt>,
+    offsets: &mut BTreeMap<usize, usize>,
+  ) -> Option<BranchStep> {
+    let first = instruction.pc;
+    let RegionBounds {
+      start,
+      end,
+      depth,
+      loop_exit,
+      ..
+    } = *bounds;
+    let local_target = |target| bounds.target(target);
+    if first + 1 >= end || self.ins(first + 1)?.0 != 22 {
+      return None;
+    }
+    if let Some((join, value)) = self.literal_boolean_value(first, first, end, None) {
+      return Some(BranchStep::value(join, value));
+    }
+    let is_test_set = matches!(instruction.operation, Operation::TestSet(_));
+    if self.graph_budget.is_some() && !is_test_set {
+      if let Some((join, chain)) = self.elseif_chain(first, end, depth, loop_exit) {
+        return Some(BranchStep::plain(join, chain));
+      }
+    }
+    if let Some((join, value)) = self.logical_value(first, end, depth) {
+      return Some(BranchStep::value(join, value));
+    }
+    if is_test_set {
+      let (statement, continuation) =
+        self.raise_test_set(first, end, depth + 1, loop_exit, local_target)?;
+      return Some(BranchStep::scoped(continuation, statement));
+    }
+
+    // At a while head the first break guard becomes the loop condition.
+    // Keep it separate from a break in the body.
+    let probing_while_head = self
+      .loop_headers()
+      .get(&start)
+      .is_some_and(|&latch| self.unconditional_back_edge(latch) == Some(start))
+      && body
+        .iter()
+        .all(|stmt| matches!(stmt, Stmt::Set(..) | Stmt::Call { .. }));
+    if let Some(exit) = loop_exit.filter(|_| !probing_while_head) {
+      let budget = self.graph_budget;
+      if let Some((after, test)) = self.compound_break(first, end, exit, depth, local_target) {
+        return Some(BranchStep::plain(
+          after,
+          Stmt::If(test, vec![Stmt::Break], Vec::new()),
+        ));
+      }
+      self.graph_budget = budget;
+    }
+    let (last, predicate) = match self.compound_guard(first, end, depth, local_target, loop_exit) {
+      Some(compound) => compound,
+      None => (first, self.predicate(first)?),
+    };
+    let raw_jump = self.target(last + 1)?;
+    let jump = local_target(raw_jump);
+    let test = LiftedTest {
+      first,
+      last,
+      raw_jump,
+      jump,
+      predicate,
+    };
+    let fall = test.fallthrough();
+    if jump > end {
+      return self.lift_conditional_break(test, bounds);
+    }
+    if jump <= last {
+      return self.lift_backward_test(test, body, offsets);
+    }
+    if jump < fall {
+      return None;
+    }
+
+    // Lua can intern a truthy literal after an equality test even when
+    // both edges reach the same instruction.
+    let (op, a, b, c, _) = instruction.operands;
+    if self.optimization == OptimizationLevel::Roundtrip
+      && op == 23
+      && a == 1
+      && test.is_single()
+      && b.max(c) >= 256
+      && raw_jump == fall
+    {
+      let index = b.max(c) - 256;
+      let references = self.first_constant_references();
+      let unused = index + 1;
+      if references.get(index) == Some(&last)
+        && references.get(unused) == Some(&usize::MAX)
+        && matches!(self.f.constants.get(unused), Some(Constant::String(_)))
+      {
+        let condition = binary("or", negate(test.predicate), Expr::K(unused));
+        return Some(BranchStep::plain(
+          fall,
+          Stmt::If(condition, Vec::new(), Vec::new()),
+        ));
+      }
+    }
+    if let Some(value) = self.guarded_update(first, last, jump, depth, &test.predicate) {
+      return Some(BranchStep::plain(jump, value));
+    }
+    if let Some((join, value)) = self.boolean_value(first, fall, jump, end, &test.predicate) {
+      return Some(BranchStep::value(join, value));
+    }
+    if let Some((join, value)) =
+      self.guarded_value(last, jump, end, depth, loop_exit, &test.predicate)
+    {
+      return Some(BranchStep::pair(join, value));
+    }
+    self.lift_statement_branch(test, bounds, body, offsets)
+  }
+
+  fn lift_conditional_break(
+    &mut self,
+    test: LiftedTest,
+    bounds: &RegionBounds,
+  ) -> Option<BranchStep> {
+    let exit = bounds.loop_exit.filter(|&exit| exit == test.jump)?;
+    let (fall, end, depth) = (test.fallthrough(), bounds.end, bounds.depth + 1);
+    let local_target = |target| bounds.target(target);
+    if let Some((after, yes)) = self.terminal_else_break(fall, end, exit, depth, local_target) {
+      let condition = if test.is_single() {
+        self.branch_predicate(test.last)?
+      } else {
+        test.predicate
+      };
+      return Some(BranchStep::plain(
+        after,
+        Stmt::If(condition, yes, vec![Stmt::Break]),
+      ));
+    }
+    if let Some(yes) = self.terminal_shared_break(fall, end, exit, depth, local_target) {
+      let condition = if test.is_single() {
+        self.branch_predicate(test.last)?
+      } else {
+        test.predicate
+      };
+      return Some(BranchStep::pair(
+        end,
+        [Stmt::If(condition, yes, Vec::new()), Stmt::Break],
+      ));
+    }
+    Some(BranchStep::plain(
+      fall,
+      Stmt::If(negate(test.predicate), vec![Stmt::Break], Vec::new()),
+    ))
+  }
+
+  fn lift_backward_test(
+    &self,
+    test: LiftedTest,
+    body: &mut Vec<Stmt>,
+    offsets: &mut BTreeMap<usize, usize>,
+  ) -> Option<BranchStep> {
+    let fall = test.fallthrough();
+    let mut repeated = body.split_off(*offsets.get(&test.jump)?);
+    offsets.retain(|&offset, _| offset < test.jump);
+    if has_free_break(&repeated) {
+      return None;
+    }
+    let scope = self.conditional_scope(&mut repeated, test.jump, test.last, fall);
+    let base = retained_repeat_test_base(&test.predicate);
+    Some(BranchStep::plain(
+      fall,
+      Stmt::Repeat(repeated, test.predicate, scope, base),
+    ))
+  }
+
+  fn lift_statement_branch(
+    &mut self,
+    mut test: LiftedTest,
+    bounds: &RegionBounds,
+    body: &mut Vec<Stmt>,
+    offsets: &mut BTreeMap<usize, usize>,
+  ) -> Option<BranchStep> {
+    let RegionBounds {
+      start,
+      end,
+      depth,
+      loop_exit,
+      ..
+    } = *bounds;
+    let (fall, depth) = (test.fallthrough(), depth + 1);
+    let local_target = |target| bounds.target(target);
+    if test.is_single() {
+      test.predicate = self.branch_predicate(test.last)?;
+      let budget = self.graph_budget;
+      if self
+        .inline_guard_before_capture(test.last, start, bounds.depth, body, &mut test.predicate)
+        .is_none()
+      {
+        self.graph_budget = budget;
+      }
+    }
+    let allow_shared = self.graph_budget.is_some();
+    if test.raw_jump == test.jump {
+      if let Some(plan) = self.blocks.as_ref().and_then(|blocks| {
+        blocks.branch_region(
+          test.first..=test.last,
+          end,
+          loop_exit,
+          allow_shared,
+          local_target,
+        )
+      }) {
+        let continuation = plan.continuation;
+        let statement = self.raise_branch(plan, depth, loop_exit, test.predicate, false)?;
+        return Some(BranchStep::scoped(continuation, statement));
+      }
+    }
+    if allow_shared {
+      if let Some(join) = self
+        .forward_join(fall, test.jump, end, loop_exit, local_target)
+        .filter(|&join| !self.cuts_loop(test.last, join))
+      {
+        let yes = self.region(fall, join, depth, loop_exit)?;
+        let no = self.region(test.jump, join, depth, loop_exit)?;
+        return Some(BranchStep::scoped(join, Stmt::If(test.predicate, yes, no)));
+      }
+    }
+    self.lift_lexical_branch(test, bounds, body, offsets)
+  }
+
+  fn lift_lexical_branch(
+    &mut self,
+    test: LiftedTest,
+    bounds: &RegionBounds,
+    body: &mut Vec<Stmt>,
+    offsets: &mut BTreeMap<usize, usize>,
+  ) -> Option<BranchStep> {
+    let (fall, dest, depth, loop_exit) = (
+      test.fallthrough(),
+      test.jump,
+      bounds.depth + 1,
+      bounds.loop_exit,
+    );
+    let arm_jump = if dest > fall && self.ins(dest - 1)?.0 == 22 {
+      Some(bounds.target(self.target(dest - 1)?))
+    } else {
+      None
+    };
+    let mut continuation = dest;
+    let statement = match arm_jump {
+      Some(head) if head <= test.last => {
+        let setup = body.split_off(*offsets.get(&head)?);
+        offsets.retain(|&offset, _| offset < head);
+        if has_free_break(&setup) {
+          return None;
+        }
+        let mut inner = self.region(fall, dest - 1, depth, Some(dest))?;
+        let scope = self.conditional_scope(&mut inner, head, dest - 1, dest);
+        Stmt::While(setup, test.predicate, inner, scope)
+      }
+      Some(exit) if exit == dest && Some(exit) != loop_exit => {
+        // A jump to the next instruction can encode an explicit empty else.
+        let budget = self.graph_budget;
+        if let Some((yes, no)) = self.else_arms(fall, dest, exit, depth, loop_exit) {
+          Stmt::If(test.predicate, yes, no)
+        } else {
+          self.graph_budget = budget;
+          Stmt::If(
+            test.predicate,
+            self.region(fall, dest, depth, loop_exit)?,
+            Vec::new(),
+          )
+        }
+      }
+      Some(exit) if exit > dest && exit <= bounds.end && Some(exit) != loop_exit => {
+        continuation = exit;
+        let (yes, no) = self.else_arms(fall, dest, exit, depth, loop_exit)?;
+        Stmt::If(test.predicate, yes, no)
+      }
+      _ => Stmt::If(
+        test.predicate,
+        self.region(fall, dest, depth, loop_exit)?,
+        Vec::new(),
+      ),
+    };
+    Some(BranchStep::scoped(continuation, statement))
+  }
+
+  fn raise_branch(
     &mut self,
     plan: BranchRegion,
     depth: usize,

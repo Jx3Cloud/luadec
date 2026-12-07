@@ -1,10 +1,11 @@
 //! Lift a single-entry bytecode region into structured statements.
 
+use super::branches::{BranchOutput, JumpStep};
 use super::origins::{StatementOrigin, StatementOrigins};
 use super::prototype::entry_local_slots;
 use super::{
-  binary, has_free_break, negate, regs, retain_local_operand, retained_repeat_test_base, rk,
-  while_loop, Capture, CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp,
+  binary, regs, retain_local_operand, retained_repeat_test_base, rk, while_loop, Capture,
+  CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp,
 };
 use crate::bytecode::{fields, Arity, Exit, Operation, Values};
 use crate::func::Constant;
@@ -13,6 +14,34 @@ use crate::source::OptimizationLevel;
 use Expr::{Reg, K};
 
 const FIELDS_PER_SETLIST: usize = 50;
+
+pub(super) struct RegionBounds {
+  pub start: usize,
+  pub end: usize,
+  pub depth: usize,
+  pub loop_exit: Option<usize>,
+  pub threaded_arm_join: Option<usize>,
+  join: Option<usize>,
+  back_edge: Option<(usize, usize)>,
+  exit_targets: Vec<usize>,
+}
+
+impl RegionBounds {
+  pub fn target(&self, target: usize) -> usize {
+    if self.exit_targets.contains(&target) {
+      return self.exit_targets[0];
+    }
+    if Some(target) == self.join {
+      return self.end;
+    }
+    if let Some((head, latch)) = self.back_edge {
+      if target == head {
+        return latch;
+      }
+    }
+    target
+  }
+}
 
 fn field(t: Expr, k: Expr) -> Expr {
   Expr::Field(Box::new(t), Box::new(k))
@@ -24,6 +53,39 @@ enum FieldArithmetic {
 }
 
 impl Lift<'_> {
+  fn region_bounds(
+    &self,
+    start: usize,
+    end: usize,
+    depth: usize,
+    loop_exit: Option<usize>,
+  ) -> RegionBounds {
+    // A nested test can jump directly to the then arm's join or loop latch.
+    let join = self
+      .ins(end)
+      .filter(|ins| ins.0 == 22)
+      .and_then(|_| self.target(end))
+      .filter(|&target| target > end);
+    let graph_exit = loop_exit.filter(|_| self.graph_budget.is_some());
+    let back_edge = graph_exit.and_then(|exit| {
+      let latch = exit.checked_sub(1)?;
+      Some((self.unconditional_back_edge(latch)?, latch))
+    });
+    let exit_targets = graph_exit
+      .map(|exit| self.exit_targets(exit))
+      .unwrap_or_default();
+    RegionBounds {
+      start,
+      end,
+      depth,
+      loop_exit,
+      threaded_arm_join: self.threaded_arm_join(end, loop_exit),
+      join,
+      back_edge,
+      exit_targets,
+    }
+  }
+
   fn field_arithmetic(&self, pc: usize, start: usize, end: usize) -> Option<FieldArithmetic> {
     let (12..=17, base, left, right, _) = self.ins(pc)? else {
       return None;
@@ -76,41 +138,7 @@ impl Lift<'_> {
     let mut body = Vec::new();
     let mut pc = start;
     let mut open: Option<(usize, Expr)> = None;
-    // A then-arm ends at the JMP over its else-arm. A nested test can jump
-    // directly to the same join instead of landing on that final JMP.
-    let join = if self.ins(end).is_some_and(|i| i.0 == 22) {
-      self.target(end).filter(|&target| target > end)
-    } else {
-      None
-    };
-    // An early jump to this loop's head has the same effect as reaching
-    // its final back edge. Numeric and generic for loops have distinct
-    // iterator instructions and keep their original targets.
-    let back_edge = loop_exit
-      .and_then(|exit| {
-        let latch = exit.checked_sub(1)?;
-        Some((self.unconditional_back_edge(latch)?, latch))
-      })
-      .filter(|_| self.graph_budget.is_some());
-    let exit_targets = loop_exit
-      .filter(|_| self.graph_budget.is_some())
-      .map(|exit| self.exit_targets(exit))
-      .unwrap_or_default();
-    let local_target = |target| {
-      if exit_targets.contains(&target) {
-        return exit_targets[0];
-      }
-      if Some(target) == join {
-        return end;
-      }
-      if let Some((head, latch)) = back_edge {
-        if target == head {
-          return latch;
-        }
-      }
-      target
-    };
-    let threaded_arm_join = self.threaded_arm_join(end, loop_exit);
+    let bounds = self.region_bounds(start, end, depth, loop_exit);
     // Identify the start of repeated condition evaluation, including its operands.
     let mut offsets = std::collections::BTreeMap::new();
     let mut origins = StatementOrigins::new(start);
@@ -222,88 +250,6 @@ impl Lift<'_> {
           body.extend(assignment);
           pc = after;
           continue;
-        }
-      }
-      if self.optimization == OptimizationLevel::Roundtrip
-        && op == 22
-        && !loop_exit.is_some_and(|exit| self.target(pc).map(local_target) == Some(exit))
-      {
-        let arm_target = |target| {
-          if threaded_arm_join == Some(target) {
-            end
-          } else {
-            local_target(target)
-          }
-        };
-        if let Some(after) = self.skipped_arm_end(pc, end, arm_target).filter(|&after| {
-          (after == end || !self.ins(after).is_some_and(|i| i.0 == 33))
-            && !self.cuts_loop(pc, after)
-        }) {
-          // In a terminal suffix, Lua can thread a constant arm's skip
-          // through its enclosing branch join or loop latch.
-          let budget = self.graph_budget;
-          let frame_start = self
-            .prepared_value_base(pc + 1, after)
-            .or_else(|| {
-              let test = self.next_guard_test(pc + 1, after)?;
-              self.branch_value_base(test)
-            })
-            .and_then(|base| {
-              let reference = self.folded_string_anchor(start..pc);
-              self.private_frame_start(start, pc, base, reference)
-            });
-          let split = frame_start.filter(|&at| at > start).and_then(|at| {
-            let (outer, split) = self.region_with_end(start, at, depth + 1, loop_exit)?;
-            if split != at {
-              return None;
-            }
-            let (taken, finish) = self.region_with_end(at, pc, depth + 1, loop_exit)?;
-            (finish == pc && !taken.is_empty()).then_some((at, outer, taken))
-          });
-          if split.is_none() {
-            self.graph_budget = budget;
-          }
-          let owns_prefix = frame_start == Some(start) || split.is_some();
-          let taken_start = split.as_ref().map_or(start, |(at, ..)| *at);
-          let literal_prefix = taken_start < pc
-            && (owns_prefix
-              || (start..pc).all(|at| self.ins(at).is_some_and(|i| matches!(i.0, 0..=21 | 28)))
-                && !self.cuts_loop(start, pc));
-          let prefix_condition = literal_prefix
-            .then(|| self.folded_string_condition(taken_start..pc))
-            .flatten();
-          let arm = if prefix_condition.is_some() {
-            // The alternate arm can have a folded string test of its own.
-            self.else_region(pc + 1, after, depth + 1, loop_exit)
-          } else {
-            self.sequential_regions(pc + 1, after, depth + 1, loop_exit)
-          };
-          if let Some(arm) = arm.filter(|arm| {
-            // A lone loop exit can already belong to a preceding guard
-            // whose branches jump directly to the latch and exit.
-            !arm.is_empty() && !matches!(arm.as_slice(), [Stmt::Break] if !body.is_empty())
-          }) {
-            let (test, taken) = if let Some((at, outer, taken)) = split {
-              body = outer;
-              offsets.retain(|&head, _| head <= at);
-              if let Some(index) = offsets.get_mut(&at) {
-                *index = body.len();
-              }
-              (prefix_condition.unwrap_or(Expr::Bool(true)), taken)
-            } else if owns_prefix || prefix_condition.is_some() {
-              (
-                prefix_condition.unwrap_or(Expr::Bool(true)),
-                std::mem::take(&mut body),
-              )
-            } else {
-              let condition = self.folded_string_condition(pc + 1..self.f.code.len());
-              (condition.unwrap_or(Expr::Bool(true)), Vec::new())
-            };
-            body.push(Stmt::If(test, taken, arm));
-            pc = after;
-            continue;
-          }
-          self.graph_budget = budget;
         }
       }
       let mut values = |Values { first, count }: Values| -> Option<Vec<Expr>> {
@@ -554,249 +500,42 @@ impl Lift<'_> {
           }
           assign(e)
         }
-        22 if loop_exit
-          .is_some_and(|exit| instruction.exit.jump().map(local_target) == Some(exit)) =>
-        {
-          Stmt::Break
-        }
-        22 => {
-          let target = local_target(instruction.exit.jump()?);
-          if target == end {
-            break;
-          }
-          if self.graph_budget.is_some() && pc < target && target < end {
+        22 => match self.lift_jump(instruction, &bounds, &mut body, &mut offsets)? {
+          JumpStep::End => break,
+          JumpStep::Forward(target) => {
             pc = target;
             continue;
           }
-          return None;
-        }
-        23..=27 => {
-          if pc + 1 >= end || self.ins(pc + 1)?.0 != 22 {
-            return None;
-          }
-          let roundtrip = self.optimization == OptimizationLevel::Roundtrip;
-          let mut emit_operand_value = |body: &mut Vec<Stmt>, first, join, value| {
-            if roundtrip && matches!(&value, Stmt::Set(..)) {
-              // A materialized result can belong to the same operand
-              // frame as the statements before and after its test.
-              origins.materialized_operand(first, join, body.len());
-            }
-            body.push(value);
-          };
-          if let Some((join, value)) = self.literal_boolean_value(pc, pc, end, None) {
-            emit_operand_value(&mut body, pc, join, value);
-            pc = join;
-            continue;
-          }
-          if self.graph_budget.is_some() && op != 27 {
-            if let Some((join, chain)) = self.elseif_chain(pc, end, depth, loop_exit) {
-              body.push(chain);
-              pc = join;
-              continue;
-            }
-          }
-          if let Some((join, value)) = self.logical_value(pc, end, depth) {
-            emit_operand_value(&mut body, pc, join, value);
-            pc = join;
-            continue;
-          }
-          if matches!(instruction.operation, Operation::TestSet(_)) {
-            let (statement, continuation) =
-              self.raise_test_set(pc, end, depth + 1, loop_exit, &local_target)?;
-            self.push_statement(&mut body, statement, continuation, end);
+          JumpStep::Arm {
+            statement,
+            continuation,
+          } => {
+            body.push(statement);
             pc = continuation;
             continue;
           }
-          // At a while head the first break guard synthesized by the
-          // lifter will become the loop condition. Preserve its boundary
-          // with a later break in the body.
-          let probing_while_head = self
-            .loop_headers()
-            .get(&start)
-            .is_some_and(|&latch| self.unconditional_back_edge(latch) == Some(start))
-            && body
-              .iter()
-              .all(|stmt| matches!(stmt, Stmt::Set(..) | Stmt::Call { .. }));
-          if let Some(exit) = loop_exit.filter(|_| !probing_while_head) {
-            let budget = self.graph_budget;
-            if let Some((after, test)) = self.compound_break(pc, end, exit, depth, local_target) {
-              body.push(Stmt::If(test, vec![Stmt::Break], vec![]));
-              pc = after;
-              continue;
+          JumpStep::Break => Stmt::Break,
+        },
+        23..=27 => {
+          let branch = self.lift_conditional(instruction, &bounds, &mut body, &mut offsets)?;
+          let continuation = branch.continuation;
+          match branch.output {
+            BranchOutput::Statement(statement) => body.push(statement),
+            BranchOutput::Scoped(statement) => {
+              self.push_statement(&mut body, statement, continuation, end)
             }
-            self.graph_budget = budget;
-          }
-          let first_test = pc;
-          let compound = self.compound_guard(pc, end, depth, local_target, loop_exit);
-          let single_test = compound.is_none();
-          let mut cond = if let Some((last, cond)) = compound {
-            pc = last;
-            cond
-          } else {
-            self.predicate(pc)?
-          };
-          let dest = local_target(self.target(pc + 1)?);
-          if dest > end {
-            if Some(dest) == loop_exit {
-              if let Some((after, yes)) =
-                self.terminal_else_break(pc + 2, end, dest, depth + 1, local_target)
+            BranchOutput::OperandValue(statement) => {
+              if self.optimization == OptimizationLevel::Roundtrip
+                && matches!(statement, Stmt::Set(..))
               {
-                if single_test {
-                  cond = self.branch_predicate(pc)?;
-                }
-                body.push(Stmt::If(cond, yes, vec![Stmt::Break]));
-                pc = after;
-                continue;
+                origins.materialized_operand(pc, continuation, body.len());
               }
-              if let Some(yes) =
-                self.terminal_shared_break(pc + 2, end, dest, depth + 1, local_target)
-              {
-                if single_test {
-                  cond = self.branch_predicate(pc)?;
-                }
-                body.push(Stmt::If(cond, yes, vec![]));
-                body.push(Stmt::Break);
-                pc = end;
-                continue;
-              }
-              body.push(Stmt::If(negate(cond), vec![Stmt::Break], vec![]));
-              pc += 2;
-              continue;
+              body.push(statement);
             }
-            return None;
+            BranchOutput::Pair(statements) => body.extend(statements),
           }
-          if dest <= pc {
-            let mut repeated = body.split_off(*offsets.get(&dest)?);
-            offsets.retain(|&offset, _| offset < dest);
-            if has_free_break(&repeated) {
-              return None;
-            }
-            let scope = self.conditional_scope(&mut repeated, dest, pc, pc + 2);
-            let base = retained_repeat_test_base(&cond);
-            body.push(Stmt::Repeat(repeated, cond, scope, base));
-            pc += 2;
-            continue;
-          }
-          if dest < pc + 2 {
-            return None;
-          }
-          // A truthy literal after an equality test can be interned by the
-          // compiler even though both edges reach the same instruction.
-          if self.optimization == OptimizationLevel::Roundtrip
-            && op == 23
-            && a == 1
-            && single_test
-            && b.max(c) >= 256
-            && self.target(pc + 1) == Some(pc + 2)
-          {
-            let index = b.max(c) - 256;
-            let references = self.first_constant_references();
-            let unused = index + 1;
-            if references.get(index) == Some(&pc)
-              && references.get(unused) == Some(&usize::MAX)
-              && matches!(self.f.constants.get(unused), Some(Constant::String(_)))
-            {
-              body.push(Stmt::If(
-                binary("or", negate(cond), Expr::K(unused)),
-                vec![],
-                vec![],
-              ));
-              pc += 2;
-              continue;
-            }
-          }
-          if let Some(value) = self.guarded_update(first_test, pc, dest, depth, &cond) {
-            body.push(value);
-            pc = dest;
-            continue;
-          }
-          if let Some((join, value)) = self.boolean_value(first_test, pc + 2, dest, end, &cond) {
-            emit_operand_value(&mut body, first_test, join, value);
-            pc = join;
-            continue;
-          }
-          if let Some((join, value)) = self.guarded_value(pc, dest, end, depth, loop_exit, &cond) {
-            body.extend(value);
-            pc = join;
-            continue;
-          }
-          if single_test {
-            cond = self.branch_predicate(pc)?;
-            let budget = self.graph_budget;
-            if self
-              .inline_guard_before_capture(pc, start, depth, &mut body, &mut cond)
-              .is_none()
-            {
-              self.graph_budget = budget;
-            }
-          }
-          if self.target(pc + 1) == Some(dest) {
-            let allow_shared = self.graph_budget.is_some();
-            if let Some(plan) = self.blocks.as_ref().and_then(|blocks| {
-              blocks.branch_region(first_test..=pc, end, loop_exit, allow_shared, &local_target)
-            }) {
-              let continuation = plan.continuation;
-              let statement = self.raise_branch(plan, depth + 1, loop_exit, cond, false)?;
-              self.push_statement(&mut body, statement, continuation, end);
-              pc = continuation;
-              continue;
-            }
-          }
-          if self.graph_budget.is_some() {
-            if let Some(join) = self
-              .forward_join(pc + 2, dest, end, loop_exit, local_target)
-              .filter(|&join| !self.cuts_loop(pc, join))
-            {
-              let yes = self.region(pc + 2, join, depth + 1, loop_exit)?;
-              let no = self.region(dest, join, depth + 1, loop_exit)?;
-              self.push_statement(&mut body, Stmt::If(cond, yes, no), join, end);
-              pc = join;
-              continue;
-            }
-          }
-          let jump = if dest > pc + 2 && self.ins(dest - 1)?.0 == 22 {
-            Some(local_target(self.target(dest - 1)?))
-          } else {
-            None
-          };
-          next = dest;
-          match jump {
-            Some(head) if head <= pc => {
-              let setup = body.split_off(*offsets.get(&head)?);
-              offsets.retain(|&offset, _| offset < head);
-              if has_free_break(&setup) {
-                return None;
-              }
-              let mut inner = self.region(pc + 2, dest - 1, depth + 1, Some(dest))?;
-              let scope = self.conditional_scope(&mut inner, head, dest - 1, dest);
-              Stmt::While(setup, cond, inner, scope)
-            }
-            Some(exit) if exit == dest && Some(exit) != loop_exit => {
-              // An explicit empty else can leave a jump to the next instruction.
-              let budget = self.graph_budget;
-              if let Some((yes, no)) = self.else_arms(pc + 2, dest, exit, depth + 1, loop_exit) {
-                Stmt::If(cond, yes, no)
-              } else {
-                // Nested edges can still need the final jump to identify their join.
-                self.graph_budget = budget;
-                Stmt::If(
-                  cond,
-                  self.region(pc + 2, dest, depth + 1, loop_exit)?,
-                  Vec::new(),
-                )
-              }
-            }
-            Some(exit) if exit > dest && exit <= end && Some(exit) != loop_exit => {
-              next = exit;
-              let (yes, no) = self.else_arms(pc + 2, dest, exit, depth + 1, loop_exit)?;
-              Stmt::If(cond, yes, no)
-            }
-            _ => Stmt::If(
-              cond,
-              self.region(pc + 2, dest, depth + 1, loop_exit)?,
-              Vec::new(),
-            ),
-          }
+          pc = continuation;
+          continue;
         }
         28 | 29 => {
           let (callee, arguments, results) = match instruction.operation {
