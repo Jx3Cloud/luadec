@@ -1,8 +1,9 @@
 //! Recover lexical scopes and local declarations from captures and register reuse.
 
+use super::allocation::choice_tests_register;
 use super::{
-  before, block, captures, choice_tests_register, expression_captures, fold_captured_calls,
-  live_in, new_captures, operand_captures, reads, simplify, Simplification,
+  before, block, captures, expression_captures, fold_captured_calls, live_in, new_captures,
+  operand_captures, reads, simplify, Simplification,
 };
 use crate::func::Constant;
 use crate::ir::{negate, CloseKind, Expr, IterationCaptures, LocalScopeEnd, Stmt};
@@ -1567,5 +1568,19 @@ pub(crate) fn count_scoped_nil(body: &[Stmt], counts: &mut [usize; 256]) {
       }
       _ => {}
     }
+  }
+}
+
+pub(super) fn prune_unused_closes(body: &mut Vec<Stmt>, cells: Live) {
+  if body.iter().any(|s| matches!(s, Stmt::Close { .. })) {
+    let mut later = cells;
+    for stmt in body.iter_mut().rev() {
+      if let Stmt::Close { slots, .. } = stmt {
+        *slots &= later;
+      } else {
+        later |= stmt.free_registers();
+      }
+    }
+    body.retain(|s| !matches!(s, Stmt::Close { slots, .. } if *slots == Live::EMPTY));
   }
 }

@@ -1,10 +1,10 @@
 //! Evidence that a local's position in the register frame should be retained.
-use super::{
+use super::allocation::{
   branch_allocates_at, branch_updates_outer_local_before_call_results, choice_tests_register,
-  closure_destination, field_store_before_guarded_call, first_test, following_call_at,
-  following_open_call_at, guard_keeps_initializer, is_staged_result, live_in,
-  locals_below_test_call, lower_rk, reads, single_store, uses_only_lower_registers, Simplification,
+  field_store_before_guarded_call, first_test, following_call_at, following_open_call_at,
+  guard_keeps_initializer, locals_below_test_call, lower_rk, uses_only_lower_registers,
 };
+use super::{closure_destination, is_staged_result, live_in, reads, single_store, Simplification};
 use crate::ir::{Expr, Stmt};
 use crate::registers::{slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;

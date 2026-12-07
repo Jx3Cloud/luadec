@@ -1,7 +1,8 @@
 //! Simplify nested control flow using the liveness of its enclosing block.
+use super::allocation::{locals_below_test_call, loop_branch_reserves_guard};
 use super::{
-  before, captures, live_in, locals_below_test_call, loop_branch_reserves_guard, simplify,
-  simplify_capture_scope, simplify_expr, through, value_choice, Simplification,
+  before, captures, live_in, simplify, simplify_capture_scope, simplify_expr, through,
+  value_choice, Simplification,
 };
 use crate::ir::{Expr, LocalScopeEnd, Stmt, UnaryOp};
 use crate::registers::{range, slot as bit, Registers as Live};

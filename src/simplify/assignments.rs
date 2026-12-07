@@ -1,6 +1,7 @@
 //! Recover assignments and preserve the order of staged operands and stores.
 
-use super::{following_call_at, guard_call_at, live_in, reads, simplify, Simplification};
+use super::allocation::{following_call_at, guard_call_at};
+use super::{live_in, reads, simplify, Simplification};
 use crate::func::Constant;
 use crate::ir::{Expr, LocalScopeEnd, Stmt};
 use crate::registers::{range, slot as bit, Registers as Live};

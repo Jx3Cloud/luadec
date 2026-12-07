@@ -341,3 +341,73 @@ pub(crate) fn constructor_frame(
     && reads(from) & !Live::below(owner) == Live::EMPTY)
     .then(|| frame.pop().unwrap())
 }
+
+pub(super) fn fold_exported_table(body: &mut Vec<Stmt>) {
+  // Rejoin a large literal with its global assignment when the constant
+  // order places the target before the first constructor key.
+  if let [Stmt::Set(destination, constructor), Stmt::Set(target, value), Stmt::Return { values, .. }] =
+    body.as_mut_slice()
+  {
+    if let ([Reg(destination)], [table @ Table { fields, .. }], [Global(0)], [Reg(source)]) = (
+      destination.as_slice(),
+      constructor.as_slice(),
+      target.as_slice(),
+      value.as_slice(),
+    ) {
+      if destination == source
+        && values.is_empty()
+        && matches!(fields.first(), Some((Some(K(1)), _)))
+        && table.reads() == Live::EMPTY
+      {
+        value[0] = std::mem::replace(&mut constructor[0], Nil);
+        body.remove(0);
+        return;
+      }
+    }
+  }
+  let [Stmt::Set(receiver, input), Stmt::Set(destination, constructor), Stmt::Set(target, value), Stmt::Return { values, .. }] =
+    body.as_mut_slice()
+  else {
+    return;
+  };
+  let (
+    [Reg(receiver)],
+    [Global(0)],
+    [Reg(destination)],
+    [Table { fields, .. }],
+    [Field(base, key)],
+    [Reg(value_slot)],
+  ) = (
+    receiver.as_slice(),
+    input.as_slice(),
+    destination.as_slice(),
+    constructor.as_slice(),
+    target.as_slice(),
+    value.as_slice(),
+  )
+  else {
+    return;
+  };
+  // The compiler interns the target field before parsing its constructor.
+  // The three successive constants identify the original inline assignment.
+  if values.is_empty()
+    && destination == value_slot
+    && destination > receiver
+    && matches!(**base, Reg(r) | RetainedLocal(r) if r == *receiver)
+    && matches!(**key, K(1))
+    && matches!(fields.first(), Some((Some(K(2)), _)))
+  {
+    value[0] = std::mem::replace(&mut constructor[0], Nil);
+    body.remove(1);
+  }
+}
+
+pub(super) fn unfinished_constructor_uses(body: &[Stmt], fresh: Live) -> bool {
+  body.iter().any(|stmt| match stmt {
+    Stmt::Set(to, values) => matches!((to.as_slice(), values.as_slice()),
+      ([Reg(owner)], [Table {remaining_records, ..}])
+        if fresh.contains(*owner) && *remaining_records > 0),
+    Stmt::List(owner, _, values) => fresh.contains(*owner) || reads(values) & fresh != Live::EMPTY,
+    _ => false,
+  })
+}
