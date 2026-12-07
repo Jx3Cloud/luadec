@@ -4694,6 +4694,140 @@ fn keeps_a_tested_call_local_after_a_write_to_an_older_local() -> Result<()> {
 }
 
 #[test]
+fn preserves_unread_local_copies_in_loop_guards() -> Result<()> {
+  let sample = r#"
+    function Update(bundle, all)
+      local previous = 0
+      local greatest = 0
+      for i = 1, #all do
+        if bundle.Ready(i) then
+          local item = all[i]
+          previous = item
+          greatest = i
+          bundle:Record(item)
+        end
+      end
+      return greatest
+    end
+    function FloorAll(actor, rows)
+      for i = 1, #rows do
+        local left, right = actor.Bounds(rows[i])
+        local floor = actor.Floor(rows[i])
+        if left < floor or right < floor then
+          left = floor
+          right = floor
+        end
+        actor.Report(right)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local bundle = {values = {}, Ready = function(i) return i ~= 2 end}
+    function bundle:Record(item) self.values[#self.values + 1] = item end
+    assert(Update(bundle, {7, 8, 9}) == 3)
+    FloorAll({
+      Bounds = function(n) return n, n + 4 end,
+      Floor = function() return 5 end,
+      Report = function(n) bundle:Record(n) end,
+    }, {1, 6})
+    return table.concat(bundle.values, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn retains_tested_call_result_copies_across_operand_and_store_setup() -> Result<()> {
+  let sample = r#"
+    function Compare(read, n)
+      local found = 0
+      local value
+      local subject = read()
+      for i = 1, n do
+        value = subject.State(i)
+        if value == Expected.state then
+          found = i
+          break
+        end
+      end
+      return found == 0
+    end
+    function ComparePair(read, box, n)
+      local older, mode, current, value
+      for i = 1, n do
+        older = box[i]
+        if older.state then
+          mode, current = older:Fetch()
+          if mode == "active" and current then
+            value, older.state = read(current)
+            if value == 1 then older.state = nil end
+          end
+        end
+      end
+    end
+    function ApplyFallback(read, revise, value, default)
+      local selected = read(value)
+      if not selected or selected == "" then selected = revise(value) end
+      if not selected then selected = default end
+      return selected
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    Expected = setmetatable({}, {__index = function()
+      trace[#trace + 1] = "expected"
+      return 2
+    end})
+    assert(not Compare(function()
+      return {State = function(i)
+        trace[#trace + 1] = "read" .. i
+        return i
+      end}
+    end, 3))
+    local item = {
+      Fetch = function() return "active", 1 end,
+    }
+    setmetatable(item, {
+      __index = {state = true},
+      __newindex = function(_, _, value)
+        trace[#trace + 1] = tostring(value)
+      end,
+    })
+    ComparePair(function(i) return i, 8 end, {item}, 1)
+    local function identity(value) return value end
+    local function empty() return false end
+    assert(ApplyFallback(identity, empty, "kept", 42) == "kept")
+    assert(ApplyFallback(identity, empty, "", 42) == 42)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_comparison_locals_below_the_short_circuit_result() -> Result<()> {
+  let sample = r#"
+    function Side(m, n, x, y)
+      local determinant = m * y - n * x
+      return determinant > 0 and 1 or 2
+    end
+    function InlineSide(m, n, x, y)
+      return m * y - n * x > 0 and 1 or 2
+    end
+  "#;
+  let exercise = r#"
+    for _, side in ipairs{Side, InlineSide} do
+      assert(side(1, 2, 3, 4) == 2)
+      assert(side(2, 1, 3, 4) == 1)
+      assert(side(1, 1, 2, 2) == 2)
+    end
+    return "verified"
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_reassigned_local_in_a_compound_loop_guard() -> Result<()> {
   let sample = r#"
     function Update(actor, party, shared)

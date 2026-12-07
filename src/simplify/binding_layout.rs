@@ -139,6 +139,7 @@ fn keeps_existing_local(
     branch_inputs,
     iterator_values,
     guard_slot,
+    predicate_reads,
     ..
   } = *settings;
   let keep_unused_initializers = settings.optimization == OptimizationLevel::Roundtrip;
@@ -159,12 +160,14 @@ fn keeps_existing_local(
   // recovered, even when a destination has no later read.
   let assigned_result = matches!(value, Reg(src) if *src > *r
     && is_staged_result(&remaining, *src, keep_unused_initializers));
-  // Keep explicit writes to locals below the loop controls or
-  // live at the branch entry.
-  // A copy from a known local can also reserve an unread slot.
+  // An explicit write to an enclosing local remains part of the
+  // roundtrip even when the written value is never read.
+  let enclosing = loop_outer_slots | branch_inputs;
   let preserve_local_write = keep_unused_initializers
     && (matches!(value, RetainedLocal(_))
-      || (loop_outer_slots | branch_inputs).contains(*r) && matches!(value, K(_) | Bool(_) | Nil)
+      || enclosing.contains(*r) && matches!(value, K(_) | Bool(_) | Nil)
+      || matches!(value, Reg(source) if source > r
+        && (enclosing.contains(*r) || predicate_reads.contains(*r) && predicate_reads.contains(*source)))
       || loop_outer_slots.contains(*r)
         && matches!(value, Reg(source) if (iterator_values | branch_inputs).contains(*source)));
   // A nil write can clear an iterator or a local already read

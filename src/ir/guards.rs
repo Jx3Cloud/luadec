@@ -3,12 +3,80 @@
 //! temporary writes cannot be observed after either edge.
 use super::frames::{AnalyzeFrameFrontier, AnalyzeInitializerFrame};
 use super::{binary, negate, Constant, Expr, Lift, OptimizationLevel, Stmt};
-use crate::bytecode::{Comparison, Operand, Operation, Test};
+use crate::bytecode::{Arity, Comparison, Exit, Operand, Operation, RegisterValue, Store, Test};
 use crate::pass::Analyze;
 use crate::registers::{range, slot, Registers};
 use crate::structure::short_circuit::{GuardReducer, ShortCircuit, MAX_GUARD_TERMS};
 
 pub(super) const MAX_GUARD_SETUP: usize = 32;
+
+struct AnalyzeTestedCallLocal;
+
+impl Analyze<(&Lift<'_>, usize)> for AnalyzeTestedCallLocal {
+  type Facts = Option<usize>;
+
+  fn analyze(&self, (lift, test): (&Lift<'_>, usize)) -> Self::Facts {
+    let tested = lift.graph.at(test)?.flow.reads;
+    let mut inputs = tested;
+    for pc in (test.saturating_sub(MAX_GUARD_SETUP)..test).rev() {
+      let instruction = lift.graph.lift(pc).ok()?;
+      let Operation::Load { destination, value } = instruction.operation else {
+        break;
+      };
+      if instruction.exit != Exit::Next || !inputs.contains(destination) {
+        break;
+      }
+      if let RegisterValue::Copy(source) = value {
+        if destination < source && tested.contains(destination) {
+          if let Some(call) = call_producing_guard_result(lift, pc, source) {
+            // A join at the test can read the same local on either path.
+            // Only the contiguous result writes need a single entry.
+            if !lift.has_external_entry(call, test) {
+              return Some(destination);
+            }
+          }
+        }
+      }
+      // The other comparison operand can be prepared after the assignment.
+      // Trace those loads backward without crossing unrelated work.
+      inputs = (inputs & !slot(destination)) | lift.graph.at(pc)?.flow.reads;
+    }
+    None
+  }
+}
+
+fn call_producing_guard_result(lift: &Lift<'_>, copy: usize, base: usize) -> Option<usize> {
+  // The low temporary is the first result. Lua stores the higher results
+  // into their targets in reverse order before copying the first one.
+  for (offset, pc) in (0..copy).rev().enumerate() {
+    let instruction = lift.graph.lift(pc).ok()?;
+    let source = base + offset + 1;
+    let stores_next = match instruction.operation {
+      Operation::Call {
+        callee,
+        results: Arity::Fixed(count),
+        ..
+      } => return (callee == base && count == offset + 1).then_some(pc),
+      Operation::Load {
+        destination,
+        value: RegisterValue::Copy(value),
+      } => destination < base && value == source,
+      Operation::Store(Store::Field { table, key, value }) => {
+        table < base
+          && !matches!(key, Operand::Register(key) if key >= base)
+          && value == Operand::Register(source)
+      }
+      Operation::Store(
+        Store::Upvalue { source: value, .. } | Store::Global { source: value, .. },
+      ) => value == source,
+      _ => false,
+    };
+    if instruction.exit != Exit::Next || !stores_next {
+      break;
+    }
+  }
+  None
+}
 
 impl Lift<'_> {
   // An elseif ladder is a sequence of sibling arms. The compiler ends each
@@ -748,34 +816,12 @@ impl Lift<'_> {
       })
   }
 
-  fn tested_call_result(&self, test: usize) -> Option<usize> {
-    let (0, local, base, ..) = self.ins(test.checked_sub(1)?)? else {
-      return None;
-    };
-    if local >= base {
-      return None;
-    }
-    // Lua writes expanded results into their targets from right to left.
-    // The final copy is the first result. Keep it as a local when the
-    // following ordinary predicate reads it, even if it has no later use.
-    for (offset, pc) in (0..test - 1).rev().enumerate() {
-      let (op, dst, source, count, _) = self.ins(pc)?;
-      if op == 28 {
-        return (dst == base && count == offset + 2).then_some(local);
-      }
-      if op != 0 || dst >= base || source != base + offset + 1 {
-        break;
-      }
-    }
-    None
-  }
-
   pub(super) fn predicate_with_base(&self, pc: usize, branch_base: usize) -> Option<Expr> {
     let instruction = self.graph.lift(pc).ok()?;
     // TESTSET already accounts for the short-circuit copy.
     let assigned = (self.optimization == OptimizationLevel::Roundtrip
-      && !matches!(instruction.operation, Operation::TestSet(_)))
-    .then(|| self.tested_call_result(pc))
+      && matches!(instruction.operation, Operation::Test(_)))
+    .then(|| AnalyzeTestedCallLocal.analyze((self, pc)))
     .flatten();
     let register = |register| {
       if Some(register) == assigned

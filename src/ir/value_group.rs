@@ -315,7 +315,11 @@ impl Lift<'_> {
         Some((operand, jump_on_truthy))
       }
       ValueTest::Comparison => {
-        let base = if fallback.end != join && self.optimization == OptimizationLevel::Roundtrip {
+        // The result is prepared above the comparison's existing locals.
+        // A term with its own setup can also use temporary test operands.
+        let base = if self.optimization == OptimizationLevel::Roundtrip
+          && (fallback.end != join || term.setup.is_empty())
+        {
           dst
         } else {
           0

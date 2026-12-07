@@ -82,6 +82,7 @@ pub(super) fn simplify_children(
       };
       let inner = Simplification {
         branch_inputs,
+        predicate_reads: tested.map_or(Live::EMPTY, Expr::reads),
         guard_slot: match tested {
           Some(Reg(slot) | RetainedLocal(slot)) => Some(*slot),
           _ => None,
