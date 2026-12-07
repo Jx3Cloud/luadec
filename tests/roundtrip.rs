@@ -18429,6 +18429,105 @@ fn keeps_a_later_nil_declaration_out_of_an_earlier_branch() -> Result<()> {
 }
 
 #[test]
+fn preserves_nil_and_closure_declarations_across_slot_reuse() -> Result<()> {
+  let sample = r#"
+    function Entry(owner, key)
+      if owner then
+        local mode = owner.prepare(key)
+        local chosen, fallback
+        owner.note("one")
+        owner.note("two")
+        local check = owner.read()
+        if mode == 1 then chosen = owner.first(check) else chosen = owner.second(check) end
+        if not chosen then return end
+        if fallback then owner.note("unexpected") end
+        return chosen
+      end
+    end
+
+    function Staged(opt)
+      local member = Current()
+      if not opt then
+        if member then
+          local list = member.read() or {}
+          local snapshot = {}
+          for _, entry in pairs(list) do
+            if entry.id ~= 0 then table.insert(snapshot, entry) end
+          end
+          return snapshot
+        else
+          return {}
+        end
+      end
+      if not opt.items then
+        local list
+        if member then list = member.read() or {} else list = {} end
+        local filtered = {}
+        for _, entry in pairs(list) do
+          if entry.id ~= 0 then table.insert(filtered, entry) end
+        end
+        local function property(entry) return entry.id end
+        table.sort(filtered, function(a, b) return property(a) < property(b) end)
+        opt.items = filtered
+      end
+      return opt.items
+    end
+  "#;
+  let earlier_capture = r#"
+    function CaptureBeforeAssignment()
+      local get, set
+      do
+        local value
+        get = function() return value end
+        local initial = get()
+        Record(initial)
+        set = function(next) value = next end
+        value = function() return 42 end
+      end
+      return get, set
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(value) trace[#trace + 1] = tostring(value) end
+    Record = note
+    local member = { read = function()
+      note("member.read")
+      return {{ id = 4 }, { id = 0 }, { id = 2 }}
+    end }
+    local current = member
+    function Current() note("current"); return current end
+    local methods = {
+      prepare = function(key) note("prepare " .. key); return key end,
+      note = note,
+      read = function() note("read"); return 80 end,
+      first = function(x) note("first"); return x end,
+      second = function(_) note("second"); return nil end,
+    }
+    local owner = setmetatable({}, { __index = function(_, key)
+      note("lookup " .. key)
+      return methods[key]
+    end })
+    assert(Entry(nil, 1) == nil and Entry(owner, 1) == 80 and Entry(owner, 2) == nil)
+    local first = Staged(nil)
+    assert(first[1].id == 4 and first[2].id == 2 and first[3] == nil)
+    local out = {}
+    local sorted = Staged(out)
+    assert(sorted[1].id == 2 and sorted[2].id == 4 and sorted[3] == nil)
+    assert(Staged(out) == sorted)
+    current = nil
+    assert(#Staged(nil) == 0 and #Staged({}) == 0)
+    local get, set = CaptureBeforeAssignment()
+    assert(get()() == 42)
+    set(false)
+    assert(get() == false)
+    return table.concat(trace, ",")
+  "#;
+  check(&format!("{sample}{earlier_capture}"), exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn releases_nested_nil_declarations_before_a_cleanup_branch() -> Result<()> {
   let sample = r#"
     function Reuse(active, entry, cleanup)

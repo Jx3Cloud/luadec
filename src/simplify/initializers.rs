@@ -1,11 +1,14 @@
 //! Recover lexical declarations from first writes to private registers.
 
+mod captures;
+
 use super::frame_scopes::RecoverFrameScopes;
 use super::liveness::{before, live_in, reads};
 use super::scopes::{scope_before_slot_reuse, scope_reused_loop_slots};
 use crate::ir::{negate, Expr, Stmt};
-use crate::pass::Transform;
+use crate::pass::{Plan, Transform};
 use crate::registers::{slot, Registers as Live};
+use captures::PlanDeferredCapture;
 use Expr::*;
 
 #[derive(Clone, Copy)]
@@ -82,6 +85,15 @@ pub(crate) fn scope_initializers(
   let suffix = SuffixFacts::analyze(body, reservations.nil & !reservations.entry);
   for (statement, after) in body.iter_mut().zip(suffix.into_iter().rev()) {
     scope_statement(statement, earlier, after, reservations);
+    if reservations.keep_nil_declarations {
+      if let Some(plan) = (PlanDeferredCapture {
+        captured: reservations.captured,
+      })
+      .plan(statement)
+      {
+        plan.apply(statement);
+      }
+    }
     // A declaration inside a nested block releases its slot when it ends.
     earlier |= statement.free_registers();
   }
@@ -288,6 +300,7 @@ fn first_arm_nils(body: &[Stmt], slots: Live) -> Live {
       Stmt::Set(_, values) if matches!(values.as_slice(), [Nil]) => {
         statement.local_initializer().unwrap_or(Live::EMPTY)
       }
+      Stmt::Locals(locals, body, _) => first_arm_nils(body, slots & !(*locals | live)),
       _ => branch_nil_declarations(statement, slots & !live),
     };
     declarations = (declarations & !statement.free_registers()) | (introduced & slots);

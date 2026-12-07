@@ -52,7 +52,8 @@ impl Analyze<(&Lift<'_>, usize, Range<usize>)> for AnalyzeNilStatementFrame {
 
   fn analyze(&self, (lift, clear, slots): (&Lift<'_>, usize, Range<usize>)) -> bool {
     let base = slots.end;
-    if slots.len() < 2 || lift.captured_at(clear) & range(slots.start, base) != Registers::EMPTY {
+    let cleared = range(slots.start, base);
+    if slots.len() < 2 || lift.captured_at(clear) & cleared != Registers::EMPTY {
       return false;
     }
     let Ok(frame) = lift.graph.lift(clear + 1) else {
@@ -76,10 +77,15 @@ impl Analyze<(&Lift<'_>, usize, Range<usize>)> for AnalyzeNilStatementFrame {
         discarded_call_end(lift, frame.end, self.end, base, 1)
           .or_else(|| method_statement_after_results(lift, frame.pc, self.end, base))
       }
-      Operation::Load {
-        destination,
-        value: RegisterValue::Global(_) | RegisterValue::Upvalue(_) | RegisterValue::Copy(_),
-      } if destination == base => discarded_call_end(lift, frame.end, self.end, base, 0),
+      Operation::Load { destination, .. }
+        if destination == base
+          && lift
+            .graph
+            .at(frame.pc)
+            .is_some_and(|instruction| instruction.flow.reads & cleared == Registers::EMPTY) =>
+      {
+        discarded_call_end(lift, frame.end, self.end, base, 0)
+      }
       _ => None,
     }
     .or_else(|| {
