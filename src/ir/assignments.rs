@@ -5,9 +5,13 @@ pub(super) use order::AnalyzeStoredValueOrder;
 
 use super::origins::{OperandGroup, StatementOrigins};
 use super::{regs, Expr, Lift, OptimizationLevel, Stmt};
-use crate::bytecode::Operation;
+use crate::bytecode::{Operation, RegisterValue};
 use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{range, slot, Registers};
+use std::ops::RangeInclusive;
+
+use super::frames::AnalyzeNumericIteratorFrame;
+use order::AnalyzeParallelNameOrder;
 
 pub(super) struct LiftNilAssignment<'lift, 'code> {
   pub lift: &'lift Lift<'code>,
@@ -33,6 +37,17 @@ impl Transform<(usize, usize)> for LiftNilAssignment<'_, '_> {
   fn apply(&self, (first, last): (usize, usize)) -> Self::Output {
     let count = last.checked_sub(first)? + 1;
     if count > 1 && self.lift.optimization == OptimizationLevel::Roundtrip {
+      if (AnalyzeNilCopyBeforeIterator {
+        clear: self.pc,
+        end: self.end,
+      })
+      .analyze((self.lift, first..=last))
+      {
+        return Some(NilAssignment::Assignment(Stmt::Set(
+          regs(first, count),
+          vec![Expr::RetainedInitializer(Box::new(Expr::Nil))],
+        )));
+      }
       if let Some((continuation, statements)) = self
         .lift
         .scoped_field_assignment(self.pc, self.end, first, last)
@@ -57,6 +72,32 @@ impl Transform<(usize, usize)> for LiftNilAssignment<'_, '_> {
       regs(first, count),
       vec![Expr::Nil],
     )))
+  }
+}
+
+struct AnalyzeNilCopyBeforeIterator {
+  clear: usize,
+  end: usize,
+}
+
+impl Analyze<(&Lift<'_>, RangeInclusive<usize>)> for AnalyzeNilCopyBeforeIterator {
+  type Facts = bool;
+
+  fn analyze(&self, (lift, slots): (&Lift<'_>, RangeInclusive<usize>)) -> bool {
+    let Ok(copy) = lift.graph.lift(self.clear + 1) else {
+      return false;
+    };
+    if !matches!(copy.operation, Operation::Load {
+      destination, value: RegisterValue::Copy(source),
+    } if slots.contains(&destination) && source < *slots.start())
+    {
+      return false;
+    }
+    // The iterator allocates above the whole group. Keep the declaration
+    // before the copy so it still reserves the lower and higher slots.
+    (AnalyzeNumericIteratorFrame { end: self.end }).analyze((lift, copy.end))
+      == Some(*slots.end() + 1)
+      && !lift.has_external_entry(self.clear, copy.end + 4)
   }
 }
 
@@ -225,7 +266,7 @@ impl Plan<(&[Stmt], &StatementOrigins)> for PlanParallelAssignment<'_, '_> {
     let preserves_layout = match &statement {
       Stmt::Set(targets, values) => {
         let references = lift.first_constant_references();
-        (frame.reused || lift.reversed_assignment_names(first, next))
+        (frame.reused || AnalyzeParallelNameOrder.analyze((lift, first..next)))
           && crate::simplify::assignment_constants_in_order(
             &body[..start],
             targets,
@@ -410,28 +451,6 @@ impl Lift<'_> {
       (1 | 3, dst, ..) if dst == base => Some(base),
       _ => None,
     }
-  }
-  fn reversed_assignment_names(&self, start: usize, end: usize) -> bool {
-    // The parser visits the targets from left to right, interning names
-    // and numbering upvalues before the compiler emits the reversed stores.
-    let references = self.first_references();
-    let mut constant = None;
-    let mut upvalue = None;
-    for pc in start..end {
-      let (index, first, previous) = match self.ins(pc) {
-        Some((7, _, _, _, name)) => (name, &references.constants, &mut constant),
-        Some((9, _, key @ 256.., _, _)) => (key - 256, &references.constants, &mut constant),
-        Some((8, _, index, _, _)) => (index, &references.upvalues, &mut upvalue),
-        _ => continue,
-      };
-      if first.get(index) == Some(&pc) {
-        if previous.is_some_and(|higher| higher > index) {
-          return true;
-        }
-        *previous = Some(index);
-      }
-    }
-    false
   }
   // With more values than targets Lua evaluates the entire expression
   // list in consecutive slots, then stores only the assigned prefix.

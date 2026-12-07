@@ -3,6 +3,7 @@
 //! temporary writes cannot be observed after either edge.
 pub(super) mod bindings;
 pub(super) mod loop_break;
+mod operands;
 
 use super::frames::{AnalyzeFrameFrontier, AnalyzeInitializerFrame};
 use super::{binary, negate, Constant, Expr, Lift, OptimizationLevel, Stmt};
@@ -1171,6 +1172,10 @@ impl Lift<'_> {
     while pc < stop {
       let (op, _, _, _, prototype) = self.ins(pc)?;
       if matches!(op, 23..=26) {
+        if let Some(call) = (operands::AnalyzeBooleanCallArgument { stop }).analyze((self, pc)) {
+          pc = call;
+          continue;
+        }
         return (self.ins(pc + 1)?.0 == 22).then_some(pc);
       }
       if op == 36 {

@@ -1,7 +1,7 @@
 //! Preserve bindings whose register slots affect subsequent allocations.
 use super::frames::{
   AnalyzeDeadInitializerFrame, AnalyzeFrameFrontier, AnalyzeGuardedScalarFrame,
-  AnalyzeNilStatementFrame,
+  AnalyzeNilStatementFrame, AnalyzeNumericIteratorFrame,
 };
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
 use crate::bytecode::{
@@ -321,11 +321,8 @@ impl Analyze<(&Lift<'_>, BlockInstruction<'_>)> for AnalyzeGuardLocal {
     let allocation = lift.graph.lift(join).ok()?;
     let closure =
       matches!(allocation.operation, Operation::Closure { target, .. } if target == next);
-    let iterator = (join + 3 < self.end)
-      && (0..3).all(|offset| lift.graph.value_destination(join + offset) == Some(next + offset))
-      && lift.graph.lift(join + 3).is_ok_and(
-        |instruction| matches!(instruction.operation, Operation::ForPrepare(base) if base == next),
-      );
+    let iterator =
+      (AnalyzeNumericIteratorFrame { end: self.end }).analyze((lift, join)) == Some(next);
     let reserves_slot =
       closure || iterator || lift.assignment_reuse_base(join, self.end, false) == Some(next);
     (reserves_slot && !lift.live_at(join).contains(register)).then_some(register)

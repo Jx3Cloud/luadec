@@ -18,6 +18,28 @@ pub(super) struct AnalyzeInitializerFrame {
   pub end: usize,
 }
 
+pub(super) struct AnalyzeNumericIteratorFrame {
+  pub end: usize,
+}
+
+impl Analyze<(&Lift<'_>, usize)> for AnalyzeNumericIteratorFrame {
+  type Facts = Option<usize>;
+
+  fn analyze(&self, (lift, start): (&Lift<'_>, usize)) -> Self::Facts {
+    // The initial value, limit, and step occupy three consecutive slots.
+    let prepare = start + 3;
+    if prepare >= self.end {
+      return None;
+    }
+    let Operation::ForPrepare(base) = lift.graph.lift(prepare).ok()?.operation else {
+      return None;
+    };
+    (0..3)
+      .all(|offset| lift.graph.value_destination(start + offset) == Some(base + offset))
+      .then_some(base)
+  }
+}
+
 pub(super) struct AnalyzeNilStatementFrame {
   pub end: usize,
 }

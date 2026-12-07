@@ -18092,6 +18092,52 @@ fn keeps_a_staged_concatenation_with_open_varargs() -> Result<()> {
 }
 
 #[test]
+fn groups_guard_terms_after_a_call_with_a_boolean_argument() -> Result<()> {
+  let sample = r#"
+    function Apply(count, item, accept, dispatch)
+      if count == 2 and accept(item[1] == "number") or count == 3 or count >= 4 then
+        dispatch(count)
+      end
+    end
+
+    function ApplySeparate(count, item, accept, dispatch)
+      if count == 2 then
+        if accept(item[1] == "number") then dispatch(count) end
+      elseif count == 3 or count >= 4 then
+        dispatch(count)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(message) trace[#trace + 1] = message end
+    local value, accepted
+    local item = setmetatable({}, {__index = function(_, key)
+      assert(key == 1)
+      note("read")
+      return value
+    end})
+    local function accept(isNumber)
+      assert(isNumber == (value == "number"))
+      note(tostring(isNumber))
+      return accepted
+    end
+    local function dispatch(count) note("dispatch=" .. count) end
+    for _, apply in ipairs({Apply, ApplySeparate}) do
+      for count = 1, 5 do
+        value, accepted = "name", false
+        apply(count, item, accept, dispatch)
+        value, accepted = "number", "yes"
+        apply(count, item, accept, dispatch)
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
 fn mixed_assignments_read_the_table_before_the_call() -> Result<()> {
   let sample = r#"
     local selected = 7
@@ -20115,6 +20161,56 @@ fn keeps_nil_local_groups_below_loop_controls() -> Result<()> {
 }
 
 #[test]
+fn recovers_call_results_with_a_key_interned_before_the_call() -> Result<()> {
+  let sample = r#"
+    function Parse(key, look)
+      local args = {}
+      local name
+      name, args[1] = string.match(key, "([^%d]+)(%d+)")
+      if not name then name = key end
+      local result, status
+      if look then result, status = look(name, args) end
+      return result, status, name, args
+    end
+
+    function ParseSeparate(key, look)
+      local args = {}
+      local name
+      local candidate, number = string.match(key, "([^%d]+)(%d+)")
+      args[1] = number
+      name = candidate
+      if not name then name = key end
+      local result, status
+      if look then result, status = look(name, args) end
+      return result, status, name, args
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local nativeMatch = string.match
+    string.match = function(key, pattern)
+      trace[#trace + 1] = "match:" .. key
+      return nativeMatch(key, pattern)
+    end
+    local function lookup(name, args)
+      trace[#trace + 1] = "lookup:" .. name .. ":" .. tostring(args[1])
+      return false, #args
+    end
+    for _, parse in ipairs({Parse, ParseSeparate}) do
+      local result, count, name, args = parse("Window12", lookup)
+      assert(result == false and count == 1 and name == "Window" and args[1] == "12")
+      result, count, name, args = parse("Tool", lookup)
+      assert(result == false and count == 0 and name == "Tool" and args[1] == nil)
+      result, count, name, args = parse("NoLookup7")
+      assert(result == nil and count == nil and name == "NoLookup" and args[1] == "7")
+    end
+    return table.concat(trace, ",")
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
 fn keeps_a_nil_declaration_before_iterator_slots() -> Result<()> {
   let sample = r#"
     function WalkNumeric(rows, record)
@@ -20155,6 +20251,53 @@ fn keeps_a_nil_declaration_before_iterator_slots() -> Result<()> {
     &[],
   )?;
   check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_the_nil_group_before_copying_a_value_used_by_a_numeric_loop() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function note(name) trace[#trace + 1] = name end
+    local methods = {
+      GetParent = function(self) note("parent:" .. self.id); return self.parent end,
+      GetIndex = function(self) note("index:" .. self.id); return self.id end,
+      GetKind = function(self) note("type:" .. self.id); return self.kind end,
+    }
+    local function node(id, kind, parent)
+      return setmetatable({id = id, kind = kind, parent = parent}, {__index = methods})
+    end
+    local frame = node(100, "Frame")
+    local leaf = node(7, "Item", node(4, "Item", node(2, "Item", frame)))
+    local result = Path(leaf)
+    assert(#result == 2 and result[1] == 4 and result[2] == 7)
+    assert(#Path(frame) == 0)
+    return table.concat(trace, ",")
+  "#;
+  for initializers in [
+    "local kind, cursor, parent\ncursor = node",
+    "local cursor = node\nlocal kind, parent",
+  ] {
+    let sample = format!(
+      r#"
+        function Path(node)
+          local path = {{}}
+          {initializers}
+          for i = 1, 32 do
+            parent = cursor:GetParent()
+            kind = nil
+            if parent then kind = parent:GetKind() end
+            if not parent or kind ~= "Item" then break end
+            table.insert(path, 1, cursor:GetIndex())
+            cursor = parent
+          end
+          return path
+        end
+      "#
+    );
+    check_executable_roundtrip(&sample).with_context(|| initializers)?;
+    check(&sample, exercise, &[]).with_context(|| initializers)?;
+  }
+  Ok(())
 }
 
 #[test]
