@@ -4737,6 +4737,72 @@ fn preserves_unread_local_copies_in_loop_guards() -> Result<()> {
 }
 
 #[test]
+fn marks_unread_generated_bindings_without_shadowing_globals() -> Result<()> {
+  let sample = r#"
+    function Report(flag)
+      if flag then
+        local discarded = Trace("discarded")
+        Trace(_value2)
+      else
+        local current = Trace("current")
+        Trace(current)
+        return current
+      end
+    end
+    function Capture()
+      local held = Trace("held")
+      return function() return held end
+    end
+    function Named()
+      local unused = Trace("named")
+      Trace("done")
+    end
+  "#;
+  let exercise = r#"
+    local log = {}
+    _value2 = "global"
+    function Trace(value)
+      log[#log + 1] = value
+      return value
+    end
+    Report(true)
+    assert(Report(false) == "current")
+    assert(Capture()() == "held")
+    return table.concat(log, ",")
+  "#;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(false);
+  let mut named = Vec::new();
+  reconstruct(&Chunk::decode(&original)?, &mut named)?;
+  assert!(std::str::from_utf8(&named)?.contains("local unused = Trace(\"named\")"));
+
+  let mut chunk = Chunk::decode(&original)?;
+  strip_debug(&mut chunk.main);
+  let mut output = Vec::new();
+  reconstruct(&chunk, &mut output)?;
+  let source = std::str::from_utf8(&output)?;
+  assert!(
+    source.contains("local _value2_2 = Trace(\"discarded\")"),
+    "{source}"
+  );
+  assert!(
+    source.contains("local value2 = Trace(\"current\")"),
+    "{source}"
+  );
+  assert!(
+    source.contains("local value1 = Trace(\"held\")"),
+    "{source}"
+  );
+  assert_eq!(
+    run(&output, exercise)?,
+    "discarded,global,current,current,held"
+  );
+  let compiled = Chunk::decode(&lua.load(&output).into_function()?.dump(true))?;
+  compare_executable(&chunk.main, &compiled.main, source);
+  Ok(())
+}
+
+#[test]
 fn retains_tested_call_result_copies_across_operand_and_store_setup() -> Result<()> {
   let sample = r#"
     function Compare(read, n)

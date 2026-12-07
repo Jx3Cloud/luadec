@@ -8,6 +8,7 @@ mod fallback;
 mod guard;
 mod lifetime;
 mod loops;
+mod names;
 mod operand;
 mod sites;
 mod terminal;
@@ -15,13 +16,14 @@ mod value;
 
 use crate::func::{Chunk, Constant, Layout};
 use crate::ir::{global_name, Capture, Expr, Node, Stmt, UnaryOp};
-use crate::pass::Plan;
+use crate::pass::{Analyze, Plan};
 use crate::registers::{range, slot, Registers};
 use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write;
+use std::rc::Rc;
 
 pub(crate) use sites::RenderSite;
 use sites::{LayoutChoice, RenderChoices};
@@ -53,6 +55,7 @@ struct RegisterFrame {
 #[derive(Clone)]
 struct Scope {
   regs: Vec<String>,
+  unread_names: Rc<[Option<String>]>,
   cells: HashMap<usize, String>,
   up: Vec<Binding>,
   locals: Registers,
@@ -79,6 +82,23 @@ impl Binding {
   }
 }
 impl Scope {
+  fn name_unread_locals(&mut self, n: &Node, slots: Registers, reads: Registers) {
+    let unread = slots & !(reads | n.cells);
+    if unread == Registers::EMPTY {
+      return;
+    }
+    for (slot, (name, unread_name)) in self
+      .regs
+      .iter_mut()
+      .zip(self.unread_names.iter())
+      .enumerate()
+    {
+      if let Some(unread_name) = unread_name.as_ref().filter(|_| unread.contains(slot)) {
+        name.clone_from(unread_name);
+      }
+    }
+  }
+
   fn register_frame(&self) -> RegisterFrame {
     RegisterFrame {
       locals: self.locals,
@@ -298,6 +318,7 @@ impl Render<'_> {
     if let Some(body) = &node.body {
       infer_names(node, body, &mut inferred)
     }
+    let mut generated_names = Registers::EMPTY;
     let regs: Vec<_> = (0..f.signature[3] as usize)
       .map(|r| {
         let base = names
@@ -317,18 +338,15 @@ impl Render<'_> {
               inferred.get(&r).cloned().flatten()
             }
           })
+          .filter(|name| crate::source::valid_identifier(name))
           .unwrap_or_else(|| {
             if r < (f.signature[1] as usize) {
               format!("arg{}", r + 1)
             } else {
+              generated_names |= slot(r);
               format!("value{}", r + 1)
             }
           });
-        let base = if crate::source::valid_identifier(&base) {
-          base
-        } else {
-          format!("value{}", r + 1)
-        };
         allocate(base, &mut used)
       })
       .collect();
@@ -338,12 +356,22 @@ impl Render<'_> {
       .filter(|(r, _)| node.cells.contains(*r))
       .map(|(r, name)| (r, allocate(format!("{name}Cell"), &mut used)))
       .collect();
+    let unread_names = regs
+      .iter()
+      .enumerate()
+      .map(|(r, name)| {
+        generated_names
+          .contains(r)
+          .then(|| allocate(format!("_{name}"), &mut used))
+      })
+      .collect();
     let consecutive_closes = f
       .code
       .windows(2)
       .any(|pair| pair.iter().all(|word| word & 63 == 35));
     Scope {
       regs,
+      unread_names,
       cells,
       up,
       locals: Registers::below(f.signature[1] as usize),
@@ -629,11 +657,13 @@ impl Render<'_> {
     } else {
       n.entry_locals
     };
-    self.declare_locals(s, entry, level);
+    let reads = names::AnalyzeLocalReads::suffix_reads(body);
+    scope.name_unread_locals(n, entry, reads.last().copied().unwrap_or_default());
+    self.declare_locals(&scope, entry, level);
     scope.locals |= entry;
     let mut declarations = lifetime::PendingDeclarations::default();
-    let mut statements = body.iter().enumerate();
-    while let Some((index, stmt)) = statements.next() {
+    let mut statements = body.iter().zip(reads.into_iter().rev()).enumerate();
+    while let Some((index, (stmt, read))) = statements.next() {
       if let Some(consumed) = self.write_block_prefix(&body[index..], n, &mut scope, id, level)? {
         if consumed == 2 {
           statements.next();
@@ -674,6 +704,7 @@ impl Render<'_> {
         lifetime::DeclarationPlan::new(needed)
       };
       let inline = n.can_initialize(stmt, plan.slots);
+      scope.name_unread_locals(n, plan.slots, read);
       if !inline {
         self.declare_locals(&scope, plan.slots, level);
         scope.locals |= plan.slots;
@@ -755,7 +786,7 @@ impl Render<'_> {
     let mut scope = s.clone();
     for group in plan.groups {
       let (inner, remaining) =
-        self.local_bindings(group.bindings, group.body, n, &scope, id, level + 1)?;
+        self.local_bindings(group.bindings, group.body, None, n, &scope, id, level + 1)?;
       scope = inner;
       let emitted = group.body.len() - remaining.len();
       for (statement, fresh) in remaining
@@ -786,15 +817,19 @@ impl Render<'_> {
     &mut self,
     slots: Registers,
     body: &'a [Stmt],
+    continuation_reads: Option<Registers>,
     n: &Node,
     s: &Scope,
     id: &str,
     level: usize,
   ) -> Result<(Scope, &'a [Stmt])> {
     let mut inner = s.clone();
+    if let Some(reads) = continuation_reads {
+      inner.name_unread_locals(n, slots, reads | names::AnalyzeLocalReads.analyze(body));
+    }
     inner.locals |= slots;
     let mut names = Vec::new();
-    for (r, name) in s.regs.iter().enumerate() {
+    for (r, name) in inner.regs.iter().enumerate() {
       if slots.contains(r) {
         names.push(name.as_str());
         inner.cells.remove(&r);
@@ -833,9 +868,10 @@ impl Render<'_> {
             prefix,
             suffix,
           }) => {
-            let (scope, prefix) = self.local_bindings(earlier, prefix, n, s, id, level)?;
+            let (scope, prefix) = self.local_bindings(earlier, prefix, None, n, s, id, level)?;
             let scope = self.block_statements(prefix, n, &scope, id, level, true)?;
-            let (scope, suffix) = self.local_bindings(*slots, suffix, n, &scope, id, level)?;
+            let (scope, suffix) =
+              self.local_bindings(*slots, suffix, Some(Registers::EMPTY), n, &scope, id, level)?;
             return self.branch(suffix, n, &scope, id, level);
           }
           Some(lifetime::LocalBlock::InitializedGuard { guard, rest }) => {
@@ -854,7 +890,8 @@ impl Render<'_> {
           None => {}
         }
       }
-      let (inner, rest) = self.local_bindings(*slots, body, n, scope, id, level)?;
+      let (inner, rest) =
+        self.local_bindings(*slots, body, Some(Registers::EMPTY), n, scope, id, level)?;
       if rest.len() != body.len() {
         // Suffix locals share the same end unless the original compiler
         // emitted distinct closes for nested captures.
@@ -1086,7 +1123,8 @@ impl Render<'_> {
         // The test allocates above these bindings, so their source
         // scope includes the until condition.
         let scope = self.block_statements(prefix, n, s, id, level, true)?;
-        let (scope, rest) = self.local_bindings(*slots, inner, n, &scope, id, level)?;
+        let (scope, rest) =
+          self.local_bindings(*slots, inner, Some(cond.reads()), n, &scope, id, level)?;
         return self.repeat_body(rest, cond, test_base, n, &scope, id, level);
       }
     }
@@ -1105,7 +1143,8 @@ impl Render<'_> {
     let scope = self.block_statements(prefix, n, s, id, level, matches!(last, Stmt::Locals(..)))?;
     match last {
       Stmt::Locals(slots, body, ..) => {
-        let (inner, rest) = self.local_bindings(*slots, body, n, &scope, id, level)?;
+        let (inner, rest) =
+          self.local_bindings(*slots, body, Some(Registers::EMPTY), n, &scope, id, level)?;
         self.captured_repeat(rest, n, &inner, id, level)
       }
       Stmt::If(test, ..) => self.condition(test, n, &scope, id, level - 1),
@@ -1379,7 +1418,8 @@ impl Render<'_> {
       .context("empty shared continuation setup")?;
     let scope = self.block_statements(prefix, n, s, id, level, true)?;
     if let Stmt::Locals(slots, nested, _) = last {
-      let (inner, rest) = self.local_bindings(*slots, nested, n, &scope, id, level)?;
+      let reads = names::AnalyzeLocalReads.analyze(local_tail);
+      let (inner, rest) = self.local_bindings(*slots, nested, Some(reads), n, &scope, id, level)?;
       return self.write_continuation_setup(rest, guards, local_tail, n, &inner, id, level);
     }
     for (test, branch) in branch_arms(last).0.into_iter().take(guards) {
