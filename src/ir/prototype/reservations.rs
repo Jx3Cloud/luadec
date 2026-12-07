@@ -1,6 +1,6 @@
 //! Recover register reservations left by initializers and parallel copies.
 
-use crate::bytecode::{Arity, Operation, RegisterValue, Store, Test};
+use crate::bytecode::{Arity, Exit, Operand, Operation, RegisterValue, Store, Test};
 use crate::ir::{Lift, Stmt};
 use crate::pass::{Analyze, Transform};
 use crate::registers::{range, slot, Registers};
@@ -11,6 +11,53 @@ pub(super) struct NilReservations {
   implicit: Registers,
   explicit: Registers,
   writes: [usize; 256],
+}
+
+pub(super) struct AnalyzeGuardedEntryNil;
+
+impl Analyze<&Lift<'_>> for AnalyzeGuardedEntryNil {
+  type Facts = Option<usize>;
+
+  fn analyze(&self, lift: &Lift<'_>) -> Self::Facts {
+    if lift.optimization != OptimizationLevel::Roundtrip || lift.f.signature[2] != 0 {
+      return None;
+    }
+    let parameters = usize::from(lift.f.signature[1]);
+    let input = |operand| match operand {
+      Operand::Register(register) => register < parameters,
+      Operand::Constant(index) => index < lift.f.constants.len(),
+    };
+    let prefix = comparison_prefix(lift);
+    if prefix == 0 {
+      return None;
+    }
+    let stack = usize::from(lift.f.signature[3]);
+    let clear = lift.graph.lift(prefix).ok()?;
+    let Operation::Clear { first, last } = clear.operation else {
+      return None;
+    };
+    if first <= parameters || first > last || last >= stack {
+      return None;
+    }
+    for pc in (0..prefix).step_by(2) {
+      let test = lift.graph.lift(pc).ok()?;
+      let reads_inputs = match test.operation {
+        Operation::Test(Test::Compare { left, right, .. }) => input(left) && input(right),
+        Operation::Test(Test::Truth { register, .. }) => register < parameters,
+        _ => false,
+      };
+      let jump = lift.graph.lift(pc + 1).ok()?;
+      if !reads_inputs
+        || !matches!(jump.exit, Exit::Jump(target)
+          if target > jump.pc && lift.graph.at(target).is_some())
+      {
+        return None;
+      }
+    }
+    // The guard emitted only tests of incoming values. Any locals below
+    // this first clear had to reserve their slots before the guard.
+    Some(first)
+  }
 }
 
 pub(super) struct AnalyzeNilReservations<'lift, 'code> {

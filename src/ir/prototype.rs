@@ -111,6 +111,7 @@ impl<'a> Node<'a> {
         body,
         returned_local,
         lift.entry_assignment_base,
+        reservations::AnalyzeGuardedEntryNil.analyze(&lift),
         optimization,
       );
     }
@@ -134,10 +135,11 @@ impl<'a> Node<'a> {
     body: &[Stmt],
     returned_local: Registers,
     entry_assignment_base: Option<usize>,
+    guarded_entry_nil: Option<usize>,
     optimization: OptimizationLevel,
   ) -> Registers {
     let first_write = entry_assignment_base.or_else(|| self.f.initial_write_base(0));
-    let entry = first_write.or_else(|| {
+    let entry = first_write.or(guarded_entry_nil).or_else(|| {
       if optimization == OptimizationLevel::Roundtrip {
         guarded_entry_write_base(self.f, body)
       } else {
@@ -186,7 +188,9 @@ impl<'a> Node<'a> {
     // leaves an allocated prefix even if no later statement reads it.
     let bare = candidates & (bare | returned_local);
     let preserve_prefix = optimization == OptimizationLevel::Roundtrip && self.f.signature[2] == 0;
-    if bare == candidates || preserve_prefix && (bare != Registers::EMPTY || first_write.is_some())
+    if bare == candidates
+      || preserve_prefix
+        && (bare != Registers::EMPTY || first_write.is_some() || guarded_entry_nil.is_some())
     {
       candidates
     } else {

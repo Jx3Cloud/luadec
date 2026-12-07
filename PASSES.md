@@ -34,6 +34,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Capture windows | Block cuts and protected slots for simplifying regions with different sets of open captures. The rewrite consumes the analysis and carries liveness back from each window's exit. | [AnalyzeCaptureWindows](src/simplify/windows.rs#L28) · [SimplifyCaptureWindows](src/simplify/windows.rs#L78) |
 | Local allocation evidence | Whether a literal or nil initializer reserves space that a later call, guard, closure, or assignment expects. | [Lift-time initializer analysis](src/ir/local_layout.rs) · [Binding layout](src/simplify/binding_layout.rs) |
 | Guard local evidence | A truth test can consume the last read of a local whose slot is still reserved on the continuing edge. The following operand frame supplies the slot boundary. | [AnalyzeGuardLocal](src/ir/local_layout.rs#L14) |
+| Guarded entry reservations | A prefix of tests on parameters and constants can precede the first clear. The clear's base reveals the implicit locals already reserved at entry. | [AnalyzeGuardedEntryNil](src/ir/prototype/reservations.rs#L16) |
 | Nil and copied-result reservations | Enclosing slots reserved by nil clears and temporary groups fed by fixed call or vararg results. Used during declaration recovery. | [AnalyzeNilReservations](src/ir/prototype/reservations.rs#L16) |
 
 ## Lifting transforms

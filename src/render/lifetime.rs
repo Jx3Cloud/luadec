@@ -520,7 +520,13 @@ fn allocation(stmt: &Stmt) -> Option<usize> {
     Stmt::Return {
       base: Some(base),
       values,
-    } if values.len() > 1 || matches!(values.as_slice(), [Expr::Spread(_)]) => Some(*base),
+    } if values.len() > 1
+      || matches!(values.as_slice(), [Expr::Spread(_)])
+      || matches!(values.as_slice(), [Expr::Call(_, _, call) | Expr::Method(_, _, _, call)]
+        if call == base) =>
+    {
+      Some(*base)
+    }
     _ => None,
   }
 }

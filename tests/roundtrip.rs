@@ -2474,6 +2474,95 @@ fn keeps_a_nil_local_below_an_upvalue_write_and_call() -> Result<()> {
 }
 
 #[test]
+fn preserves_implicit_nil_locals_across_a_parameter_guard() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(value) trace[#trace + 1] = tostring(value) end
+    local function probe(key)
+      record(key)
+      return 31, "second"
+    end
+    local function collect(...)
+      record(select('#', ...))
+      for i = 1, select('#', ...) do record(select(i, ...)) end
+    end
+    for _, ready in ipairs({false, true}) do
+      for _, flag in ipairs({false, true}) do
+        for _, override in ipairs({false, true}) do
+          collect(Visit(ready, flag, override, probe, record))
+        end
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  for guard in [
+    "not ready",
+    "flag == false",
+    "not ready or not flag",
+    "not ready and flag",
+    "(not ready or not flag) and not override",
+  ] {
+    for (declaration, target) in [
+      ("", "local result"),
+      ("local result", "result"),
+      ("local spare, result", "result"),
+    ] {
+      let sample = format!(
+        "function Visit(ready, flag, override, probe, record)
+           {declaration}
+           if {guard} then return nil, nil end
+           {target} = probe('after')
+           record(result)
+           return result
+         end"
+      );
+      check_executable_roundtrip(&sample)?;
+      check(&sample, exercise, &[])?;
+    }
+  }
+  let branch_initializes_local = r#"
+    function Visit(ready, flag, override, probe, record)
+      local spare, result
+      if ready and flag then
+        local marker
+        marker, result = probe("then")
+        record(marker)
+      else
+        result = probe("else")
+      end
+      return result
+    end
+  "#;
+  check_executable_roundtrip(branch_initializes_local)?;
+  check(branch_initializes_local, exercise, &[])
+}
+
+#[test]
+fn solver_releases_guarded_entry_locals_before_a_single_result_call() -> Result<()> {
+  let sample = r#"
+    function Visit(ready, label, probe, record)
+      do
+        local spare, result
+        if not ready then return nil end
+        record(label)
+      end
+      local next_result = probe("outside")
+      return next_result
+    end
+  "#;
+  let exercise = r#"
+    local events = {}
+    local function record(value) events[#events + 1] = value end
+    local function probe(key) record(key); return "first", "unused" end
+    assert(select('#', Visit(false, "skip", probe, record)) == 1)
+    local value, extra = Visit(true, "ready", probe, record)
+    assert(value == "first" and extra == nil)
+    return table.concat(events, ",")
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
 fn keeps_an_entry_local_assigned_after_a_returning_guard() -> Result<()> {
   let sample = r#"
     function OnShow()
