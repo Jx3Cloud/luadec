@@ -9,6 +9,7 @@ mod children;
 mod choices;
 mod constructors;
 mod expressions;
+mod initializers;
 mod iterator_setup;
 mod liveness;
 mod propagation;
@@ -27,13 +28,13 @@ use children::simplify_children;
 use choices::{fold_returns, value_choice};
 pub(super) use constructors::constructor_frame;
 pub(super) use expressions::simplify_expr;
+pub(super) use initializers::{count_scoped_nil, scope_initializers, ScopeReservations};
 pub(super) use liveness::before;
 use liveness::{closure_destination, live_in, reads, through};
 pub(super) use propagation::substitute;
 use propagation::{operands, substitute_with_cells};
 pub(super) use scopes::{
-  count_scoped_nil, recover_close_scopes, restore_literal_initializers, scope_initializers,
-  scope_terminal_captures, ScopeReservations,
+  recover_close_scopes, restore_literal_initializers, scope_terminal_captures,
 };
 
 use crate::func::Constant;

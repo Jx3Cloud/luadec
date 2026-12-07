@@ -1,0 +1,337 @@
+//! Recover lexical declarations from first writes to private registers.
+
+use super::liveness::{before, live_in, reads};
+use super::scopes::{scope_before_slot_reuse, scope_reused_loop_slots};
+use crate::ir::{negate, Expr, Stmt};
+use crate::registers::Registers as Live;
+use Expr::*;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScopeReservations {
+  pub nil: Live,
+  pub copied_results: Live,
+  pub captured: Live,
+  pub keep_nil_declarations: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+  Arm,
+  Iterator,
+  ConditionalLoop,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SuffixFacts {
+  used: Live,
+  surviving_values: Live,
+  live: Live,
+  next_nil_group: Live,
+  later_nil: Live,
+}
+
+impl SuffixFacts {
+  fn analyze(body: &[Stmt]) -> Vec<Self> {
+    let mut facts = Self::default();
+    body
+      .iter()
+      .rev()
+      .map(|statement| {
+        let after = facts;
+        facts.include(statement);
+        after
+      })
+      .collect()
+  }
+
+  fn include(&mut self, statement: &Stmt) {
+    let initializer = statement.local_initializer().unwrap_or(Live::EMPTY);
+    let nil = match statement {
+      Stmt::Set(_, values) if matches!(values.as_slice(), [Nil]) => initializer,
+      _ => Live::EMPTY,
+    };
+    self.next_nil_group = if nil.count() > 1 { nil } else { Live::EMPTY };
+    let used = statement.free_registers();
+    self.used |= used;
+    // A nested scope can reuse the slot before the later nil declaration
+    // if it has no read of the incoming value.
+    let incoming_reads = match statement {
+      Stmt::If(..) | Stmt::ElseIf(..) | Stmt::For(..) | Stmt::Each(..) => {
+        live_in(statement, Live::EMPTY, Live::EMPTY)
+      }
+      _ => used,
+    };
+    self.later_nil = (self.later_nil & !incoming_reads) | nil;
+    self.surviving_values = (self.surviving_values | used) & !initializer;
+    self.live = live_in(statement, self.live, Live::EMPTY);
+  }
+}
+
+pub(crate) fn scope_initializers(
+  body: &mut Vec<Stmt>,
+  mut earlier: Live,
+  reservations: ScopeReservations,
+) {
+  let occupied = earlier | reservations.captured;
+  let suffix = SuffixFacts::analyze(body);
+  for (statement, after) in body.iter_mut().zip(suffix.into_iter().rev()) {
+    scope_statement(statement, earlier, after, reservations);
+    // A declaration inside a nested block releases its slot when it ends.
+    earlier |= statement.free_registers();
+  }
+  if reservations.keep_nil_declarations {
+    scope_before_slot_reuse(body, occupied);
+  }
+  scope_reused_loop_slots(body, occupied);
+}
+
+fn scope_statement(
+  statement: &mut Stmt,
+  earlier: Live,
+  after: SuffixFacts,
+  reservations: ScopeReservations,
+) {
+  let live = earlier | after.live;
+  match statement {
+    Stmt::For(first, bounds, body, _) => scope_suffix(
+      body,
+      live | reads(bounds) | Live::below(*first + 1),
+      ScopeKind::Iterator,
+      reservations,
+    ),
+    Stmt::Each(first, count, iter, body, _) => scope_suffix(
+      body,
+      live | reads(iter) | Live::below(*first + *count),
+      ScopeKind::Iterator,
+      reservations,
+    ),
+    Stmt::Locals(slots, body, ..) => scope_suffix(
+      body,
+      earlier | after.used | *slots,
+      ScopeKind::Arm,
+      reservations,
+    ),
+    Stmt::If(test, yes, no) => scope_if_arms(yes, no, live | test.reads(), after, reservations),
+    Stmt::ElseIf(arms, tail) => scope_ladder(arms, tail, live, reservations),
+    Stmt::While(setup, test, body, ..) => {
+      scope_while(setup, test, body, earlier, after, reservations)
+    }
+    Stmt::Repeat(body, test, _, base) => {
+      let inputs = test.reads() & !base.map_or(Live::EMPTY, Live::below);
+      scope_suffix(
+        body,
+        live | inputs,
+        ScopeKind::ConditionalLoop,
+        reservations,
+      );
+    }
+    _ => {}
+  }
+}
+
+fn scope_suffix(
+  body: &mut Vec<Stmt>,
+  outside: Live,
+  kind: ScopeKind,
+  reservations: ScopeReservations,
+) {
+  scope_initializers(body, outside, reservations);
+  let declarations = plan_declarations(body, outside, kind, reservations);
+  for (index, slots) in declarations.into_iter().rev() {
+    let suffix = body.split_off(index);
+    body.push(Stmt::locals(slots, suffix));
+  }
+}
+
+fn plan_declarations(
+  body: &[Stmt],
+  outside: Live,
+  kind: ScopeKind,
+  reservations: ScopeReservations,
+) -> Vec<(usize, Live)> {
+  let reserved = if kind == ScopeKind::Iterator {
+    Live::EMPTY
+  } else {
+    reservations.nil
+  };
+  let mut seen = outside;
+  body
+    .iter()
+    .enumerate()
+    .filter_map(|(index, statement)| {
+      let local = statement.local_initializer().filter(|slots| {
+        *slots & seen == Live::EMPTY
+          && (*slots & reserved == Live::EMPTY
+            || can_reuse_reserved_slots(statement, kind, reservations))
+          && (index == 0
+            || slots.count() == 1
+            || kind == ScopeKind::Arm
+            || *slots & reservations.copied_results == Live::EMPTY)
+      });
+      seen |= statement.free_registers();
+      local.map(|slots| (index, slots))
+    })
+    .collect()
+}
+
+fn can_reuse_reserved_slots(
+  statement: &Stmt,
+  kind: ScopeKind,
+  reservations: ScopeReservations,
+) -> bool {
+  let Stmt::Set(targets, values) = statement else {
+    return false;
+  };
+  match values.as_slice() {
+    [Nil] => {
+      (kind == ScopeKind::Arm
+        || (kind == ScopeKind::ConditionalLoop && reservations.keep_nil_declarations))
+        && (targets.len() > 1 || reservations.keep_nil_declarations)
+    }
+    // Direct results can declare locals at the call's temporary slots.
+    [Call(_, _, base) | Method(_, _, _, base)] => targets
+      .iter()
+      .enumerate()
+      .all(|(i, to)| matches!(to, Reg(r) if *r == *base + i)),
+    _ => false,
+  }
+}
+
+fn nil_initializers(body: &[Stmt]) -> Live {
+  if let [Stmt::If(_, yes, no)] = body {
+    return nil_initializers(yes) | nil_initializers(no);
+  }
+  body
+    .iter()
+    .filter_map(|statement| match statement {
+      Stmt::Set(_, values) if matches!(values.as_slice(), [Nil]) => statement.local_initializer(),
+      _ => None,
+    })
+    .fold(Live::EMPTY, |slots, initialized| slots | initialized)
+}
+
+fn scope_if_arms(
+  yes: &mut Vec<Stmt>,
+  no: &mut Vec<Stmt>,
+  outside: Live,
+  after: SuffixFacts,
+  reservations: ScopeReservations,
+) {
+  let yes_inputs = before(yes, Live::EMPTY, Live::EMPTY);
+  let no_inputs = before(no, Live::EMPTY, Live::EMPTY);
+  let yes_nil = nil_initializers(yes);
+  let no_nil = nil_initializers(no);
+  // The following nil declaration can reuse a temporary for an unused read.
+  let field_read_slots = |arm: &[Stmt], sibling: &[Stmt]| match arm {
+    [statement @ Stmt::Set(_, values)]
+      if sibling.is_empty() && matches!(values.as_slice(), [Field(..)]) =>
+    {
+      statement.local_initializer().unwrap_or(Live::EMPTY) & after.next_nil_group
+    }
+    _ => Live::EMPTY,
+  };
+  let yes_reuse = field_read_slots(yes, no) | after.later_nil;
+  let no_reuse = field_read_slots(no, yes) | after.later_nil;
+  scope_arm(yes, outside | no_inputs, no_nil, yes_reuse, reservations);
+  scope_arm(no, outside | yes_inputs, yes_nil, no_reuse, reservations);
+}
+
+fn scope_ladder(
+  arms: &mut [(Expr, Vec<Stmt>)],
+  tail: &mut Vec<Stmt>,
+  mut earlier: Live,
+  reservations: ScopeReservations,
+) {
+  let mut later = before(tail, Live::EMPTY, Live::EMPTY);
+  let mut siblings = Vec::with_capacity(arms.len());
+  let mut sibling_nil = nil_initializers(tail);
+  for (test, arm) in arms.iter().rev() {
+    siblings.push(later);
+    sibling_nil |= nil_initializers(arm);
+    later |= before(arm, Live::EMPTY, Live::EMPTY);
+    earlier |= test.reads();
+  }
+  for ((_, arm), later) in arms.iter_mut().zip(siblings.into_iter().rev()) {
+    let inputs = before(arm, Live::EMPTY, Live::EMPTY);
+    scope_arm(arm, earlier | later, sibling_nil, Live::EMPTY, reservations);
+    earlier |= inputs;
+  }
+  scope_arm(tail, earlier, sibling_nil, Live::EMPTY, reservations);
+}
+
+fn scope_arm(
+  body: &mut Vec<Stmt>,
+  outside: Live,
+  sibling_nil: Live,
+  reusable: Live,
+  reservations: ScopeReservations,
+) {
+  let sibling_only = sibling_nil & !nil_initializers(body);
+  let reservations = ScopeReservations {
+    nil: reservations.nil & !(sibling_only | reusable),
+    ..reservations
+  };
+  scope_suffix(body, outside, ScopeKind::Arm, reservations);
+}
+
+fn scope_while(
+  setup: &mut Vec<Stmt>,
+  test: &mut Expr,
+  body: &mut Vec<Stmt>,
+  earlier: Live,
+  after: SuffixFacts,
+  reservations: ScopeReservations,
+) {
+  let inputs = setup.iter().fold(test.reads(), |inputs, statement| {
+    inputs | statement.free_registers()
+  });
+  scope_suffix(
+    body,
+    earlier | after.live | inputs,
+    ScopeKind::ConditionalLoop,
+    reservations,
+  );
+  if let Some(slots) = setup.first().and_then(Stmt::local_initializer) {
+    if slots & (earlier | after.surviving_values | reservations.nil) == Live::EMPTY {
+      // The lexical loop block includes its initializer and break condition.
+      let mut iteration = std::mem::take(setup);
+      let stop = negate(std::mem::replace(test, Bool(true)));
+      iteration.push(Stmt::If(stop, vec![Stmt::Break], vec![]));
+      iteration.append(body);
+      body.push(Stmt::locals(slots, iteration));
+    }
+  }
+}
+
+pub(crate) fn count_scoped_nil(body: &[Stmt], counts: &mut [usize; 256]) {
+  for stmt in body {
+    match stmt {
+      Stmt::Locals(slots, scope, ..) => {
+        if let Some(init @ Stmt::Set(targets, values)) = scope.first() {
+          if matches!(values.as_slice(), [Nil]) && init.local_initializer() == Some(*slots) {
+            for target in targets {
+              if let Reg(reg) = target {
+                counts[*reg] += 1;
+              }
+            }
+          }
+        }
+        count_scoped_nil(scope, counts);
+      }
+      Stmt::If(_, yes, no) | Stmt::While(yes, _, no, ..) => {
+        count_scoped_nil(yes, counts);
+        count_scoped_nil(no, counts);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (_, arm) in arms {
+          count_scoped_nil(arm, counts);
+        }
+        count_scoped_nil(tail, counts);
+      }
+      Stmt::For(_, _, block, _) | Stmt::Each(_, _, _, block, _) | Stmt::Repeat(block, _, ..) => {
+        count_scoped_nil(block, counts);
+      }
+      _ => {}
+    }
+  }
+}
