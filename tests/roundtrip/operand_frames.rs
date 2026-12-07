@@ -1,15 +1,20 @@
 use super::{check_with_runner, compare_executable, run};
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use luadec::func::{Chunk, Function};
 use luadec::source::{render_source, solve_roundtrip, OptimizationLevel};
 use mlua::Lua;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "repeated_patterns.rs"]
+mod repeated;
 #[path = "operand_frame_replay.rs"]
 mod replay;
 
 const ASSIGNMENT_EXERCISE: &str = include_str!("../fixtures/assignment_operand_windows.lua");
 const BRANCH_EXERCISE: &str = include_str!("../fixtures/branch_operand_frames.lua");
+const REPEATED_EXERCISE: &str = include_str!("../fixtures/repeated_operand_patterns.lua");
+const REPEATED_DIFFERENCES: &str =
+  include_str!("../fixtures/repeated_operand_pattern_differences.txt");
 
 const TAIL_CALL: &str = "return notify(out, slot, key)";
 const EARLY_RETURN: &str = "if not active then return out, slot end\nreturn notify(out, slot, key)";
@@ -32,6 +37,14 @@ struct BytecodeTotals {
   fixtures: usize,
   plain: usize,
   solved: usize,
+}
+
+impl BytecodeTotals {
+  fn add(&mut self, other: Self) {
+    self.fixtures += other.fixtures;
+    self.plain += other.plain;
+    self.solved += other.solved;
+  }
 }
 
 fn executable_matches(original: &Function, rebuilt: &Function) -> bool {
@@ -107,6 +120,39 @@ fn check_fixtures(
     counts.fixtures, counts.plain, counts.solved
   );
   Ok(counts)
+}
+
+fn check_repeated_patterns() -> Result<BytecodeTotals> {
+  let mut known: BTreeSet<_> = REPEATED_DIFFERENCES
+    .lines()
+    .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    .collect();
+  let mut total = BytecodeTotals::default();
+  for family in repeated::families() {
+    let mut fixtures = Fixtures::new();
+    for (name, sample) in family.cases {
+      let checks = FixtureChecks {
+        known_solved_difference: known.remove(name.as_str()),
+        ..FixtureChecks::default()
+      };
+      ensure!(
+        fixtures.insert(sample, checks).is_none(),
+        "duplicate fixture in {}",
+        family.name
+      );
+    }
+    total.add(check_fixtures(
+      family.name,
+      fixtures,
+      REPEATED_EXERCISE,
+      run,
+    )?);
+  }
+  ensure!(
+    known.is_empty(),
+    "unknown repeated pattern fixtures {known:?}"
+  );
+  Ok(total)
 }
 
 fn assignment_sample(assignment: &str, lower_write: &str, continuation: &str) -> String {
@@ -285,29 +331,28 @@ fn branch_fixtures() -> Fixtures {
 
 #[test]
 fn generated_operand_frames_check_runtime_and_bytecode() -> Result<()> {
-  let assignments = check_fixtures(
+  let mut totals = check_fixtures(
     "Assignment operand windows",
     assignment_fixtures(),
     ASSIGNMENT_EXERCISE,
     run,
   )?;
-  let branches = check_fixtures(
+  totals.add(check_fixtures(
     "Branch operand frames",
     branch_fixtures(),
     BRANCH_EXERCISE,
     run,
-  )?;
-  let replay = check_fixtures(
+  )?);
+  totals.add(check_fixtures(
     "Operand frame replay",
     replay::fixtures()?,
     replay::EXERCISE,
     replay::run,
-  )?;
+  )?);
+  totals.add(check_repeated_patterns()?);
   println!(
-    "Combined operand suite checked {} fixtures with {} exact at -O0 and {} exact with --solve.",
-    assignments.fixtures + branches.fixtures + replay.fixtures,
-    assignments.plain + branches.plain + replay.plain,
-    assignments.solved + branches.solved + replay.solved
+    "Combined fixture suite checked {} fixtures with {} exact at -O0 and {} exact with --solve.",
+    totals.fixtures, totals.plain, totals.solved
   );
   Ok(())
 }

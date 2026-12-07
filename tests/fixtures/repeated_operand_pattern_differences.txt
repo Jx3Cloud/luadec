@@ -1,0 +1,10 @@
+# Known bytecode differences with the bundled Lua 5.1 solver. Runtime checks also cover these fixtures.
+exit/for/compound
+exit/repeat/compound
+exit/while/compound
+reference/field/fresh/direct
+reference/field/fresh/staged
+reference/global/fresh/direct
+reference/global/fresh/staged
+reference/upvalue/fresh/direct
+reference/upvalue/fresh/staged
