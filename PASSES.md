@@ -42,6 +42,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Tested call result | Follow comparison operand loads back to a copy into a local. Match that copy and any higher result stores with the fixed result window of the call. | [AnalyzeTestedCallLocal](src/ir/guards.rs#L13) |
 | Entry nil reservations | Tests or in-place parameter setup can precede the first allocation above the inputs. Its register base reveals the implicit locals already reserved at entry. | [AnalyzeEntryNilAfterPrefix](src/ir/prototype/reservations.rs#L16) |
 | Nil and copied-result reservations | Enclosing slots reserved by entry locals or nil clears, and temporary groups fed by fixed call or vararg results. Used during declaration recovery. | [AnalyzeNilReservations](src/ir/prototype/reservations.rs#L176) |
+| Nil expression operands | Recognize `LOADNIL` ranges consumed by expressions, including call arguments before inline callbacks. Follow decoded closure boundaries and check captures and live registers before releasing the slots. | [AnalyzeNilOperands](src/ir/prototype/reservations/nil_operands.rs) |
 
 ## Lifting transforms
 
@@ -91,6 +92,7 @@ Large blocks are simplified in bounded windows. Once constructor folding reduces
 | Terminal return folding | At `-O3`, fold eligible single-result return arms into one lazy expression when it yields the same selected value. | [PlanTerminalReturn](src/simplify/choices.rs#L216) |
 | Implicit nil propagation | Replace reads of still-fresh non-argument registers in assignments or returns with `nil`, including an upvalue write with no preceding `LOADNIL`. | [PropagateInitialNil](src/simplify.rs#L49) |
 | Lexical initializer recovery | Turn first writes to private registers into local declarations, using nil and result reservations to protect enclosing slots. | [RecoverDeclarations](src/ir/prototype/reservations.rs#L265) |
+| Branch-local nil reservations | Let an earlier branch reuse a slot when the later nil initializer belongs to another arm and its value stays private across the join. | [Initializer suffix facts](src/simplify/initializers.rs) |
 | Entry local scope exit | End an entry binding before a later call or iterator reuses its slot and the remaining statements have no free references in that register range. | [PlanEntryScopeExits](src/ir/prototype/reservations.rs#L92) |
 | Scope exit before operand reuse | Keep an initializer and its users together until a later operand frame reuses the slot. Track each successive binding using the same registers, including call results that occupy several slots. | [PlanFrameScopes](src/simplify/frame_scopes.rs#L16) · [RecoverFrameScopes](src/simplify/frame_scopes.rs#L11) |
 | Redundant close removal | Prune close markers whose effects are already accounted for by the recovered scopes and cells. | [Close cleanup](src/simplify/scopes.rs#L1336) |

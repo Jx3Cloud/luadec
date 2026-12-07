@@ -7,6 +7,10 @@ use crate::registers::{range, slot, Registers};
 use crate::simplify::{count_scoped_nil, scope_initializers, ScopeReservations};
 use crate::source::OptimizationLevel;
 
+mod nil_operands;
+
+use nil_operands::AnalyzeNilOperands;
+
 pub(super) struct NilReservations {
   implicit: Registers,
   explicit: Registers,
@@ -220,7 +224,7 @@ impl Analyze<&[Stmt]> for AnalyzeNilReservations<'_, '_> {
       match instruction.operation {
         Operation::Clear { first, last } => {
           if lift.assignment_nils.contains(&pc)
-            || lift.nil_expression_operands(pc, first, last)
+            || AnalyzeNilOperands.analyze((lift, pc, first..=last))
             || nil_passed_to_consumer(lift, instruction.end, first, last)
           {
             continue;
@@ -274,6 +278,7 @@ impl Transform<(&mut Vec<Stmt>, NilReservations)> for RecoverDeclarations<'_, '_
     let Self { lift, outer } = *self;
     let reserved = nil.implicit | nil.explicit;
     let reservations = ScopeReservations {
+      entry: nil.implicit,
       nil: reserved,
       copied_results: copied_result_windows(lift, reserved),
       captured: lift.all_captures,

@@ -10,6 +10,7 @@ use Expr::*;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ScopeReservations {
+  pub entry: Live,
   pub nil: Live,
   pub copied_results: Live,
   pub captured: Live,
@@ -30,23 +31,24 @@ struct SuffixFacts {
   live: Live,
   next_nil_group: Live,
   later_nil: Live,
+  later_branch_nil: Live,
 }
 
 impl SuffixFacts {
-  fn analyze(body: &[Stmt]) -> Vec<Self> {
+  fn analyze(body: &[Stmt], branch_nil_slots: Live) -> Vec<Self> {
     let mut facts = Self::default();
     body
       .iter()
       .rev()
       .map(|statement| {
         let after = facts;
-        facts.include(statement);
+        facts.include(statement, branch_nil_slots);
         after
       })
       .collect()
   }
 
-  fn include(&mut self, statement: &Stmt) {
+  fn include(&mut self, statement: &Stmt, branch_nil_slots: Live) {
     let initializer = statement.local_initializer().unwrap_or(Live::EMPTY);
     let nil = match statement {
       Stmt::Set(_, values) if matches!(values.as_slice(), [Nil]) => initializer,
@@ -64,6 +66,8 @@ impl SuffixFacts {
       _ => used,
     };
     self.later_nil = (self.later_nil & !incoming_reads) | nil;
+    self.later_branch_nil = (self.later_branch_nil & !incoming_reads)
+      | branch_nil_declarations(statement, branch_nil_slots & !(incoming_reads | self.live));
     self.surviving_values = (self.surviving_values | used) & !initializer;
     self.live = live_in(statement, self.live, Live::EMPTY);
   }
@@ -75,7 +79,7 @@ pub(crate) fn scope_initializers(
   reservations: ScopeReservations,
 ) {
   let occupied = earlier | reservations.captured;
-  let suffix = SuffixFacts::analyze(body);
+  let suffix = SuffixFacts::analyze(body, reservations.nil & !reservations.entry);
   for (statement, after) in body.iter_mut().zip(suffix.into_iter().rev()) {
     scope_statement(statement, earlier, after, reservations);
     // A declaration inside a nested block releases its slot when it ends.
@@ -217,6 +221,37 @@ fn nil_initializers(body: &[Stmt]) -> Live {
     .fold(Live::EMPTY, |slots, initialized| slots | initialized)
 }
 
+fn branch_nil_declarations(statement: &Stmt, slots: Live) -> Live {
+  if slots == Live::EMPTY {
+    return Live::EMPTY;
+  }
+  match statement {
+    Stmt::If(_, yes, no) => first_arm_nils(yes, slots) | first_arm_nils(no, slots),
+    Stmt::ElseIf(arms, tail) => arms
+      .iter()
+      .fold(first_arm_nils(tail, slots), |found, (_, arm)| {
+        found | first_arm_nils(arm, slots)
+      }),
+    _ => Live::EMPTY,
+  }
+}
+
+fn first_arm_nils(body: &[Stmt], slots: Live) -> Live {
+  let mut live = Live::EMPTY;
+  let mut declarations = Live::EMPTY;
+  for statement in body.iter().rev() {
+    let introduced = match statement {
+      Stmt::Set(_, values) if matches!(values.as_slice(), [Nil]) => {
+        statement.local_initializer().unwrap_or(Live::EMPTY)
+      }
+      _ => branch_nil_declarations(statement, slots & !live),
+    };
+    declarations = (declarations & !statement.free_registers()) | (introduced & slots);
+    live = live_in(statement, live, Live::EMPTY);
+  }
+  declarations
+}
+
 fn scope_if_arms(
   yes: &mut Vec<Stmt>,
   no: &mut Vec<Stmt>,
@@ -237,8 +272,11 @@ fn scope_if_arms(
     }
     _ => Live::EMPTY,
   };
-  let yes_reuse = field_read_slots(yes, no) | after.later_nil;
-  let no_reuse = field_read_slots(no, yes) | after.later_nil;
+  // A later branch can initialize a fresh nil in a slot used by this
+  // arm when its value is private to that branch and dead at the join.
+  let reusable = after.later_nil | after.later_branch_nil;
+  let yes_reuse = field_read_slots(yes, no) | reusable;
+  let no_reuse = field_read_slots(no, yes) | reusable;
   scope_arm(yes, outside | no_inputs, no_nil, yes_reuse, reservations);
   scope_arm(no, outside | yes_inputs, yes_nil, no_reuse, reservations);
 }

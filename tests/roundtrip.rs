@@ -166,6 +166,113 @@ fn recovers_while_branches_that_jump_back_to_the_same_test() -> Result<()> {
 }
 
 #[test]
+fn nil_call_arguments_before_a_callback_do_not_reserve_branch_locals() -> Result<()> {
+  let exercise = r#"
+    local mobile, ready
+    local trace = {}
+    function Mobile() return mobile end
+    function Ready() return ready end
+    function ReadKey(fallback)
+      if fallback then return 'alt', 'shift', 'ctrl', 'K' end
+      return '', '', '', ''
+    end
+    function FormatKey(a, b, c, d) if d ~= '' then return a .. b .. c .. d end end
+    function Write(label) trace[#trace + 1] = label end
+    function Close(reason) trace[#trace + 1] = reason end
+    Frame = {}
+    function Show(...)
+      assert(select('#', ...) == 5)
+      local frame, mode, first, second, callback = ...
+      assert(frame == Frame and mode == 1 and first == nil and second == nil)
+      callback()
+    end
+    for _, flags in ipairs({{false, false}, {false, true}, {true, true}}) do
+      mobile, ready = flags[1], flags[2]
+      PublishLabel()
+    end
+    return table.concat(trace, ',')
+  "#;
+  for callback in ["Close('done')", "Close(reason)"] {
+    let sample = format!(
+      r#"
+        local reason = 'done'
+        function PublishLabel()
+          if not Mobile() then
+            local a, b, c, d = ReadKey()
+            local label = FormatKey(a, b, c, d) or ""
+            if label == "" then
+              a, b, c, d = ReadKey(2)
+              label = FormatKey(a, b, c, d) or ""
+            end
+            Write(label)
+          end
+          if Ready() then
+            Show(Frame, 1, nil, nil, function() {callback} end)
+          end
+        end
+      "#
+    );
+    check_executable_roundtrip(&sample)?;
+    check(&sample, exercise, &["nil, nil, function()"])?;
+  }
+  Ok(())
+}
+
+#[test]
+fn sibling_branches_reuse_a_slot_with_a_private_nil_initializer() -> Result<()> {
+  let sample = r#"
+    function Apply(actor, result)
+      local character = actor.Select()
+      local target = ChooseTarget(character)
+      if result == Status.Success then
+        Log(character)
+        if actor.HasA() then
+          local first = actor.GetA()
+          local count = first.n
+          for index = 1, count do
+            Emit(character, index)
+          end
+          EmitCount(count)
+        end
+        if actor.HasB() then
+          local second = actor.GetB()
+          if second then
+            local source
+            source = second.id
+            if source then
+              Use(target, second.id)
+            end
+          end
+        end
+      end
+      return result
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function record(...) trace[#trace + 1] = table.concat({...}, ':') end
+    Status = {Success = 11}
+    ChooseTarget = function(character) return character .. '!' end
+    Log, Emit, EmitCount, Use = record, record, record, record
+    local hasA, hasB, id
+    local actor = {
+      Select = function() return 'character' end,
+      HasA = function() return hasA end,
+      GetA = function() return {n = 2} end,
+      HasB = function() return hasB end,
+      GetB = function() return id and {id = id} or nil end,
+    }
+    for _, args in ipairs({{true, true, 6, 11}, {false, true, nil, 11}, {true, false, 6, 5}}) do
+      hasA, hasB, id = args[1], args[2], args[3]
+      record(Apply(actor, args[4]))
+    end
+    return table.concat(trace, ',')
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
 fn retains_a_while_latch_after_a_threaded_break() -> Result<()> {
   let sample = r#"
     function Scan(active, limit, note)

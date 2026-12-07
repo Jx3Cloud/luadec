@@ -1,0 +1,148 @@
+//! Distinguish nil expression operands from lexical register reservations.
+
+use crate::bytecode::{Arity, BlockInstruction, Exit, Operation, Values};
+use crate::ir::{Capture, Lift};
+use crate::pass::Analyze;
+use crate::registers::{range, Registers};
+use std::ops::RangeInclusive;
+
+pub(super) struct AnalyzeNilOperands;
+
+impl Analyze<(&Lift<'_>, usize, RangeInclusive<usize>)> for AnalyzeNilOperands {
+  type Facts = bool;
+
+  fn analyze(&self, (lift, clear, regs): (&Lift<'_>, usize, RangeInclusive<usize>)) -> bool {
+    let (first, last) = regs.into_inner();
+    if first == last && short_circuit_nil(lift, clear, first) {
+      return true;
+    }
+    let slots = range(first, last + 1);
+    let next = operand_setup_end(lift, clear + 1, last, slots);
+    leading_return_nils(lift, clear + 1, next, first, last)
+      || call_nil_arguments(lift, clear, next, first, last, slots)
+      || first == last && parallel_assignment_nil(lift, clear, first)
+  }
+}
+
+fn short_circuit_nil(lift: &Lift<'_>, clear: usize, slot: usize) -> bool {
+  clear >= 2
+    && matches!(lift.ins(clear - 2), Some((26, test, _, 1, _)) if test == slot)
+    && matches!(lift.ins(clear - 1), Some((22, ..)))
+    && lift.target(clear - 1) == Some(clear + 1)
+}
+
+fn operand_setup_end(lift: &Lift<'_>, start: usize, last: usize, slots: Registers) -> usize {
+  let mut pc = start;
+  while let Ok(instruction) = lift.graph.lift(pc) {
+    let above_arguments = match instruction.operation {
+      Operation::Load { destination, .. } => destination > last,
+      Operation::Closure {
+        target, bindings, ..
+      } => {
+        // A callback may have embedded capture words. A capture of a
+        // cleared slot makes that slot a binding rather than an argument.
+        target > last
+          && bindings.iter().all(|binding| match binding {
+            Ok(Capture::Local(reg)) => !slots.contains(reg),
+            Ok(Capture::Up(_)) => true,
+            Err(_) => false,
+          })
+      }
+      _ => false,
+    };
+    if !above_arguments || instruction.exit != Exit::Next {
+      break;
+    }
+    pc = instruction.end;
+  }
+  pc
+}
+
+fn leading_return_nils(
+  lift: &Lift<'_>,
+  start: usize,
+  end: usize,
+  first: usize,
+  last: usize,
+) -> bool {
+  // A leading nil can share the return range with literals above it.
+  last >= first
+    && end > start
+    && matches!(lift.ins(end), Some((30, base, count, ..))
+      if base == first && count == last - first + end - start + 2)
+    && (start..end).enumerate().all(|(offset, pc)| {
+      matches!(lift.ins(pc), Some((1, dst, ..) | (2, dst, 0..=1, 0, _))
+        if dst == last + 1 + offset)
+    })
+}
+
+fn call_nil_arguments(
+  lift: &Lift<'_>,
+  clear: usize,
+  end: usize,
+  first: usize,
+  last: usize,
+  slots: Registers,
+) -> bool {
+  let Some(call) = call_consumer(lift, clear + 1, end, first, last) else {
+    return false;
+  };
+  let overwritten = match call.operation {
+    Operation::Call {
+      callee,
+      results: Arity::Fixed(count),
+      ..
+    } => range(callee, callee + count),
+    _ => Registers::EMPTY,
+  };
+  slots & lift.captured_at(clear) == Registers::EMPTY
+    && lift.live_subset(call.end, slots & !overwritten) == Registers::EMPTY
+}
+
+fn call_consumer<'code>(
+  lift: &Lift<'code>,
+  start: usize,
+  end: usize,
+  first: usize,
+  last: usize,
+) -> Option<BlockInstruction<'code>> {
+  let call = lift.graph.lift(end).ok()?;
+  match call.operation {
+    Operation::Call { arguments, .. } | Operation::TailCall { arguments, .. }
+      if matches!(arguments.count, Arity::Fixed(count)
+        if arguments.first <= first && last < arguments.first + count) =>
+    {
+      Some(call)
+    }
+    // The higher arguments can end in one call whose results are open.
+    Operation::Call {
+      callee,
+      arguments: Values {
+        count: Arity::Fixed(_),
+        ..
+      },
+      results: Arity::Open,
+    } if callee == last + 1
+      && matches!(lift.ins(start), Some((0 | 4 | 5 | 6 | 11, dst, ..)) if dst == callee) =>
+    {
+      let outer = lift.graph.lift(call.end).ok()?;
+      matches!(outer.operation, Operation::Call { callee, arguments, .. }
+        | Operation::TailCall { callee, arguments }
+        if callee < first && arguments.count == Arity::Open)
+      .then_some(outer)
+    }
+    _ => None,
+  }
+}
+
+fn parallel_assignment_nil(lift: &Lift<'_>, pc: usize, first: usize) -> bool {
+  // The nil stays in a temporary until the second lookup is assigned.
+  matches!(
+    (lift.ins(pc + 1), lift.ins(pc + 2), lift.ins(pc + 3)),
+    (Some((6, scratch, table, key, _)), Some((6, lookup, base, index, _)),
+      Some((0, clear, source, ..)))
+      if scratch == first + 1 && base == scratch && source == first
+        && clear < first && lookup < first && clear != lookup
+        && table != first && key != first && index != first
+  )
+}
