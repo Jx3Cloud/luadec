@@ -1,11 +1,13 @@
 //! Find reuse of a completed operand window along its continuing paths.
 
-use super::{AnalyzeArithmeticOperandFrame, AnalyzeNumericIteratorFrame};
+use super::{
+  AnalyzeArithmeticOperandFrame, AnalyzeNumericIteratorFrame, AnalyzeOperandFramePaths,
+  FramePathStep,
+};
 use crate::bytecode::{Arity, Exit, Operation, Values};
 use crate::ir::Lift;
 use crate::pass::Analyze;
-use crate::registers::Registers;
-use std::collections::BTreeSet;
+use crate::registers::{slot, Registers};
 
 pub(in crate::ir) struct AnalyzeReusedOperandFrame {
   pub base: usize,
@@ -23,33 +25,25 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeReusedOperandFrame {
       return false;
     }
 
-    let mut pending = BTreeSet::from([start]);
-    let mut reused = false;
-    for _ in 0..64 {
-      let Some(pc) = pending.pop_first() else {
-        return reused;
-      };
+    let entries = [start];
+    AnalyzeOperandFramePaths.analyze((lift, entries.as_slice(), |pc| {
       if pc >= self.end {
-        return false;
+        return None;
       }
-      let Ok(step) = lift.graph.lift(pc) else {
-        return false;
-      };
-      let Some(instruction) = lift.graph.at(pc) else {
-        return false;
-      };
-      let flow = instruction.flow;
-      let edges = flow.successors.into_iter().flatten();
+      let step = lift.graph.lift(pc).ok()?;
+      let flow = lift.graph.at(pc)?.flow;
       if flow.reads & window != Registers::EMPTY {
-        return false;
+        return None;
       }
 
-      if edges
-        .clone()
+      if flow
+        .successors
+        .into_iter()
+        .flatten()
         .any(|(_, writes)| writes & window != Registers::EMPTY)
       {
         if step.exit != Exit::Next {
-          return false;
+          return None;
         }
         // A write to the window needs evidence of allocation. A dead
         // result may still belong to a local whose slot stays reserved.
@@ -59,11 +53,9 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeReusedOperandFrame {
           .or_else(|| lift.closure_frame_base(pc, self.end))
           .or_else(|| AnalyzeArithmeticOperandFrame { end: self.end }.analyze((lift, pc)))
           .or_else(|| AnalyzeNumericIteratorFrame { end: self.end }.analyze((lift, pc)));
-        if base != Some(self.base) {
-          return false;
-        }
-        reused = true;
-        continue;
+        return base
+          .filter(|&base| base == self.base)
+          .map(FramePathStep::Allocate);
       }
 
       // These operations use the VM stack beyond their explicit writes.
@@ -75,14 +67,13 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeReusedOperandFrame {
             count: Arity::Open,
             ..
           })
-      ) || edges.clone().any(|(next, _)| next <= pc)
-      {
-        return false;
+      ) {
+        return None;
       }
       // A path that terminates with no reads from the window supplies no
       // evidence, but it does not prevent another path from proving reuse.
-      pending.extend(edges.map(|(next, _)| next));
-    }
-    false
+      Some(FramePathStep::Follow)
+    }))
+      == Some(slot(self.base))
   }
 }

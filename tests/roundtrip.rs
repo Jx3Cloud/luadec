@@ -17583,6 +17583,72 @@ fn recovers_parallel_field_results_across_lower_register_writes() -> Result<()> 
 }
 
 #[test]
+fn recovers_assignment_windows_with_saved_keys_and_direct_results() -> Result<()> {
+  let sample = r#"
+    function Indexed(make, read, input, notify, active, ...)
+      local out = make()
+      local key, slot = 1, 4
+      out[key], key = read(input)
+      slot = input.replacement
+      if not active then return out, slot end
+      return notify(out, slot, key)
+    end
+
+    function Direct(make, read, input, notify, active, ...)
+      local out = make()
+      local key, slot = 1, 4
+      out.first, slot = input.first, input.preferred or input.fallback
+      slot = input.replacement
+      if active and key then notify(out, slot, key) end
+      return out, slot, key
+    end
+  "#;
+  check_solved_roundtrip(
+    sample,
+    r#"
+      for _, active in ipairs({false, true}) do
+        for _, preferred in ipairs({false, 8}) do
+          local trace = {}
+          local function record(event) trace[#trace + 1] = event end
+          local function make()
+            return setmetatable({}, {__newindex = function(out, key, value)
+              record('store ' .. key .. '=' .. value)
+              rawset(out, key, value)
+            end})
+          end
+          local values = {first = 17, preferred = preferred, fallback = 9, replacement = 6}
+          local input = setmetatable({}, {__index = function(_, key)
+            record(key)
+            return values[key]
+          end})
+          local function read(value)
+            assert(value == input)
+            record('read')
+            return 17, 2, 'unused'
+          end
+          local function notify(out, slot, key)
+            record('notify')
+            return out, slot, key
+          end
+          local indexed, slot, key = Indexed(make, read, input, notify, active)
+          assert(indexed[1] == 17 and indexed[2] == nil and slot == 6)
+          assert(key == (active and 2 or nil))
+          local notification = active and ',notify' or ''
+          assert(table.concat(trace, ',') == 'read,store 1=17,replacement' .. notification)
+          trace = {}
+          local direct, slot, key = Direct(make, read, input, notify, active)
+          assert(direct.first == 17 and slot == 6 and key == 1)
+          local fallback = preferred and '' or ',fallback'
+          assert(table.concat(trace, ',') ==
+            'first,preferred' .. fallback .. ',store first=17,replacement' .. notification)
+        end
+      end
+      return 'checked'
+    "#,
+  )
+}
+
+#[test]
 fn recovers_parallel_assignments_from_copied_call_results() -> Result<()> {
   let sample = r#"
     local last

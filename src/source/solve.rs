@@ -1,6 +1,6 @@
 use super::OptimizationLevel;
 use crate::func::{Chunk, Function, Layout};
-use crate::ir::{LiftAlternatives, LiftOptions, Node};
+use crate::ir::{AssignmentWindowRecovery, LiftAlternatives, LiftOptions, Node};
 use crate::render::{write_node, RenderSelection, RenderSite};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet};
@@ -97,7 +97,8 @@ pub fn solve_roundtrip(
     lifted_sources: HashSet::new(),
   };
   search.run(initial.sites)?;
-  search.try_assignment_path_reuse()?;
+  search.try_assignment_windows(AssignmentWindowRecovery::StagedResults)?;
+  search.try_assignment_windows(AssignmentWindowRecovery::PreparedOperands)?;
   Ok(search.result)
 }
 
@@ -368,13 +369,13 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
     Ok(())
   }
 
-  fn try_assignment_path_reuse(&mut self) -> Result<()> {
+  fn try_assignment_windows(&mut self, recovery: AssignmentWindowRecovery) -> Result<()> {
     if self.differences.is_empty() || !self.can_compile() {
       return Ok(());
     }
     // Keep the verified prototypes and try the broader frame analysis
     // only in the prototypes the existing layout search could not solve.
-    let choices = self.alternative_lift(|options| options.assignment_path_reuse = true);
+    let choices = self.alternative_lift(|options| options.assignment_windows = recovery);
     let alternate = self.lift(&choices);
     let selected = self
       .selected
@@ -382,7 +383,11 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
       .filter(|site| !self.differences.contains(site.prototype()))
       .cloned()
       .collect();
-    self.try_composed_layout(&alternate, selected)?;
+    if let Some(selected) = self.try_composed_layout(&alternate, selected)? {
+      self.root = alternate;
+      self.lift_options = choices;
+      self.selected = selected;
+    }
     Ok(())
   }
 

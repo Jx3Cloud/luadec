@@ -3,7 +3,7 @@
 use crate::bytecode::{Exit, Operand, Operation, RegisterValue, Store};
 use crate::ir::Lift;
 use crate::pass::Analyze;
-use crate::registers::Registers;
+use crate::registers::{slot, Registers};
 use std::ops::RangeInclusive;
 
 pub(in crate::ir) struct AnalyzeStoreRun {
@@ -50,13 +50,16 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeStoreRun {
           }
         );
       }
-      if let Some(source) = staged_source(step.operation).filter(|source| {
-        step.pc == staged_end
-          && stores
-            .staged_sources
-            .as_ref()
-            .is_none_or(|range| source + 1 == *range.start())
-      }) {
+      if let Some(source) = staged_store(step.operation)
+        .map(|store| store.source)
+        .filter(|source| {
+          step.pc == staged_end
+            && stores
+              .staged_sources
+              .as_ref()
+              .is_none_or(|range| source + 1 == *range.start())
+        })
+      {
         let highest = stores
           .staged_sources
           .as_ref()
@@ -74,18 +77,35 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeStoreRun {
   }
 }
 
-pub(in crate::ir) fn staged_source(operation: Operation<'_>) -> Option<usize> {
-  match operation {
+pub(in crate::ir) struct StagedStore {
+  pub source: usize,
+  pub target_reads: Registers,
+}
+
+pub(in crate::ir) fn staged_store(operation: Operation<'_>) -> Option<StagedStore> {
+  let (source, target_reads) = match operation {
     Operation::Load {
       destination,
       value: RegisterValue::Copy(source),
-    } if destination < source => Some(source),
-    Operation::Store(Store::Global { source, .. } | Store::Upvalue { source, .. }) => Some(source),
+    } if destination < source => (source, Registers::EMPTY),
+    Operation::Store(Store::Global { source, .. } | Store::Upvalue { source, .. }) => {
+      (source, Registers::EMPTY)
+    }
     Operation::Store(Store::Field {
       table,
       key,
       value: Operand::Register(source),
-    }) if table < source && !matches!(key, Operand::Register(key) if key >= source) => Some(source),
-    _ => None,
-  }
+    }) if table < source && !matches!(key, Operand::Register(key) if key >= source) => {
+      let key = match key {
+        Operand::Register(key) => slot(key),
+        Operand::Constant(_) => Registers::EMPTY,
+      };
+      (source, slot(table) | key)
+    }
+    _ => return None,
+  };
+  Some(StagedStore {
+    source,
+    target_reads,
+  })
 }

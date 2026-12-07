@@ -1,7 +1,7 @@
 //! Lift a function and its children, then recover lexical scope and entry locals.
 
 use super::lowering::{FunctionOutput, LowerFunction};
-use super::{closed_slots, global_name, names, Expr, Lift, Node, Stmt};
+use super::{closed_slots, global_name, names, AssignmentWindowRecovery, Expr, Lift, Node, Stmt};
 use crate::bytecode::{fields, Arity, InstructionGraph, Operation, RegisterValue, Store, Values};
 use crate::func::Function;
 use crate::pass::{Analyze, Transform};
@@ -21,7 +21,7 @@ pub(crate) struct LiftOptions {
   pub terminal_assignments: bool,
   pub capture_scopes: bool,
   pub register_lifetimes: bool,
-  pub assignment_path_reuse: bool,
+  pub assignment_windows: AssignmentWindowRecovery,
 }
 
 impl<'a> Node<'a> {
@@ -56,7 +56,9 @@ impl<'a> Node<'a> {
       .copied()
       .unwrap_or_default();
     let mut lift = Lift::new(f, optimization);
-    lift.assignment_path_reuse |= options.assignment_path_reuse;
+    if options.assignment_windows != AssignmentWindowRecovery::Disabled {
+      lift.assignment_windows = options.assignment_windows;
+    }
     let mut has_explicit_close = false;
     for (pc, _) in lift.graph.iter() {
       if let Ok(instruction) = lift.graph.lift(pc) {

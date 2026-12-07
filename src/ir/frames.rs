@@ -2,6 +2,7 @@
 
 mod branch;
 mod initializers;
+mod paths;
 mod reuse;
 mod stores;
 
@@ -15,10 +16,10 @@ use branch::AnalyzeNilBranchFrame;
 pub(super) use initializers::{
   AnalyzeAdjacentValueFrames, AnalyzeConditionOperandFrame, AnalyzeReassignedInitializerFrame,
 };
+use paths::{AnalyzeOperandFramePaths, FramePathStep};
 pub(super) use reuse::AnalyzeReusedOperandFrame;
-use std::collections::BTreeSet;
 use std::ops::Range;
-pub(super) use stores::{staged_source, AnalyzeStoreRun};
+pub(super) use stores::{staged_store, AnalyzeStoreRun};
 
 pub(super) struct AnalyzeFrameFrontier {
   pub reserved: usize,
@@ -441,47 +442,43 @@ fn first_frame(
     .as_ref()
     .map_or(minimum_base.saturating_sub(1), |guard| guard.writes_below);
   let higher = !Registers::below(minimum_base);
-  let mut pending: BTreeSet<_> = entries.iter().copied().collect();
-  let mut lowest: Option<usize> = None;
-  for _ in 0..64 {
-    let Some(pc) = pending.pop_first() else {
-      return lowest;
-    };
+  let bases = AnalyzeOperandFramePaths.analyze((lift, entries, |pc| {
     if pc >= end {
       // Lowering already identifies the destinations that end this
       // region. Read liveness at the actual destination of a threaded
       // jump, which can skip over a sibling arm and its scratch writes.
-      if guard.as_ref().is_some_and(|guard| {
-        guard.bounds.map_or(pc, |bounds| bounds.target(pc)) == end
-          && lift.graph.at(pc).is_some()
-          && (lift.live_at(pc) | lift.captured_at(pc)) & higher == Registers::EMPTY
-      }) {
-        continue;
-      }
-      return None;
+      return guard
+        .as_ref()
+        .filter(|guard| {
+          guard.bounds.map_or(pc, |bounds| bounds.target(pc)) == end
+            && lift.graph.at(pc).is_some()
+            && (lift.live_at(pc) | lift.captured_at(pc)) & higher == Registers::EMPTY
+        })
+        .map(|_| FramePathStep::Exit);
     }
     let instruction = lift.graph.lift(pc).ok()?;
     let flow = lift.graph.at(pc)?.flow;
     match (instruction.operation, instruction.exit) {
       (Operation::Return(values), _)
         if matches!(values.count, Arity::Fixed(0 | 1))
-          && flow.reads & higher == Registers::EMPTY => {}
-      (Operation::Jump, Exit::Jump(target)) if target > pc => {
-        pending.insert(target);
+          && flow.reads & higher == Registers::EMPTY =>
+      {
+        Some(FramePathStep::Exit)
       }
-      (Operation::Test(_), Exit::Branch { taken, skipped })
+      (Operation::Jump, Exit::Jump(target)) if target > pc => Some(FramePathStep::Follow),
+      (Operation::Test(_), Exit::Branch { taken, .. })
         if flow.reads & higher == Registers::EMPTY
           && matches!(lift.graph.lift(taken).ok()?.operation, Operation::Jump) =>
       {
-        pending.extend([taken, skipped]);
+        Some(FramePathStep::Follow)
       }
       (Operation::Store(_), Exit::Next) if flow.reads & higher == Registers::EMPTY => {
-        pending.insert(instruction.end);
+        Some(FramePathStep::Follow)
       }
       (Operation::Load { destination, .. }, Exit::Next)
         if destination < writes_below && flow.reads & higher == Registers::EMPTY =>
       {
-        pending.insert(instruction.end);
+        Some(FramePathStep::Follow)
       }
       _ => {
         let base = lift
@@ -501,14 +498,11 @@ fn first_frame(
             (guard.is_some() && lift.live_at(pc) & higher == Registers::EMPTY)
               .then_some(destination)
           })?;
-        if base < minimum_base {
-          return None;
-        }
-        lowest = Some(lowest.map_or(base, |prior| prior.min(base)));
+        (base >= minimum_base).then_some(FramePathStep::Allocate(base))
       }
     }
-  }
-  None
+  }))?;
+  bases.iter().next()
 }
 
 struct AnalyzeArithmeticOperandFrame {

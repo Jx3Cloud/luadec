@@ -1,7 +1,9 @@
 //! Recover assignment windows from their operand origins and register uses.
 mod order;
+mod window;
 
 pub(super) use order::AnalyzeStoredValueOrder;
+pub(crate) use window::AssignmentWindowRecovery;
 
 use super::origins::{OperandGroup, StatementOrigins};
 use super::{regs, Expr, Lift, OptimizationLevel, Stmt};
@@ -10,10 +12,9 @@ use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{range, Registers};
 use std::ops::RangeInclusive;
 
-use super::frames::{
-  staged_source, AnalyzeNumericIteratorFrame, AnalyzeReusedOperandFrame, AnalyzeStoreRun,
-};
+use super::frames::{AnalyzeNumericIteratorFrame, AnalyzeStoreRun};
 use order::AnalyzeParallelNameOrder;
+use window::{AnalyzeAssignmentOperandWindow, PlanAssignmentOperandWindow};
 
 pub(super) struct LiftNilAssignment<'lift, 'code> {
   pub lift: &'lift Lift<'code>,
@@ -148,12 +149,11 @@ impl Lift<'_> {
       .plan((body, origins))
     };
     let rewrite = frame.and_then(&plan).or_else(|| {
-      let (frame, stores) = analysis.frame_reused_across_paths(next)?;
-      let rewrite = plan(frame)?;
-      // The continuation establishes allocation, while the preceding
-      // store run establishes which destinations belong to the group.
-      matches!(&rewrite.statement, Stmt::Set(targets, _) if targets.len() == stores)
-        .then_some(rewrite)
+      if self.assignment_windows == AssignmentWindowRecovery::Disabled {
+        return None;
+      }
+      let window = AnalyzeAssignmentOperandWindow.analyze((&*self, pc, next))?;
+      PlanAssignmentOperandWindow { lift: self, end }.plan((body, origins, window))
     });
     if let Some(rewrite) = rewrite {
       ApplyParallelAssignment.apply((self, rewrite, body, origins));
@@ -213,34 +213,6 @@ impl Analyze<usize> for AnalyzeAssignmentFrame<'_, '_> {
       base,
       reused: false,
     })
-  }
-}
-
-impl AnalyzeAssignmentFrame<'_, '_> {
-  fn frame_reused_across_paths(&self, next: usize) -> Option<(AssignmentFrame, usize)> {
-    let Self { lift, pc, end } = *self;
-    if !lift.assignment_path_reuse {
-      return None;
-    }
-    let base = staged_source(lift.graph.lift(pc).ok()?.operation)?;
-    // A descending source extends this assignment, even when the next
-    // store only touches lower registers than the current window.
-    if staged_source(lift.graph.lift(next).ok()?.operation).is_some_and(|source| source + 1 == base)
-    {
-      return None;
-    }
-    let stores = (0..=pc)
-      .rev()
-      .map_while(|at| staged_source(lift.graph.lift(at).ok()?.operation))
-      .enumerate()
-      .take_while(|&(offset, source)| source == base + offset)
-      .count();
-    if stores < 2 {
-      return None;
-    }
-    AnalyzeReusedOperandFrame { base, end }
-      .analyze((lift, next))
-      .then_some((AssignmentFrame { base, reused: true }, stores))
   }
 }
 
