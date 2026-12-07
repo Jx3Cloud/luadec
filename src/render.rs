@@ -25,7 +25,6 @@ struct Render<'a> {
   setlist: bool,
   legacy_args: bool,
   choices: Option<RenderChoices<'a>>,
-  scoped_initializers: Vec<*const Stmt>,
 }
 
 struct RenderChoices<'a> {
@@ -110,6 +109,7 @@ struct Scope {
   cells: HashMap<usize, String>,
   up: Vec<Binding>,
   locals: Registers,
+  planned_initializers: Vec<*const Stmt>,
   consecutive_closes: bool,
   signed_zero_literal: bool,
 }
@@ -132,6 +132,12 @@ impl Binding {
   }
 }
 impl Scope {
+  fn initializes_here(&self, stmt: &Stmt) -> bool {
+    self
+      .planned_initializers
+      .contains(&std::ptr::from_ref(stmt))
+  }
+
   fn register(&self, r: usize) -> Result<Binding> {
     if let Some(cell) = self.cells.get(&r) {
       Ok(Binding::Cell(cell.clone()))
@@ -194,124 +200,6 @@ fn loop_scopes(mut body: &[Stmt], outer: Registers) -> Vec<(Registers, &[Stmt])>
   }
   scopes.push((locals, body));
   scopes
-}
-
-/// Find the registers whose first use in a block is an unconditional local
-/// initializer. A parallel initializer must introduce all its targets.
-fn first_initializers(
-  body: &[Stmt],
-  slots: Registers,
-) -> impl Iterator<Item = (*const Stmt, Registers)> + '_ {
-  body
-    .iter()
-    .scan(slots, |unseen, stmt| {
-      let initialized = stmt
-        .local_initializer()
-        .filter(|targets| *targets & !*unseen == Registers::EMPTY);
-      *unseen &= !stmt.free_registers();
-      Some(initialized.map(|slots| (std::ptr::from_ref(stmt), slots)))
-    })
-    .flatten()
-}
-
-fn reused_locals(
-  stmt: &Stmt,
-  following: &[Stmt],
-  needed: Registers,
-) -> Option<(Registers, Vec<*const Stmt>)> {
-  if needed == Registers::EMPTY {
-    return None;
-  }
-  if let Stmt::Locals(_, body, _) = stmt {
-    // Closing a captured scope can also release uncaptured locals.
-    // A later independent initializer can give their slots new bindings.
-    let rebound = first_initializers(following, needed)
-      .fold(Registers::EMPTY, |slots, (_, binding)| slots | binding);
-    return lifetime::scope_rebindings(body, rebound);
-  }
-  let reads = |values: &[Expr]| {
-    values
-      .iter()
-      .fold(Registers::EMPTY, |slots, value| slots | value.reads())
-  };
-  let (blocks, header) = match stmt {
-    Stmt::If(..) | Stmt::ElseIf(..) => {
-      let (arms, tail) = branch_arms(stmt);
-      let header = arms
-        .iter()
-        .fold(Registers::EMPTY, |live, (test, _)| live | test.reads());
-      (
-        arms.into_iter().map(|(_, arm)| arm).chain([tail]).collect(),
-        header,
-      )
-    }
-    Stmt::For(index, bounds, body, _) => (
-      vec![body.as_slice()],
-      reads(bounds) | Registers::below(index + 1),
-    ),
-    Stmt::Each(index, count, bounds, body, _) => (
-      vec![body.as_slice()],
-      reads(bounds) | Registers::below(index + count),
-    ),
-    Stmt::While(setup, test, body, _) if setup.is_empty() => (vec![body.as_slice()], test.reads()),
-    Stmt::Repeat(body, test, None, _) => (vec![body.as_slice()], test.reads()),
-    _ => return None,
-  };
-  // A later local can reuse the register only after the block's binding
-  // has gone out of scope. Keep registers read or captured by the header
-  // or captured inside the block.
-  let available = needed & !(header | crate::simplify::captures(std::slice::from_ref(stmt)));
-  let rebound = first_initializers(following, available)
-    .fold(Registers::EMPTY, |rebound, (_, slots)| rebound | slots);
-  scoped_initializers(blocks, rebound)
-}
-
-fn branch_locals(
-  stmt: &Stmt,
-  following: &[Stmt],
-  needed: Registers,
-) -> Option<(Registers, Vec<*const Stmt>)> {
-  if needed == Registers::EMPTY || !matches!(stmt, Stmt::If(..) | Stmt::ElseIf(..)) {
-    return None;
-  }
-  let (arms, tail) = branch_arms(stmt);
-  let used_outside = following.iter().fold(Registers::EMPTY, |slots, stmt| {
-    slots | stmt.free_registers()
-  });
-  let used_outside = arms
-    .iter()
-    .fold(used_outside, |slots, (test, _)| slots | test.reads());
-  // A capture also belongs to the branch when its slot is initialized
-  // there and has no binding in the conditions or following statements.
-  scoped_initializers(
-    arms.into_iter().map(|(_, arm)| arm).chain([tail]),
-    needed & !used_outside,
-  )
-}
-
-fn scoped_initializers<'a>(
-  blocks: impl IntoIterator<Item = &'a [Stmt]>,
-  slots: Registers,
-) -> Option<(Registers, Vec<*const Stmt>)> {
-  if slots == Registers::EMPTY {
-    return None;
-  }
-  let mut placed = Vec::new();
-  for block in blocks {
-    let used = block
-      .iter()
-      .fold(Registers::EMPTY, |used, stmt| used | stmt.free_registers())
-      & slots;
-    let mut initialized = Registers::EMPTY;
-    for (site, slots) in first_initializers(block, used) {
-      initialized |= slots;
-      placed.push(site);
-    }
-    if initialized != used {
-      return None;
-    }
-  }
-  (!placed.is_empty()).then_some((slots, placed))
 }
 
 fn branch_arms(stmt: &Stmt) -> (Vec<(&Expr, &[Stmt])>, &[Stmt]) {
@@ -847,6 +735,7 @@ impl Render<'_> {
       cells,
       up,
       locals: Registers::below(f.signature[1] as usize),
+      planned_initializers: Vec::new(),
       consecutive_closes,
       signed_zero_literal: false,
     }
@@ -1151,7 +1040,7 @@ impl Render<'_> {
     }
     self.declare_locals(s, entry, level);
     scope.locals |= entry;
-    let mut rebindings = Vec::<lifetime::BranchRebinding>::new();
+    let mut declarations = lifetime::DeclarationPlanner::default();
     let mut statements = body.iter().enumerate();
     while let Some((index, stmt)) = statements.next() {
       if self.choices.is_some() {
@@ -1205,71 +1094,44 @@ impl Render<'_> {
       if self.shared_terminal_else(&body[index..], declared, n, s, id, level)? {
         break;
       }
-      let mut needed = stmt.free_registers() & !declared;
-      let checkpoint = self.scoped_initializers.len();
-      if self.choices.is_some() {
-        rebindings.retain(|binding| {
-          if binding.index != index {
-            return true;
-          }
-          needed &= !binding.slots;
-          self.scoped_initializers.extend(&binding.initializers);
-          false
-        });
-        if let Some((slots, initializers)) = reused_locals(stmt, &body[index + 1..], needed) {
-          if self.choose(stmt, LayoutChoice::ReuseLocals, id).is_some() {
-            needed &= !slots;
-            self.scoped_initializers.extend(initializers);
-          }
-        }
-        if let Some((slots, initializers)) = branch_locals(stmt, &body[index + 1..], needed) {
-          if self.choose(stmt, LayoutChoice::BranchLocals, id).is_some() {
-            needed &= !slots;
-            self.scoped_initializers.extend(initializers);
-          }
-        }
-        if let Some((slots, initializers)) =
-          lifetime::iteration_locals(stmt, &body[index + 1..], needed)
-        {
-          if self
-            .choose(stmt, LayoutChoice::IterationLocals, id)
-            .is_some()
-          {
-            needed &= !slots;
-            self.scoped_initializers.extend(initializers);
-          }
-        }
-        for dst in 0..scope.regs.len() {
-          let binding = slot(dst);
-          if needed & binding == Registers::EMPTY {
-            continue;
-          }
-          if let Some((initializers, mut later)) =
-            lifetime::branch_rebindings(stmt, &body[index + 1..], binding)
-          {
-            if self
-              .choose(stmt, LayoutChoice::RebindBranchLocal(dst), id)
-              .is_none()
-            {
-              continue;
-            }
-            needed &= !binding;
-            self.scoped_initializers.extend(initializers);
-            for binding in &mut later {
-              binding.index += index + 1;
-            }
-            rebindings.extend(later);
-          }
-        }
-      }
-      let inline = n.can_initialize(stmt, needed);
+      let needed = stmt.free_registers() & !declared;
+      let plan = if self.choices.is_some() {
+        declarations.plan(
+          stmt,
+          &body[index + 1..],
+          index,
+          needed,
+          scope.regs.len(),
+          |choice| self.choose(stmt, choice, id).is_some(),
+        )
+      } else {
+        lifetime::DeclarationPlan::new(needed)
+      };
+      let inline = n.can_initialize(stmt, plan.slots);
       if !inline {
-        self.declare_locals(&scope, needed, level);
-        scope.locals |= needed;
+        self.declare_locals(&scope, plan.slots, level);
+        scope.locals |= plan.slots;
       }
-      self.statement_in_block(stmt, n, &scope, id, level, inline, index + 1 < body.len())?;
-      scope.locals |= needed;
-      self.scoped_initializers.truncate(checkpoint);
+      let mut statement_scope;
+      let binding_scope = if plan.initializers.is_empty() {
+        &scope
+      } else {
+        statement_scope = scope.clone();
+        statement_scope
+          .planned_initializers
+          .extend(plan.initializers);
+        &statement_scope
+      };
+      self.statement_in_block(
+        stmt,
+        n,
+        binding_scope,
+        id,
+        level,
+        inline,
+        index + 1 < body.len(),
+      )?;
+      scope.locals |= plan.slots;
     }
     Ok(())
   }
@@ -1664,7 +1526,7 @@ impl Render<'_> {
         false,
         following || index + 1 < body.len(),
       )?;
-      if self.scoped_initializers.contains(&std::ptr::from_ref(stmt)) {
+      if scope.initializes_here(stmt) {
         scope.locals |= stmt.local_initializer().unwrap_or_default();
       }
     }
@@ -2774,7 +2636,7 @@ impl Render<'_> {
     use Expr::*;
     let text = match stmt {
       Stmt::Set(lhs, rhs) => {
-        let local = local || self.scoped_initializers.contains(&std::ptr::from_ref(stmt));
+        let local = local || s.initializes_here(stmt);
         if self.choices.is_some() {
           if let ([target @ (Reg(_) | Up(_) | Global(_) | Field(..))], [value]) =
             (lhs.as_slice(), rhs.as_slice())
@@ -3466,7 +3328,6 @@ pub(super) fn write_node(
       selected,
       sites: Vec::new(),
     }),
-    scoped_initializers: Vec::new(),
   };
   r.factories(root, "0", false)?;
   let factories = std::mem::take(&mut r.out);

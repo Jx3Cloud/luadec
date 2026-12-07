@@ -1,10 +1,206 @@
 //! Plan lexical scope exits where the bytecode reuses the released slots.
 
-use super::{branch_arms, guard, loop_scopes, register_or_constant};
+use super::{branch_arms, guard, loop_scopes, register_or_constant, LayoutChoice};
 use crate::bytecode::fields;
 use crate::ir::{Expr, LocalScopeEnd, Node, Stmt};
 use crate::registers::{range, slot, Registers};
 use std::ops::Range;
+
+/// The declarations in this statement's enclosing block and the
+/// initializers that introduce their own nested bindings.
+pub(super) struct DeclarationPlan {
+  pub slots: Registers,
+  pub initializers: Vec<*const Stmt>,
+}
+
+impl DeclarationPlan {
+  pub fn new(slots: Registers) -> Self {
+    Self {
+      slots,
+      initializers: Vec::new(),
+    }
+  }
+
+  fn place(&mut self, slots: Registers, initializers: Vec<*const Stmt>) {
+    self.slots &= !slots;
+    self.initializers.extend(initializers);
+  }
+}
+
+/// Later branches may continue a register's lifetime in distinct bindings.
+#[derive(Default)]
+pub(super) struct DeclarationPlanner {
+  rebindings: Vec<BranchRebinding>,
+}
+
+impl DeclarationPlanner {
+  pub fn plan(
+    &mut self,
+    statement: &Stmt,
+    following: &[Stmt],
+    index: usize,
+    needed: Registers,
+    register_count: usize,
+    mut select: impl FnMut(LayoutChoice) -> bool,
+  ) -> DeclarationPlan {
+    let mut plan = DeclarationPlan::new(needed);
+    self.rebindings.retain(|binding| {
+      if binding.index == index {
+        plan.slots &= !binding.slots;
+        plan.initializers.extend(&binding.initializers);
+        false
+      } else {
+        true
+      }
+    });
+    for (find, choice) in [
+      (
+        reused_locals as fn(&Stmt, &[Stmt], Registers) -> _,
+        LayoutChoice::ReuseLocals,
+      ),
+      (branch_locals, LayoutChoice::BranchLocals),
+      (iteration_locals, LayoutChoice::IterationLocals),
+    ] {
+      if let Some((slots, initializers)) = find(statement, following, plan.slots) {
+        if select(choice) {
+          plan.place(slots, initializers);
+        }
+      }
+    }
+    let candidates = plan.slots;
+    for dst in (0..register_count).filter(|&dst| candidates.contains(dst)) {
+      let binding = slot(dst);
+      if let Some((initializers, mut later)) = branch_rebindings(statement, following, binding) {
+        if select(LayoutChoice::RebindBranchLocal(dst)) {
+          plan.place(binding, initializers);
+          for binding in &mut later {
+            binding.index += index + 1;
+          }
+          self.rebindings.extend(later);
+        }
+      }
+    }
+    plan
+  }
+}
+
+/// Find the registers whose first use in a block is an unconditional local
+/// initializer. A parallel initializer must introduce all its targets.
+fn first_initializers(
+  body: &[Stmt],
+  slots: Registers,
+) -> impl Iterator<Item = (*const Stmt, Registers)> + '_ {
+  body
+    .iter()
+    .scan(slots, |unseen, stmt| {
+      let initialized = stmt
+        .local_initializer()
+        .filter(|targets| *targets & !*unseen == Registers::EMPTY);
+      *unseen &= !stmt.free_registers();
+      Some(initialized.map(|slots| (std::ptr::from_ref(stmt), slots)))
+    })
+    .flatten()
+}
+
+fn reused_locals(
+  stmt: &Stmt,
+  following: &[Stmt],
+  needed: Registers,
+) -> Option<(Registers, Vec<*const Stmt>)> {
+  if needed == Registers::EMPTY {
+    return None;
+  }
+  if let Stmt::Locals(_, body, _) = stmt {
+    // Closing a captured scope can also release uncaptured locals.
+    // A later independent initializer can give their slots new bindings.
+    let rebound = first_initializers(following, needed)
+      .fold(Registers::EMPTY, |slots, (_, binding)| slots | binding);
+    return scope_rebindings(body, rebound);
+  }
+  let reads = |values: &[Expr]| {
+    values
+      .iter()
+      .fold(Registers::EMPTY, |slots, value| slots | value.reads())
+  };
+  let (blocks, header) = match stmt {
+    Stmt::If(..) | Stmt::ElseIf(..) => {
+      let (arms, tail) = branch_arms(stmt);
+      let header = arms
+        .iter()
+        .fold(Registers::EMPTY, |live, (test, _)| live | test.reads());
+      (
+        arms.into_iter().map(|(_, arm)| arm).chain([tail]).collect(),
+        header,
+      )
+    }
+    Stmt::For(index, bounds, body, _) => (
+      vec![body.as_slice()],
+      reads(bounds) | Registers::below(index + 1),
+    ),
+    Stmt::Each(index, count, bounds, body, _) => (
+      vec![body.as_slice()],
+      reads(bounds) | Registers::below(index + count),
+    ),
+    Stmt::While(setup, test, body, _) if setup.is_empty() => (vec![body.as_slice()], test.reads()),
+    Stmt::Repeat(body, test, None, _) => (vec![body.as_slice()], test.reads()),
+    _ => return None,
+  };
+  // A later local can reuse the register only after the block's binding
+  // has gone out of scope. Keep registers read or captured by the header
+  // or captured inside the block.
+  let available = needed & !(header | crate::simplify::captures(std::slice::from_ref(stmt)));
+  let rebound = first_initializers(following, available)
+    .fold(Registers::EMPTY, |rebound, (_, slots)| rebound | slots);
+  scoped_initializers(blocks, rebound)
+}
+
+fn branch_locals(
+  stmt: &Stmt,
+  following: &[Stmt],
+  needed: Registers,
+) -> Option<(Registers, Vec<*const Stmt>)> {
+  if needed == Registers::EMPTY || !matches!(stmt, Stmt::If(..) | Stmt::ElseIf(..)) {
+    return None;
+  }
+  let (arms, tail) = branch_arms(stmt);
+  let used_outside = following.iter().fold(Registers::EMPTY, |slots, stmt| {
+    slots | stmt.free_registers()
+  });
+  let used_outside = arms
+    .iter()
+    .fold(used_outside, |slots, (test, _)| slots | test.reads());
+  // A capture also belongs to the branch when its slot is initialized
+  // there and has no binding in the conditions or following statements.
+  scoped_initializers(
+    arms.into_iter().map(|(_, arm)| arm).chain([tail]),
+    needed & !used_outside,
+  )
+}
+
+fn scoped_initializers<'a>(
+  blocks: impl IntoIterator<Item = &'a [Stmt]>,
+  slots: Registers,
+) -> Option<(Registers, Vec<*const Stmt>)> {
+  if slots == Registers::EMPTY {
+    return None;
+  }
+  let mut placed = Vec::new();
+  for block in blocks {
+    let used = block
+      .iter()
+      .fold(Registers::EMPTY, |used, stmt| used | stmt.free_registers())
+      & slots;
+    let mut initialized = Registers::EMPTY;
+    for (site, slots) in first_initializers(block, used) {
+      initialized |= slots;
+      placed.push(site);
+    }
+    if initialized != used {
+      return None;
+    }
+  }
+  (!placed.is_empty()).then_some((slots, placed))
+}
 
 pub(super) struct Step<'a> {
   pub bindings: Registers,
@@ -268,7 +464,7 @@ pub(super) fn earlier_nested_locals(
     .then_some((*earlier, nested, start))
 }
 
-pub(super) struct BranchRebinding {
+struct BranchRebinding {
   pub index: usize,
   pub slots: Registers,
   pub initializers: Vec<*const Stmt>,
@@ -313,7 +509,7 @@ fn lexical_initializer_sites(
   true
 }
 
-pub(super) fn branch_rebindings(
+fn branch_rebindings(
   stmt: &Stmt,
   following: &[Stmt],
   binding: Registers,
@@ -345,10 +541,7 @@ pub(super) fn branch_rebindings(
   (!later.is_empty()).then_some((initializers, later))
 }
 
-pub(super) fn scope_rebindings(
-  body: &[Stmt],
-  candidates: Registers,
-) -> Option<(Registers, Vec<*const Stmt>)> {
+fn scope_rebindings(body: &[Stmt], candidates: Registers) -> Option<(Registers, Vec<*const Stmt>)> {
   let mut bindings = Registers::EMPTY;
   let mut initializers = Vec::new();
   for register in (0..256).filter(|&register| candidates.contains(register)) {
@@ -363,7 +556,7 @@ pub(super) fn scope_rebindings(
   (!initializers.is_empty()).then_some((bindings, initializers))
 }
 
-pub(super) fn iteration_locals(
+fn iteration_locals(
   stmt: &Stmt,
   following: &[Stmt],
   needed: Registers,
