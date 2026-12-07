@@ -1,6 +1,6 @@
 //! Recover short-circuit paths that deliver a value to a common register.
 use super::ControlFlowGraph;
-use crate::bytecode::{is_value_operation, Exit, InstructionGraph, Operation, RegisterCopy};
+use crate::bytecode::{Arity, Exit, InstructionGraph, Operation, RegisterCopy, Test};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,14 +115,17 @@ impl ValueGraph<'_, '_> {
 
   fn test_edges(&self, pc: usize) -> Option<(ValueTest, usize, usize)> {
     let instruction = self.instructions.lift(pc).ok()?;
-    let test = match (instruction.operands, instruction.operation) {
-      ((23..=25, ..), _) => ValueTest::Comparison,
-      ((26, source, _, sense, _), _) => ValueTest::Register {
-        source,
+    let test = match instruction.operation {
+      Operation::Test(Test::Compare { .. }) => ValueTest::Comparison,
+      Operation::Test(Test::Truth {
+        register,
+        jump_on_truthy,
+      }) => ValueTest::Register {
+        source: register,
         on_jump_copy: None,
-        jump_on_truthy: sense != 0,
+        jump_on_truthy,
       },
-      (_, Operation::TestSet(test)) => ValueTest::Register {
+      Operation::TestSet(test) => ValueTest::Register {
         source: test.copy.source,
         on_jump_copy: Some(test.copy),
         jump_on_truthy: test.jump_on_truthy()?,
@@ -140,7 +143,7 @@ impl ValueGraph<'_, '_> {
       ));
     }
     let jump = self.instructions.lift(jump_pc).ok()?;
-    if jump.operands.0 != 22 || jump.end != skipped {
+    if !matches!(jump.operation, Operation::Jump) || jump.end != skipped {
       return None;
     }
     Some((test, jump.exit.jump()?, skipped))
@@ -149,10 +152,10 @@ impl ValueGraph<'_, '_> {
   fn end_of_setup(&self, mut pc: usize, join: usize) -> Option<usize> {
     while pc < join {
       let instruction = self.instructions.lift(pc).ok()?;
-      let (op, _, b, c, _) = instruction.operands;
       // Closure binding words belong to the producer. Choice branches
       // inside a call argument also belong to this operand's setup.
-      if matches!(instruction.operation, Operation::Closure { .. }) || is_value_operation(op, b, c)
+      if matches!(instruction.operation, Operation::Closure { .. })
+        || instruction.value_destination().is_some()
       {
         pc = instruction.end;
       } else if let Some(call_end) = self.argument_call_end(pc, join) {
@@ -165,44 +168,52 @@ impl ValueGraph<'_, '_> {
   }
 
   fn argument_call_end(&self, start: usize, end: usize) -> Option<usize> {
-    let (26 | 27, argument, ..) = self.instructions.lift(start).ok()?.operands else {
-      return None;
-    };
+    let argument = tested_destination(self.instructions.lift(start).ok()?.operation)?;
     let (mut pc, mut join) = (start, start);
     while pc < end {
       let instruction = self.instructions.lift(pc).ok()?;
-      let (op, dst, inputs, results, _) = instruction.operands;
-      match op {
-        26 | 27 if dst == argument => {
-          let (_, target, skipped) = self.test_edges(pc)?;
-          if target <= skipped || target >= end {
-            return None;
-          }
-          join = join.max(target);
-          pc = skipped;
+      if tested_destination(instruction.operation) == Some(argument) {
+        let (_, target, skipped) = self.test_edges(pc)?;
+        if target <= skipped || target >= end {
+          return None;
         }
-        28 if dst < argument && argument < dst + inputs && results == 2 && pc >= join => {
+        join = join.max(target);
+        pc = skipped;
+        continue;
+      }
+      if let Operation::Call {
+        arguments,
+        results: Arity::Fixed(1),
+        ..
+      } = instruction.operation
+      {
+        if matches!(arguments.count, Arity::Fixed(count)
+          if (arguments.first..arguments.first + count).contains(&argument) && pc >= join)
+        {
           return Some(instruction.end);
         }
-        _ if dst >= argument && is_value_operation(op, inputs, results) => pc = instruction.end,
-        _ => return None,
       }
+      if !instruction
+        .value_destination()
+        .is_some_and(|slot| slot >= argument)
+      {
+        return None;
+      }
+      pc = instruction.end;
     }
     None
   }
 
   fn boolean_tail(&self, skip_pc: usize, end: usize) -> Option<(usize, usize)> {
     let skip = self.instructions.lift(skip_pc).ok()?;
-    if skip.operands.0 != 22 {
+    if !matches!(skip.operation, Operation::Jump) {
       return None;
     }
     let target = skip.exit.jump()?;
     let false_value = self.instructions.lift(skip.end).ok()?;
-    let (2, result, 0, 1, _) = false_value.operands else {
-      return None;
-    };
+    let result = false_value.boolean_load(false, true)?;
     let true_value = self.instructions.lift(false_value.end).ok()?;
-    if !matches!(true_value.operands, (2, slot, 1, 0, _) if slot == result) {
+    if true_value.boolean_load(true, false) != Some(result) {
       return None;
     }
     let join = true_value.end;
@@ -212,10 +223,18 @@ impl ValueGraph<'_, '_> {
         && !self
           .instructions
           .lift(join)
-          .is_ok_and(|next| matches!(next.operands, (22, 0, ..)) && next.exit == Exit::Jump(target))
+          .is_ok_and(|next| next.has_zero_jump_operand() && next.exit == Exit::Jump(target))
     {
       return None;
     }
     Some((result, join))
+  }
+}
+
+fn tested_destination(operation: Operation<'_>) -> Option<usize> {
+  match operation {
+    Operation::Test(Test::Truth { register, .. }) => Some(register),
+    Operation::TestSet(test) => Some(test.copy.destination),
+    _ => None,
   }
 }

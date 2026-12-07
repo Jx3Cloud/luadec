@@ -25,7 +25,7 @@ impl Lift<'_> {
     }
     let mut needed = slot(base);
     for at in (start..pc).rev() {
-      if !super::values::value_instruction(self.f.code[at]) {
+      if self.graph.value_destination(at).is_none() {
         break;
       }
       let Some(InstructionFlow {
@@ -465,7 +465,7 @@ impl Lift<'_> {
       return false;
     }
     let reassigns_local = (join..end.min(join + 32))
-      .take_while(|&at| super::values::value_instruction(self.f.code[at]))
+      .take_while(|&at| self.graph.value_destination(at).is_some())
       .any(|at| {
         self.instruction_flow(at).is_some_and(|flow| {
           matches!(flow.successors, [Some((_, written)), None] if written.contains(register))
@@ -523,10 +523,7 @@ impl Lift<'_> {
     // A direct test and its assignments can use only pre-existing locals.
     // The first allocation at the join then shows the reserved slot.
     let lower = Registers::below(register);
-    self
-      .ins(join)
-      .is_some_and(|(_, dst, ..)| dst == register + 1)
-      && super::values::value_instruction(self.f.code[join])
+    self.graph.value_destination(join) == Some(register + 1)
       && self
         .instruction_flow(test)
         .is_some_and(|flow| flow.reads & !lower == Registers::EMPTY)
@@ -602,7 +599,10 @@ impl Lift<'_> {
           }
         }
       }
-      if !super::values::value_instruction(self.f.code[call]) || fields(self.f.code[call]).1 < base
+      if self
+        .graph
+        .value_destination(call)
+        .is_none_or(|slot| slot < base)
       {
         break;
       }
@@ -663,7 +663,7 @@ impl Lift<'_> {
     // The first call can discard its results or copy one to an older local.
     let following = (start..end)
       .take_while(|&at| {
-        super::values::value_instruction(self.f.code[at]) && fields(self.f.code[at]).1 >= base
+        self.graph.value_destination(at).is_some_and(|slot| slot >= base)
           || matches!(self.ins(at), Some((28, dst, _, 1, _)) if dst == base)
       })
       .find(|&at| matches!(self.ins(at), Some((28, dst, _, 1 | 2, _)) if dst == base))
@@ -714,7 +714,10 @@ impl Lift<'_> {
         return None;
       }
       let store = (start..end).find(|&at| {
-        !super::values::value_instruction(self.f.code[at]) || fields(self.f.code[at]).1 < base
+        self
+          .graph
+          .value_destination(at)
+          .is_none_or(|slot| slot < base)
       })?;
       let (op, dst, _, _, _) = self.ins(store)?;
       (matches!(op, 12..=17) && dst < limit && self.write_inputs_above(store, dst).contains(base))
@@ -771,7 +774,7 @@ impl Lift<'_> {
       if dst < base
         || at != start && writes.contains(base) && !(op == 6 && source == base)
         || writes & Registers::below(base) != Registers::EMPTY
-        || !(super::values::value_instruction(self.f.code[at]) || matches!(op, 9 | 34 | 36))
+        || !(self.graph.value_destination(at).is_some() || matches!(op, 9 | 34 | 36))
       {
         return false;
       }

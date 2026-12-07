@@ -73,17 +73,20 @@ impl ControlFlowGraph {
         } else {
           None
         };
-      let iterator = match terminator.operands {
-        (32, base, ..) => Some(IteratorInstruction::PrepareNumeric { base }),
-        (31, base, ..) => Some(IteratorInstruction::AdvanceNumeric { base }),
-        (33, base, _, count, _) => Some(IteratorInstruction::AdvanceGeneric { base, count }),
+      let iterator = match terminator.operation {
+        Operation::ForPrepare(base) => Some(IteratorInstruction::PrepareNumeric { base }),
+        Operation::ForStep(base) => Some(IteratorInstruction::AdvanceNumeric { base }),
+        Operation::IteratorStep { base, results } => Some(IteratorInstruction::AdvanceGeneric {
+          base,
+          count: results,
+        }),
         _ => None,
       };
       blocks.push(Block {
         words,
         terminator: terminator.pc,
         exit: terminator.exit,
-        plain_jump: terminator.operands.0 == 22,
+        plain_jump: matches!(terminator.operation, Operation::Jump),
         close_before_jump,
         iterator,
         on_jump_copy: match terminator.operation {

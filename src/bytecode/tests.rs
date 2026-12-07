@@ -1,4 +1,4 @@
-use super::{fields, Arity, Exit, InstructionGraph, Operation, Values};
+use super::{fields, Arity, Capture, Exit, InstructionGraph, Operation, Values};
 use crate::func::{Chunk, Function};
 use anyhow::Result;
 use mlua::Lua;
@@ -70,13 +70,16 @@ fn payload_words_belong_to_their_instruction() -> Result<()> {
     .iter()
     .position(|word| word & 63 == 36)
     .unwrap();
-  let binds = graph.closure_bindings(closure).unwrap();
-  assert_eq!(binds.len(), 1);
+  let Operation::Closure { bindings, .. } = graph.lift(closure).unwrap().operation else {
+    panic!("expected CLOSURE with an upvalue binding");
+  };
+  let bindings = bindings.iter().collect::<Result<Vec<_>, _>>().unwrap();
+  let [Capture::Local(captured)] = bindings.as_slice() else {
+    panic!("expected a single local binding");
+  };
   assert!(graph.at(closure + 1).is_none());
   assert_eq!(graph.at(closure).unwrap().end, closure + 2);
-  assert!(graph
-    .captures_in(closure..closure + 1)
-    .contains(fields(binds[0]).2));
+  assert!(graph.captures_in(closure..closure + 1).contains(*captured));
 
   let mut chunk = compile(b"return {1, 2}")?;
   let list = chunk
@@ -91,7 +94,7 @@ fn payload_words_belong_to_their_instruction() -> Result<()> {
   let graph = InstructionGraph::new(&chunk.main);
   assert_eq!(graph.at(list).unwrap().end, list + 2);
   assert!(graph.at(list + 1).is_none());
-  assert!(graph.closure_bindings(list + 1).is_none());
+  assert!(graph.lift(list + 1).is_err());
   let Operation::List(batch) = graph.lift(list).unwrap().operation else {
     panic!("expected SETLIST with a payload block number");
   };
@@ -168,6 +171,34 @@ fn records_conditional_writes_and_open_call_windows() -> Result<()> {
   assert_eq!(lifted_tail.exit, Exit::TailCall { resume: tail + 1 });
   assert!(!graph.stays_in_prefix(tail + 1));
   assert!(graph.stays_in_prefix(tail + 2));
+  Ok(())
+}
+
+#[test]
+fn generic_iterator_writes_results_on_both_edges() -> Result<()> {
+  let chunk = compile(b"for key, value in Iterator() do Save(key, value) end")?;
+  let graph = InstructionGraph::new(&chunk.main);
+  let (pc, base) = graph
+    .iter()
+    .find_map(|(pc, instruction)| match instruction.operation {
+      Operation::IteratorStep { base, results: 2 } => Some((pc, base)),
+      _ => None,
+    })
+    .expect("expected the generic iterator latch");
+  let graph_entry = graph.at(pc).unwrap();
+  let Exit::Branch { taken, skipped } = graph_entry.exit else {
+    panic!("expected both iterator successors");
+  };
+  use crate::registers::{range, slot};
+  let results = range(base + 3, base + 5);
+  assert_eq!(graph_entry.flow.reads, range(base, base + 3));
+  assert_eq!(
+    graph_entry.flow.successors,
+    [
+      Some((taken, results | slot(base + 2))),
+      Some((skipped, results)),
+    ]
+  );
   Ok(())
 }
 

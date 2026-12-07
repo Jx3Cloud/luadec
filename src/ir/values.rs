@@ -4,12 +4,9 @@ use super::{
   binary, boolean, entry_method_setup, negate, regs, retain_local_operand, Expr, Lift,
   LocalScopeEnd, OptimizationLevel, Stmt,
 };
-use crate::bytecode::fields;
 use crate::func::boolean::literal_boolean_tail;
 use crate::registers::{range, slot, Registers};
 use crate::structure::{recover_value_region, ValueTerm, ValueTest};
-
-pub(super) use crate::bytecode::value_instruction;
 
 // A false fallback can normalize nil or false. Every truthy result must
 // already be true, since the original bytecode writes a boolean literal.
@@ -120,8 +117,12 @@ impl Lift<'_> {
       return None;
     };
     let name = crate::source::identifier(name)?.to_owned();
-    let call = (start + 1..end.min(start + 32))
-      .find(|&pc| !value_instruction(self.f.code[pc]) || fields(self.f.code[pc]).1 < base + 2)?;
+    let call = (start + 1..end.min(start + 32)).find(|&pc| {
+      self
+        .graph
+        .value_destination(pc)
+        .is_none_or(|slot| slot < base + 2)
+    })?;
     let (28, function, arity @ 2.., results @ 1.., _) = self.ins(call)? else {
       return None;
     };
@@ -553,7 +554,12 @@ impl Lift<'_> {
     // above the locals. Its control values can require operand setup.
     matches!(self.ins(start), Some((0..=2 | 4..=6 | 11..=21, first, ..)) if first == base)
       && (start + 1..end.min(start + 32))
-        .find(|&pc| !value_instruction(self.f.code[pc]) || fields(self.f.code[pc]).1 < base)
+        .find(|&pc| {
+          self
+            .graph
+            .value_destination(pc)
+            .is_none_or(|slot| slot < base)
+        })
         .is_some_and(|prep| {
           matches!(self.ins(prep), Some((32, first, ..)) if first == base)
             && self.target(prep).is_some_and(|latch| {
@@ -586,10 +592,7 @@ impl Lift<'_> {
       || self.ins(join - 1)?.0 != 22
       || self.target(join - 1)? != join
       || self.has_external_entry(first, join)
-      || !self.f.code[test + 2..join - 2]
-        .iter()
-        .copied()
-        .all(value_instruction)
+      || !(test + 2..join - 2).all(|pc| self.graph.value_destination(pc).is_some())
     {
       return None;
     }
@@ -656,10 +659,7 @@ impl Lift<'_> {
     // Restrict the candidate to a straight-line calculation of one value.
     // The default can be another choice, a table constructor or a call.
     if default - pc > 36
-      || !self.f.code[pc + 2..default - 2]
-        .iter()
-        .copied()
-        .all(value_instruction)
+      || !(pc + 2..default - 2).all(|pc| self.graph.value_destination(pc).is_some())
     {
       return None;
     }

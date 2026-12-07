@@ -1,7 +1,8 @@
 //! Recognize a sequence of predicates with common true and false successors.
 //! Operand preparation can move into a short-circuit expression only if its
 //! temporary writes cannot be observed after either edge.
-use super::{binary, negate, rk, Constant, Expr, Lift, OptimizationLevel, Stmt};
+use super::{binary, negate, Constant, Expr, Lift, OptimizationLevel, Stmt};
+use crate::bytecode::{Comparison, Operand, Operation, Test};
 use crate::registers::{range, slot, Registers};
 use crate::structure::short_circuit::{GuardReducer, ShortCircuit, MAX_GUARD_TERMS};
 use std::collections::BTreeSet;
@@ -97,9 +98,9 @@ impl Lift<'_> {
     // The fallback prepares operands above the tested slot, then writes
     // the result back into that slot while the old value is still a local.
     let mut prepared = Registers::EMPTY;
-    for &word in self.f.code.get(start..last)? {
-      let (_, result, ..) = crate::bytecode::fields(word);
-      if result <= dest || !super::values::value_instruction(word) {
+    for pc in start..last {
+      let result = self.graph.value_destination(pc)?;
+      if result <= dest {
         return None;
       }
       prepared |= slot(result);
@@ -391,10 +392,7 @@ impl Lift<'_> {
     (join == fallback + 2
       && matches!(self.ins(fallback), Some((2, dest, 0, 1, _)) if dest == result)
       && matches!(self.ins(fallback + 1), Some((2, dest, 1, 0, _)) if dest == result)
-      && self.f.code[start..fallback - 1]
-        .iter()
-        .copied()
-        .all(super::values::value_instruction))
+      && (start..fallback - 1).all(|pc| self.graph.value_destination(pc).is_some()))
     .then_some(result)
   }
 
@@ -697,9 +695,7 @@ impl Lift<'_> {
 
   fn prepared_base(&self, start: usize, end: usize, staged_stores: bool) -> Option<usize> {
     let (first, base, last, ..) = self.ins(start)?;
-    if !super::values::value_instruction(self.f.code[start]) {
-      return None;
-    }
+    self.graph.value_destination(start)?;
     let roundtrip = self.optimization == OptimizationLevel::Roundtrip;
     let mut constructor_slots = Registers::EMPTY;
     let mut prepared = if staged_stores && first == 3 {
@@ -764,7 +760,11 @@ impl Lift<'_> {
         fallback_jump = Some(pc + 1);
         continue;
       }
-      if dest < base || !super::values::value_instruction(self.f.code[pc]) {
+      if self
+        .graph
+        .value_destination(pc)
+        .is_none_or(|slot| slot < base)
+      {
         break;
       }
       if (op != 28 || other == 2) && (op != 37 || count == 2) {
@@ -829,94 +829,108 @@ impl Lift<'_> {
   }
 
   pub(super) fn predicate_with_base(&self, pc: usize, branch_base: usize) -> Option<Expr> {
-    let (op, a, b, c, _) = self.ins(pc)?;
+    let instruction = self.graph.lift(pc).ok()?;
     // TESTSET already accounts for the short-circuit copy.
-    let assigned = (self.optimization == OptimizationLevel::Roundtrip && op != 27)
-      .then(|| self.tested_call_result(pc))
-      .flatten();
-    let operand_expr = |r: usize| {
-      if Some(r) == assigned || (self.f.signature[1] as usize..branch_base).contains(&r) {
-        Expr::RetainedLocal(r)
+    let assigned = (self.optimization == OptimizationLevel::Roundtrip
+      && !matches!(instruction.operation, Operation::TestSet(_)))
+    .then(|| self.tested_call_result(pc))
+    .flatten();
+    let register = |register| {
+      if Some(register) == assigned
+        || (usize::from(self.f.signature[1])..branch_base).contains(&register)
+      {
+        Expr::RetainedLocal(register)
       } else {
-        rk(r)
+        Expr::Reg(register)
       }
     };
-    let operand = |r: usize| {
-      if r < 256 {
-        r < self.f.signature[3] as usize
-      } else {
-        r - 256 < self.f.constants.len()
-      }
+    let expression = |operand| match operand {
+      Operand::Register(source) => register(source),
+      Operand::Constant(index) => Expr::K(index),
     };
-    let (test, inverted) = match op {
-      24 | 25 if operand(b) && operand(c) && b > c => {
-        // Lua encodes x > y as LT y x. At this instruction both operands
-        // are already values. Try the lower register first, which matches
-        // the compiler's usual order of temporary allocation. Substitution
-        // separately checks whether each producer can move into that order.
+    let (predicate, inverted) = match instruction.operation {
+      Operation::Test(Test::Compare {
+        operator,
+        left,
+        right,
+        sense,
+      }) => {
+        if !instruction.has_structured_operands(self.f) {
+          return None;
+        }
+        // At the comparison both operands are already values. Testing the
+        // lower slot first often matches the compiler's preparation order.
+        let (operator, left, right) = match operator {
+          Comparison::Less if left.encoded() > right.encoded() => (">", right, left),
+          Comparison::LessEqual if left.encoded() > right.encoded() => (">=", right, left),
+          _ => (operator.symbol(), left, right),
+        };
         (
-          binary([">", ">="][op - 24], operand_expr(c), operand_expr(b)),
-          a != 0,
+          binary(operator, expression(left), expression(right)),
+          sense != 0,
         )
       }
-      23..=25 if operand(b) && operand(c) => (
-        binary(["==", "<", "<="][op - 23], operand_expr(b), operand_expr(c)),
-        a != 0,
-      ),
-      27 => {
+      Operation::TestSet(_) => {
         let test = self.test_set_for_lift(pc)?;
-        if test.copy.source >= self.f.signature[3] as usize {
+        if test.copy.source >= usize::from(self.f.signature[3]) {
           return None;
         }
         let Some(truthy) = test.jump_on_truthy() else {
           return Some(Expr::Bool(false));
         };
-        (operand_expr(test.copy.source), truthy)
+        (register(test.copy.source), truthy)
       }
-      26 => {
-        let r = a;
-        if r >= self.f.signature[3] as usize {
+      Operation::Test(Test::Truth {
+        register: source,
+        jump_on_truthy,
+      }) => {
+        if !instruction.has_structured_operands(self.f) {
           return None;
         }
-        // Keep copies used by terminal guards and literals whose truth
-        // would otherwise be folded before the observed TEST.
-        let retained_operand = self.optimization == OptimizationLevel::Roundtrip
-          && pc.checked_sub(1).is_some_and(|prev| {
-            match self.ins(prev) {
-              Some((0, dst, src, ..)) if dst == r && src < dst => {
-                // The guard's operand is a copy held in its own local.
-                self.ins(pc + 1).is_some_and(|i| i.0 == 22)
-                  && self.ins(pc + 2).is_some_and(|i| i.0 == 30)
-              }
-              Some((1, dst, _, _, k)) if c == 0 => {
-                dst == r
-                  && matches!(
-                    self.f.constants.get(k),
-                    Some(Constant::Number(_) | Constant::String(_))
-                  )
-              }
-              Some((2, dst, 1, 0, _)) if c == 0 && dst == r => {
-                let materialized = matches!(prev.checked_sub(1).and_then(|i| self.ins(i)),
-                  Some((2, other, 0, 1, _)) if other == r);
-                // If the test continues a compound guard, its
-                // materialized value can still be a temporary.
-                !materialized || !self.continues_guard(pc)
-              }
-              _ => false,
-            }
-          });
-        (
-          if retained_operand {
-            Expr::RetainedLocal(r)
-          } else {
-            operand_expr(r)
-          },
-          c != 0,
-        )
+        let value = if self.retains_truth_operand(pc, source, jump_on_truthy) {
+          Expr::RetainedLocal(source)
+        } else {
+          register(source)
+        };
+        (value, jump_on_truthy)
       }
       _ => return None,
     };
-    Some(if inverted { negate(test) } else { test })
+    Some(if inverted {
+      negate(predicate)
+    } else {
+      predicate
+    })
+  }
+
+  fn retains_truth_operand(&self, pc: usize, register: usize, jump_on_truthy: bool) -> bool {
+    // Keep copies used by terminal guards and literals whose truth
+    // would otherwise be folded before the observed TEST.
+    self.optimization == OptimizationLevel::Roundtrip
+      && pc.checked_sub(1).is_some_and(|prev| {
+        match self.ins(prev) {
+          Some((0, dst, src, ..)) if dst == register && src < dst => {
+            // The guard's operand is a copy held in its own local.
+            self.ins(pc + 1).is_some_and(|i| i.0 == 22)
+              && self.ins(pc + 2).is_some_and(|i| i.0 == 30)
+          }
+          Some((1, dst, _, _, k)) if !jump_on_truthy => {
+            dst == register
+              && matches!(
+                self.f.constants.get(k),
+                Some(Constant::Number(_) | Constant::String(_))
+              )
+          }
+          Some((2, dst, 1, 0, _)) if !jump_on_truthy && dst == register => {
+            let materialized = matches!(prev.checked_sub(1).and_then(|i| self.ins(i)),
+              Some((2, other, 0, 1, _)) if other == register);
+            // If the test continues a compound guard, its
+            // materialized value can still be a temporary.
+            !materialized || !self.continues_guard(pc)
+          }
+          _ => false,
+        }
+      })
   }
 
   // A predicate jumps over its fallthrough arm when it is false. Adjacent
@@ -1182,7 +1196,7 @@ impl Lift<'_> {
         // These instructions bind the closure's upvalues. They are part of
         // the operand's allocation, rather than instructions to evaluate.
         pc += 1 + usize::from(self.f.children.get(prototype)?.signature[0]);
-      } else if super::values::value_instruction(self.f.code[pc]) {
+      } else if self.graph.value_destination(pc).is_some() {
         pc += 1;
       } else {
         break;

@@ -1,6 +1,6 @@
 use super::tests::{blocks, compile};
 use super::{recover_value_region, ValueTest};
-use crate::bytecode::{InstructionGraph, Operation, RegisterCopy};
+use crate::bytecode::{InstructionGraph, Operation, RegisterCopy, Test};
 use anyhow::{Context, Result};
 
 #[test]
@@ -58,9 +58,9 @@ fn value_region_identifies_a_boolean_load_alongside_register_values() -> Result<
   let first = graph
     .iter()
     .find(|(pc, _)| {
-      graph
-        .lift(*pc)
-        .is_ok_and(|instruction| instruction.operands.0 == 26)
+      graph.lift(*pc).is_ok_and(|instruction| {
+        matches!(instruction.operation, Operation::Test(Test::Truth { .. }))
+      })
     })
     .context("missing TEST")?
     .0;

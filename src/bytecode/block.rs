@@ -1,5 +1,5 @@
 //! Ordered operations and exits that can be read without recovering Lua regions.
-use super::{fields, InstructionGraph, FIELDS_PER_SETLIST};
+use super::{fields, jump_target, InstructionGraph, FIELDS_PER_SETLIST};
 use crate::func::Function;
 use std::ops::Range;
 
@@ -266,6 +266,25 @@ impl TestSet {
 }
 
 impl Operation<'_> {
+  fn value_destination(self, exit: Exit) -> Option<usize> {
+    match self {
+      Operation::Load { destination, .. } if exit == Exit::Next => Some(destination),
+      Operation::Clear { first, .. } => Some(first),
+      Operation::Method { destination, .. } => Some(destination),
+      Operation::NewTable { target, .. } => Some(target),
+      Operation::Call {
+        callee,
+        results: Arity::Open | Arity::Fixed(1),
+        ..
+      } => Some(callee),
+      Operation::Vararg(Values {
+        first,
+        count: Arity::Open | Arity::Fixed(1),
+      }) => Some(first),
+      _ => None,
+    }
+  }
+
   // Calls and list stores also read their base register, before the open values.
   pub fn open_input(self) -> Option<usize> {
     match self {
@@ -356,198 +375,131 @@ impl Exit {
 pub(crate) struct BlockInstruction<'a> {
   pub pc: usize,
   pub end: usize,
-  pub operands: (usize, usize, usize, usize, usize),
+  word: u32,
   pub operation: Operation<'a>,
   pub exit: Exit,
 }
 
 impl BlockInstruction<'_> {
   pub fn has_structured_operands(&self, function: &Function) -> bool {
-    let (op, a, b, c, bx) = self.operands;
     let register = |slot| slot < usize::from(function.signature[3]);
     let constant = |index| index < function.constants.len();
-    let operand = |rk| {
-      if rk < 256 {
-        register(rk)
-      } else {
-        constant(rk - 256)
-      }
+    let upvalue = |index| index < usize::from(function.signature[0]);
+    let operand = |operand| match operand {
+      Operand::Register(slot) => register(slot),
+      Operand::Constant(index) => constant(index),
     };
-    match op {
-      0 | 18..=20 => register(a) && register(b),
-      1 | 5 | 7 => register(a) && constant(bx),
-      2 | 10 | 26 | 35 | 36 => register(a),
-      3 | 21 => register(a) && register(b) && (op != 21 || register(c)),
-      4 | 8 => register(a) && b < usize::from(function.signature[0]),
-      6 | 11 => register(a) && register(b) && operand(c) && (op != 11 || register(a + 1)),
-      9 | 12..=17 => register(a) && operand(b) && operand(c),
-      23..=25 => operand(b) && operand(c),
-      27 => register(a) && register(b),
-      28 | 29 => register(a) && (b == 0 || register(a + b - 1)) && (c < 2 || register(a + c - 2)),
-      30 | 37 => (b == 1 || register(a)) && (b < 2 || register(a + b - 2)),
-      34 => register(a) && register(a + b),
-      22 => true,
-      _ => false,
+    let window = |first, count| match count {
+      Arity::Fixed(count) if count > 0 => register(first + count - 1),
+      _ => true,
+    };
+    match self.operation {
+      Operation::Load { destination, value } => {
+        register(destination)
+          && match value {
+            RegisterValue::Copy(source)
+            | RegisterValue::Unary {
+              register: source, ..
+            } => register(source),
+            RegisterValue::Constant(index) | RegisterValue::Global(index) => constant(index),
+            RegisterValue::Boolean(_) => true,
+            RegisterValue::Upvalue(index) => upvalue(index),
+            RegisterValue::Field { table, key } => register(table) && operand(key),
+            RegisterValue::Arithmetic { left, right, .. } => operand(left) && operand(right),
+            RegisterValue::Concat { first, last } => register(first) && register(last),
+          }
+      }
+      Operation::Clear { first, last } => register(first) && register(last),
+      Operation::Store(store) => match store {
+        Store::Global { name, source } => constant(name) && register(source),
+        Store::Upvalue { index, source } => upvalue(index) && register(source),
+        Store::Field { table, key, value } => register(table) && operand(key) && operand(value),
+      },
+      Operation::Method {
+        destination,
+        receiver,
+        key,
+      } => register(destination + 1) && register(receiver) && operand(key),
+      Operation::NewTable { target, .. }
+      | Operation::Close(target)
+      | Operation::Closure { target, .. } => register(target),
+      Operation::Jump => true,
+      Operation::Test(Test::Compare { left, right, .. }) => operand(left) && operand(right),
+      Operation::Test(Test::Truth {
+        register: tested, ..
+      }) => register(tested),
+      Operation::TestSet(test) => register(test.copy.source) && register(test.copy.destination),
+      Operation::Call {
+        callee,
+        arguments,
+        results,
+      } => register(callee) && window(arguments.first, arguments.count) && window(callee, results),
+      Operation::TailCall { callee, arguments } => {
+        // A tail call has no result window. Preserve the existing check
+        // on a nonzero C operand when deciding whether it can be lifted.
+        register(callee)
+          && window(arguments.first, arguments.count)
+          && window(callee, Arity::biased(fields(self.word).3))
+      }
+      Operation::Return(values) | Operation::Vararg(values) => {
+        (values.count == Arity::Fixed(0) || register(values.first))
+          && window(values.first, values.count)
+      }
+      Operation::List(batch) => {
+        register(batch.table) && window(batch.values.first, batch.values.count)
+      }
+      Operation::ForPrepare(_) | Operation::ForStep(_) | Operation::IteratorStep { .. } => false,
     }
+  }
+
+  pub fn value_destination(&self) -> Option<usize> {
+    self.operation.value_destination(self.exit)
+  }
+
+  // Compiler layout patterns require the canonical encodings.
+  pub fn boolean_load(&self, value: bool, skip: bool) -> Option<usize> {
+    match fields(self.word) {
+      (2, destination, literal, skips, _)
+        if literal == usize::from(value) && skips == usize::from(skip) =>
+      {
+        Some(destination)
+      }
+      _ => None,
+    }
+  }
+
+  pub fn has_zero_jump_operand(&self) -> bool {
+    matches!(fields(self.word), (22, 0, ..))
   }
 }
 
 impl<'a> InstructionGraph<'a> {
+  pub fn value_destination(&self, pc: usize) -> Option<usize> {
+    let instruction = self.at(pc)?;
+    instruction.operation.value_destination(instruction.exit)
+  }
+
   pub fn test_set(&self, pc: usize) -> Option<TestSet> {
-    self.at(pc)?;
-    decode_test_set(fields(*self.code.get(pc)?))
+    match self.at(pc)?.operation {
+      Operation::TestSet(test) => Some(test),
+      _ => None,
+    }
   }
 
   pub fn lift(&self, pc: usize) -> Result<BlockInstruction<'a>, &'static str> {
     let word = *self.code.get(pc).ok_or("instruction outside prototype")?;
-    let operands = fields(word);
-    let (op, a, b, c, bx) = operands;
-    let instruction = self.at(pc).ok_or(match op {
-      34 if c == 0 => "missing SETLIST data",
-      36 => "unknown child prototype or missing closure binding",
-      22 | 31 | 32 => "invalid jump",
+    let instruction = self.at(pc).ok_or_else(|| match fields(word) {
+      (34, _, _, 0, _) => "missing SETLIST data",
+      (36, ..) => "unknown child prototype or missing closure binding",
+      (22 | 31 | 32, ..) => "invalid jump",
       _ => "unknown instruction or branch into instruction data",
     })?;
-    let arguments = || Values {
-      first: a + 1,
-      count: Arity::biased(b),
-    };
-    let load = |value| Operation::Load {
-      destination: a,
-      value,
-    };
-    let rk = Operand::decode;
-    let operation = match op {
-      0 => load(RegisterValue::Copy(b)),
-      1 => load(RegisterValue::Constant(bx)),
-      2 => load(RegisterValue::Boolean(b != 0)),
-      3 => Operation::Clear { first: a, last: b },
-      4 => load(RegisterValue::Upvalue(b)),
-      5 => load(RegisterValue::Global(bx)),
-      6 => load(RegisterValue::Field {
-        table: b,
-        key: rk(c),
-      }),
-      7 => Operation::Store(Store::Global {
-        name: bx,
-        source: a,
-      }),
-      8 => Operation::Store(Store::Upvalue {
-        index: b,
-        source: a,
-      }),
-      9 => Operation::Store(Store::Field {
-        table: a,
-        key: rk(b),
-        value: rk(c),
-      }),
-      10 => Operation::NewTable {
-        target: a,
-        // NEWTABLE's C operand uses Lua's floating-byte size encoding.
-        record_capacity: match c >> 3 {
-          0 => c as u64,
-          exponent => (1u64 << (exponent - 1)).saturating_mul((8 + (c & 7)) as u64),
-        },
-      },
-      11 => Operation::Method {
-        destination: a,
-        receiver: b,
-        key: rk(c),
-      },
-      12..=17 => load(RegisterValue::Arithmetic {
-        operator: [
-          Arithmetic::Add,
-          Arithmetic::Subtract,
-          Arithmetic::Multiply,
-          Arithmetic::Divide,
-          Arithmetic::Modulo,
-          Arithmetic::Power,
-        ][op - 12],
-        left: rk(b),
-        right: rk(c),
-      }),
-      18..=20 => load(RegisterValue::Unary {
-        operator: [Unary::Minus, Unary::Not, Unary::Length][op - 18],
-        register: b,
-      }),
-      21 => load(RegisterValue::Concat { first: b, last: c }),
-      22 => Operation::Jump,
-      23..=25 => Operation::Test(Test::Compare {
-        operator: [Comparison::Equal, Comparison::Less, Comparison::LessEqual][op - 23],
-        left: rk(b),
-        right: rk(c),
-        sense: a,
-      }),
-      26 => Operation::Test(Test::Truth {
-        register: a,
-        jump_on_truthy: c != 0,
-      }),
-      27 => Operation::TestSet(decode_test_set(operands).ok_or("invalid TESTSET")?),
-      28 => Operation::Call {
-        callee: a,
-        arguments: arguments(),
-        results: Arity::biased(c),
-      },
-      29 => Operation::TailCall {
-        callee: a,
-        arguments: arguments(),
-      },
-      30 => Operation::Return(Values {
-        first: a,
-        count: Arity::biased(b),
-      }),
-      31 => Operation::ForStep(a),
-      32 => Operation::ForPrepare(a),
-      33 => Operation::IteratorStep {
-        base: a,
-        results: c,
-      },
-      34 => Operation::List(ListBatch {
-        table: a,
-        block: if c == 0 {
-          self.code[pc + 1] as usize
-        } else {
-          c
-        },
-        values: Values {
-          first: a + 1,
-          count: Arity::list(b),
-        },
-      }),
-      35 => Operation::Close(a),
-      36 => Operation::Closure {
-        target: a,
-        prototype: bx,
-        bindings: ClosureBindings(self.closure_bindings(pc).ok_or("missing closure binding")?),
-      },
-      37 => Operation::Vararg(Values {
-        first: a,
-        count: Arity::biased(b),
-      }),
-      _ => return Err("unknown instruction"),
-    };
-    let [first, second] = instruction.flow.successors;
-    let target =
-      |edge: Option<(usize, _)>| edge.map(|(pc, _)| pc).ok_or("missing control-flow edge");
-    let exit = match op {
-      2 if c != 0 => Exit::Jump(target(first)?),
-      22 | 32 => Exit::Jump(target(first)?),
-      23..=27 | 31 | 33 => Exit::Branch {
-        taken: target(first)?,
-        skipped: target(second)?,
-      },
-      29 => Exit::TailCall {
-        resume: instruction.end,
-      },
-      30 => Exit::Return,
-      _ => Exit::Next,
-    };
     Ok(BlockInstruction {
       pc,
       end: instruction.end,
-      operands,
-      operation,
-      exit,
+      word,
+      operation: instruction.operation,
+      exit: instruction.exit,
     })
   }
 
@@ -573,15 +525,149 @@ impl<'a> InstructionGraph<'a> {
   }
 }
 
-fn decode_test_set(operands: (usize, usize, usize, usize, usize)) -> Option<TestSet> {
-  let (27, destination, source, sense, _) = operands else {
-    return None;
+pub(super) fn decode(
+  code: &[u32],
+  pc: usize,
+  end: usize,
+  (op, a, b, c, bx): (usize, usize, usize, usize, usize),
+) -> Option<(Operation<'_>, Exit)> {
+  let arguments = || Values {
+    first: a + 1,
+    count: Arity::biased(b),
   };
-  Some(TestSet {
-    copy: RegisterCopy {
-      source,
-      destination,
+  let load = |value| Operation::Load {
+    destination: a,
+    value,
+  };
+  let rk = Operand::decode;
+  let operation = match op {
+    0 => load(RegisterValue::Copy(b)),
+    1 => load(RegisterValue::Constant(bx)),
+    2 => load(RegisterValue::Boolean(b != 0)),
+    3 => Operation::Clear { first: a, last: b },
+    4 => load(RegisterValue::Upvalue(b)),
+    5 => load(RegisterValue::Global(bx)),
+    6 => load(RegisterValue::Field {
+      table: b,
+      key: rk(c),
+    }),
+    7 => Operation::Store(Store::Global {
+      name: bx,
+      source: a,
+    }),
+    8 => Operation::Store(Store::Upvalue {
+      index: b,
+      source: a,
+    }),
+    9 => Operation::Store(Store::Field {
+      table: a,
+      key: rk(b),
+      value: rk(c),
+    }),
+    10 => Operation::NewTable {
+      target: a,
+      // NEWTABLE's C operand uses Lua's floating-byte size encoding.
+      record_capacity: match c >> 3 {
+        0 => c as u64,
+        exponent => (1u64 << (exponent - 1)).saturating_mul((8 + (c & 7)) as u64),
+      },
     },
-    sense,
-  })
+    11 => Operation::Method {
+      destination: a,
+      receiver: b,
+      key: rk(c),
+    },
+    12..=17 => load(RegisterValue::Arithmetic {
+      operator: [
+        Arithmetic::Add,
+        Arithmetic::Subtract,
+        Arithmetic::Multiply,
+        Arithmetic::Divide,
+        Arithmetic::Modulo,
+        Arithmetic::Power,
+      ][op - 12],
+      left: rk(b),
+      right: rk(c),
+    }),
+    18..=20 => load(RegisterValue::Unary {
+      operator: [Unary::Minus, Unary::Not, Unary::Length][op - 18],
+      register: b,
+    }),
+    21 => load(RegisterValue::Concat { first: b, last: c }),
+    22 => Operation::Jump,
+    23..=25 => Operation::Test(Test::Compare {
+      operator: [Comparison::Equal, Comparison::Less, Comparison::LessEqual][op - 23],
+      left: rk(b),
+      right: rk(c),
+      sense: a,
+    }),
+    26 => Operation::Test(Test::Truth {
+      register: a,
+      jump_on_truthy: c != 0,
+    }),
+    27 => Operation::TestSet(TestSet {
+      copy: RegisterCopy {
+        source: b,
+        destination: a,
+      },
+      sense: c,
+    }),
+    28 => Operation::Call {
+      callee: a,
+      arguments: arguments(),
+      results: Arity::biased(c),
+    },
+    29 => Operation::TailCall {
+      callee: a,
+      arguments: arguments(),
+    },
+    30 => Operation::Return(Values {
+      first: a,
+      count: Arity::biased(b),
+    }),
+    31 => Operation::ForStep(a),
+    32 => Operation::ForPrepare(a),
+    33 => Operation::IteratorStep {
+      base: a,
+      results: c,
+    },
+    34 => Operation::List(ListBatch {
+      table: a,
+      block: if c == 0 { code[pc + 1] as usize } else { c },
+      values: Values {
+        first: a + 1,
+        count: Arity::list(b),
+      },
+    }),
+    35 => Operation::Close(a),
+    36 => Operation::Closure {
+      target: a,
+      prototype: bx,
+      bindings: ClosureBindings(&code[pc + 1..end]),
+    },
+    37 => Operation::Vararg(Values {
+      first: a,
+      count: Arity::biased(b),
+    }),
+    _ => return None,
+  };
+  let exit = match operation {
+    Operation::Load {
+      value: RegisterValue::Boolean(_),
+      ..
+    } if c != 0 => Exit::Jump(end + 1),
+    Operation::Jump | Operation::ForPrepare(_) => Exit::Jump(jump_target(code, pc)?),
+    Operation::Test(_) | Operation::TestSet(_) | Operation::IteratorStep { .. } => Exit::Branch {
+      taken: end,
+      skipped: end + 1,
+    },
+    Operation::ForStep(_) => Exit::Branch {
+      taken: jump_target(code, pc)?,
+      skipped: end,
+    },
+    Operation::TailCall { .. } => Exit::TailCall { resume: end },
+    Operation::Return(_) => Exit::Return,
+    _ => Exit::Next,
+  };
+  Some((operation, exit))
 }

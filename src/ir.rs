@@ -518,13 +518,7 @@ impl<'a> Lift<'a> {
     // A short-circuit value can keep the computed key live until either
     // operand has supplied the value for the second store.
     let result = value + 1;
-    let supplies_result = |at| {
-      self
-        .f
-        .code
-        .get(at)
-        .is_some_and(|&word| fields(word).1 == result && values::value_instruction(word))
-    };
+    let supplies_result = |at| self.graph.value_destination(at) == Some(result);
     supplies_result(pc + 3)
       && matches!(self.ins(pc + 4), Some((26, tested, _, _, _)) if tested == result)
       && matches!(self.ins(pc + 5), Some((22, ..)))
