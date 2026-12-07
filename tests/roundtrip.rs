@@ -12424,6 +12424,120 @@ fn recovers_parallel_fields_when_the_next_statement_hides_the_temporary_base() -
 }
 
 #[test]
+fn recovers_parallel_field_results_before_a_closure_reuses_their_frame() -> Result<()> {
+  // Earlier tests have already interned two of the field names by the
+  // time the compiler emits the stores in reverse assignment order.
+  let sample = r#"
+    function Format(owner, source, key, kind, count)
+      if kind == "name" then
+        return GetName(source, key)
+      elseif kind == "time" then
+        local remaining = GetTime(owner, count)
+        return FormatTime(remaining, true)
+      elseif kind == "count" then
+        local _, value = GetTime(owner, count)
+        return value
+      elseif kind == "desc" then
+        local text = GetText(source, key) or ""
+        text = GetPureText(text)
+        local tokens = {}
+        string.gsub(text, "<FIELD (.-)>", function(token)
+          table.insert(tokens, token)
+          return token
+        end)
+        local info = GetInfo(owner, count, tokens)
+        info.time, info.count, info.interval = GetTime(owner, count)
+        local function formatValue(field)
+          local absolute = math.abs(info[field])
+          if field == "time" or field == "interval" then
+            return FormatTime(absolute, true)
+          end
+          return absolute
+        end
+        return string.gsub(text, "<FIELD (.-)>", formatValue)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local owner, source, trace = {}, {}, {}
+    local function record(value) trace[#trace + 1] = value end
+    function GetName(s, key) assert(s == source and key == 6); return "name" end
+    function GetTime(o, count)
+      assert(o == owner and count == 9)
+      record("time")
+      return -11, 4, -23
+    end
+    function FormatTime(value, shortened)
+      assert(shortened)
+      return "[" .. value .. "]"
+    end
+    function GetText(s, key)
+      assert(s == source and key == 6)
+      record("text")
+      return "<FIELD time> / <FIELD count> / <FIELD interval>"
+    end
+    function GetPureText(text) record("clean"); return text end
+    function GetInfo(o, count, tokens)
+      assert(o == owner and count == 9)
+      assert(table.concat(tokens, ",") == "time,count,interval")
+      record("info")
+      return setmetatable({}, {__newindex = function(t, key, value)
+        record(key .. ":" .. value)
+        rawset(t, key, value)
+      end})
+    end
+    assert(Format(owner, source, 6, "name", 9) == "name")
+    assert(Format(owner, source, 6, "time", 9) == "[-11]")
+    assert(Format(owner, source, 6, "count", 9) == 4)
+    local text, substitutions = Format(owner, source, 6, "desc", 9)
+    assert(text == "[11] / 4 / [23]" and substitutions == 3)
+    local result = table.concat(trace, ",")
+    assert(result == "time,time,text,clean,info,time,interval:-23,count:4,time:-11")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  let lua = Lua::new();
+  let original = lua.load(sample).into_function()?.dump(true);
+  let chunk = Chunk::decode(&original)?;
+  let result = solve_roundtrip(&chunk, |source| {
+    Chunk::decode(&lua.load(source).into_function()?.dump(true))
+  })?;
+  let source = String::from_utf8(result.source)?;
+  compare_executable(&chunk.main, &result.compiled.main, &source);
+  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  Ok(())
+}
+
+#[test]
+fn preserves_call_results_still_used_by_a_closure() -> Result<()> {
+  let sample = r#"
+    function Make(info)
+      local first, middle, last = Read()
+      info.interval = last
+      info.count = middle
+      info.time = first
+      local function get()
+        return first
+      end
+      return Dispatch(get)
+    end
+  "#;
+  let exercise = r#"
+    local serial, trace = 0, {}
+    function Read() serial = serial + 1; return serial, serial + 10, serial + 20 end
+    function Dispatch(get) return get end
+    local info = setmetatable({}, {__newindex = function(_, key, value)
+      trace[#trace + 1] = key .. ":" .. value
+    end})
+    local first, second = Make(info), Make(info)
+    assert(first() == 1 and second() == 2)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn scopes_loop_setup_before_compound_and_separate_breaks() -> Result<()> {
   let exercise = r#"
     local trace = {}
