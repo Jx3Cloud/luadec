@@ -8446,6 +8446,51 @@ fn keeps_assignments_to_outer_locals_before_returning_from_loops() -> Result<()>
 }
 
 #[test]
+fn solver_places_remaining_declarations_inside_nested_branch_scopes() -> Result<()> {
+  let sample = r#"
+    function Query(key)
+      local member = GetMember()
+      if key == Mode.MEMBER then
+        if not member then return 0 end
+        return (member.GetScore())
+      elseif key == Mode.CPU then
+        local usage = GetCpuUsage()
+        return usage, nil, "%"
+      elseif key == Mode.DOWNLOAD then
+        local enabled = DownloadEnabled()
+        local total, received, limit = 0, 0, 0
+        if enabled then total, received, limit = GetDownloadStatus() end
+        local progress = math.floor(received / total * 100)
+        return (Format(Text.PROGRESS, progress))
+      elseif key == Mode.RAIL then
+        return GetRailID()
+      end
+      return 0
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function record(value) trace[#trace + 1] = value end
+    Mode = {MEMBER = 1, CPU = 2, DOWNLOAD = 3, RAIL = 4}
+    Text = {PROGRESS = "progress"}
+    GetMember = function() record("member"); return {GetScore = function() return 17, 18 end} end
+    GetCpuUsage = function() record("cpu"); return 7 end
+    DownloadEnabled = function() record("enabled"); return true end
+    GetDownloadStatus = function() record("status"); return 20, 7, 10 end
+    Format = function(label, value) record(label); return value, label end
+    GetRailID = function() record("rail"); return 42, 6 end
+    assert(Query(0) == 0 and select('#', Query(1)) == 1 and Query(1) == 17)
+    local usage, detail, unit = Query(2)
+    assert(usage == 7 and detail == nil and unit == "%")
+    assert(Query(3) == 35 and select('#', Query(3)) == 1)
+    local id, hint = Query(4)
+    assert(id == 42 and hint == 6)
+    return table.concat(trace, ",")
+  "#;
+  check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
 fn scopes_locals_to_each_arm_when_siblings_initialize_the_same_slot() -> Result<()> {
   let sample = r#"
     function ObserveMode(mode, enabled)

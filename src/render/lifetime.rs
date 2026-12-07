@@ -379,10 +379,14 @@ fn branch_locals(
     .fold(used_outside, |slots, (test, _)| slots | test.reads());
   // A capture also belongs to the branch when its slot is initialized
   // there and has no binding in the conditions or following statements.
+  let available = needed & !used_outside;
   scoped_initializers(
     arms.into_iter().map(|(_, arm)| arm).chain([tail]),
-    needed & !used_outside,
+    available,
   )
+  // An arm can already contain a scope for its earlier declarations.
+  // Follow those scopes to find initializers for the remaining slots.
+  .or_else(|| scope_rebindings(std::slice::from_ref(stmt), available))
 }
 
 fn scoped_initializers<'a>(
