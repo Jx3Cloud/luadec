@@ -79,6 +79,9 @@ pub(crate) enum CloseKind {
   // A scope can require CLOSE even when every path to it has no open upvalue.
   Scope(Registers),
   Break(Registers),
+  // The next instruction also closes every upvalue by returning. Use this
+  // boundary to recover its lexical declarations when their layout is known.
+  ReturnJoin,
 }
 
 #[derive(Debug, PartialEq)]
@@ -121,8 +124,15 @@ impl Stmt {
   }
 
   pub(crate) fn empty_close(&self) -> bool {
-    matches!(self, Self::Close { slots, kind: CloseKind::Scope(lexical) | CloseKind::Break(lexical), .. }
-      if (*slots | *lexical) == Registers::EMPTY)
+    match self {
+      Self::Close { slots, kind, .. } => match kind {
+        CloseKind::Scope(lexical) | CloseKind::Break(lexical) => {
+          (*slots | *lexical) == Registers::EMPTY
+        }
+        CloseKind::ReturnJoin => *slots == Registers::EMPTY,
+      },
+      _ => false,
+    }
   }
 
   pub fn local_initializer(&self) -> Option<Registers> {

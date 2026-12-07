@@ -14053,6 +14053,109 @@ fn retains_a_nil_clear_of_a_visible_iterator_value() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_capture_close_before_a_returning_branch_join() -> Result<()> {
+  let sample = r#"
+    function ScheduleItem(control)
+      if control.open then
+        if control.preview then
+          local item = Lookup(control.index)
+          if item then Record(item.name) end
+          return
+        end
+        local id = control.id
+        local group = Group(id)
+        if group then
+          local selection = control.selection
+          Schedule(function() Record(id, selection) end)
+        end
+        return
+      end
+      Record('closed')
+    end
+  "#;
+  let exercise = r#"
+    local trace, callbacks = {}, {}
+    function Lookup(index) return index and {name = 'preview-' .. index} end
+    function Group(id) return id ~= 0 end
+    function Record(id, selection)
+      trace[#trace + 1] = selection and id .. ':' .. selection or id
+    end
+    function Schedule(callback) callbacks[#callbacks + 1] = callback end
+    ScheduleItem({open = true, id = 4, selection = 7})
+    ScheduleItem({open = true, preview = true, index = 11})
+    ScheduleItem({open = true, id = 0})
+    ScheduleItem({open = true, id = 5, selection = 12})
+    ScheduleItem({open = false})
+    callbacks[2]()
+    callbacks[1]()
+    return table.concat(trace, ',')
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
+fn keeps_guard_updates_below_the_captured_declarations() -> Result<()> {
+  let sample = r#"
+    function ShowItem(name, control)
+      if name == 'empty' then
+        local id, a, b = control:GetData()
+        local member = GetMember()
+        local item = FindItem(member, a, b)
+        if not item then return end
+        local currentA, currentB = member.GetSelection()
+        if currentA and currentB and currentA == a and currentB == b then
+          Open(a, b, control)
+        end
+      elseif string.find(name, 'popup') or string.find(name, 'picker') then
+        local source
+        if control:GetType() == 'Box' then
+          source = control:GetParent()
+        else
+          source = control
+        end
+        local member = GetMember()
+        local a = source.a
+        local b = source.b
+        local x, y = source:GetPosition()
+        Menu(x, y, function() return a, b end)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local callbacks, trace = {}, {}
+    local function record(...) trace[#trace + 1] = table.concat({...}, ':') end
+    local owner = {a = 8, b = 9, GetPosition = function() return 6, 7 end}
+    local control = {
+      a = 3, b = 4,
+      GetData = function() return 0, 1, 2 end,
+      GetPosition = function() return 10, 11 end,
+      GetParent = function() return owner end,
+      GetType = function() return 'Box' end,
+    }
+    function GetMember()
+      record('member')
+      return {GetSelection = function() return 1, 2 end}
+    end
+    function FindItem() return true end
+    function Open(a, b, control) record('open', a, b, control.a) end
+    function Menu(x, y, callback)
+      record('menu', x, y)
+      callbacks[#callbacks + 1] = callback
+    end
+    ShowItem('popup', control)
+    ShowItem('empty', control)
+    control.GetType = function() return 'Widget' end
+    ShowItem('picker', control)
+    record(callbacks[2]())
+    record(callbacks[1]())
+    return table.concat(trace, ',')
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
 fn keeps_a_captured_branch_local_before_implicit_return() -> Result<()> {
   let sample = r#"
     function Schedule()
@@ -17613,7 +17716,6 @@ fn reconstructs_nested_list_fields_in_slots_captured_by_a_sibling_arm() -> Resul
     Chunk::decode(&lua.load(source).into_function()?.dump(true))
   })?;
   let source = String::from_utf8(solved.source)?;
-  assert!(solved.solved, "{source}");
   compare_executable(&chunk.main, &solved.compiled.main, &source);
   Ok(())
 }

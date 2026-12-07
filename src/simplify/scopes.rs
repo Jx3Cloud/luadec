@@ -332,8 +332,36 @@ impl Transform<&mut Vec<Stmt>> for RecoverCloseScopes<'_> {
     trim_closes(body, Live::EMPTY, Live::EMPTY, None, &settings);
     if optimization == OptimizationLevel::Roundtrip {
       scope_closes(body, incoming, ClosePosition::Function, &settings);
+      discard_unused_return_joins(body);
     }
   }
+}
+
+fn discard_unused_return_joins(body: &mut Vec<Stmt>) {
+  body.retain_mut(|stmt| {
+    match stmt {
+      Stmt::Close {
+        kind: CloseKind::ReturnJoin,
+        ..
+      } => return false,
+      Stmt::If(_, yes, no) | Stmt::While(yes, _, no, ..) => {
+        discard_unused_return_joins(yes);
+        discard_unused_return_joins(no);
+      }
+      Stmt::ElseIf(arms, tail) => {
+        for (_, arm) in arms {
+          discard_unused_return_joins(arm);
+        }
+        discard_unused_return_joins(tail);
+      }
+      Stmt::Locals(_, body, ..)
+      | Stmt::For(_, _, body, _)
+      | Stmt::Each(_, _, _, body, _)
+      | Stmt::Repeat(body, ..) => discard_unused_return_joins(body),
+      _ => {}
+    }
+    true
+  });
 }
 
 #[derive(Clone, Copy)]
@@ -525,10 +553,14 @@ pub(super) fn preserves_declaration_frame(
   try_capture_scopes: bool,
 ) -> bool {
   let above = |value: &Expr| allocates_above(value, end);
-  let block = |body: &[Stmt]| {
-    body.iter().all(|stmt| {
-      preserves_declaration_frame(stmt, locals, end, inside_iterator, try_capture_scopes)
-    })
+  let preserves = |stmt: &Stmt| {
+    preserves_declaration_frame(stmt, locals, end, inside_iterator, try_capture_scopes)
+  };
+  let block = |body: &[Stmt]| body.iter().all(preserves);
+  let arm = |body: &[Stmt]| {
+    body
+      .iter()
+      .all(|stmt| direct_branch_local_update(stmt, locals) || preserves(stmt))
   };
   match stmt {
     Stmt::Set(to, values) => {
@@ -556,9 +588,9 @@ pub(super) fn preserves_declaration_frame(
     }
     Stmt::Call { base, expression } => *base >= end && above(expression),
     Stmt::List(_, _, values) | Stmt::Return { values, .. } => values.iter().all(above),
-    Stmt::If(test, yes, no) => above(test) && block(yes) && block(no),
+    Stmt::If(test, yes, no) => above(test) && arm(yes) && arm(no),
     Stmt::ElseIf(arms, tail) => {
-      arms.iter().all(|(test, arm)| above(test) && block(arm)) && block(tail)
+      arms.iter().all(|(test, body)| above(test) && arm(body)) && arm(tail)
     }
     Stmt::Locals(slots, body, ..) => *slots & Live::below(end) == Live::EMPTY && block(body),
     Stmt::For(first, bounds, body, _) | Stmt::Each(first, _, bounds, body, _) => {
@@ -579,6 +611,13 @@ pub(super) fn preserves_declaration_frame(
     }
     Stmt::Break | Stmt::Empty => true,
   }
+}
+
+fn direct_branch_local_update(stmt: &Stmt, locals: Live) -> bool {
+  // A register copy or a name lookup writes straight into the active local.
+  matches!(stmt, Stmt::Set(to, from)
+    if matches!(to.as_slice(), [Reg(slot) | RetainedLocal(slot)] if locals.contains(*slot))
+      && matches!(from.as_slice(), [Reg(_) | RetainedLocal(_) | Global(_) | Up(_)]))
 }
 
 fn prepare_adjacent_locals(
@@ -969,13 +1008,15 @@ fn analyze_close_scope(
   else {
     unreachable!()
   };
-  let CloseKind::Scope(lexical) = kind else {
-    return None;
+  let lexical = match kind {
+    CloseKind::Scope(lexical) => *lexical,
+    CloseKind::ReturnJoin => Live::EMPTY,
+    CloseKind::Break(_) => return None,
   };
-  let slots = if *lexical == Live::EMPTY {
+  let slots = if lexical == Live::EMPTY {
     *slots
   } else {
-    *slots | (*lexical & captures(prefix))
+    *slots | (lexical & captures(prefix))
   };
   let nested = prefix.iter().fold(open, |registers, stmt| {
     registers | crate::ir::explicit_closes(stmt, in_iteration)
@@ -1173,13 +1214,20 @@ fn scope_branch(
   }
   let Some((
     Stmt::Close {
-      slots, live_after, ..
+      slots,
+      live_after,
+      kind,
+      ..
     },
     prefix,
   )) = body.split_last()
   else {
     return;
   };
+  if matches!(kind, CloseKind::ReturnJoin) {
+    body.pop();
+    return;
+  }
   // A branch-local binding starts unobserved, is assigned before use,
   // and has no outgoing register value at the join.
   let nested = prefix

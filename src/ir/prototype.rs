@@ -383,7 +383,7 @@ impl PrototypeLayout {
   }
 }
 
-fn ends_with_nested_closes(lift: &Lift<'_>) -> bool {
+pub(super) fn ends_with_nested_closes(lift: &Lift<'_>) -> bool {
   let Some(start) = lift.f.code.len().checked_sub(3) else {
     return false;
   };

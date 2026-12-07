@@ -366,36 +366,41 @@ impl Lift<'_> {
     body: &[Stmt],
   ) -> Option<Stmt> {
     let closes = self.all_captures & !Registers::below(base);
-    // When a return also ends the lexical arm, its table's slot may
-    // still separate this arm's allocation from the next one.
-    let ends_lexical_arm = self.optimization == OptimizationLevel::Roundtrip
-      && next == end
-      && closes == slot(base)
-      && match self.ins(next) {
-        Some((30, _, 1, _, _))
-          if next + 1 == self.f.code.len()
-            && body.first().and_then(Stmt::local_initializer) == Some(slot(base)) =>
-        {
-          true
-        }
-        Some((30, ..)) => {
-          self.dead_from(vec![(next, closes)])
+    if closes == Registers::EMPTY {
+      return None;
+    }
+    let mut kind = CloseKind::Scope(Registers::EMPTY);
+    if let Some((30, _, results, ..)) = self.ins(next) {
+      if self.optimization != OptimizationLevel::Roundtrip || next != end {
+        return None;
+      }
+      // The covering return also closes upvalues, but this CLOSE ends an
+      // arm whose slot boundaries still matter to declaration recovery.
+      let single_binding = closes == slot(base)
+        && (results == 1
+          && next + 1 == self.f.code.len()
+          && body.first().and_then(Stmt::local_initializer) == Some(closes)
+          || self.live_subset(next, closes) == Registers::EMPTY
             && body
               .iter()
-              .any(|stmt| stmt.table_destination() == Some(base))
+              .any(|stmt| stmt.table_destination() == Some(base)));
+      if !single_binding {
+        // Consecutive closes at function exit have their own ordered
+        // declaration recovery, with the inner close already available.
+        let consecutive_closes =
+          next + 1 == self.f.code.len() && super::prototype::ends_with_nested_closes(self);
+        if consecutive_closes || self.captured_at(pc) & closes == Registers::EMPTY {
+          return None;
         }
-        _ => false,
-      };
-    if closes == Registers::EMPTY || self.ins(next).is_some_and(|i| i.0 == 30) && !ends_lexical_arm
-    {
-      return None;
+        kind = CloseKind::ReturnJoin;
+      }
     }
     Some(Stmt::Close {
       slots: closes,
       pc,
       base,
       live_after: self.live_at(next),
-      kind: CloseKind::Scope(Registers::EMPTY),
+      kind,
     })
   }
 }

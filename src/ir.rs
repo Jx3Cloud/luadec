@@ -56,6 +56,10 @@ pub(super) fn explicit_closes(stmt: &Stmt, allow_loop_breaks: bool) -> Registers
       kind: CloseKind::Break(implicit),
       ..
     } if allow_loop_breaks => *slots & !*implicit,
+    Stmt::Close {
+      kind: CloseKind::ReturnJoin,
+      ..
+    } => Registers::EMPTY,
     Stmt::Close { slots, .. } => *slots,
     Stmt::Locals(slots, b, ..) => block(b, allow_loop_breaks) & !*slots,
     Stmt::If(_, a, b) => block(a, allow_loop_breaks) | block(b, allow_loop_breaks),
@@ -160,7 +164,7 @@ fn loop_break_closes<'a>(
 
 fn record_scope_close(slots: &mut Registers, kind: &mut CloseKind, open: Registers) {
   let physical = *slots & open;
-  if physical == Registers::EMPTY {
+  if physical == Registers::EMPTY && !matches!(kind, CloseKind::ReturnJoin) {
     *kind = CloseKind::Scope(*slots);
   }
   *slots = physical;
@@ -170,6 +174,10 @@ fn loop_close_base(body: &[Stmt]) -> Option<usize> {
   body
     .iter()
     .filter_map(|stmt| match stmt {
+      Stmt::Close {
+        kind: CloseKind::ReturnJoin,
+        ..
+      } => None,
       Stmt::Close { base, .. } => Some(*base),
       Stmt::If(_, yes, no) => loop_close_base(yes)
         .into_iter()

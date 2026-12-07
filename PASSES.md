@@ -63,7 +63,7 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 | Open call frames | Fold the ordered callee and argument setup into an open-input call. Verify that the temporary slots have no captures or live values beyond the call. | [PlanOpenCallFrame](src/ir/stack/open_call.rs) |
 | Table allocation and list batches | Lift `NEWTABLE` and `SETLIST`. Fold a list batch into its originating table when the setup and register effects permit it. | [LiftConstructor](src/ir/constructors.rs#L28) · [PlanListBatch](src/ir/constructors.rs#L91) |
 | Closure binding | Lift a closure with its child prototype index and ordered local or enclosing upvalue bindings. | [Closure lifting](src/ir/lowering/linear.rs#L161) |
-| Close boundaries | Represent a `CLOSE` with the affected local bindings and lifetime information for later scope recovery. | [Local close lifting](src/ir/local_layout.rs#L88) |
+| Close boundaries | Carry the affected bindings and their liveness into scope recovery. A close just before a shared return can supply a lexical boundary when its declaration layout can be recovered. | [Local close lifting](src/ir/local_layout.rs) |
 | Parallel assignment recovery | Replace staged register moves and stores with a parallel assignment while instruction origins and evaluation order are available. | [PlanParallelAssignment](src/ir/assignments.rs#L187) |
 | Initializer layout preservation | Keep a literal explicit or end its scope before reuse when `-O0` finds evidence of the original allocation. | [Initializer layout](src/ir/local_layout.rs#L71) |
 | Guard local preservation | Keep the tested binding explicit when the allocation on the continuing edge shows its slot stays occupied. | [PreserveGuardLocal](src/ir/local_layout.rs#L54) |
