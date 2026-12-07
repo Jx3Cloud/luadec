@@ -7,14 +7,9 @@ use super::{
 use crate::bytecode::fields;
 use crate::func::boolean::literal_boolean_tail;
 use crate::registers::{range, slot, Registers};
+use crate::structure::{recover_value_region, ValueTerm, ValueTest};
 
-pub(super) fn value_instruction(word: u32) -> bool {
-  let (op, _, b, c, _) = fields(word);
-  matches!(op, 0 | 1 | 3..=6 | 10..=21)
-    || op == 2 && c == 0
-    || op == 28 && matches!(c, 0 | 2)
-    || op == 37 && matches!(b, 0 | 2)
-}
+pub(super) use crate::bytecode::value_instruction;
 
 // A false fallback can normalize nil or false. Every truthy result must
 // already be true, since the original bytecode writes a boolean literal.
@@ -362,104 +357,30 @@ impl Lift<'_> {
       .then_some(source)
   }
 
-  fn argument_choice_call(&self, test: usize, end: usize) -> Option<usize> {
-    let (26 | 27, argument, ..) = self.ins(test)? else {
-      return None;
-    };
-    let mut pc = test;
-    let mut join = test;
-    while pc < end {
-      let (op, dst, inputs, results, _) = self.ins(pc)?;
-      match op {
-        26 | 27 if dst == argument && self.ins(pc + 1)?.0 == 22 => {
-          let target = self.target(pc + 1)?;
-          if target <= pc + 2 || target >= end {
-            return None;
-          }
-          join = join.max(target);
-          pc += 2;
-        }
-        28 if dst < argument && argument < dst + inputs && results == 2 && pc >= join => {
-          return Some(pc);
-        }
-        _ if dst >= argument && value_instruction(self.f.code[pc]) => pc += 1,
-        _ => return None,
-      }
-    }
-    None
-  }
-
-  // Recover a value expression from the true and false successors of each
-  // operand. Edges to the common join must carry that operand's exact value.
   pub(super) fn logical_value(
     &mut self,
     first: usize,
     end: usize,
     depth: usize,
   ) -> Option<(usize, Stmt)> {
-    let mut tests = Vec::new();
-    let (mut start, mut test, mut join) = (first, first, first);
-    let tail = loop {
-      if tests.len() >= 24 || self.ins(test + 1)?.0 != 22 {
-        return None;
-      }
-      let target = self.target(test + 1)?;
-      if target <= test + 2 || target > end || target - first > 192 {
-        return None;
-      }
-      join = join.max(target);
-      tests.push((start, test, target));
-      start = test + 2;
-      let mut setup = start;
-      loop {
-        test = (setup..join)
-          .find(|&pc| !value_instruction(self.f.code[pc]))
-          .unwrap_or(join);
-        // Branches that only compute a call argument stay inside this
-        // operand. A closure's capture words are also part of its value.
-        // The ordinary operand lifter checks the whole setup.
-        if let Some(call) = self.argument_choice_call(test, join) {
-          setup = call + 1;
-        } else if let Some((36, _, _, _, child)) = self.ins(test).filter(|_| test < join) {
-          setup = test + 1 + usize::from(self.f.children.get(child)?.signature[0]);
-          if setup > join {
-            return None;
-          }
-        } else {
-          break;
-        }
-      }
-      if test == join {
-        break None;
-      }
-      if let Some((dst, exit)) = self.logical_boolean_tail(test, end) {
-        if join > exit {
-          return None;
-        }
-        join = exit;
-        break Some((dst, test));
-      }
-      if !matches!(self.ins(test)?.0, 23..=27) {
-        return None;
-      }
-    };
-    let (dst, fallback_end) = if let Some(tail) = tail {
-      tail
-    } else {
-      let join_test = tests.iter().find(|(_, _, to)| *to == join)?.1;
-      let (op, dst, ..) = self.ins(join_test)?;
-      if !matches!(op, 26 | 27) {
-        return None;
-      }
-      (dst, join)
-    };
+    let plan = recover_value_region(&self.graph, self.blocks.as_ref(), first, end)?;
+    let dst = plan.result;
+    let join = plan.continuation;
     let stored_test = matches!(self.ins(join), Some((26, test, ..)) if test == dst);
     let argument = matches!(self.ins(join), Some((28 | 29, base, count, ..))
       if base < dst && dst < base + count);
-    let single_test = tests.len() == 1;
-    let single_test_in_place = single_test && self.ins(first)?.0 == 26;
-    // A fallback result can be unread and still reserve a local. The next
-    // operand frame starts above it when the declaration remains in scope.
+    let single_test_in_place = matches!(
+      plan.terms.as_slice(),
+      [ValueTerm {
+        test: ValueTest::Register {
+          on_jump_copy: None,
+          ..
+        },
+        ..
+      }]
+    );
+    // The next operand frame can show that an unread fallback result
+    // still reserves a local.
     let reserved_result = single_test_in_place
       && !stored_test
       && self.optimization == OptimizationLevel::Roundtrip
@@ -469,105 +390,73 @@ impl Lift<'_> {
           && matches!(self.ins(join), Some((36, base, ..)) if base == dst + 1));
     if dst >= self.f.signature[3] as usize
       || self.crosses_loop_header(first, join)
-      || (tail.is_none() && single_test_in_place && !stored_test && !reserved_result && !argument)
-      || ((tail.is_some() || single_test_in_place) && self.has_external_entry(first, join))
+      || (!plan.has_boolean_tail
+        && single_test_in_place
+        && !stored_test
+        && !reserved_result
+        && !argument)
+      || ((plan.has_boolean_tail || single_test_in_place) && self.has_external_entry(first, join))
     {
       return None;
     }
     let retained = self.retained_testset_source(first, join);
     let result = slot(dst);
-    let keeps_old_value = tests.iter().any(|&(_, test, target)| {
-      target == join && matches!(self.ins(test), Some((26, local, ..)) if local == dst)
+    let keeps_old_value = plan.terms.iter().any(|term| {
+      term.taken == join
+        && matches!(term.test,
+          ValueTest::Register { source, on_jump_copy: None, .. } if source == dst)
     });
+    let captured = self.captured_at(first);
     let mut work = Vec::new();
     let mut groups = Vec::new();
-    let mut uses_boolean_tail = false;
-    for (start, test, target) in tests {
-      let (op, a, _, sense, _) = self.ins(test)?;
-      let test_set = if op == 27 {
-        Some(self.test_set_for_lift(test)?)
-      } else {
-        None
+    for term in plan.terms {
+      let retained = retained.filter(|_| term.setup.end == first);
+      let (operand, jump_on_true) =
+        self.value_test_operand(&term, dst, &plan.fallback, join, retained)?;
+      let (value, writes) =
+        self.inline_operand(term.setup.start, term.setup.end, operand, depth)?;
+      let copied = match term.test {
+        ValueTest::Register {
+          on_jump_copy: Some(copy),
+          ..
+        } => slot(copy.destination),
+        _ => Registers::EMPTY,
       };
-      let copy = test_set.map(|test| test.copy);
-      let literal = tail
-        .filter(|&(_, skip)| target == skip + 1 || target == skip + 2)
-        .map(|(_, skip)| target == skip + 2);
-      uses_boolean_tail |= literal.is_some();
-      let (operand, jump_on_true) = if matches!(op, 26 | 27) {
-        let r = copy.map_or(a, |copy| copy.source);
-        let assigned = copy.map_or(a, |copy| copy.destination);
-        let jump_on_true = match test_set {
-          Some(test_set) => test_set.jump_on_truthy()?,
-          None => sense != 0,
-        };
-        if literal.is_some_and(|value| copy.is_some() || value == jump_on_true)
-          || (target == join && assigned != dst)
-          || r >= self.f.signature[3] as usize
-          || (copy.is_some() && assigned >= self.f.signature[3] as usize)
-        {
-          return None;
-        }
-        // jumponcond turns a negated operand into TEST with the opposite
-        // sense. On that edge exp2reg supplies the literal instead of
-        // copying the tested value.
-        if let Some(value) = literal {
-          (negate(retain_local_operand(r, dst)), value)
-        } else {
-          let operand = if test == first && retained == Some(r) {
-            Expr::RetainedLocal(r)
-          } else {
-            Expr::Reg(r)
-          };
-          (operand, jump_on_true)
-        }
-      } else {
-        let base = if tail.is_some() && self.optimization == OptimizationLevel::Roundtrip {
-          dst
-        } else {
-          0
-        };
-        let predicate = self.predicate_with_base(test, base)?;
-        match literal {
-          Some(true) => (invert_guard(predicate), true),
-          Some(false) => (predicate, false),
-          None if target < fallback_end => (predicate, false),
-          None => return None,
-        }
-      };
-      let (value, writes) = self.inline_operand(start, test, operand, depth)?;
-      let on_jump = writes | copy.map_or(Registers::EMPTY, |copy| slot(copy.destination));
-      if on_jump & self.captured_at(first) != Registers::EMPTY {
+      let on_jump = writes | copied;
+      if on_jump & captured != Registers::EMPTY {
         return None;
       }
-      work.push((test + 2, writes));
+      work.push((term.skipped, writes));
       work.push((
-        target,
-        if target == join {
+        term.taken,
+        if term.taken == join {
           on_jump & !result
         } else {
           on_jump
         },
       ));
-      let target = if literal.is_some() { join } else { target };
-      let (yes, no) = if jump_on_true {
-        (target, test + 2)
+      let target = if term.literal_on_jump.is_some() {
+        join
       } else {
-        (test + 2, target)
+        term.taken
+      };
+      let (yes, no) = if jump_on_true {
+        (target, term.skipped)
+      } else {
+        (term.skipped, target)
       };
       ValueGroup {
-        start,
+        start: term.setup.start,
         yes,
         no,
         value,
       }
       .merge(&mut groups);
     }
-    if tail.is_some() && !uses_boolean_tail {
-      return None;
-    }
+
+    let (start, fallback_end) = (plan.fallback.start, plan.fallback.end);
     let (value, writes) = self.inline_operand(start, fallback_end, Expr::Reg(dst), depth)?;
-    if writes & result == Registers::EMPTY || writes & self.captured_at(first) != Registers::EMPTY {
+    if writes & result == Registers::EMPTY || writes & captured != Registers::EMPTY {
       return None;
     }
     if keeps_old_value
@@ -576,8 +465,8 @@ impl Lift<'_> {
         if matches!(self.ins(start), Some((0 | 4..=6 | 11, callee, ..)) if callee == dst)
           && matches!(self.ins(fallback_end - 1), Some((28, callee, _, 2, _)) if callee == dst))
     {
-      // The fallback was evaluated above the slot that holds the old
-      // value. Keep its conditional update separate from that initializer.
+      // Keep updates distinct when the fallback uses temporaries above
+      // the slot holding the selected value.
       return None;
     }
     ValueGroup {
@@ -593,6 +482,60 @@ impl Lift<'_> {
       return None;
     }
     Some((join, Stmt::Set(vec![Expr::Reg(dst)], vec![group.value])))
+  }
+
+  fn value_test_operand(
+    &self,
+    term: &ValueTerm,
+    dst: usize,
+    fallback: &std::ops::Range<usize>,
+    join: usize,
+    retained: Option<usize>,
+  ) -> Option<(Expr, bool)> {
+    let test = term.setup.end;
+    let literal = term.literal_on_jump;
+    match term.test {
+      ValueTest::Register {
+        source,
+        on_jump_copy,
+        jump_on_truthy,
+      } => {
+        let assigned = on_jump_copy.map_or(source, |copy| copy.destination);
+        let slots = usize::from(self.f.signature[3]);
+        if literal.is_some_and(|value| on_jump_copy.is_some() || value == jump_on_truthy)
+          || term.taken == join && assigned != dst
+          || source >= slots
+          || assigned >= slots
+        {
+          return None;
+        }
+        if let Some(value) = literal {
+          // A negated operand uses TEST with the opposite sense and
+          // reaches a boolean load to supply its value.
+          return Some((negate(retain_local_operand(source, dst)), value));
+        }
+        let operand = if retained == Some(source) {
+          Expr::RetainedLocal(source)
+        } else {
+          Expr::Reg(source)
+        };
+        Some((operand, jump_on_truthy))
+      }
+      ValueTest::Comparison => {
+        let base = if fallback.end != join && self.optimization == OptimizationLevel::Roundtrip {
+          dst
+        } else {
+          0
+        };
+        let predicate = self.predicate_with_base(test, base)?;
+        match literal {
+          Some(true) => Some((invert_guard(predicate), true)),
+          Some(false) => Some((predicate, false)),
+          None if term.taken < fallback.end => Some((predicate, false)),
+          None => None,
+        }
+      }
+    }
   }
 
   fn fallback_reserves_slot(&self, join: usize, end: usize, dst: usize) -> bool {
@@ -619,27 +562,6 @@ impl Lift<'_> {
                 && self.target(latch) == Some(prep + 1)
             })
         })
-  }
-
-  // Lua's exp2reg emits this tail when some short-circuit edges carry a
-  // value in a register and others need to materialize a truth value.
-  fn logical_boolean_tail(&self, skip: usize, end: usize) -> Option<(usize, usize)> {
-    let join = skip + 3;
-    if join > end || self.ins(skip)?.0 != 22 {
-      return None;
-    }
-    // luaK_jump can append the pending exit to a following jump, such as
-    // a loop break. The literal still falls through to that instruction.
-    let target = self.target(skip)?;
-    if target != join
-      && !(matches!(self.ins(join), Some((22, 0, ..))) && self.target(join) == Some(target))
-    {
-      return None;
-    }
-    let (2, dst, 0, 1, _) = self.ins(skip + 1)? else {
-      return None;
-    };
-    matches!(self.ins(skip + 2), Some((2, reg, 1, 0, _)) if reg == dst).then_some((dst, join))
   }
 
   // Both the guard's skip and TESTSET's rejected edge keep the old value.

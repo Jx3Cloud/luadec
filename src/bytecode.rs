@@ -22,6 +22,18 @@ pub(crate) fn fields(word: u32) -> (usize, usize, usize, usize, usize) {
   )
 }
 
+pub(crate) fn value_instruction(word: u32) -> bool {
+  let (op, _, b, c, _) = fields(word);
+  is_value_operation(op, b, c)
+}
+
+pub(crate) fn is_value_operation(op: usize, b: usize, c: usize) -> bool {
+  matches!(op, 0 | 1 | 3..=6 | 10..=21)
+    || op == 2 && c == 0
+    || op == 28 && matches!(c, 0 | 2)
+    || op == 37 && matches!(b, 0 | 2)
+}
+
 pub(crate) fn jump_target(code: &[u32], pc: usize) -> Option<usize> {
   let (_, _, _, _, bx) = fields(*code.get(pc)?);
   (pc + 1).checked_add_signed(bx as isize - 131_071)
