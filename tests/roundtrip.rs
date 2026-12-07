@@ -5,6 +5,9 @@ use luadec::source::{
   reconstruct, reconstruct_with_optimization, solve_roundtrip, OptimizationLevel,
 };
 
+#[path = "roundtrip/operand_frames.rs"]
+mod operand_frames;
+
 fn abc(op: u32, a: u32, b: u32, c: u32) -> u32 {
   op | (a << 6) | (b << 23) | (c << 14)
 }
