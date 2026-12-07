@@ -1,6 +1,7 @@
 //! Find the first operand frame reached along forward control-flow paths.
 
 mod branch;
+mod initializers;
 
 use super::Lift;
 use crate::bytecode::{Arity, BlockInstruction, Capture, Exit, Operation, RegisterValue, Store};
@@ -9,6 +10,9 @@ use crate::registers::{range, Registers};
 use crate::source::OptimizationLevel;
 use crate::structure::{AnalyzeBranchRegion, BranchElse, BranchRegion};
 use branch::AnalyzeNilBranchFrame;
+pub(super) use initializers::{
+  AnalyzeAdjacentValueFrames, AnalyzeConditionOperandFrame, AnalyzeReassignedInitializerFrame,
+};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -457,6 +461,7 @@ fn first_frame(
           .or_else(|| lift.assignment_reuse_base(pc, end, false))
           .or_else(|| AnalyzeArithmeticOperandFrame { end }.analyze((lift, pc)))
           .or_else(|| AnalyzeCallAboveLiveInitializer { end }.analyze((lift, pc)))
+          .or_else(|| AnalyzeAdjacentValueFrames { end }.analyze((lift, pc)))
           .or_else(|| {
             // A branch entered with no live higher operands can begin
             // with a plain value load, before a call or an indexed store.

@@ -1,6 +1,7 @@
 //! Plan short-circuit value groups in instruction order and preserve live outputs.
 mod guard;
 
+use super::frames::AnalyzeAdjacentValueFrames;
 use super::{
   binary, invert_guard, negate, retain_local_operand, Expr, Lift, OptimizationLevel, Stmt,
 };
@@ -369,6 +370,7 @@ impl Lift<'_> {
     }
     if self.assignment_reuse_base(start, end, false) == Some(base)
       || self.prepared_value_base(start, end) == Some(base)
+      || (AnalyzeAdjacentValueFrames { end }).analyze((self, start)) == Some(base)
     {
       return true;
     }

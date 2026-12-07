@@ -21187,6 +21187,131 @@ fn keeps_a_nil_declaration_below_a_branch_local_call_result() -> Result<()> {
 }
 
 #[test]
+fn keeps_unread_fallbacks_below_adjacent_value_frames() -> Result<()> {
+  let sample = r#"
+    function Inspect(owner)
+      local unused = owner.saved or {}
+      local first = owner.first
+      local second = owner.second
+      local third = owner.third
+      Record(third)
+      return first, second
+    end
+
+    local settings
+    function InstallSettings(value) settings = value end
+    function InspectSettings(owner)
+      local unused = settings.saved or {}
+      local first = settings.first
+      local second = owner.second
+      local third = owner.third
+      Record(third)
+      return first, second
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local data = {first = "first", second = "second", third = "third"}
+    local function note(value) trace[#trace + 1] = value end
+    local owner = setmetatable({}, {__index = function(_, key)
+      note("read " .. key)
+      return data[key]
+    end})
+    Record = note
+    InstallSettings(owner)
+    local function probe()
+      for _, inspect in ipairs({Inspect, InspectSettings}) do
+        local a, b = inspect(owner)
+        assert(a == "first" and b == "second")
+      end
+    end
+    probe()
+    data.saved = {}
+    probe()
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[" or {}"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_unread_initializers_below_computed_conditions() -> Result<()> {
+  let sample = r#"
+    function LengthGuard(items, send)
+      local unused = 11
+      if #items > 0 then send(items[1]) end
+    end
+
+    function ArithmeticGuard(a, b, send)
+      local unused = 13
+      if a + b > 0 then send(a) end
+    end
+  "#;
+  let reused = r#"
+    function ReusedFrame(items, send)
+      do local unused = 17 end
+      if #items > 0 then send(items[1]) end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(value) trace[#trace + 1] = tostring(value) end
+    local values = setmetatable({"first"}, {__index = function(_, key) note(key) end})
+    for _, invoke in ipairs({LengthGuard, ReusedFrame}) do
+      invoke({}, note)
+      invoke(values, note)
+    end
+    local operand = setmetatable({}, {
+      __add = function(_, limit) note("add " .. limit); return limit end,
+    })
+    ArithmeticGuard(operand, 0, note)
+    ArithmeticGuard(operand, -1, note)
+    ArithmeticGuard(operand, 1, function(value) assert(value == operand); note("sent") end)
+    return table.concat(trace, ",")
+  "#;
+  check(&format!("{sample}{reused}"), exercise, &["#"])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_initializers_before_direct_local_reassignments() -> Result<()> {
+  let sample = r#"
+    function Draw(style, widget)
+      local texture, frame = "", -1
+      texture = style.texture
+      frame = style.frame
+      local image = widget:Lookup("Image")
+      if texture ~= "" and frame ~= -1 then
+        image:SelectFrame(texture, frame)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local data = {texture = "icons", frame = 12}
+    local style = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      return data[key]
+    end})
+    local panel = {Lookup = function(_, name)
+      trace[#trace + 1] = name
+      return {SelectFrame = function(_, texture, frame)
+        trace[#trace + 1] = texture .. " " .. frame
+      end}
+    end}
+    Draw(style, panel)
+    data.frame = -1
+    Draw(style, panel)
+    data.texture = ""
+    data.frame = 0
+    Draw(style, panel)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
   let sample = r#"
     function Choose(actor)

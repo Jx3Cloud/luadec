@@ -1,7 +1,8 @@
 //! Preserve bindings whose register slots affect subsequent allocations.
 use super::frames::{
-  AnalyzeDeadInitializerFrame, AnalyzeFrameFrontier, AnalyzeGuardedScalarFrame,
-  AnalyzeNilStatementFrame, AnalyzeNumericIteratorFrame,
+  AnalyzeConditionOperandFrame, AnalyzeDeadInitializerFrame, AnalyzeFrameFrontier,
+  AnalyzeGuardedScalarFrame, AnalyzeNilStatementFrame, AnalyzeNumericIteratorFrame,
+  AnalyzeReassignedInitializerFrame,
 };
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
 use crate::bytecode::{
@@ -412,8 +413,9 @@ impl Lift<'_> {
       if self.releases_literal_slot(pc, end, base) {
         return InitializerLayout::EndBeforeReuse(base);
       }
-      if self.scalar_initializer_reserves_slot(pc, end, base)
+      if self.scalar_initializer_reserves_slot(*instruction, end, base)
         || (AnalyzeGuardedScalarFrame { end }).analyze((self, *instruction, base))
+        || (AnalyzeReassignedInitializerFrame { end }).analyze((self, *instruction, base))
         || nil_end.is_none()
           && (AnalyzeDeadInitializerFrame { end }).analyze((self, *instruction, base))
       {
@@ -426,9 +428,15 @@ impl Lift<'_> {
     InitializerLayout::Ordinary
   }
 
-  fn scalar_initializer_reserves_slot(&self, pc: usize, end: usize, register: usize) -> bool {
+  fn scalar_initializer_reserves_slot(
+    &self,
+    initializer: BlockInstruction<'_>,
+    end: usize,
+    register: usize,
+  ) -> bool {
+    let pc = initializer.pc;
     self.guard_reserves_literal_slot(pc, end, register)
-      || self.condition_reserves_slot(pc, end, register)
+      || (AnalyzeConditionOperandFrame { end }).analyze((self, initializer, register))
       || self.lower_guard_reserves_slot(pc, end, register)
       || self.calls_reserve_literal_slot(pc, end, register)
       || self.literal_after_call_copy(pc, register)
