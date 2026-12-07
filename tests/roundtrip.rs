@@ -26348,3 +26348,83 @@ fn stripped_parameter_names_follow_consistent_field_stores() -> Result<()> {
   }
   Ok(())
 }
+
+#[test]
+fn keeps_nil_locals_below_closures_and_separate_call_frames() -> Result<()> {
+  let mut sample = String::from(
+    r#"
+    function PrepareClosures(note)
+      note()
+      local first, unused, last
+      local function Read() return first, last end
+      local function Set(a, b) first, last = a, b end
+      return Read, Set
+    end
+
+    function PrepareFields(note)
+      note()
+      local active, unused_a, unused_b
+      Registry.draw = function(item) active = item; return active end
+      Registry.read = function() return active end
+    end
+
+    function Visit(control)
+      control:Begin()
+      local current, unused_a, unused_b
+      local opened = control:Lookup("opened")
+      local closed = control:Lookup("closed")
+      opened:Hide()
+      closed:Hide()
+      return current
+    end
+
+    function SendArguments(record)
+      record(nil, nil, function() return 1 end, function() return 2 end)
+    end
+  "#,
+  );
+  sample.push_str("function PrepareManyClosures(note)\n  note()\n  local first, unused, last\n");
+  for index in 0..100 {
+    sample.push_str(&format!(
+      "  local function Reserved{index}() return {index} end\n"
+    ));
+  }
+  sample.push_str(
+    r#"
+      local function Read() return first, last end
+      local function Set(a, b) first, last = a, b end
+      return Read, Set
+    end
+  "#,
+  );
+  let exercise = r#"
+    local trace = {}
+    local function note(value) trace[#trace + 1] = value or "begin" end
+    local first, last = {}, {}
+    for _, prepare in ipairs({PrepareClosures, PrepareManyClosures}) do
+      local read, set = prepare(note)
+      local a, b = read()
+      assert(a == nil and b == nil)
+      set(first, last)
+      a, b = read()
+      assert(a == first and b == last)
+    end
+    Registry = {}
+    PrepareFields(note)
+    assert(Registry.read() == nil and Registry.draw(first) == first)
+    assert(Registry.read() == first)
+    local control = {}
+    function control:Begin() note() end
+    function control:Lookup(key)
+      note("lookup:" .. key)
+      return { Hide = function() note("hide:" .. key) end }
+    end
+    assert(Visit(control) == nil)
+    SendArguments(function(a, b, first, second)
+      assert(a == nil and b == nil and first() == 1 and second() == 2)
+    end)
+    return table.concat(trace, ",")
+  "#;
+  check(&sample, exercise, &[])?;
+  check_executable_roundtrip(&sample)
+}

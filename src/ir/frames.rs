@@ -49,6 +49,7 @@ impl Analyze<(&Lift<'_>, usize, Range<usize>)> for AnalyzeNilStatementFrame {
       }
       Operation::Method { destination, .. } if destination == base => {
         discarded_call_end(lift, frame.end, self.end, base, 1)
+          .or_else(|| method_statement_after_results(lift, frame.pc, self.end, base))
       }
       Operation::Load {
         destination,
@@ -58,6 +59,42 @@ impl Analyze<(&Lift<'_>, usize, Range<usize>)> for AnalyzeNilStatementFrame {
     };
     following.is_some_and(|next| next <= self.end && !lift.has_external_entry(clear, next))
   }
+}
+
+fn method_statement_after_results(
+  lift: &Lift<'_>,
+  start: usize,
+  end: usize,
+  base: usize,
+) -> Option<usize> {
+  for step in lift.graph.lift_block(start..end.min(start + 64)) {
+    let step = step.ok()?;
+    if step.exit != Exit::Next {
+      return None;
+    }
+    match step.operation {
+      Operation::Call {
+        callee,
+        arguments,
+        results: Arity::Fixed(0),
+      } if callee >= base && matches!(arguments.count, Arity::Fixed(_)) => {
+        // A following method starts its own frame. A pending parallel
+        // assignment with surplus call arguments would need its stores first.
+        let next = lift.graph.lift(step.end).ok()?;
+        return matches!(next.operation, Operation::Method { destination, .. } if destination >= base)
+          .then_some(step.end);
+      }
+      Operation::Load { destination, .. } | Operation::Method { destination, .. }
+        if destination >= base => {}
+      Operation::Call {
+        callee,
+        arguments,
+        results: Arity::Fixed(1),
+      } if callee >= base && matches!(arguments.count, Arity::Fixed(_)) => {}
+      _ => return None,
+    }
+  }
+  None
 }
 
 fn discarded_call_end(

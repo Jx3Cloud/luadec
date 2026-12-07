@@ -1,6 +1,6 @@
 //! Register capture and liveness along Lua 5.1 control-flow edges.
 use super::Lift;
-use crate::bytecode::{fields, InstructionFlow};
+use crate::bytecode::{fields, Exit, InstructionFlow, Operation};
 use crate::pass::Analyze;
 use crate::registers::{range, slot, Registers};
 use std::collections::{BTreeMap, BTreeSet};
@@ -601,9 +601,52 @@ impl Lift<'_> {
     after.is_some_and(|after| {
       after <= end
         && self.captured_at(pc) & slots == Registers::EMPTY
-        && (guarded_initializer || self.live_at(pc + 1) & slots == Registers::EMPTY)
+        && (guarded_initializer
+          || self.nil_captures_precede_value_reads(start, end, self.live_at(pc + 1) & slots))
         && !self.has_external_entry(pc, after)
     })
+  }
+
+  fn nil_captures_precede_value_reads(
+    &self,
+    start: usize,
+    end: usize,
+    mut pending: Registers,
+  ) -> bool {
+    if pending == Registers::EMPTY {
+      return true;
+    }
+    // A closure binds a local slot, while an ordinary read could consume
+    // a nil operand. Track the initial values until their first captures.
+    for step in self.graph.lift_block(start..end) {
+      let Ok(step) = step else {
+        return false;
+      };
+      if step.exit != Exit::Next || matches!(step.operation, Operation::Close(_)) {
+        return false;
+      }
+      let Some(flow) = self.instruction_flow(step.pc) else {
+        return false;
+      };
+      let reads = flow.reads & pending;
+      if matches!(step.operation, Operation::Closure { .. }) {
+        pending &= !reads;
+        if pending == Registers::EMPTY {
+          return true;
+        }
+      } else if reads != Registers::EMPTY {
+        return false;
+      }
+      if flow
+        .successors
+        .iter()
+        .flatten()
+        .any(|(_, writes)| *writes & pending != Registers::EMPTY)
+      {
+        return false;
+      }
+    }
+    false
   }
 
   pub(super) fn calls_reserve_literal_slot(&self, pc: usize, end: usize, register: usize) -> bool {
@@ -712,13 +755,15 @@ impl Lift<'_> {
       let [Some((next, writes)), None] = flow.successors else {
         return false;
       };
+      let (op, dst, source, ..) = fields(self.f.code[at]);
+      // A closure can capture one of the existing nil locals while the
+      // field assignment uses a separate frame above the declaration.
       if next <= at
-        || flow.reads & locals != Registers::EMPTY
+        || op != 36 && flow.reads & locals != Registers::EMPTY
         || at == start && flow.reads.contains(base)
       {
         return false;
       }
-      let (op, dst, source, ..) = fields(self.f.code[at]);
       if op == 9 && dst == base {
         return next < end
           && self.f.initial_write_base(next) == Some(base)
