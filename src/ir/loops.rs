@@ -1,7 +1,10 @@
 //! Raise recovered loop regions into statements.
 use super::guards::{join_predicates, MAX_GUARD_SETUP};
-use super::{has_free_break, retained_repeat_test_base, Expr, Lift, Stmt};
-use crate::structure::{GuardExpr, LoopRegion, RepeatExit, RepeatRegion, WhileRegion};
+use super::{has_free_break, regs, retained_repeat_test_base, Expr, Lift, OptimizationLevel, Stmt};
+use crate::registers::range;
+use crate::structure::{
+  GuardExpr, IteratorKind, IteratorRegion, LoopRegion, RepeatExit, RepeatRegion, WhileRegion,
+};
 
 impl Lift<'_> {
   pub(super) fn raise_loop_at(
@@ -25,8 +28,64 @@ impl Lift<'_> {
 
   fn raise_loop(&mut self, region: LoopRegion, depth: usize) -> Option<Stmt> {
     self.try_lift_loop(|lift| match region {
+      LoopRegion::Iterator(region) => lift.raise_iterator(region, depth),
       LoopRegion::Repeat(region) => lift.raise_repeat(region, depth),
       LoopRegion::While(region) => lift.raise_while(region, depth),
+    })
+  }
+
+  pub(super) fn iterator_continuation(&self, entry: usize) -> Option<usize> {
+    self
+      .loop_regions
+      .get(&entry)?
+      .iter()
+      .find_map(|region| match region {
+        LoopRegion::Iterator(iterator) => Some(iterator.continuation),
+        _ => None,
+      })
+  }
+
+  fn raise_iterator(&mut self, region: IteratorRegion, depth: usize) -> Option<Stmt> {
+    let first = region.base + 3;
+    let count = match region.kind {
+      IteratorKind::Numeric => 1,
+      IteratorKind::Generic { count } => count,
+    };
+    if first + count > usize::from(self.f.signature[3]) {
+      return None;
+    }
+    let bindings = range(first, first + count);
+    let mut body = self.region(
+      region.body.start,
+      region.body.end,
+      depth,
+      Some(region.continuation),
+    )?;
+    if self.optimization == OptimizationLevel::Roundtrip {
+      if let Some(reserved) =
+        self.iteration_reserves_nil(region.body.start, region.body.end, bindings)
+      {
+        if let Some(Stmt::Set(_, values)) = body
+          .first_mut()
+          .filter(|stmt| stmt.local_initializer() == Some(reserved))
+        {
+          if let [value @ Expr::Nil] = values.as_mut_slice() {
+            *value = Expr::RetainedLiteral(Box::new(Expr::Nil));
+          }
+        }
+      }
+    }
+    let captures = self.iteration_captures(
+      &mut body,
+      region.body,
+      region.continuation,
+      region.base,
+      bindings,
+    );
+    let controls = regs(region.base, 3);
+    Some(match region.kind {
+      IteratorKind::Numeric => Stmt::For(first, controls, body, captures),
+      IteratorKind::Generic { count } => Stmt::Each(first, count, controls, body, captures),
     })
   }
 

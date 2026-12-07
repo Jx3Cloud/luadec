@@ -886,31 +886,6 @@ impl<'a> Lift<'a> {
             && table != first && key != first && index != first
       )
   }
-  fn for_body(
-    &mut self,
-    start: usize,
-    latch: usize,
-    exit: usize,
-    bindings: Registers,
-    depth: usize,
-  ) -> Option<(Vec<Stmt>, IterationCaptures)> {
-    let mut body = self.region(start, latch, depth, Some(exit))?;
-    if self.optimization == OptimizationLevel::Roundtrip {
-      if let Some(reserved) = self.iteration_reserves_nil(start, latch, bindings) {
-        if let Some(Stmt::Set(_, values)) = body
-          .first_mut()
-          .filter(|stmt| stmt.local_initializer() == Some(reserved))
-        {
-          if let [value @ Expr::Nil] = values.as_mut_slice() {
-            *value = Expr::RetainedLiteral(Box::new(Expr::Nil));
-          }
-        }
-      }
-    }
-    let (_, base, ..) = self.ins(latch)?;
-    let captures = self.iteration_captures(&mut body, start..latch, exit, base, bindings);
-    Some((body, captures))
-  }
   fn conditional_scope(
     &self,
     body: &mut Vec<Stmt>,

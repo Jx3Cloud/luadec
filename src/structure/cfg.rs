@@ -4,6 +4,13 @@ use std::ops::Range;
 
 pub(super) type BlockId = usize;
 
+#[derive(Clone, Copy)]
+pub(super) enum IteratorInstruction {
+  PrepareNumeric { base: usize },
+  AdvanceNumeric { base: usize },
+  AdvanceGeneric { base: usize, count: usize },
+}
+
 pub(super) struct Block {
   pub words: Range<usize>,
   pub terminator: usize,
@@ -11,6 +18,7 @@ pub(super) struct Block {
   pub plain_jump: bool,
   pub exit_writes: Registers,
   pub close_before_jump: Option<usize>,
+  pub iterator: Option<IteratorInstruction>,
   pub successors: [Option<BlockId>; 2],
   pub predecessors: Vec<BlockId>,
 }
@@ -64,12 +72,19 @@ impl ControlFlowGraph {
         } else {
           None
         };
+      let iterator = match terminator.operands {
+        (32, base, ..) => Some(IteratorInstruction::PrepareNumeric { base }),
+        (31, base, ..) => Some(IteratorInstruction::AdvanceNumeric { base }),
+        (33, base, _, count, _) => Some(IteratorInstruction::AdvanceGeneric { base, count }),
+        _ => None,
+      };
       blocks.push(Block {
         words,
         terminator: terminator.pc,
         exit: terminator.exit,
         plain_jump: terminator.operands.0 == 22,
         close_before_jump,
+        iterator,
         exit_writes: graph
           .at(terminator.pc)?
           .flow
@@ -96,6 +111,13 @@ impl ControlFlowGraph {
   }
 
   pub(super) fn test_pair(&self, test: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
+    if self.blocks.get(test)?.exit_writes != Registers::EMPTY {
+      return None;
+    }
+    self.paired_jump(test)
+  }
+
+  pub(super) fn paired_jump(&self, test: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
     let block = self.blocks.get(test)?;
     let [Some(paired), Some(next)] = block.successors else {
       return None;
@@ -104,8 +126,7 @@ impl ControlFlowGraph {
     let (Exit::Jump(_), [Some(target), None]) = (jump.exit, jump.successors) else {
       return None;
     };
-    (block.exit_writes == Registers::EMPTY
-      && jump.plain_jump
+    (jump.plain_jump
       && paired == test + 1
       && next == paired + 1
       && jump.predecessors.as_slice() == [test]

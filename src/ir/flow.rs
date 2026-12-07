@@ -97,17 +97,19 @@ impl Lift<'_> {
           continue;
         }
       }
+      if let Some(continuation) = self.iterator_continuation(pc) {
+        if continuation > end {
+          return None;
+        }
+        if Some(continuation) != loop_exit {
+          pending.insert(continuation);
+        }
+        continue;
+      }
       let (op, _, _, c, bx) = self.ins(pc)?;
       let next = match op {
         2 if c != 0 => pc + 2,
-        22 => {
-          let target = self.target(pc)?;
-          if target > pc && self.ins(target)?.0 == 33 && self.target(target + 1)? == pc + 1 {
-            target + 2 // generic for; lifting the arm verifies its body and exits
-          } else {
-            local_target(target)
-          }
-        }
+        22 => local_target(self.target(pc)?),
         23..=27 => {
           if self.ins(pc + 1)?.0 != 22 {
             return None;
@@ -122,14 +124,7 @@ impl Lift<'_> {
           pc + 2
         }
         29 | 30 => continue, // A returning path cannot reach the continuation.
-        32 => {
-          let latch = self.target(pc)?;
-          if latch <= pc || self.ins(latch)?.0 != 31 || self.target(latch)? != pc + 1 {
-            return None;
-          }
-          latch + 1
-        }
-        31 | 33 => return None,
+        31..=33 => return None,
         34 if c == 0 => pc + 2,
         36 => pc + 1 + usize::from(self.f.children.get(bx)?.signature[0]),
         // Count straight-line runs as one step. Stop at the other pending

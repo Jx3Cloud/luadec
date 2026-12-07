@@ -204,8 +204,6 @@ impl Lift<'_> {
         27 => r(a) && r(b),
         28 | 29 => r(a) && (b == 0 || r(a + b - 1)) && (c < 2 || r(a + c - 2)),
         30 | 37 => (b == 1 || r(a)) && (b < 2 || r(a + b - 2)),
-        31 | 32 => r(a + 3),
-        33 => c > 0 && r(a + 2 + c),
         34 => r(a) && r(a + b),
         22 => true,
         _ => false,
@@ -574,30 +572,15 @@ impl Lift<'_> {
           Stmt::Break
         }
         22 => {
-          let iter = local_target(instruction.exit.jump()?);
-          if iter == end {
+          let target = local_target(instruction.exit.jump()?);
+          if target == end {
             break;
           }
-          if self.graph_budget.is_some() && pc < iter && iter < end && self.ins(iter)?.0 != 33 {
-            pc = iter;
+          if self.graph_budget.is_some() && pc < target && target < end {
+            pc = target;
             continue;
           }
-          if iter <= pc || iter + 2 > end {
-            return None;
-          }
-          let (op, base, _, count, _) = self.ins(iter)?;
-          if op != 33
-            || count == 0
-            || base + 2 + count >= slots
-            || self.ins(iter + 1)?.0 != 22
-            || self.target(iter + 1)? != pc + 1
-          {
-            return None;
-          }
-          let bindings = range(base + 3, base + 3 + count);
-          let (loop_body, captures) = self.for_body(pc + 1, iter, iter + 2, bindings, depth + 1)?;
-          next = iter + 2;
-          Stmt::Each(base + 3, count, regs(base, 3), loop_body, captures)
+          return None;
         }
         23..=27 => {
           if pc + 1 >= end || self.ins(pc + 1)?.0 != 22 {
@@ -988,17 +971,6 @@ impl Lift<'_> {
               values(returned)?
             },
           }
-        }
-        32 => {
-          let latch = instruction.exit.jump()?;
-          let (op, reg, _, _, _) = self.ins(latch)?;
-          if latch <= pc || latch >= end || op != 31 || reg != a || self.target(latch)? != pc + 1 {
-            return None;
-          }
-          next = latch + 1;
-          let (loop_body, captures) =
-            self.for_body(pc + 1, latch, latch + 1, slot(a + 3), depth + 1)?;
-          Stmt::For(a + 3, regs(a, 3), loop_body, captures)
         }
         34 => {
           let Operation::List {
