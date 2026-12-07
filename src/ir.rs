@@ -180,52 +180,6 @@ fn loop_close_base(body: &[Stmt]) -> Option<usize> {
     .min()
 }
 
-// A loop with several back edges can still have one entry condition.
-// Peel its first break guard, keeping any receiver or call setup inside
-// the loop so it runs again on every iteration.
-fn while_loop(mut body: Vec<Stmt>, scope: Option<ConditionalScope>, has_entry_break: bool) -> Stmt {
-  fn break_guard(stmt: &Stmt) -> Option<Expr> {
-    let Stmt::If(test, yes, no) = stmt else {
-      return None;
-    };
-    let (test, arm) = match (&yes[..], &no[..]) {
-      ([inner], []) => (test.clone(), inner),
-      ([], [inner]) => (negate(test.clone()), inner),
-      _ => return None,
-    };
-    if matches!(arm, Stmt::Break) {
-      Some(test)
-    } else {
-      Some(binary("and", test, break_guard(arm)?))
-    }
-  }
-  if let Some(i) = body
-    .iter()
-    .position(|stmt| !matches!(stmt, Stmt::Set(..) | Stmt::Call { .. }))
-    .filter(|_| !has_entry_break)
-  {
-    if let Some(guard) = break_guard(&body[i]) {
-      let rest = &body[i + 1..];
-      let captures_a_binding = scope.as_ref().is_some_and(|scope| {
-        let private = crate::simplify::captures(rest)
-          & crate::simplify::before(rest, Registers::EMPTY, Registers::EMPTY)
-          & !(Registers::below(scope.first_local) | scope.captures.carried);
-        body[..i].iter().any(|stmt| {
-          matches!(stmt, Stmt::Set(to, _) if to.iter().any(|value|
-            matches!(value, Reg(reg) if private.contains(*reg))))
-        })
-      });
-      // An early break may follow the initializer of a local that spans
-      // the rest of the body. Keep that initializer in the loop's scope.
-      if !captures_a_binding {
-        let rest = body.split_off(i + 1);
-        body.pop();
-        return Stmt::While(body, guards::invert_guard(guard), rest, scope);
-      }
-    }
-  }
-  Stmt::While(Vec::new(), Expr::Bool(true), body, scope)
-}
 struct FirstReferences {
   constants: Vec<usize>,
   upvalues: Vec<usize>,
@@ -1033,64 +987,6 @@ impl<'a> Lift<'a> {
       start = next;
     }
     Some(body)
-  }
-
-  fn loop_after_terminal(
-    &mut self,
-    body: &mut Vec<Stmt>,
-    index: usize,
-    head: usize,
-    continuation: std::ops::Range<usize>,
-    latch: usize,
-    depth: usize,
-  ) -> Option<Stmt> {
-    let exit = latch + 1;
-    let after = continuation.end;
-    if self.has_external_entry(head, exit)
-      || self.has_edge(head..continuation.start, continuation.start..exit)
-    {
-      return None;
-    }
-    // Find the earliest suffix entirely consumed by the until test.
-    // Any preceding instructions remain in the repeat's lexical body.
-    let scope = |lift: &Self, body: &mut Vec<Stmt>| {
-      lift.conditional_scope(body, head, latch, exit).or_else(|| {
-        // A nested loop can close its own captures before this loop's
-        // latch. Preserve the bindings open at this entry independently.
-        (lift.all_captures != Registers::EMPTY).then(|| ConditionalScope {
-          first_local: lift.f.signature[1] as usize + usize::from(lift.f.signature[2] & 4 != 0),
-          captures: IterationCaptures {
-            lexical: Registers::EMPTY,
-            carried: lift.captured_at(head),
-          },
-          closes_after_test: false,
-        })
-      })
-    };
-    if self.unconditional_back_edge(latch) == Some(head) {
-      let suffix = self.sequential_regions(after, latch, depth + 1, Some(exit))?;
-      let mut repeated = body.split_off(index);
-      repeated.extend(suffix);
-      let scope = scope(self, &mut repeated);
-      return Some(Stmt::While(Vec::new(), Expr::Bool(true), repeated, scope));
-    }
-    for start in after..latch {
-      let budget = self.graph_budget;
-      let recovered = self
-        .repeat_condition(start, head, latch, depth + 1)
-        .and_then(|(condition, base)| {
-          let suffix = self.sequential_regions(after, start, depth + 1, Some(exit))?;
-          let mut repeated = body.split_off(index);
-          repeated.extend(suffix);
-          let scope = scope(self, &mut repeated);
-          Some(Stmt::Repeat(repeated, condition, scope, base))
-        });
-      if recovered.is_some() {
-        return recovered;
-      }
-      self.graph_budget = budget;
-    }
-    None
   }
 }
 

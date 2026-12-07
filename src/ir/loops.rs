@@ -1,18 +1,176 @@
 //! Raise recovered loop regions into statements.
-use super::guards::{join_predicates, MAX_GUARD_SETUP};
-use super::{has_free_break, regs, retained_repeat_test_base, Expr, Lift, OptimizationLevel, Stmt};
-use crate::registers::range;
+use super::guards::{self, join_predicates, MAX_GUARD_SETUP};
+use super::region::RegionBounds;
+use super::{
+  binary, has_free_break, negate, regs, retained_repeat_test_base, ConditionalScope, Expr,
+  IterationCaptures, Lift, OptimizationLevel, Stmt,
+};
+use crate::bytecode::Operation;
+use crate::registers::{range, Registers};
 use crate::structure::{
   GuardExpr, IteratorKind, IteratorRegion, LoopRegion, RepeatExit, RepeatRegion, WhileRegion,
 };
+use std::{collections::BTreeMap, ops::Range};
+
+pub(super) enum LoopEntry {
+  Lifted {
+    statement: Stmt,
+    continuation: usize,
+  },
+  Walk {
+    remember_head: bool,
+  },
+}
 
 impl Lift<'_> {
-  pub(super) fn raise_loop_at(
+  pub(super) fn lift_loop_entry(
     &mut self,
-    entry: usize,
-    end: usize,
-    depth: usize,
-  ) -> Option<(Stmt, usize)> {
+    head: usize,
+    bounds: &RegionBounds,
+    waiting_for_open_values: bool,
+  ) -> Option<LoopEntry> {
+    let RegionBounds { end, depth, .. } = *bounds;
+    if !waiting_for_open_values {
+      if let Some((statement, continuation)) = self.raise_loop_at(head, end, depth + 1) {
+        return Some(LoopEntry::Lifted {
+          statement,
+          continuation,
+        });
+      }
+    }
+    let latch = self.loop_headers().get(&head).copied();
+    if !waiting_for_open_values && self.graph_budget.is_some() {
+      if let Some(latch) = latch.filter(|&latch| latch < end && self.is_jump(latch)) {
+        let continuation = latch + 1;
+        if self.unconditional_back_edge(latch) == Some(head) {
+          let statement = self.lift_while_latch(head, latch, depth)?;
+          return Some(LoopEntry::Lifted {
+            statement,
+            continuation,
+          });
+        }
+        if latch > head && self.has_latch_test(latch) {
+          let statement = self.lift_repeat_latch(head, latch, depth)?;
+          return Some(LoopEntry::Lifted {
+            statement,
+            continuation,
+          });
+        }
+      }
+    }
+    Some(LoopEntry::Walk {
+      remember_head: latch.is_some(),
+    })
+  }
+
+  fn lift_while_latch(&mut self, head: usize, latch: usize, depth: usize) -> Option<Stmt> {
+    let exit = latch + 1;
+    let mut body = self.region(head, latch, depth + 1, Some(exit))?;
+    let scope = self.conditional_scope(&mut body, head, latch, exit);
+    let has_entry_break = (self.optimization == OptimizationLevel::Roundtrip
+      || scope.as_ref().is_some_and(|scope| scope.closes_after_test))
+      && self.next_guard_test(head, latch).is_some_and(|test| {
+        self.target(test + 1) == Some(test + 3)
+          && self.is_jump(test + 2)
+          && self.target(test + 2) == Some(exit)
+      });
+    Some(while_loop(body, scope, has_entry_break))
+  }
+
+  fn lift_repeat_latch(&mut self, head: usize, latch: usize, depth: usize) -> Option<Stmt> {
+    let exit = latch + 1;
+    let condition = self.predicate(latch - 1)?;
+    let (mut body, after) = self.region_with_end(head, latch - 1, depth + 1, Some(exit))?;
+    if self.optimization == OptimizationLevel::Roundtrip
+      && after < latch - 1
+      && matches!(body.last(), Some(Stmt::Return { .. } | Stmt::Break))
+    {
+      if let Some(repeated) =
+        self.loop_after_terminal(&mut body, 0, head, after..after, latch, depth)
+      {
+        return Some(repeated);
+      }
+    }
+    self.append_dead_block(&mut body, after, latch - 1, depth + 1, Some(exit));
+    let scope = self.conditional_scope(&mut body, head, latch - 1, exit);
+    let base = retained_repeat_test_base(&condition);
+    Some(Stmt::Repeat(body, condition, scope, base))
+  }
+
+  pub(super) fn recover_terminal_loops(
+    &mut self,
+    body: &mut Vec<Stmt>,
+    heads: &mut BTreeMap<usize, usize>,
+    terminal_end: usize,
+    bounds: &RegionBounds,
+  ) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let mut continuation = terminal_end;
+    while !heads.is_empty() {
+      let Some((head, exit, repeated)) =
+        self.try_terminal_latches(body, heads, terminal_end..continuation, bounds)
+      else {
+        break;
+      };
+      body.push(repeated);
+      heads.retain(|&entry, _| entry <= head);
+      continuation = exit;
+      if self.has_edge(head..terminal_end, exit..self.f.code.len()) {
+        break;
+      }
+    }
+    (continuation > terminal_end).then_some(continuation)
+  }
+
+  fn try_terminal_latches(
+    &mut self,
+    body: &mut Vec<Stmt>,
+    heads: &BTreeMap<usize, usize>,
+    hidden: Range<usize>,
+    bounds: &RegionBounds,
+  ) -> Option<(usize, usize, Stmt)> {
+    // An outer while may share the repeat's entry. Try the tested latches
+    // first so the repeat can finish its own lexical scope at the test.
+    let (tested, unconditional): (Vec<_>, Vec<_>) = (hidden.end..bounds.end)
+      .rev()
+      .filter_map(|pc| {
+        let instruction = self.graph.lift(pc).ok()?;
+        if !matches!(instruction.operation, Operation::Jump) {
+          return None;
+        }
+        let head = instruction.exit.jump()?;
+        Some((head, pc, *heads.get(&head)?))
+      })
+      .partition(|&(_, latch, _)| self.has_latch_test(latch));
+    tested
+      .into_iter()
+      .chain(unconditional)
+      .find_map(|(head, latch, index)| {
+        let statement =
+          self.loop_after_terminal(body, index, head, hidden.clone(), latch, bounds.depth)?;
+        Some((head, latch + 1, statement))
+      })
+  }
+
+  fn is_jump(&self, pc: usize) -> bool {
+    self
+      .graph
+      .lift(pc)
+      .is_ok_and(|i| matches!(i.operation, Operation::Jump))
+  }
+
+  fn has_latch_test(&self, latch: usize) -> bool {
+    latch.checked_sub(1).is_some_and(|test| {
+      self
+        .graph
+        .lift(test)
+        .is_ok_and(|i| matches!(i.operation, Operation::Test(_)))
+    })
+  }
+
+  fn raise_loop_at(&mut self, entry: usize, end: usize, depth: usize) -> Option<(Stmt, usize)> {
     let count = self.loop_regions.get(&entry)?.len();
     for index in 0..count {
       let plan = &self.loop_regions[&entry][index];
@@ -205,6 +363,111 @@ impl Lift<'_> {
     let (body, after) = self.region_with_end(start, end, depth, Some(continuation))?;
     (after == end).then_some(body)
   }
+
+  fn loop_after_terminal(
+    &mut self,
+    body: &mut Vec<Stmt>,
+    index: usize,
+    head: usize,
+    continuation: Range<usize>,
+    latch: usize,
+    depth: usize,
+  ) -> Option<Stmt> {
+    let exit = latch + 1;
+    let after = continuation.end;
+    if self.has_external_entry(head, exit)
+      || self.has_edge(head..continuation.start, continuation.start..exit)
+    {
+      return None;
+    }
+    // Find the earliest suffix entirely consumed by the until test.
+    // Any preceding instructions remain in the repeat's lexical body.
+    let scope = |lift: &Self, body: &mut Vec<Stmt>| {
+      lift.conditional_scope(body, head, latch, exit).or_else(|| {
+        // A nested loop can close its own captures before this loop's
+        // latch. Preserve the bindings open at this entry independently.
+        (lift.all_captures != Registers::EMPTY).then(|| ConditionalScope {
+          first_local: lift.f.signature[1] as usize + usize::from(lift.f.signature[2] & 4 != 0),
+          captures: IterationCaptures {
+            lexical: Registers::EMPTY,
+            carried: lift.captured_at(head),
+          },
+          closes_after_test: false,
+        })
+      })
+    };
+    if self.unconditional_back_edge(latch) == Some(head) {
+      let suffix = self.sequential_regions(after, latch, depth + 1, Some(exit))?;
+      let mut repeated = body.split_off(index);
+      repeated.extend(suffix);
+      let scope = scope(self, &mut repeated);
+      return Some(Stmt::While(Vec::new(), Expr::Bool(true), repeated, scope));
+    }
+    for start in after..latch {
+      let budget = self.graph_budget;
+      let recovered = self
+        .repeat_condition(start, head, latch, depth + 1)
+        .and_then(|(condition, base)| {
+          let suffix = self.sequential_regions(after, start, depth + 1, Some(exit))?;
+          let mut repeated = body.split_off(index);
+          repeated.extend(suffix);
+          let scope = scope(self, &mut repeated);
+          Some(Stmt::Repeat(repeated, condition, scope, base))
+        });
+      if recovered.is_some() {
+        return recovered;
+      }
+      self.graph_budget = budget;
+    }
+    None
+  }
+}
+
+// A loop with several back edges can still have one entry condition.
+// Peel its first break guard, keeping any receiver or call setup inside
+// the loop so it runs again on every iteration.
+fn while_loop(mut body: Vec<Stmt>, scope: Option<ConditionalScope>, has_entry_break: bool) -> Stmt {
+  fn break_guard(stmt: &Stmt) -> Option<Expr> {
+    let Stmt::If(test, yes, no) = stmt else {
+      return None;
+    };
+    let (test, arm) = match (&yes[..], &no[..]) {
+      ([inner], []) => (test.clone(), inner),
+      ([], [inner]) => (negate(test.clone()), inner),
+      _ => return None,
+    };
+    if matches!(arm, Stmt::Break) {
+      Some(test)
+    } else {
+      Some(binary("and", test, break_guard(arm)?))
+    }
+  }
+  if let Some(i) = body
+    .iter()
+    .position(|stmt| !matches!(stmt, Stmt::Set(..) | Stmt::Call { .. }))
+    .filter(|_| !has_entry_break)
+  {
+    if let Some(guard) = break_guard(&body[i]) {
+      let rest = &body[i + 1..];
+      let captures_a_binding = scope.as_ref().is_some_and(|scope| {
+        let private = crate::simplify::captures(rest)
+          & crate::simplify::before(rest, Registers::EMPTY, Registers::EMPTY)
+          & !(Registers::below(scope.first_local) | scope.captures.carried);
+        body[..i].iter().any(|stmt| {
+          matches!(stmt, Stmt::Set(to, _) if to.iter().any(|value|
+            matches!(value, Expr::Reg(reg) if private.contains(*reg))))
+        })
+      });
+      // An early break may follow the initializer of a local that spans
+      // the rest of the body. Keep that initializer in the loop's scope.
+      if !captures_a_binding {
+        let rest = body.split_off(i + 1);
+        body.pop();
+        return Stmt::While(body, guards::invert_guard(guard), rest, scope);
+      }
+    }
+  }
+  Stmt::While(Vec::new(), Expr::Bool(true), body, scope)
 }
 
 fn raise_guard(

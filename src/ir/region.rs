@@ -2,11 +2,10 @@
 
 use super::branches::{BranchOutput, JumpStep};
 use super::linear::field;
+use super::loops::LoopEntry;
 use super::origins::StatementOrigins;
 use super::stack::{OpenValues, StackOutput};
-use super::{
-  regs, retain_local_operand, retained_repeat_test_base, rk, while_loop, Capture, Expr, Lift, Stmt,
-};
+use super::{regs, retain_local_operand, rk, Capture, Expr, Lift, Stmt};
 use crate::bytecode::{Exit, Operation, RegisterValue};
 use crate::source::OptimizationLevel;
 use Expr::Reg;
@@ -94,62 +93,23 @@ impl Lift<'_> {
       if let Some(remaining) = &mut self.graph_budget {
         *remaining = remaining.checked_sub(1)?;
       }
-      if let Some((stmt, continuation)) = (!operands.is_pending())
-        .then(|| self.raise_loop_at(pc, end, depth + 1))
-        .flatten()
-      {
-        body.push(stmt);
-        pc = continuation;
-        continue;
-      }
-      let loop_latch = self.loop_headers().get(&pc).copied();
-      if let Some(latch) = loop_latch.filter(|&latch| {
-        !operands.is_pending() && latch < end && self.ins(latch).is_some_and(|i| i.0 == 22)
-      }) {
-        if self.graph_budget.is_some() {
-          let repeated = if self.unconditional_back_edge(latch) == Some(pc) {
-            let mut inner = self.region(pc, latch, depth + 1, Some(latch + 1))?;
-            let scope = self.conditional_scope(&mut inner, pc, latch, latch + 1);
-            let has_entry_break = (self.optimization == OptimizationLevel::Roundtrip
-              || scope.as_ref().is_some_and(|scope| scope.closes_after_test))
-              && self.next_guard_test(pc, latch).is_some_and(|test| {
-                self.target(test + 1) == Some(test + 3)
-                  && self.ins(test + 2).is_some_and(|ins| ins.0 == 22)
-                  && self.target(test + 2) == Some(latch + 1)
-              });
-            Some(while_loop(inner, scope, has_entry_break))
-          } else if latch > pc && matches!(self.ins(latch - 1)?.0, 23..=26) {
-            let condition = self.predicate(latch - 1)?;
-            let (mut inner, after) =
-              self.region_with_end(pc, latch - 1, depth + 1, Some(latch + 1))?;
-            if self.optimization == OptimizationLevel::Roundtrip
-              && after < latch - 1
-              && matches!(inner.last(), Some(Stmt::Return { .. } | Stmt::Break))
-            {
-              if let Some(repeated) =
-                self.loop_after_terminal(&mut inner, 0, pc, after..after, latch, depth)
-              {
-                body.push(repeated);
-                pc = latch + 1;
-                continue;
-              }
-            }
-            self.append_dead_block(&mut inner, after, latch - 1, depth + 1, Some(latch + 1));
-            let scope = self.conditional_scope(&mut inner, pc, latch - 1, latch + 1);
-            let base = retained_repeat_test_base(&condition);
-            Some(Stmt::Repeat(inner, condition, scope, base))
-          } else {
-            None
-          };
-          if let Some(stmt) = repeated {
-            body.push(stmt);
-            pc = latch + 1;
-            continue;
-          }
+      match self.lift_loop_entry(pc, &bounds, operands.is_pending())? {
+        LoopEntry::Lifted {
+          statement,
+          continuation,
+        } => {
+          body.push(statement);
+          pc = continuation;
+          continue;
         }
-      }
-      if loop_latch.is_some() {
-        offsets.insert(pc, body.len());
+        LoopEntry::Walk {
+          remember_head: true,
+        } => {
+          offsets.insert(pc, body.len());
+        }
+        LoopEntry::Walk {
+          remember_head: false,
+        } => {}
       }
       let instruction = self.graph.lift(pc).ok()?;
       let operation = instruction.operation;
@@ -377,44 +337,11 @@ impl Lift<'_> {
         raw_setup || matches!(operation, Operation::List(_)),
       );
       pc = next;
-      if returns && self.optimization == OptimizationLevel::Roundtrip {
-        let terminal_end = pc;
-        let mut recovered = false;
-        while !offsets.is_empty() {
-          // An outer loop may share the inner loop's entry. Try each
-          // latch within this region until its condition fits the frame.
-          // When a while encloses a repeat with the same entry, first
-          // recover the until test so its locals can leave scope there.
-          let conditional = |latch: usize| {
-            latch > 0
-              && self
-                .ins(latch - 1)
-                .is_some_and(|ins| matches!(ins.0, 23..=26))
-          };
-          let (tests, jumps): (Vec<_>, Vec<_>) = (pc..end)
-            .rev()
-            .filter(|&latch| self.ins(latch).is_some_and(|ins| ins.0 == 22))
-            .partition(|&latch| conditional(latch));
-          let repeated = tests.into_iter().chain(jumps).find_map(|latch| {
-            let head = self.target(latch)?;
-            let &index = offsets.get(&head)?;
-            let repeated =
-              self.loop_after_terminal(&mut body, index, head, terminal_end..pc, latch, depth)?;
-            Some((head, latch + 1, repeated))
-          });
-          let Some((head, exit, repeated)) = repeated else {
-            break;
-          };
-          body.push(repeated);
-          offsets.retain(|&offset, _| offset <= head);
-          recovered = true;
-          let can_exit = self.has_edge(head..terminal_end, exit..self.f.code.len());
-          pc = exit;
-          if can_exit {
-            break;
-          }
-        }
-        if recovered {
+      if returns {
+        if let Some(continuation) =
+          self.recover_terminal_loops(&mut body, &mut offsets, pc, &bounds)
+        {
+          pc = continuation;
           continue;
         }
       }
