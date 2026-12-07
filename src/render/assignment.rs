@@ -497,3 +497,77 @@ fn logical_value_branches(value: &Expr, f: &Function, dst: usize) -> Vec<(Expr, 
     })
     .collect()
 }
+
+pub(super) enum TailAssignment<'a> {
+  Guard { when_truthy: bool, value: &'a Expr },
+  Expression(Expr),
+}
+
+pub(super) struct BeforeElse<'a> {
+  pub prefix: &'a [Stmt],
+  pub destination: usize,
+  pub assignment: TailAssignment<'a>,
+}
+
+pub(super) fn before_else<'a>(
+  branch: &'a [Stmt],
+  cells: Registers,
+  choose: impl FnOnce(&Stmt, LayoutChoice) -> bool,
+) -> Option<BeforeElse<'a>> {
+  let (last, prefix) = branch.split_last()?;
+  let (destination, operator, value, explicit_guard) = guarded_assignment(last)?;
+  if cells.contains(destination) || !choose(last, LayoutChoice::GuardedAssignment) {
+    return None;
+  }
+  // A guard's pending jumps can share the jump over the else arm.
+  // A completed value expression still ends at its own assignment.
+  let assignment = if explicit_guard {
+    TailAssignment::Guard {
+      when_truthy: operator == "and",
+      value,
+    }
+  } else {
+    TailAssignment::Expression(binary(operator, Reg(destination), value.clone()))
+  };
+  Some(BeforeElse {
+    prefix,
+    destination,
+    assignment,
+  })
+}
+
+fn guarded_assignment(stmt: &Stmt) -> Option<(usize, &'static str, &Expr, bool)> {
+  use Expr::{Binary, Reg, RetainedLocal, Unary};
+  match stmt {
+    Stmt::Set(lhs, rhs) => match (lhs.as_slice(), rhs.as_slice()) {
+      ([Reg(dst)], [Binary(op @ ("and" | "or"), left, right, _)]) if matches!(left.as_ref(), Reg(src) | RetainedLocal(src) if src == dst) => {
+        Some((*dst, *op, right, true))
+      }
+      _ => None,
+    },
+    Stmt::If(test, yes, no) => {
+      let (assignment, sense) = match (yes.as_slice(), no.as_slice()) {
+        ([stmt], []) => (stmt, true),
+        ([], [stmt]) => (stmt, false),
+        _ => return None,
+      };
+      let (test, sense) = match test {
+        Unary(UnaryOp::Not, value) => (value.as_ref(), !sense),
+        value => (value, sense),
+      };
+      let (Reg(src) | RetainedLocal(src)) = test else {
+        return None;
+      };
+      let Stmt::Set(lhs, rhs) = assignment else {
+        return None;
+      };
+      match (lhs.as_slice(), rhs.as_slice()) {
+        ([Reg(dst)], [value]) if dst == src => {
+          Some((*dst, if sense { "and" } else { "or" }, value, false))
+        }
+        _ => None,
+      }
+    }
+    _ => None,
+  }
+}

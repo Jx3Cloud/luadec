@@ -4,6 +4,7 @@ use super::{
   fallback, fits_expression, guard, operand, LayoutChoice, Materialization, RegisterFrame,
 };
 use crate::bytecode::fields;
+use crate::func::{Constant, Layout};
 use crate::ir::{binary, Expr, Node, Stmt, UnaryOp};
 use crate::registers::{range, Registers};
 
@@ -217,4 +218,32 @@ fn return_local_write(code: &[u32], dst: usize, value: &Expr) -> bool {
       _ => false,
     }
   })
+}
+
+pub(super) fn is_negative_zero(layout: Layout, value: &Constant) -> bool {
+  !layout.integral
+    && matches!(
+      (layout.number, value),
+      (4, Constant::Number(0x8000_0000)) | (8, Constant::Number(0x8000_0000_0000_0000))
+    )
+}
+
+pub(super) fn signed_zero_literal(
+  n: &Node,
+  body: &[Stmt],
+  layout: Layout,
+  choose: impl FnOnce(&Stmt, LayoutChoice) -> bool,
+) -> bool {
+  let Some(first) = body.first() else {
+    return false;
+  };
+  // Stock Lua interns both signs of zero as one literal. When both are
+  // present the negative value must still be produced at runtime.
+  !n.f.constants.contains(&Constant::Number(0))
+    && n
+      .f
+      .constants
+      .iter()
+      .any(|value| is_negative_zero(layout, value))
+    && choose(first, LayoutChoice::SignedZeroLiteral)
 }

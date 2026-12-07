@@ -7,12 +7,13 @@ mod continuation;
 mod fallback;
 mod guard;
 mod lifetime;
+mod loops;
 mod operand;
 mod terminal;
 mod value;
 
 use crate::func::{Chunk, Constant, Layout};
-use crate::ir::{binary, global_name, invert_guard, Capture, Expr, Node, Stmt, UnaryOp};
+use crate::ir::{global_name, Capture, Expr, Node, Stmt, UnaryOp};
 use crate::registers::{range, slot, Registers};
 use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
 use anyhow::{Context, Result};
@@ -249,42 +250,6 @@ fn logical_terms<'a>(value: &'a Expr, operator: &str, out: &mut Vec<&'a Expr>) {
     }
   }
   out.push(value);
-}
-
-fn guarded_assignment(stmt: &Stmt) -> Option<(usize, &'static str, &Expr, bool)> {
-  use Expr::{Binary, Reg, RetainedLocal, Unary};
-  match stmt {
-    Stmt::Set(lhs, rhs) => match (lhs.as_slice(), rhs.as_slice()) {
-      ([Reg(dst)], [Binary(op @ ("and" | "or"), left, right, _)]) if matches!(left.as_ref(), Reg(src) | RetainedLocal(src) if src == dst) => {
-        Some((*dst, *op, right, true))
-      }
-      _ => None,
-    },
-    Stmt::If(test, yes, no) => {
-      let (assignment, sense) = match (yes.as_slice(), no.as_slice()) {
-        ([stmt], []) => (stmt, true),
-        ([], [stmt]) => (stmt, false),
-        _ => return None,
-      };
-      let (test, sense) = match test {
-        Unary(UnaryOp::Not, value) => (value.as_ref(), !sense),
-        value => (value, sense),
-      };
-      let (Reg(src) | RetainedLocal(src)) = test else {
-        return None;
-      };
-      let Stmt::Set(lhs, rhs) = assignment else {
-        return None;
-      };
-      match (lhs.as_slice(), rhs.as_slice()) {
-        ([Reg(dst)], [value]) if dst == src => {
-          Some((*dst, if sense { "and" } else { "or" }, value, false))
-        }
-        _ => None,
-      }
-    }
-    _ => None,
-  }
 }
 
 fn arithmetic_opcode(op: &str) -> Option<usize> {
@@ -559,7 +524,7 @@ impl Render<'_> {
       Up(i) => s.up.get(*i).context("invalid IR upvalue")?.read(),
       K(k) => {
         let value = n.f.constants.get(*k).context("invalid constant")?;
-        if s.signed_zero_literal && self.is_negative_zero(value) {
+        if s.signed_zero_literal && value::is_negative_zero(self.layout, value) {
           "(-0.0)".into()
         } else {
           lua_literal(value, self.layout, self.encoding)
@@ -697,34 +662,14 @@ impl Render<'_> {
     self.line(level, &format!("local {}", vars.join(", ")));
   }
 
-  fn is_negative_zero(&self, value: &Constant) -> bool {
-    !self.layout.integral
-      && matches!(
-        (self.layout.number, value),
-        (4, Constant::Number(0x8000_0000)) | (8, Constant::Number(0x8000_0000_0000_0000))
-      )
-  }
-
   fn body(&mut self, n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
     let body = n.body.as_ref().context("missing structured body")?;
     let mut scope = s.clone();
     if self.choices.is_some() {
-      if let Some(first) = body.first() {
-        // Stock Lua can encode a negative zero literal directly. A
-        // prototype with both signs needs the ordinary runtime expression
-        // because the compiler interns the two zeros as one constant.
-        if !n.f.constants.contains(&Constant::Number(0))
-          && n
-            .f
-            .constants
-            .iter()
-            .any(|value| self.is_negative_zero(value))
-        {
-          scope.signed_zero_literal = self
-            .choose(first, LayoutChoice::SignedZeroLiteral, id)
-            .is_some();
-        }
-      }
+      scope.signed_zero_literal =
+        value::signed_zero_literal(n, body, self.layout, |stmt, choice| {
+          self.choose(stmt, choice, id).is_some()
+        });
     }
     for (i, name) in s.regs.iter().enumerate() {
       if let Some(cell) = s.cells.get(&i) {
@@ -736,21 +681,17 @@ impl Render<'_> {
         self.line(level, &format!("local {cell} = {{{initial}}}"));
       }
     }
-    let mut entry = n.entry_locals;
-    if self.choices.is_some() {
-      if let Some(slots) = lifetime::entry_return_locals(body, n, s.locals | entry) {
-        if self
-          .choose(&body[0], LayoutChoice::EntryReturnLocals, id)
-          .is_some()
-        {
-          entry |= slots;
-        }
+    let entry = if self.choices.is_some() {
+      let (entry, exits) = lifetime::prototype_entry(body, n, s.locals, |statement, choice| {
+        self.choose(statement, choice, id).is_some()
+      })?;
+      if let Some(plan) = exits {
+        return self.write_scope_exits(plan, n, &scope, id, level);
       }
-      let steps = lifetime::prototype_steps(body, entry, s.locals | n.cells);
-      if self.render_scope_exits(&steps, n, &scope, id, level)? {
-        return Ok(());
-      }
-    }
+      entry
+    } else {
+      n.entry_locals
+    };
     self.declare_locals(s, entry, level);
     scope.locals |= entry;
     let mut declarations = lifetime::DeclarationPlanner::default();
@@ -913,24 +854,15 @@ impl Render<'_> {
         inner.cells.remove(&r);
       }
     }
-    if let Some((first, rest)) = body.split_first() {
-      if first.local_initializer() == Some(slots) && n.can_initialize(first, slots) {
-        self.statement(first, n, &inner, id, level, true)?;
-        return Ok((inner, rest));
+    let initialized = lifetime::local_initializers(body, slots, n, |stmt, choice| {
+      self.choose(stmt, choice, id).is_some()
+    });
+    if initialized > 0 {
+      let (initializers, rest) = body.split_at(initialized);
+      for stmt in initializers {
+        self.statement(stmt, n, &inner, id, level, true)?;
       }
-      if self.choices.is_some() {
-        if let Some(initializers) = lifetime::sequential_call_initializers(body, slots) {
-          if self
-            .choose(first, LayoutChoice::SequentialCallInitializers, id)
-            .is_some()
-          {
-            for stmt in initializers {
-              self.statement(stmt, n, &inner, id, level, true)?;
-            }
-            return Ok((inner, &body[initializers.len()..]));
-          }
-        }
-      }
+      return Ok((inner, rest));
     }
     if !names.is_empty() {
       self.line(level, &format!("local {}", names.join(", ")));
@@ -938,42 +870,40 @@ impl Render<'_> {
     Ok((inner, body))
   }
   fn block(&mut self, b: &[Stmt], n: &Node, s: &Scope, id: &str, level: usize) -> Result<()> {
-    if let [Stmt::Locals(slots, body, end)] = b {
-      if self.choices.is_some() {
-        if let Some((earlier, nested, start)) = lifetime::earlier_nested_locals(body, *slots) {
-          if self
-            .choose(&b[0], LayoutChoice::NestedDeclarationOrder, id)
-            .is_some()
-          {
-            let (scope, prefix) =
-              self.local_bindings(earlier, &nested[..start], n, s, id, level)?;
-            let scope = self.block_statements(prefix, n, &scope, id, level, true)?;
-            let (scope, suffix) =
-              self.local_bindings(*slots, &nested[start..], n, &scope, id, level)?;
-            return self.branch(suffix, n, &scope, id, level);
-          }
-        }
-        if let Some((first, rest)) = body.split_first() {
-          let mut inner = s.clone();
-          if self.render_initialized_guard(first, *slots, n, &mut inner, id, level)? {
-            return self.branch(rest, n, &inner, id, level);
-          }
-        }
-        let steps = lifetime::block_steps(b, s.locals | n.cells | n.captured);
-        if self.render_scope_exits(&steps, n, s, id, level)? {
-          return Ok(());
-        }
-      }
+    if let [statement @ Stmt::Locals(slots, body, end)] = b {
+      let mut body = body.as_slice();
       let deferred;
       let mut scope = s;
-      let mut body = body.as_slice();
       if self.choices.is_some() {
-        if let Some(index) = lifetime::deferred_initializer(body, *slots, n) {
-          if self.choose(&b[0], LayoutChoice::DeferLocals, id).is_some() {
+        let plan =
+          lifetime::plan_local_block(statement, n, &s.register_frame(), |stmt, choice| {
+            self.choose(stmt, choice, id).is_some()
+          })?;
+        match plan {
+          Some(lifetime::LocalBlock::Reordered {
+            earlier,
+            prefix,
+            suffix,
+          }) => {
+            let (scope, prefix) = self.local_bindings(earlier, prefix, n, s, id, level)?;
+            let scope = self.block_statements(prefix, n, &scope, id, level, true)?;
+            let (scope, suffix) = self.local_bindings(*slots, suffix, n, &scope, id, level)?;
+            return self.branch(suffix, n, &scope, id, level);
+          }
+          Some(lifetime::LocalBlock::InitializedGuard { guard, rest }) => {
+            let mut inner = s.clone();
+            self.write_bound_guard(guard, n, &mut inner, id, level)?;
+            return self.branch(rest, n, &inner, id, level);
+          }
+          Some(lifetime::LocalBlock::Shortened(exits)) => {
+            return self.write_scope_exits(exits, n, s, id, level);
+          }
+          Some(lifetime::LocalBlock::Deferred(index)) => {
             deferred = self.block_statements(&body[..index], n, s, id, level, true)?;
             scope = &deferred;
             body = &body[index..];
           }
+          None => {}
         }
       }
       let (inner, rest) = self.local_bindings(*slots, body, n, scope, id, level)?;
@@ -995,32 +925,15 @@ impl Render<'_> {
     self.block_statements(b, n, s, id, level, false)?;
     Ok(())
   }
-  fn render_scope_exits(
+  fn write_scope_exits(
     &mut self,
-    steps: &[lifetime::Step<'_>],
+    plan: lifetime::ScopeExits<'_>,
     n: &Node,
     s: &Scope,
     id: &str,
     level: usize,
-  ) -> Result<bool> {
-    let mut exits = Vec::new();
-    let mut last_end = 0;
-    for exit in lifetime::exits(steps, s.locals | n.cells, n) {
-      let anchor = steps[exit.body.end]
-        .statement
-        .context("scope exit without a following statement")?;
-      if self
-        .choose(anchor, LayoutChoice::ShortenScope(exit.base), id)
-        .is_some()
-        && last_end <= exit.body.start
-      {
-        last_end = exit.body.end;
-        exits.push(exit);
-      }
-    }
-    if exits.is_empty() {
-      return Ok(false);
-    }
+  ) -> Result<()> {
+    let lifetime::ScopeExits { steps, exits } = plan;
     let mut scope = s.clone();
     let mut retired = Registers::EMPTY;
     let mut start = 0;
@@ -1059,7 +972,7 @@ impl Render<'_> {
       level,
       false,
     )?;
-    Ok(true)
+    Ok(())
   }
 
   fn write_scope_steps(
@@ -1073,35 +986,30 @@ impl Render<'_> {
     following: bool,
   ) -> Result<()> {
     for (index, step) in steps.iter().enumerate() {
-      let bindings = step.bindings
-        | step
-          .statement
-          .map_or(Registers::EMPTY, |stmt| stmt.free_registers() & *retired);
-      if let Some(stmt) = step.statement {
-        if self.render_initialized_guard(stmt, bindings, n, s, id, level)? {
-          *retired &= !bindings;
-          continue;
+      let (bindings, plan) = step.plan(n, &s.register_frame(), *retired, |stmt, choice| {
+        self.choose(stmt, choice, id).is_some()
+      });
+      match plan {
+        lifetime::ScopeStep::Guard(guard) => self.write_bound_guard(guard, n, s, id, level)?,
+        lifetime::ScopeStep::Statement { statement, inline } => {
+          if !inline {
+            self.declare_locals(s, bindings, level);
+            s.locals |= bindings;
+          }
+          if let Some(stmt) = statement {
+            self.statement_in_block(
+              stmt,
+              n,
+              s,
+              id,
+              level,
+              inline,
+              following || index + 1 < steps.len(),
+            )?;
+          }
+          s.locals |= bindings;
         }
       }
-      let inline = step
-        .statement
-        .is_some_and(|stmt| n.can_initialize(stmt, bindings));
-      if !inline {
-        self.declare_locals(s, bindings, level);
-        s.locals |= bindings;
-      }
-      if let Some(stmt) = step.statement {
-        self.statement_in_block(
-          stmt,
-          n,
-          s,
-          id,
-          level,
-          inline,
-          following || index + 1 < steps.len(),
-        )?;
-      }
-      s.locals |= bindings;
       *retired &= !bindings;
     }
     Ok(())
@@ -1188,30 +1096,26 @@ impl Render<'_> {
     id: &str,
     level: usize,
   ) -> Result<()> {
-    if let Some((last, prefix)) = b.split_last().filter(|_| self.choices.is_some()) {
-      if let Some((dst, op, value, explicit_guard)) = guarded_assignment(last) {
-        if !s.cells.contains_key(&dst)
-          && self
-            .choose(last, LayoutChoice::GuardedAssignment, id)
-            .is_some()
-        {
-          // The jump over the else arm can absorb the guard's pending
-          // jumps. A completed value expression still targets its own end.
-          self.block_statements(prefix, n, s, id, level, true)?;
-          let name = s.register(dst)?.read();
-          if explicit_guard {
-            let test = if op == "or" { "not " } else { "" };
-            self.line(level, &format!("if {test}{name} then"));
+    if self.choices.is_some() {
+      if let Some(plan) = assignment::before_else(b, s.cell_registers(), |stmt, choice| {
+        self.choose(stmt, choice, id).is_some()
+      }) {
+        self.block_statements(plan.prefix, n, s, id, level, true)?;
+        let name = s.register(plan.destination)?.read();
+        match plan.assignment {
+          assignment::TailAssignment::Guard { when_truthy, value } => {
+            let not = if when_truthy { "" } else { "not " };
+            self.line(level, &format!("if {not}{name} then"));
             let rhs = self.expr(value, n, s, id, level + 1)?;
             self.line(level + 1, &format!("{name} = {rhs}"));
             self.line(level, "end");
-          } else {
-            let expression = binary(op, Expr::Reg(dst), value.clone());
-            let rhs = self.expr(&expression, n, s, id, level)?;
+          }
+          assignment::TailAssignment::Expression(value) => {
+            let rhs = self.expr(&value, n, s, id, level)?;
             self.line(level, &format!("{name} = {rhs}"));
           }
-          return Ok(());
         }
+        return Ok(());
       }
     }
     self.branch(b, n, s, id, level)
@@ -1238,18 +1142,6 @@ impl Render<'_> {
     }
     let scope = self.block_statements(body, n, s, id, level, false)?;
     self.condition(cond, n, &scope, id, level - 1)
-  }
-  fn captured_repeat_condition(body: &[Stmt], base: usize, has_locals: bool) -> bool {
-    match body.last() {
-      Some(Stmt::Locals(slots, body, ..)) => {
-        Self::captured_repeat_condition(body, base, has_locals || slots.contains(base))
-      }
-      Some(Stmt::If(_, yes, no)) if has_locals && no.is_empty() => {
-        matches!(yes.as_slice(), [prefix @ .., Stmt::Break] if prefix.iter().all(|stmt|
-          matches!(stmt, Stmt::Close { slots, .. } if *slots == Registers::EMPTY)))
-      }
-      _ => false,
-    }
   }
   fn captured_repeat(
     &mut self,
@@ -1432,24 +1324,6 @@ impl Render<'_> {
       self.line(level - 1, "end");
     }
     Ok(())
-  }
-
-  fn render_initialized_guard(
-    &mut self,
-    stmt: &Stmt,
-    bindings: Registers,
-    n: &Node,
-    s: &mut Scope,
-    id: &str,
-    level: usize,
-  ) -> Result<bool> {
-    let Some(plan) = block::initialized_guard(stmt, bindings, n, &s.register_frame(), |choice| {
-      self.choose(stmt, choice, id).is_some()
-    }) else {
-      return Ok(false);
-    };
-    self.write_bound_guard(plan, n, s, id, level)?;
-    Ok(true)
   }
 
   fn write_bound_guard(
@@ -2019,61 +1893,20 @@ impl Render<'_> {
         };
         format!("until {test}")
       }
-      Stmt::While(setup, Expr::Bool(true), b, Some(scope))
-        if setup.is_empty()
-          && scope.closes_after_test
-          && Self::captured_repeat_condition(b, scope.first_local, false) =>
-      {
-        self.line(d, "repeat");
-        format!("until {}", self.captured_repeat(b, n, s, id, d + 1)?)
-      }
-      Stmt::While(setup, cond, b, ..) => {
-        let mut body = b.as_slice();
-        let combined = body.split_first().and_then(|(first, rest)| {
-          self.choices.as_ref()?;
-          let test = guard::break_condition(first)?;
-          let used = cond.reads() | test.reads();
-          let (condition, choice) = if setup.is_empty() {
-            (
-              binary("and", cond.clone(), invert_guard(test)),
-              LayoutChoice::LoopHeaderGuard,
-            )
-          } else {
-            (
-              binary("or", invert_guard(cond.clone()), test),
-              LayoutChoice::SharedLoopBreak,
-            )
-          };
-          // The leading break guard has no intervening statements or
-          // bindings. Both source forms short-circuit the same tests.
-          (used & !(s.locals | n.cells) == Registers::EMPTY
-            && fits_expression(&condition)
-            && self.choose(stmt, choice, id).is_some())
-          .then_some((condition, rest))
-        });
-        if setup.is_empty() {
-          let condition = if let Some((condition, rest)) = &combined {
-            body = rest;
-            condition
-          } else {
-            cond
-          };
-          let c = self.condition(condition, n, s, id, d)?;
-          self.line(d, &format!("while {c} do"));
-        } else {
-          self.line(d, "while true do");
-          self.block(setup, n, s, id, d + 1)?;
-          if let Some((test, rest)) = combined {
-            let test = self.condition(&test, n, s, id, d + 1)?;
-            self.line(d + 1, &format!("if {test} then break end"));
-            body = rest;
-          } else {
-            let c = self.condition(cond, n, s, id, d + 1)?;
-            self.line(d + 1, &format!("if not ({c}) then break end"));
-          }
-        }
-        self.block(body, n, s, id, d + 1)?;
-        "end".into()
+      Stmt::While(setup, condition, body, scope) => {
+        let choose = self
+          .choices
+          .is_some()
+          .then_some(|choice| self.choose(stmt, choice, id).is_some());
+        let plan = loops::while_loop(
+          setup,
+          condition,
+          body,
+          scope.as_ref(),
+          s.locals | n.cells,
+          choose,
+        );
+        return self.write_while(plan, n, s, id, d);
       }
     };
     if text.starts_with('(') {
@@ -2083,6 +1916,46 @@ impl Render<'_> {
     }
     Ok(())
   }
+  fn write_while(
+    &mut self,
+    plan: loops::While<'_>,
+    n: &Node,
+    s: &Scope,
+    id: &str,
+    level: usize,
+  ) -> Result<()> {
+    match plan {
+      loops::While::CapturedRepeat(body) => {
+        self.line(level, "repeat");
+        let test = self.captured_repeat(body, n, s, id, level + 1)?;
+        self.line(level, &format!("until {test}"));
+      }
+      loops::While::Header { condition, body } => {
+        let test = self.condition(&condition, n, s, id, level)?;
+        self.line(level, &format!("while {test} do"));
+        self.block(body, n, s, id, level + 1)?;
+        self.line(level, "end");
+      }
+      loops::While::Setup { setup, test, body } => {
+        self.line(level, "while true do");
+        self.block(setup, n, s, id, level + 1)?;
+        let test = match test {
+          loops::ExitTest::ContinueWhen(condition) => {
+            let condition = self.condition(condition, n, s, id, level + 1)?;
+            format!("not ({condition})")
+          }
+          loops::ExitTest::BreakWhen(condition) => {
+            self.condition(&condition, n, s, id, level + 1)?
+          }
+        };
+        self.line(level + 1, &format!("if {test} then break end"));
+        self.block(body, n, s, id, level + 1)?;
+        self.line(level, "end");
+      }
+    }
+    Ok(())
+  }
+
   fn factories(&mut self, n: &Node, id: &str, parent_uses_blocks: bool) -> Result<()> {
     if n.body.is_none() {
       self.helpers = true;

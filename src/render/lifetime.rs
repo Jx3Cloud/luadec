@@ -1,10 +1,167 @@
 //! Plan lexical scope exits where the bytecode reuses the released slots.
 
-use super::{branch_arms, guard, loop_scopes, register_or_constant, LayoutChoice};
+use super::{
+  block, branch_arms, guard, loop_scopes, register_or_constant, LayoutChoice, RegisterFrame,
+};
 use crate::bytecode::fields;
 use crate::ir::{Expr, LocalScopeEnd, Node, Stmt};
 use crate::registers::{range, slot, Registers};
+use anyhow::{Context, Result};
 use std::ops::Range;
+
+pub(super) struct ScopeExits<'a> {
+  pub steps: Vec<Step<'a>>,
+  pub exits: Vec<Exit>,
+}
+
+pub(super) enum LocalBlock<'a> {
+  Reordered {
+    earlier: Registers,
+    prefix: &'a [Stmt],
+    suffix: &'a [Stmt],
+  },
+  InitializedGuard {
+    guard: block::Guard<'a>,
+    rest: &'a [Stmt],
+  },
+  Shortened(ScopeExits<'a>),
+  Deferred(usize),
+}
+
+pub(super) fn plan_local_block<'a>(
+  statement: &'a Stmt,
+  n: &Node,
+  frame: &RegisterFrame,
+  mut choose: impl FnMut(&Stmt, LayoutChoice) -> bool,
+) -> Result<Option<LocalBlock<'a>>> {
+  let Stmt::Locals(bindings, body, _) = statement else {
+    return Ok(None);
+  };
+  if let Some((earlier, nested, start)) = earlier_nested_locals(body, *bindings) {
+    if choose(statement, LayoutChoice::NestedDeclarationOrder) {
+      let (prefix, suffix) = nested.split_at(start);
+      return Ok(Some(LocalBlock::Reordered {
+        earlier,
+        prefix,
+        suffix,
+      }));
+    }
+  }
+  if let Some((first, rest)) = body.split_first() {
+    if let Some(guard) =
+      block::initialized_guard(first, *bindings, n, frame, |choice| choose(first, choice))
+    {
+      return Ok(Some(LocalBlock::InitializedGuard { guard, rest }));
+    }
+  }
+  let outer = frame.locals | n.cells;
+  let steps = block_steps(std::slice::from_ref(statement), outer | n.captured);
+  if let Some(plan) = select_exits(steps, n, outer, &mut choose)? {
+    return Ok(Some(LocalBlock::Shortened(plan)));
+  }
+  Ok(
+    deferred_initializer(body, *bindings, n)
+      .filter(|_| choose(statement, LayoutChoice::DeferLocals))
+      .map(LocalBlock::Deferred),
+  )
+}
+
+pub(super) fn prototype_entry<'a>(
+  body: &'a [Stmt],
+  n: &Node,
+  locals: Registers,
+  mut choose: impl FnMut(&Stmt, LayoutChoice) -> bool,
+) -> Result<(Registers, Option<ScopeExits<'a>>)> {
+  let mut entry = n.entry_locals;
+  if let Some(slots) = entry_return_locals(body, n, locals | entry) {
+    if choose(&body[0], LayoutChoice::EntryReturnLocals) {
+      entry |= slots;
+    }
+  }
+  let outer = locals | n.cells;
+  let steps = prototype_steps(body, entry, outer);
+  let plan = select_exits(steps, n, outer, choose)?;
+  Ok((entry, plan))
+}
+
+fn select_exits<'a>(
+  steps: Vec<Step<'a>>,
+  n: &Node,
+  outer: Registers,
+  mut choose: impl FnMut(&Stmt, LayoutChoice) -> bool,
+) -> Result<Option<ScopeExits<'a>>> {
+  let mut selected = Vec::new();
+  let mut last_end = 0;
+  for exit in exits(&steps, outer, n) {
+    let anchor = steps[exit.body.end]
+      .statement
+      .context("scope exit without a following statement")?;
+    if choose(anchor, LayoutChoice::ShortenScope(exit.base)) && last_end <= exit.body.start {
+      last_end = exit.body.end;
+      selected.push(exit);
+    }
+  }
+  Ok((!selected.is_empty()).then_some(ScopeExits {
+    steps,
+    exits: selected,
+  }))
+}
+
+pub(super) fn local_initializers(
+  body: &[Stmt],
+  slots: Registers,
+  n: &Node,
+  choose: impl FnOnce(&Stmt, LayoutChoice) -> bool,
+) -> usize {
+  let Some(first) = body.first() else { return 0 };
+  if first.local_initializer() == Some(slots) && n.can_initialize(first, slots) {
+    return 1;
+  }
+  sequential_call_initializers(body, slots)
+    .filter(|_| choose(first, LayoutChoice::SequentialCallInitializers))
+    .map_or(0, <[Stmt]>::len)
+}
+
+pub(super) enum ScopeStep<'a> {
+  Guard(block::Guard<'a>),
+  Statement {
+    statement: Option<&'a Stmt>,
+    inline: bool,
+  },
+}
+
+impl Step<'_> {
+  pub fn plan<'a>(
+    &'a self,
+    n: &Node,
+    frame: &RegisterFrame,
+    retired: Registers,
+    choose: impl FnMut(&Stmt, LayoutChoice) -> bool,
+  ) -> (Registers, ScopeStep<'a>) {
+    let bindings = self.bindings
+      | self
+        .statement
+        .map_or(Registers::EMPTY, |stmt| stmt.free_registers() & retired);
+    let mut choose = choose;
+    if let Some(stmt) = self.statement {
+      if let Some(guard) =
+        block::initialized_guard(stmt, bindings, n, frame, |choice| choose(stmt, choice))
+      {
+        return (bindings, ScopeStep::Guard(guard));
+      }
+    }
+    let inline = self
+      .statement
+      .is_some_and(|stmt| n.can_initialize(stmt, bindings));
+    (
+      bindings,
+      ScopeStep::Statement {
+        statement: self.statement,
+        inline,
+      },
+    )
+  }
+}
 
 /// The declarations in this statement's enclosing block and the
 /// initializers that introduce their own nested bindings.
@@ -207,11 +364,7 @@ pub(super) struct Step<'a> {
   pub statement: Option<&'a Stmt>,
 }
 
-pub(super) fn entry_return_locals(
-  body: &[Stmt],
-  n: &Node,
-  declared: Registers,
-) -> Option<Registers> {
+fn entry_return_locals(body: &[Stmt], n: &Node, declared: Registers) -> Option<Registers> {
   let first_free = declared.count();
   if n.f.signature[2] != 0
     || n.cells != Registers::EMPTY
@@ -261,7 +414,7 @@ pub(super) fn entry_return_locals(
   .then_some(slots)
 }
 
-pub(super) fn prototype_steps(body: &[Stmt], entry: Registers, outer: Registers) -> Vec<Step<'_>> {
+fn prototype_steps(body: &[Stmt], entry: Registers, outer: Registers) -> Vec<Step<'_>> {
   let mut bound = outer | entry;
   let entry = (entry != Registers::EMPTY).then_some(Step {
     bindings: entry,
@@ -280,7 +433,7 @@ pub(super) fn prototype_steps(body: &[Stmt], entry: Registers, outer: Registers)
     .collect()
 }
 
-pub(super) fn block_steps(body: &[Stmt], outer: Registers) -> Vec<Step<'_>> {
+fn block_steps(body: &[Stmt], outer: Registers) -> Vec<Step<'_>> {
   let mut steps = Vec::new();
   for (slots, mut body) in loop_scopes(body, outer) {
     if slots != Registers::EMPTY {
@@ -408,7 +561,7 @@ fn allocations(stmt: &Stmt, n: &Node) -> Registers {
   }
 }
 
-pub(super) fn deferred_initializer(body: &[Stmt], bindings: Registers, n: &Node) -> Option<usize> {
+fn deferred_initializer(body: &[Stmt], bindings: Registers, n: &Node) -> Option<usize> {
   let first_use = body
     .iter()
     .position(|stmt| stmt.free_registers() & bindings != Registers::EMPTY)?;
@@ -423,7 +576,7 @@ pub(super) fn deferred_initializer(body: &[Stmt], bindings: Registers, n: &Node)
     .then_some(first_use)
 }
 
-pub(super) fn sequential_call_initializers(body: &[Stmt], bindings: Registers) -> Option<&[Stmt]> {
+fn sequential_call_initializers(body: &[Stmt], bindings: Registers) -> Option<&[Stmt]> {
   let count = bindings.count();
   if count < 2 {
     return None;
@@ -442,7 +595,7 @@ pub(super) fn sequential_call_initializers(body: &[Stmt], bindings: Registers) -
   .then_some(initializers)
 }
 
-pub(super) fn earlier_nested_locals(
+fn earlier_nested_locals(
   body: &[Stmt],
   bindings: Registers,
 ) -> Option<(Registers, &[Stmt], usize)> {
@@ -642,7 +795,7 @@ fn rebound_before_read(body: &[Step<'_>], mut released: Registers) -> bool {
   true
 }
 
-pub(super) fn exits<'a>(
+fn exits<'a>(
   steps: &'a [Step<'_>],
   outer: Registers,
   n: &'a Node<'_>,
