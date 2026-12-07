@@ -827,13 +827,6 @@ fn scope_closes(
   position: ClosePosition,
   settings: &Simplification<'_>,
 ) {
-  // In an iteration the caller knows which values can be read after
-  // a break. A break before a declaration does not read its private slot.
-  let in_iteration = matches!(position, ClosePosition::Iteration(..));
-  let on_break = match position {
-    ClosePosition::Iteration(scope) => scope.on_break,
-    _ => Live::ALL,
-  };
   let branch_end = matches!(position, ClosePosition::BranchEnd);
   let mut next = if branch_end {
     body.len().saturating_sub(1)
@@ -857,126 +850,181 @@ fn scope_closes(
       close += 1;
       next += 1;
     }
-    let (prefix, rest) = body.split_at(close);
-    let [Stmt::Close {
-      slots,
-      base,
-      live_after,
-      kind,
-      ..
-    }, tail @ ..] = rest
-    else {
-      unreachable!()
-    };
-    let CloseKind::Scope(lexical) = kind else {
-      continue;
-    };
-    let slots = if *lexical == Live::EMPTY {
-      *slots
-    } else {
-      *slots | (*lexical & captures(prefix))
-    };
-    let nested = prefix.iter().fold(open, |registers, stmt| {
-      registers | crate::ir::explicit_closes(stmt, in_iteration)
-    });
-    let continuation = if in_iteration {
-      *live_after
-    } else {
-      before(tail, after, on_break)
-    };
-    let outside = nested | before(prefix, Live::EMPTY, on_break) | continuation;
-    if slots == Live::EMPTY || slots & outside != Live::EMPTY {
-      continue;
+    if let Some(plan) =
+      analyze_close_scope(body, close, nil_prefix, open, after, position, settings)
+    {
+      next = plan.start + 1;
+      plan.apply(body, settings.optimization);
     }
-    let slots_end = (0..256).rfind(|&slot| slots.contains(slot)).unwrap() + 1;
-    let Some(capture) = prefix
+  }
+}
+
+struct CloseScopePlan {
+  start: usize,
+  close: usize,
+  slots: Live,
+  leading: Option<Live>,
+  declarations: Vec<Live>,
+  prepared: Option<Vec<PreparedDeclarations>>,
+  in_iteration: bool,
+}
+
+fn analyze_close_scope(
+  body: &[Stmt],
+  close: usize,
+  nil_prefix: Option<(usize, Live)>,
+  open: Live,
+  after: Live,
+  position: ClosePosition,
+  settings: &Simplification<'_>,
+) -> Option<CloseScopePlan> {
+  // A break before the declaration cannot read its private slot.
+  let on_break = match position {
+    ClosePosition::Iteration(scope) => scope.on_break,
+    _ => Live::ALL,
+  };
+  let in_iteration = matches!(position, ClosePosition::Iteration(..));
+  let branch_end = matches!(position, ClosePosition::BranchEnd);
+  let (prefix, rest) = body.split_at(close);
+  let [Stmt::Close {
+    slots,
+    base,
+    live_after,
+    kind,
+    ..
+  }, tail @ ..] = rest
+  else {
+    unreachable!()
+  };
+  let CloseKind::Scope(lexical) = kind else {
+    return None;
+  };
+  let slots = if *lexical == Live::EMPTY {
+    *slots
+  } else {
+    *slots | (*lexical & captures(prefix))
+  };
+  let nested = prefix.iter().fold(open, |registers, stmt| {
+    registers | crate::ir::explicit_closes(stmt, in_iteration)
+  });
+  let continuation = if in_iteration {
+    *live_after
+  } else {
+    before(tail, after, on_break)
+  };
+  let outside = nested | before(prefix, Live::EMPTY, on_break) | continuation;
+  if slots == Live::EMPTY || slots & outside != Live::EMPTY {
+    return None;
+  }
+  let slots_end = (0..256).rfind(|&slot| slots.contains(slot)).unwrap() + 1;
+  let Some(capture) = prefix
+    .iter()
+    .position(|stmt| new_captures(stmt) & slots != Live::EMPTY)
+  else {
+    return None;
+  };
+  // Earlier operands can reuse the same register before the binding starts.
+  let initializers = &prefix[..capture];
+  let single = || {
+    initializers
       .iter()
-      .position(|stmt| new_captures(stmt) & slots != Live::EMPTY)
-    else {
-      continue;
-    };
-    // Earlier operands can reuse the same register before the binding starts.
-    let initializers = &prefix[..capture];
-    let single = || {
-      initializers
-        .iter()
-        .rposition(|stmt| stmt.local_initializer() == Some(slots))
-        .filter(|&start| {
-          settings.optimization != OptimizationLevel::Roundtrip
-            || !preserves_declaration_frame(
-              &prefix[start],
-              slots,
-              slots_end,
-              settings.try_capture_scopes,
-            )
-        })
-        .filter(|&start| {
-          !branch_end
-            || prefix[start].table_destination().is_some_and(|slot| slots == bit(slot))
-            // A discarded call can prepare operands in the slot that
-            // the branch subsequently declares as a captured local.
-            || start.checked_sub(1).is_some_and(|prior| {
-              matches!(&prefix[prior], Stmt::Call { base, .. } if slots == bit(*base))
-            })
-        })
-        .map(|index| (index, vec![slots]))
-    };
-    let start = slots.contains(*base).then(single).flatten();
-    let start = start.or_else(|| {
-      (matches!(position, ClosePosition::Function)
-        && new_captures(&prefix[capture]) & slots == slots)
-        .then(|| adjacent_close_locals(initializers, slots, outside))
-        .flatten()
-        .filter(|(start, declarations)| start + declarations.len() == capture)
-    });
-    let mut prepared = None;
-    let start = start
-      .or_else(|| {
-        if !in_iteration && settings.optimization != OptimizationLevel::Roundtrip {
-          return None;
-        }
-        let groups =
-          prepare_close_declarations(prefix, *base, slots, outside, open, on_break, settings)?;
-        let start = groups.first()?.start;
-        prepared = Some(groups);
-        Some((start, Vec::new()))
+      .rposition(|stmt| stmt.local_initializer() == Some(slots))
+      .filter(|&start| {
+        settings.optimization != OptimizationLevel::Roundtrip
+          || !preserves_declaration_frame(
+            &prefix[start],
+            slots,
+            slots_end,
+            settings.try_capture_scopes,
+          )
       })
-      .or_else(single);
-    let Some((mut start, declarations)) = start else {
-      continue;
-    };
-    // A coalesced nil write can declare an uncaptured local below the
-    // captured bindings. Its scope still starts at the original CLOSE base.
-    let leading = nil_prefix.filter(|&(index, bindings)| {
-      index + 1 == start && bindings & (slots | outside) == Live::EMPTY
-    });
-    if let Some((index, _)) = leading {
-      start = index;
-    }
-    let leaves_scope = if in_iteration {
-      let mut captured = Live::EMPTY;
-      let occupied_at = |index| {
-        prepared
-          .as_ref()
-          .filter(|groups| groups.len() > 1)
-          .map_or(slots, |groups| {
-            groups
-              .iter()
-              .take_while(|group| group.start <= start + index)
-              .flat_map(|group| group.bindings.iter())
-              .fold(Live::EMPTY, |active, bindings| active | *bindings)
+      .filter(|&start| {
+        !branch_end
+          || prefix[start].table_destination().is_some_and(|slot| slots == bit(slot))
+          // A discarded call can prepare operands in the slot that
+          // the branch subsequently declares as a captured local.
+          || start.checked_sub(1).is_some_and(|prior| {
+            matches!(&prefix[prior], Stmt::Call { base, .. } if slots == bit(*base))
           })
-      };
-      iteration_breaks_match(&prefix[start..], slots, &mut captured, &occupied_at)
-    } else {
-      !crate::ir::has_free_break(&prefix[start..])
+      })
+      .map(|index| (index, vec![slots]))
+  };
+  let start = slots.contains(*base).then(single).flatten();
+  let start = start.or_else(|| {
+    (matches!(position, ClosePosition::Function) && new_captures(&prefix[capture]) & slots == slots)
+      .then(|| adjacent_close_locals(initializers, slots, outside))
+      .flatten()
+      .filter(|(start, declarations)| start + declarations.len() == capture)
+  });
+  let mut prepared = None;
+  let start = start
+    .or_else(|| {
+      if !in_iteration && settings.optimization != OptimizationLevel::Roundtrip {
+        return None;
+      }
+      let groups =
+        prepare_close_declarations(prefix, *base, slots, outside, open, on_break, settings)?;
+      let start = groups.first()?.start;
+      prepared = Some(groups);
+      Some((start, Vec::new()))
+    })
+    .or_else(single);
+  let Some((mut start, declarations)) = start else {
+    return None;
+  };
+  // A coalesced nil write can declare an uncaptured local below the
+  // captured bindings. Its scope still starts at the original CLOSE base.
+  let leading = nil_prefix
+    .filter(|&(index, bindings)| index + 1 == start && bindings & (slots | outside) == Live::EMPTY);
+  if let Some((index, _)) = leading {
+    start = index;
+  }
+  let leaves_scope = if in_iteration {
+    let mut captured = Live::EMPTY;
+    let occupied_at = |index| {
+      prepared
+        .as_ref()
+        .filter(|groups| groups.len() > 1)
+        .map_or(slots, |groups| {
+          groups
+            .iter()
+            .take_while(|group| group.start <= start + index)
+            .flat_map(|group| group.bindings.iter())
+            .fold(Live::EMPTY, |active, bindings| active | *bindings)
+        })
     };
-    if captures(&prefix[capture..]) & slots != slots || !leaves_scope {
-      continue;
-    }
+    iteration_breaks_match(&prefix[start..], slots, &mut captured, &occupied_at)
+  } else {
+    !crate::ir::has_free_break(&prefix[start..])
+  };
+  if captures(&prefix[capture..]) & slots != slots || !leaves_scope {
+    return None;
+  }
+  Some(CloseScopePlan {
+    start,
+    close,
+    slots,
+    leading: leading.map(|(_, bindings)| bindings),
+    declarations,
+    prepared,
+    in_iteration,
+  })
+}
+
+impl CloseScopePlan {
+  fn apply(self, body: &mut Vec<Stmt>, optimization: OptimizationLevel) {
+    let Self {
+      start,
+      close,
+      slots,
+      leading,
+      declarations,
+      prepared,
+      in_iteration,
+    } = self;
     let mut local: Vec<_> = body.drain(start..close).collect();
     let mut declarations: Vec<_> = leading
-      .map(|(_, bindings)| (0, bindings))
+      .map(|bindings| (0, bindings))
       .into_iter()
       .chain(
         declarations
@@ -1017,7 +1065,7 @@ fn scope_closes(
       } else {
         LocalScopeEnd::Inferred
       };
-      if settings.optimization == OptimizationLevel::Roundtrip
+      if optimization == OptimizationLevel::Roundtrip
         && end == LocalScopeEnd::Shared
         && suffix.first().and_then(Stmt::local_initializer) == Some(bindings)
       {
@@ -1032,7 +1080,6 @@ fn scope_closes(
       local.push(Stmt::Locals(bindings, suffix, end));
     }
     body[start] = local.pop().unwrap();
-    next = start + 1;
   }
 }
 
