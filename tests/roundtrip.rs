@@ -4803,6 +4803,94 @@ fn marks_unread_generated_bindings_without_shadowing_globals() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_nil_reservation_inside_the_branch_that_uses_it() -> Result<()> {
+  let sample = r#"
+    function Describe(mode, id, flag)
+      local output = ""
+      if mode == 0 then
+        output = "none"
+      elseif mode == 1 then
+        if id == 0 then
+          output = "zero"
+        else
+          local style
+          if flag then
+            style = Style.first[id]
+            if not style then return "missing one" end
+            output = output .. Format(style, id)
+          else
+            style = Style.second[id]
+            if not style then return "missing two" end
+            output = output .. Format(style, id)
+          end
+        end
+      end
+      return output
+    end
+  "#;
+  let exercise = r#"
+    Style = {first = {"first"}, second = {"second"}}
+    function Format(label, id) return label .. id end
+    assert(Describe(0, 13, true) == "none")
+    assert(Describe(1, 0, false) == "zero")
+    assert(Describe(1, 2, true) == "missing one")
+    assert(Describe(1, 2, false) == "missing two")
+    return Describe(1, 1, true) .. "/" .. Describe(1, 1, false)
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn folds_operands_before_scoping_a_captured_result_group() -> Result<()> {
+  let sample = r#"
+    function OnClick(window)
+      local name = window:GetName()
+      if name == "close" then
+        Close()
+      elseif name == "confirm" then
+        local record = FindRecord()
+        local detail, id = GetService().GetRecord(record)
+        local view = GetFrame()
+        local x, y = view:GetAbsolutePosition()
+        local w = view:GetSize()
+        x = x + w / 2
+        local function confirm()
+          StoreChoice(id, detail)
+          Close()
+        end
+        Show(x, y, confirm)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local log, callback = {}
+    function Close() log[#log + 1] = "closed" end
+    function FindRecord() return 23 end
+    function GetService()
+      return {GetRecord = function(record) return "detail", record + 1 end}
+    end
+    function GetFrame()
+      return {
+        GetAbsolutePosition = function() return 3, 7 end,
+        GetSize = function() return 4, 8 end,
+      }
+    end
+    function StoreChoice(id, detail) log[#log + 1] = detail .. id end
+    function Show(x, y, confirm)
+      assert(x == 5 and y == 7)
+      callback = confirm
+    end
+    OnClick({GetName = function() return "confirm" end})
+    OnClick({GetName = function() return "close" end})
+    callback()
+    return table.concat(log, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn retains_tested_call_result_copies_across_operand_and_store_setup() -> Result<()> {
   let sample = r#"
     function Compare(read, n)

@@ -430,13 +430,15 @@ fn keeps_initializer_across_branch(
   let preserve_slot =
     matches!(value, K(_) | Bool(_) | Nil) || (keep_unused_initializers && empty_table);
   // Keep the declaration when the branches overwrite its value
-  // and the code after them still uses the slot. Earlier
-  // statements can operate entirely below that local.
+  // and the code after them still uses the slot. An explicit nil
+  // can also reserve the shared slot for writes confined to the arms.
   let overwritten_in_branches = preserve_slot && {
     let next_use = rev.iter().rev().find(|(stmt, _)| {
       !matches!(value, K(_) | Bool(_)) || !uses_only_lower_registers(stmt, *r, cells)
     });
-    matches!(next_use, Some((Stmt::If(..) | Stmt::ElseIf(..), after)) if after.contains(*r))
+    matches!(next_use, Some((branch @ (Stmt::If(..) | Stmt::ElseIf(..)), after))
+      if after.contains(*r)
+        || keep_unused_initializers && matches!(value, Nil) && branch.free_registers().contains(*r))
   };
   let following_assignment = next_after_method_receiver(rev, r, keep_unused_initializers);
   // A scalar initialized above a call result can go unread when

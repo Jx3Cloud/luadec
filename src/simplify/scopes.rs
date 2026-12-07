@@ -1,5 +1,7 @@
 //! Recover lexical scopes and local declarations from captures and register reuse.
 
+mod capture_prefix;
+
 use super::allocation::{choice_tests_register, operand_frame_base};
 use super::{
   before, block, captures, expression_captures, fold_captured_calls, live_in, new_captures,
@@ -191,6 +193,13 @@ fn scope_terminal_arm(
     return Live::EMPTY;
   }
   fold_terminal_call_setups(arm, incoming, captured, constants, optimization);
+  capture_prefix::FoldPrivateCaptureSetup {
+    incoming,
+    captured,
+    constants,
+    optimization,
+  }
+  .apply(arm);
   let plan = PlanTerminalBindings {
     incoming,
     captured,

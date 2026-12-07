@@ -75,7 +75,8 @@ Large blocks are simplified in bounded windows. Once constructor folding reduces
 
 | Transform | Input and result | Implementation |
 | --- | --- | --- |
-| Capture scope recovery | Group local declarations and closing boundaries into lexical scopes. Use bytecode liveness at each `CLOSE` and iterator control slots to distinguish active locals from registers reused by later declarations. | [PlanTerminalBindings](src/simplify/scopes.rs#L241) · [RecoverCloseScopes](src/simplify/scopes.rs#L299) |
+| Capture scope recovery | Group local declarations and closing boundaries into lexical scopes. Use bytecode liveness at each `CLOSE` and iterator control slots to distinguish active locals from registers reused by later declarations. | [PlanTerminalBindings](src/simplify/scopes.rs#L250) · [RecoverCloseScopes](src/simplify/scopes.rs#L308) |
+| Operand setup before capture | Simplify the straight-line prefix of an exiting branch while keeping every value needed by the capture or the remainder of the branch. Declaration recovery then sees completed call results and can distinguish them from earlier temporaries. | [FoldPrivateCaptureSetup](src/simplify/scopes/capture_prefix.rs) |
 | Captured call setup | Fold a prepared call in the window where its new capture and the operands that create it can be handled together. | [Captured calls](src/simplify/capture_setup.rs#L293) |
 | Staged assignment folding | Recover parallel field, indexed, or other staged stores in structured IR using live slots and operand order. | [PlanStagedAssignment](src/simplify/assignments.rs#L19) |
 | Record and list constructor folding | Merge compatible field stores and list batches into a table expression while preserving field order and captured reads. | [Constructor rewrites](src/simplify/constructors.rs#L11) |
