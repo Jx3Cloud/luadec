@@ -192,9 +192,9 @@ struct PlanParallelAssignment<'lift, 'code> {
 }
 
 impl Plan<(&[Stmt], &StatementOrigins)> for PlanParallelAssignment<'_, '_> {
-  type Edit = AssignmentRewrite;
+  type Output = Option<AssignmentRewrite>;
 
-  fn plan(&self, (body, origins): (&[Stmt], &StatementOrigins)) -> Option<Self::Edit> {
+  fn plan(&self, (body, origins): (&[Stmt], &StatementOrigins)) -> Self::Output {
     let Self {
       lift,
       ref frame,

@@ -8,15 +8,18 @@ use crate::registers::{range, slot, Registers};
 use crate::simplify::PropagateInitialNil;
 use crate::source::OptimizationLevel;
 use crate::structure::{AnalyzeLoopRegions, ControlFlowGraph};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use Expr::Reg;
 
 mod reservations;
 
-pub(crate) struct LiftAlternatives<'a> {
-  pub terminal_assignments: &'a HashSet<String>,
-  pub capture_scopes: &'a HashSet<String>,
-  pub register_lifetimes: &'a HashSet<String>,
+pub(crate) type LiftAlternatives = HashMap<String, LiftOptions>;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LiftOptions {
+  pub terminal_assignments: bool,
+  pub capture_scopes: bool,
+  pub register_lifetimes: bool,
 }
 
 impl<'a> Node<'a> {
@@ -27,7 +30,7 @@ impl<'a> Node<'a> {
   pub(crate) fn lift_with_alternatives(
     f: &'a Function,
     optimization: OptimizationLevel,
-    choices: Option<(&LiftAlternatives<'_>, &str)>,
+    choices: Option<(&LiftAlternatives, &str)>,
   ) -> Self {
     let children: Vec<_> = f
       .children
@@ -47,6 +50,7 @@ impl<'a> Node<'a> {
       .flat_map(|child| child.globals.iter().copied())
       .collect();
     let mut lift = Lift::new(f, optimization);
+    let mut has_explicit_close = false;
     for (pc, _) in lift.graph.iter() {
       if let Ok(instruction) = lift.graph.lift(pc) {
         match instruction.operation {
@@ -55,6 +59,7 @@ impl<'a> Node<'a> {
             ..
           }
           | Operation::Store(Store::Global { name, .. }) => globals.extend(global_name(f, name)),
+          Operation::Close(_) => has_explicit_close = true,
           _ => {}
         }
       }
@@ -64,17 +69,19 @@ impl<'a> Node<'a> {
       Some((body, retained)) => (Some(body), retained),
       None => (None, false),
     };
+    let options = choices
+      .and_then(|(enabled, path)| enabled.get(path))
+      .copied()
+      .unwrap_or_default();
     let layout = PrototypeLayout {
       incoming,
       optimization,
-      terminal_assignments: choices
-        .is_some_and(|(enabled, path)| enabled.terminal_assignments.contains(path)),
-      capture_scopes: choices.is_some_and(|(enabled, path)| enabled.capture_scopes.contains(path)),
-      register_lifetimes: choices
-        .is_some_and(|(enabled, path)| enabled.register_lifetimes.contains(path)),
+      terminal_assignments: options.terminal_assignments,
+      capture_scopes: options.capture_scopes,
+      register_lifetimes: options.register_lifetimes,
     };
     let cells = body.as_mut().map_or(Registers::EMPTY, |body| {
-      layout.prepare_captures(&lift, body)
+      layout.prepare_captures(&lift, body, has_explicit_close)
     });
     // Record field stores while constructors still consist of individual writes.
     let parameter_names = body
@@ -87,6 +94,7 @@ impl<'a> Node<'a> {
       children,
       cells,
       captured: lift.all_captures,
+      has_explicit_close,
       entry_locals: Registers::EMPTY,
       parameter_names,
       globals,
@@ -238,7 +246,12 @@ struct PrototypeLayout {
 }
 
 impl PrototypeLayout {
-  fn prepare_captures(&self, lift: &Lift<'_>, body: &mut Vec<Stmt>) -> Registers {
+  fn prepare_captures(
+    &self,
+    lift: &Lift<'_>,
+    body: &mut Vec<Stmt>,
+    has_explicit_close: bool,
+  ) -> Registers {
     let f = lift.f;
     if f.signature[2] & 4 != 0 {
       body.insert(
@@ -249,14 +262,7 @@ impl PrototypeLayout {
         ),
       );
     }
-    if lift.all_captures != Registers::EMPTY
-      && lift.graph.iter().any(|(pc, _)| {
-        lift
-          .graph
-          .lift(pc)
-          .is_ok_and(|instruction| matches!(instruction.operation, Operation::Close(_)))
-      })
-    {
+    if lift.all_captures != Registers::EMPTY && has_explicit_close {
       let parameters = Registers::below(self.incoming);
       // Trim nested close scopes only after locating their local declarations.
       if matches!(f.code.as_slice(), [.., inner, outer, ret]

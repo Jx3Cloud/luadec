@@ -1,6 +1,6 @@
 # Decompiler analyses and transforms
 
-[`Node::lift`](src/ir/prototype.rs#L23) lifts child prototypes first, builds the current function's instruction graph, and recovers its statement body. Capture scope recovery precedes the main simplifier. Entry nil propagation and declaration recovery follow it. The renderer selects source layouts while walking the finished body. Each entry below identifies one behavior and the code responsible for it. Several of these behaviors share a traversal.
+[`Node::lift`](src/ir/prototype.rs#L26) lifts child prototypes first, builds the current function's instruction graph, and recovers its statement body. Capture scope recovery precedes the main simplifier. Entry nil propagation and declaration recovery follow it. The renderer selects source layouts while walking the finished body. Each entry below identifies one behavior and the code responsible for it. Several of these behaviors share a traversal.
 
 The [pass traits](src/pass.rs) give analysis, planning, and transformation distinct typed results. For short-circuit values, the analysis identifies operand ranges and edges. The planner groups operands in execution order and carries forward any live register writes the new expression would hide. The transform returns the statement with its original instruction span, which the walker uses for subsequent operand and assignment recovery. During simplification, nil trimming returns a change to the scheduler, which refreshes the suffix's liveness before the scalar rewrite reads it.
 
@@ -75,19 +75,22 @@ Call frames, constructor batches, and parallel assignments use an [operand group
 
 ## Source layout decisions
 
+The renderer's planners consume the structured IR and the registers declared in its current scope. The writer emits the resulting layout. The solver refers to a [layout choice](src/render/sites.rs#L46) by prototype path, statement position in that prototype's IR, and layout kind. When composing lifts, the solver keeps the accepted lift settings and choices for unchanged prototypes. A prototype whose lift changes is eligible for fresh choices.
+
 | Decision | What the renderer can choose | Implementation |
 | --- | --- | --- |
-| Declarations and lexical exits | Place `local` declarations and `do` boundaries where slots become available for reuse. | [Lifetime planning](src/render/lifetime.rs) |
+| Declarations and lexical exits | Place `local` declarations and `do` boundaries where slots become available for reuse. | [PlanLocalBlock](src/render/lifetime.rs#L32) · [PlanDeclarations](src/render/lifetime.rs#L218) |
 | Guard operand placement | Materialize a receiver, comparison, or tested value in a local when the source layout needs that slot. | [Guard planning](src/render/guard.rs) |
-| Shared branch continuations | Choose a layout for a continuation reached after branch-local setup, including an explicit exit where appropriate. | [Conditional layouts](src/render/conditional.rs#L26) · [Continuation analysis](src/render/continuation.rs#L40) |
-| Assignment layout | Choose a source form for parallel writes, indirect targets, and branch-local assignment setup using the original allocation evidence. | [Assignment layouts](src/render/assignment.rs#L64) |
-| Loop layout | Choose a direct `while` header or explicit condition setup, and plan captured `repeat` tests. | [Loop layouts](src/render/loops.rs#L26) |
-| Terminal return layout | Choose an explicit terminal `else`, a shortcut return, or a loop layout that places a return inside the loop. | [Terminal layouts](src/render/terminal.rs#L39) |
-| Call, return, and literal spelling | Plan value materialization for returns and call arguments. Choose signed-zero spelling using the chunk's declared number model. | [Value layouts](src/render/value.rs#L26) · [Signed zero](src/render/value.rs#L231) |
-| Compiler-checked alternatives | With `--solve`, compile alternate layouts and selected lifts. Accept only trials that fix at least one differing prototype and preserve previously exact prototypes. | [Layout solver](src/source/solve.rs#L185) |
+| Shared branch continuations | Choose a layout for a continuation reached after branch-local setup, including an explicit exit where appropriate. | [PlanConditional](src/render/conditional.rs#L27) · [Continuation analysis](src/render/continuation.rs#L40) |
+| Assignment layout | Choose a source form for parallel writes, indirect targets, and branch-local assignment setup using the original allocation evidence. | [PlanAssignment](src/render/assignment.rs#L65) |
+| Loop layout | Choose a direct `while` header or explicit condition setup, and plan captured `repeat` tests. | [PlanWhile](src/render/loops.rs#L27) |
+| Terminal return layout | Choose an explicit terminal `else`, a shortcut return, or a loop layout that places a return inside the loop. | [PlanTerminal](src/render/terminal.rs#L40) · [PlanReturningLoop](src/render/terminal.rs#L115) |
+| Call, return, and literal spelling | Plan value materialization for returns and call arguments. Choose signed-zero spelling using the chunk's declared number model. | [PlanReturn](src/render/value.rs#L27) · [Signed zero](src/render/value.rs) |
+| Compiler-checked alternatives | With `--solve`, compile alternate layouts and selected lifts. Accept only trials that fix at least one differing prototype and preserve previously exact prototypes. | [Layout solver](src/source/solve.rs) |
 
 ## Regression examples
 
 - **Nil assignment.** The [initial nil fixture](tests/fixtures/initial_nil.lua) exercises omitted `LOADNIL`, captured slots, and multiple results. [Generated nil declarations](tests/roundtrip.rs#L2423) exercise explicit groups and register reuse.
 - **Short-circuiting.** The [grouped guards fixture](tests/fixtures/grouped_guards.lua) checks evaluation order in truth tests. The [value choices fixture](tests/fixtures/value_choices.lua) checks which operand is returned and how many values reach the caller. The [group liveness regression](src/ir/value_group.rs#L339) checks that a live slot from an earlier operand prevents the larger rewrite.
 - **Parallel assignment.** [Generated indexed assignments](tests/roundtrip.rs#L1781) check conflicting receiver and key operands. [Generated call and vararg assignments](tests/roundtrip.rs#L10446) check result arity.
+- **Layout identity.** The [independent-lift regression](src/source/solve.rs#L394) uses a choice from one IR tree on a separately allocated tree and checks that it selects the same statement within the same prototype. A second [solver regression](src/source/solve.rs#L348) checks that capture-scope search uses decoded `CLOSE` instructions, including when a `SETLIST` payload has the same low bits.

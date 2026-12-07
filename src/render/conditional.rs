@@ -2,6 +2,7 @@
 
 use super::{branch_arms, continuation, guard, logical_terms, LayoutChoice};
 use crate::ir::{binary, invert_guard, negate, Expr, Node, Stmt};
+use crate::pass::Plan as PlanPass;
 use crate::registers::Registers;
 use std::borrow::Cow;
 
@@ -23,49 +24,62 @@ pub(super) enum Plan<'a> {
   },
 }
 
-pub(super) fn plan<'a>(
-  stmt: &'a Stmt,
-  n: &Node,
-  locals: Registers,
-  register_count: usize,
-  mut choose: impl FnMut(LayoutChoice) -> bool,
-) -> Option<Plan<'a>> {
-  if let Some(plan) = guard::local_guard(stmt, n, locals, register_count, &mut choose) {
-    return Some(Plan::LocalGuard(plan));
-  }
-  if let Some(plan) = continuation_plan(stmt, n.captured, &mut choose) {
-    return Some(plan);
-  }
-  if let Some((target, value)) = shared_branch_value(stmt) {
-    if choose(LayoutChoice::ShortcutAssignment) {
-      return Some(Plan::Value { target, value });
+pub(super) struct PlanConditional<'stmt, 'context, 'code> {
+  pub statement: &'stmt Stmt,
+  pub node: &'context Node<'code>,
+  pub locals: Registers,
+  pub register_count: usize,
+}
+
+impl<'stmt, Choose: FnMut(LayoutChoice) -> bool> PlanPass<Choose>
+  for PlanConditional<'stmt, '_, '_>
+{
+  type Output = Option<Plan<'stmt>>;
+
+  fn plan(&self, mut choose: Choose) -> Self::Output {
+    let Self {
+      statement: stmt,
+      node: n,
+      locals,
+      register_count,
+    } = *self;
+    if let Some(plan) = guard::local_guard(stmt, n, locals, register_count, &mut choose) {
+      return Some(Plan::LocalGuard(plan));
     }
-  }
-  let shared = shared_guard(stmt).and_then(|(test, yes, no)| {
-    let forward = choose(LayoutChoice::SharedGuard);
-    if !no.is_empty() && choose(LayoutChoice::SharedGuardSwapped) {
-      Some((invert_guard(test), no, yes))
-    } else {
-      forward.then_some((test, yes, no))
+    if let Some(plan) = continuation_plan(stmt, n.captured, &mut choose) {
+      return Some(plan);
     }
-  });
-  let returned = guard::shared_return(stmt).filter(|_| choose(LayoutChoice::SharedReturn));
-  if let Some((test, yes, no)) = returned.map(|(test, yes)| (test, yes, &[][..])).or(shared) {
-    return Some(Plan::Arms {
-      arms: vec![(Cow::Owned(test), yes)],
-      otherwise: no,
+    if let Some((target, value)) = shared_branch_value(stmt) {
+      if choose(LayoutChoice::ShortcutAssignment) {
+        return Some(Plan::Value { target, value });
+      }
+    }
+    let shared = shared_guard(stmt).and_then(|(test, yes, no)| {
+      let forward = choose(LayoutChoice::SharedGuard);
+      if !no.is_empty() && choose(LayoutChoice::SharedGuardSwapped) {
+        Some((invert_guard(test), no, yes))
+      } else {
+        forward.then_some((test, yes, no))
+      }
     });
+    let returned = guard::shared_return(stmt).filter(|_| choose(LayoutChoice::SharedReturn));
+    if let Some((test, yes, no)) = returned.map(|(test, yes)| (test, yes, &[][..])).or(shared) {
+      return Some(Plan::Arms {
+        arms: vec![(Cow::Owned(test), yes)],
+        otherwise: no,
+      });
+    }
+    let (arms, tail) = branch_arms(stmt);
+    let (test, body, exit) = guard::terminal_break_arm(tail, &n.f.code)?;
+    choose(LayoutChoice::TerminalBreakElse).then(|| Plan::Arms {
+      arms: arms
+        .into_iter()
+        .map(|(test, body)| (Cow::Borrowed(test), body))
+        .chain([(Cow::Owned(test), body)])
+        .collect(),
+      otherwise: exit,
+    })
   }
-  let (arms, tail) = branch_arms(stmt);
-  let (test, body, exit) = guard::terminal_break_arm(tail, &n.f.code)?;
-  choose(LayoutChoice::TerminalBreakElse).then(|| Plan::Arms {
-    arms: arms
-      .into_iter()
-      .map(|(test, body)| (Cow::Borrowed(test), body))
-      .chain([(Cow::Owned(test), body)])
-      .collect(),
-    otherwise: exit,
-  })
 }
 
 fn continuation_plan<'a>(

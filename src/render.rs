@@ -9,17 +9,22 @@ mod guard;
 mod lifetime;
 mod loops;
 mod operand;
+mod sites;
 mod terminal;
 mod value;
 
 use crate::func::{Chunk, Constant, Layout};
 use crate::ir::{global_name, Capture, Expr, Node, Stmt, UnaryOp};
+use crate::pass::Plan;
 use crate::registers::{range, slot, Registers};
 use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write;
+
+pub(crate) use sites::RenderSite;
+use sites::{LayoutChoice, RenderChoices};
 
 struct Render<'a> {
   layout: Layout,
@@ -30,66 +35,6 @@ struct Render<'a> {
   setlist: bool,
   legacy_args: bool,
   choices: Option<RenderChoices<'a>>,
-}
-
-struct RenderChoices<'a> {
-  selected: &'a [RenderSite],
-  sites: Vec<RenderChoice>,
-}
-
-// The statement stays in the same lifted tree for all trials. Changing an
-// enclosing layout can change which other choices the renderer encounters.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RenderSite(*const Stmt, LayoutChoice);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LayoutChoice {
-  ArithmeticPrefix(usize),
-  BooleanCallArgument,
-  BooleanReturn,
-  BranchLocals,
-  EntryReturnLocals,
-  FalseFallback(usize),
-  FieldResult(usize),
-  GuardedAssignment,
-  StageGuardNegation(usize),
-  LogicalAssignmentSplit(usize),
-  LogicalValueBranches(usize, bool),
-  LoopHeaderGuard,
-  MaterializeFallback(usize),
-  Receiver,
-  ReturnLocal,
-  ReturnedArray,
-  ReturningLoop,
-  SignedZeroLiteral,
-  RetainGuardOperand(usize, usize, bool, usize),
-  ContinueGuard(bool, usize),
-  ContinueGuardThroughLoop(bool, usize),
-  DeferLocals,
-  GuardFallback(usize, usize),
-  InitializeGuardResult(bool, usize),
-  IterationLocals,
-  NestedDeclarationOrder,
-  RebindBranchLocal(usize),
-  RetainOperand(usize),
-  RetainStoredOperand(usize),
-  RetainTableStore,
-  ReuseLocals,
-  SequentialCallInitializers,
-  SharedContinuation(bool),
-  SharedContinuationGuard,
-  SharedGuard,
-  SharedGuardSwapped,
-  SharedLoopBreak,
-  SharedReturn,
-  SharedTerminalElse,
-  ShortcutAssignment,
-  ShortcutReturn,
-  StagedArithmetic,
-  StageArithmeticLocal,
-  StoreGuardField(usize, usize, bool, usize),
-  ShortenScope(usize),
-  TerminalBreakElse,
 }
 
 struct Materialization<'a> {
@@ -105,10 +50,6 @@ struct RegisterFrame {
   register_count: usize,
 }
 
-pub(crate) struct RenderChoice {
-  pub site: RenderSite,
-  pub prototype: String,
-}
 #[derive(Clone)]
 struct Scope {
   regs: Vec<String>,
@@ -336,15 +277,8 @@ fn id_for(parent: &str, i: usize) -> String {
   format!("{parent}.{i}")
 }
 impl Render<'_> {
-  fn choose(&mut self, stmt: &Stmt, layout: LayoutChoice, id: &str) -> Option<usize> {
-    let choices = self.choices.as_mut()?;
-    let site = RenderSite(stmt, layout);
-    let index = choices.sites.len();
-    choices.sites.push(RenderChoice {
-      site,
-      prototype: id.to_owned(),
-    });
-    choices.selected.contains(&site).then_some(index)
+  fn choose(&mut self, stmt: &Stmt, layout: LayoutChoice) -> Option<usize> {
+    self.choices.as_mut()?.choose(stmt, layout)
   }
 
   fn scope(&self, node: &Node, up: Vec<Binding>) -> Scope {
@@ -668,7 +602,7 @@ impl Render<'_> {
     if self.choices.is_some() {
       scope.signed_zero_literal =
         value::signed_zero_literal(n, body, self.layout, |stmt, choice| {
-          self.choose(stmt, choice, id).is_some()
+          self.choose(stmt, choice).is_some()
         });
     }
     for (i, name) in s.regs.iter().enumerate() {
@@ -682,9 +616,12 @@ impl Render<'_> {
       }
     }
     let entry = if self.choices.is_some() {
-      let (entry, exits) = lifetime::prototype_entry(body, n, s.locals, |statement, choice| {
-        self.choose(statement, choice, id).is_some()
-      })?;
+      let (entry, exits) = lifetime::PlanPrototypeEntry {
+        body,
+        node: n,
+        locals: s.locals,
+      }
+      .plan(|statement: &Stmt, choice| self.choose(statement, choice).is_some())?;
       if let Some(plan) = exits {
         return self.write_scope_exits(plan, n, &scope, id, level);
       }
@@ -694,7 +631,7 @@ impl Render<'_> {
     };
     self.declare_locals(s, entry, level);
     scope.locals |= entry;
-    let mut declarations = lifetime::DeclarationPlanner::default();
+    let mut declarations = lifetime::PendingDeclarations::default();
     let mut statements = body.iter().enumerate();
     while let Some((index, stmt)) = statements.next() {
       if let Some(consumed) = self.write_block_prefix(&body[index..], n, &mut scope, id, level)? {
@@ -706,9 +643,13 @@ impl Render<'_> {
       let s = &scope;
       let declared = s.locals | n.cells;
       if self.choices.is_some() {
-        if let Some(plan) = terminal::prototype(&body[index..], n, &s.register_frame(), |choice| {
-          self.choose(stmt, choice, id)
-        }) {
+        if let Some(plan) = (terminal::PlanTerminal {
+          tail: &body[index..],
+          node: n,
+          frame: &s.register_frame(),
+        })
+        .plan(|choice| self.choose(stmt, choice))
+        {
           let consumes_tail = plan.consumes_tail();
           self.write_terminal_plan(plan, n, s, id, level, index + 1 < body.len())?;
           if consumes_tail {
@@ -719,14 +660,16 @@ impl Render<'_> {
       }
       let needed = stmt.free_registers() & !declared;
       let plan = if self.choices.is_some() {
-        declarations.plan(
-          stmt,
-          &body[index + 1..],
+        lifetime::PlanDeclarations {
+          statement: stmt,
+          following: &body[index + 1..],
           index,
           needed,
-          scope.regs.len(),
-          |choice| self.choose(stmt, choice, id).is_some(),
-        )
+          register_count: scope.regs.len(),
+        }
+        .plan((&mut declarations, |choice| {
+          self.choose(stmt, choice).is_some()
+        }))
       } else {
         lifetime::DeclarationPlan::new(needed)
       };
@@ -770,11 +713,14 @@ impl Render<'_> {
     match plan {
       terminal::Plan::ReturnFromSlot { slot, branch } => {
         self.write_value_branch(slot, &branch, n, s, id, level, false)?;
-        let ret = Stmt::Return {
-          base: Some(slot),
-          values: vec![Expr::Reg(slot)],
-        };
-        self.statement_in_block(&ret, n, s, id, level, false, following)?;
+        let value = s.register(slot)?.read();
+        if following {
+          self.line(level, "do");
+          self.line(level + 1, &format!("return {value}"));
+          self.line(level, "end");
+        } else {
+          self.line(level, &format!("return {value}"));
+        }
       }
       terminal::Plan::ReturnValue(value) => {
         let value = self.expr(&value, n, s, id, level)?;
@@ -855,7 +801,7 @@ impl Render<'_> {
       }
     }
     let initialized = lifetime::local_initializers(body, slots, n, |stmt, choice| {
-      self.choose(stmt, choice, id).is_some()
+      self.choose(stmt, choice).is_some()
     });
     if initialized > 0 {
       let (initializers, rest) = body.split_at(initialized);
@@ -875,10 +821,12 @@ impl Render<'_> {
       let deferred;
       let mut scope = s;
       if self.choices.is_some() {
-        let plan =
-          lifetime::plan_local_block(statement, n, &s.register_frame(), |stmt, choice| {
-            self.choose(stmt, choice, id).is_some()
-          })?;
+        let plan = lifetime::PlanLocalBlock {
+          statement,
+          node: n,
+          frame: &s.register_frame(),
+        }
+        .plan(|stmt: &Stmt, choice| self.choose(stmt, choice).is_some())?;
         match plan {
           Some(lifetime::LocalBlock::Reordered {
             earlier,
@@ -987,7 +935,7 @@ impl Render<'_> {
   ) -> Result<()> {
     for (index, step) in steps.iter().enumerate() {
       let (bindings, plan) = step.plan(n, &s.register_frame(), *retired, |stmt, choice| {
-        self.choose(stmt, choice, id).is_some()
+        self.choose(stmt, choice).is_some()
       });
       match plan {
         lifetime::ScopeStep::Guard(guard) => self.write_bound_guard(guard, n, s, id, level)?,
@@ -1034,10 +982,12 @@ impl Render<'_> {
         continue;
       }
       if self.choices.is_some() {
-        if let Some(plan) =
-          terminal::returning_loop(&body[index..], Registers::EMPTY, n.captured, |choice| {
-            self.choose(stmt, choice, id).is_some()
-          })
+        if let Some(plan) = (terminal::PlanReturningLoop {
+          tail: &body[index..],
+          locals: Registers::EMPTY,
+          captured: n.captured,
+        })
+        .plan(|choice| self.choose(stmt, choice).is_some())
         {
           self.write_returning_loop(plan, n, &scope, id, level)?;
           break;
@@ -1098,7 +1048,7 @@ impl Render<'_> {
   ) -> Result<()> {
     if self.choices.is_some() {
       if let Some(plan) = assignment::before_else(b, s.cell_registers(), |stmt, choice| {
-        self.choose(stmt, choice, id).is_some()
+        self.choose(stmt, choice).is_some()
       }) {
         self.block_statements(plan.prefix, n, s, id, level, true)?;
         let name = s.register(plan.destination)?.read();
@@ -1253,9 +1203,13 @@ impl Render<'_> {
   ) -> Result<()> {
     use conditional::Plan;
     let plan = if self.choices.is_some() {
-      conditional::plan(stmt, n, s.locals, s.regs.len(), |choice| {
-        self.choose(stmt, choice, id).is_some()
-      })
+      conditional::PlanConditional {
+        statement: stmt,
+        node: n,
+        locals: s.locals,
+        register_count: s.regs.len(),
+      }
+      .plan(|choice| self.choose(stmt, choice).is_some())
     } else {
       None
     };
@@ -1493,7 +1447,7 @@ impl Render<'_> {
       return Ok(None);
     };
     let Some(plan) = block::prefix(body, n, &s.register_frame(), |choice| {
-      self.choose(first, choice, id).is_some()
+      self.choose(first, choice).is_some()
     }) else {
       return Ok(None);
     };
@@ -1737,10 +1691,13 @@ impl Render<'_> {
       Stmt::Set(lhs, rhs) => {
         let local = local || s.initializes_here(stmt);
         if self.choices.is_some() {
-          if let Some(plan) =
-            assignment::plan(stmt, lhs, rhs, n, &s.register_frame(), local, |choice| {
-              self.choose(stmt, choice, id)
-            })
+          if let Some(plan) = (assignment::PlanAssignment {
+            statement: stmt,
+            node: n,
+            frame: &s.register_frame(),
+            local,
+          })
+          .plan(|choice| self.choose(stmt, choice))
           {
             return self.write_assignment_plan(plan, n, s, id, d, local);
           }
@@ -1784,7 +1741,7 @@ impl Render<'_> {
           }
         }
         let alternatives = if self.choices.is_some() {
-          value::false_fallback_values(rhs, |choice| self.choose(stmt, choice, id).is_some())
+          value::false_fallback_values(rhs, |choice| self.choose(stmt, choice).is_some())
         } else {
           None
         };
@@ -1798,7 +1755,7 @@ impl Render<'_> {
       Stmt::Call { expression, .. } => {
         let call = if self.choices.is_some() {
           value::call(expression, &n.f.code, |choice| {
-            self.choose(stmt, choice, id).is_some()
+            self.choose(stmt, choice).is_some()
           })
         } else {
           None
@@ -1825,12 +1782,14 @@ impl Render<'_> {
         }
         return Ok(());
       }
-      Stmt::Return { base, values } => {
+      Stmt::Return { values, .. } => {
         if self.choices.is_some() {
-          if let Some(plan) =
-            value::returned(stmt, *base, values, n, &s.register_frame(), |choice| {
-              self.choose(stmt, choice, id).is_some()
-            })
+          if let Some(plan) = (value::PlanReturn {
+            statement: stmt,
+            node: n,
+            frame: &s.register_frame(),
+          })
+          .plan(|choice| self.choose(stmt, choice).is_some())
           {
             return self.write_return_plan(plan, n, s, id, d);
           }
@@ -1897,15 +1856,15 @@ impl Render<'_> {
         let choose = self
           .choices
           .is_some()
-          .then_some(|choice| self.choose(stmt, choice, id).is_some());
-        let plan = loops::while_loop(
+          .then_some(|choice| self.choose(stmt, choice).is_some());
+        let plan = loops::PlanWhile {
           setup,
           condition,
           body,
-          scope.as_ref(),
-          s.locals | n.cells,
-          choose,
-        );
+          scope: scope.as_ref(),
+          declared: s.locals | n.cells,
+        }
+        .plan(choose);
         return self.write_while(plan, n, s, id, d);
       }
     };
@@ -2239,7 +2198,7 @@ pub(super) fn write_node(
   root: &Node,
   out: &mut impl Write,
   selected: Option<&[RenderSite]>,
-) -> Result<Vec<RenderChoice>> {
+) -> Result<Vec<RenderSite>> {
   let mut r = Render {
     layout,
     encoding: TextEncoding::infer(root.f),
@@ -2248,10 +2207,7 @@ pub(super) fn write_node(
     env: false,
     setlist: false,
     legacy_args: false,
-    choices: selected.map(|selected| RenderChoices {
-      selected,
-      sites: Vec::new(),
-    }),
+    choices: selected.map(|selected| RenderChoices::new(root, selected)),
   };
   r.factories(root, "0", false)?;
   let factories = std::mem::take(&mut r.out);
@@ -2321,5 +2277,5 @@ end
     writeln!(out, "end\n")?;
   }
   out.write_all(r.out.as_bytes())?;
-  Ok(r.choices.map_or_else(Vec::new, |choices| choices.sites))
+  Ok(r.choices.map_or_else(Vec::new, RenderChoices::into_sites))
 }

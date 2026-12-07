@@ -1,7 +1,7 @@
 use super::OptimizationLevel;
 use crate::func::{Chunk, Function, Layout};
-use crate::ir::{LiftAlternatives, Node};
-use crate::render::{write_node, RenderChoice, RenderSite};
+use crate::ir::{LiftAlternatives, LiftOptions, Node};
+use crate::render::{write_node, RenderSite};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashSet};
 
@@ -39,9 +39,9 @@ fn differing_functions(original: &Function, compiled: &Function) -> HashSet<Stri
   differences
 }
 
-fn has_capture_scope(function: &Function, path: &str, differences: &HashSet<String>) -> bool {
-  (differences.contains(path) && function.code.iter().any(|word| word & 63 == 35))
-    || function
+fn has_capture_scope(node: &Node<'_>, path: &str, differences: &HashSet<String>) -> bool {
+  (differences.contains(path) && node.has_explicit_close)
+    || node
       .children
       .iter()
       .enumerate()
@@ -50,28 +50,6 @@ fn has_capture_scope(function: &Function, path: &str, differences: &HashSet<Stri
 
 fn number_model(chunk: &Chunk) -> (u8, bool) {
   (chunk.layout.number, chunk.layout.integral)
-}
-
-fn swap_lifted_prototypes<'a>(
-  current: &mut Node<'a>,
-  alternate: &mut Node<'a>,
-  path: &str,
-  changed: &HashSet<String>,
-) {
-  if changed.contains(path) {
-    // Render choices identify statements by address. Leave each child in
-    // place unless that child's own prototype needs to be searched.
-    std::mem::swap(&mut current.children, &mut alternate.children);
-    std::mem::swap(current, alternate);
-  }
-  for (index, (current, alternate)) in current
-    .children
-    .iter_mut()
-    .zip(&mut alternate.children)
-    .enumerate()
-  {
-    swap_lifted_prototypes(current, alternate, &format!("{path}.{index}"), changed);
-  }
 }
 
 /// Enumerate assignments in order of increasing changes to the default layout.
@@ -117,6 +95,7 @@ pub fn solve_roundtrip(
     result,
     differences,
     root,
+    lift_options: LiftAlternatives::new(),
     selected: Vec::new(),
     lifted_sources: HashSet::new(),
   };
@@ -126,7 +105,7 @@ pub fn solve_roundtrip(
 
 struct Rendered {
   source: Vec<u8>,
-  sites: Vec<RenderChoice>,
+  sites: Vec<RenderSite>,
 }
 
 fn render(layout: Layout, root: &Node<'_>, selected: &[RenderSite]) -> Result<Rendered> {
@@ -141,41 +120,42 @@ struct Search<'a, Compile> {
   result: SolvedSource,
   differences: HashSet<String>,
   root: Node<'a>,
+  lift_options: LiftAlternatives,
   selected: Vec<RenderSite>,
   lifted_sources: HashSet<Vec<u8>>,
 }
 
 impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
-  fn run(&mut self, mut sites: Vec<RenderChoice>) -> Result<()> {
-    let none = HashSet::new();
+  fn run(&mut self, mut sites: Vec<RenderSite>) -> Result<()> {
     // Try terminal assignments before searching renderer layouts. Keep the
     // prototype tree only when its exact matches improve.
-    let mut terminal_assignments = HashSet::new();
-    let initial_differences = self.differences.clone();
-    let terminal = self.lift(&LiftAlternatives {
-      terminal_assignments: &initial_differences,
-      capture_scopes: &none,
-      register_lifetimes: &none,
-    });
+    let terminal = self.alternative_lift(|options| options.terminal_assignments = true);
     if let Some(replacement) = self.try_full_lift(terminal, None)? {
       sites = replacement;
-      terminal_assignments = initial_differences;
     }
     if self.differences.is_empty() {
       return Ok(());
     }
     let unselected_source = self.result.source.clone();
     self.search_renderer(sites)?;
-    self.try_scope_and_lifetime_lifts(&terminal_assignments, &unselected_source)?;
+    self.try_scope_and_lifetime_lifts(&unselected_source)?;
     self.search_composed_lifts()
   }
 
-  fn lift(&self, choices: &LiftAlternatives<'_>) -> Node<'a> {
+  fn lift(&self, choices: &LiftAlternatives) -> Node<'a> {
     Node::lift_with_alternatives(
       &self.original.main,
       OptimizationLevel::Roundtrip,
       Some((choices, "0")),
     )
+  }
+
+  fn alternative_lift(&self, update: impl Fn(&mut LiftOptions)) -> LiftAlternatives {
+    let mut candidate = self.lift_options.clone();
+    for prototype in &self.differences {
+      update(candidate.entry(prototype.clone()).or_default());
+    }
+    candidate
   }
 
   fn can_compile(&self) -> bool {
@@ -209,9 +189,10 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
 
   fn try_full_lift(
     &mut self,
-    alternate: Node<'a>,
+    choices: LiftAlternatives,
     original_layout_source: Option<&[u8]>,
-  ) -> Result<Option<Vec<RenderChoice>>> {
+  ) -> Result<Option<Vec<RenderSite>>> {
+    let alternate = self.lift(&choices);
     let Rendered { source, sites } = render(self.original.layout, &alternate, &[])?;
     if original_layout_source.is_some_and(|baseline| source == baseline)
       || !self.lifted_sources.insert(source.clone())
@@ -220,18 +201,19 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
       return Ok(None);
     }
     self.root = alternate;
+    self.lift_options = choices;
     self.selected.clear();
     Ok(Some(sites))
   }
 
-  fn search_renderer(&mut self, sites: Vec<RenderChoice>) -> Result<()> {
+  fn search_renderer(&mut self, sites: Vec<RenderSite>) -> Result<()> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for choice in sites {
-      if self.differences.contains(&choice.prototype) {
+      if self.differences.contains(choice.prototype()) {
         groups
-          .entry(choice.prototype)
+          .entry(choice.prototype().to_owned())
           .or_default()
-          .push(choice.site);
+          .push(choice);
       }
     }
     let mut renders_left = RENDER_BUDGET;
@@ -251,7 +233,7 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
         }
         renders_left -= 1;
         let mut trial = self.selected.clone();
-        trial.extend(choices.into_iter().map(|position| sites[position]));
+        trial.extend(choices.into_iter().map(|position| sites[position].clone()));
         let Rendered { source, .. } = render(self.original.layout, &self.root, &trial)?;
         if source != self.result.source
           && seen.insert(source.clone())
@@ -265,42 +247,22 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
     Ok(())
   }
 
-  fn try_scope_and_lifetime_lifts(
-    &mut self,
-    terminal_assignments: &HashSet<String>,
-    unselected_source: &[u8],
-  ) -> Result<()> {
-    let mut capture_scopes = HashSet::new();
+  fn try_scope_and_lifetime_lifts(&mut self, unselected_source: &[u8]) -> Result<()> {
     // Search a different lexical start after ordinary renderer choices.
     // A newly scoped capture must preserve the existing exact matches.
-    if self.can_compile() && has_capture_scope(&self.original.main, "0", &self.differences) {
-      let candidate = self.differences.clone();
-      let alternate = self.lift(&LiftAlternatives {
-        terminal_assignments,
-        capture_scopes: &candidate,
-        register_lifetimes: &HashSet::new(),
-      });
-      if self
-        .try_full_lift(alternate, Some(unselected_source))?
-        .is_some()
-      {
-        capture_scopes = candidate;
-      }
+    if self.can_compile() && has_capture_scope(&self.root, "0", &self.differences) {
+      let alternate = self.alternative_lift(|options| options.capture_scopes = true);
+      self.try_full_lift(alternate, Some(unselected_source))?;
     }
     // A later allocation can reveal a local that remains in scope.
     if self.can_compile() && !self.differences.is_empty() {
-      let alternate = self.lift(&LiftAlternatives {
-        terminal_assignments,
-        capture_scopes: &capture_scopes,
-        register_lifetimes: &self.differences,
-      });
+      let alternate = self.alternative_lift(|options| options.register_lifetimes = true);
       self.try_full_lift(alternate, Some(unselected_source))?;
     }
     Ok(())
   }
 
   fn search_composed_lifts(&mut self) -> Result<()> {
-    let none = HashSet::new();
     for (terminal, capture, lifetime) in [
       (true, false, true),
       (false, true, true),
@@ -310,58 +272,69 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
       if self.differences.is_empty() || !self.can_compile() {
         break;
       }
-      if capture && !has_capture_scope(&self.original.main, "0", &self.differences) {
+      if capture && !has_capture_scope(&self.root, "0", &self.differences) {
         continue;
       }
-      let changed = self.differences.clone();
-      let paths = |enabled| if enabled { &changed } else { &none };
-      let mut alternate = self.lift(&LiftAlternatives {
-        terminal_assignments: paths(terminal),
-        capture_scopes: paths(capture),
-        register_lifetimes: paths(lifetime),
+      let options = self.alternative_lift(|settings| {
+        *settings = LiftOptions {
+          terminal_assignments: terminal,
+          capture_scopes: capture,
+          register_lifetimes: lifetime,
+        };
       });
-      // Only these prototypes change address. Choices in other prototypes
-      // keep their original statement identities.
-      swap_lifted_prototypes(&mut self.root, &mut alternate, "0", &changed);
-      if !self.try_composed_layout()? {
-        swap_lifted_prototypes(&mut self.root, &mut alternate, "0", &changed);
+      let alternate = self.lift(&options);
+      // A different lift can move a statement's ordinal within its prototype.
+      // Keep only choices whose original lift settings the candidate preserves.
+      let selected = self
+        .selected
+        .iter()
+        .filter(|site| !self.differences.contains(site.prototype()))
+        .cloned()
+        .collect();
+      if let Some(selected) = self.try_composed_layout(&alternate, selected)? {
+        self.root = alternate;
+        self.lift_options = options;
+        self.selected = selected;
       }
     }
     Ok(())
   }
 
-  fn try_composed_layout(&mut self) -> Result<bool> {
-    let Rendered { source, sites } = render(self.original.layout, &self.root, &self.selected)?;
+  fn try_composed_layout(
+    &mut self,
+    alternate: &Node<'_>,
+    selected: Vec<RenderSite>,
+  ) -> Result<Option<Vec<RenderSite>>> {
+    let Rendered { source, sites } = render(self.original.layout, alternate, &selected)?;
     if source == self.result.source {
-      return Ok(false);
+      return Ok(None);
     }
     if self.lifted_sources.insert(source.clone()) && self.try_source(source, None) {
-      return Ok(true);
+      return Ok(Some(selected));
     }
 
     // An alternate lift can expose a layout choice absent from the
     // original tree. Try a bounded number of those choices on this lift.
     let sites: Vec<_> = sites
       .into_iter()
-      .filter(|choice| self.differences.contains(&choice.prototype))
+      .filter(|choice| self.differences.contains(choice.prototype()))
       .take(COMPOSED_RENDER_TRIALS)
       .collect();
     for choice in sites {
       if !self.can_compile() {
         break;
       }
-      let mut trial = self.selected.clone();
-      trial.push(choice.site);
-      let Rendered { source, .. } = render(self.original.layout, &self.root, &trial)?;
+      let mut trial = selected.clone();
+      trial.push(choice.clone());
+      let Rendered { source, .. } = render(self.original.layout, alternate, &trial)?;
       if source != self.result.source
         && self.lifted_sources.insert(source.clone())
-        && self.try_source(source, Some(&choice.prototype))
+        && self.try_source(source, Some(choice.prototype()))
       {
-        self.selected = trial;
-        return Ok(true);
+        return Ok(Some(trial));
       }
     }
-    Ok(false)
+    Ok(None)
   }
 }
 
@@ -370,6 +343,112 @@ mod tests {
   use super::*;
   use mlua::Lua;
   use std::cell::Cell;
+
+  #[test]
+  fn capture_search_uses_close_instructions_and_skips_extended_list_offsets() -> Result<()> {
+    let lua = Lua::new();
+    let bytes = lua.load("return {1, 2}").into_function()?.dump(true);
+    let mut chunk = Chunk::decode(&bytes)?;
+    let list = chunk
+      .main
+      .code
+      .iter()
+      .position(|word| word & 63 == 34)
+      .unwrap();
+    chunk.main.code[list] &= !(511 << 14);
+    // SETLIST takes this word as an offset. Its low bits also encode CLOSE.
+    chunk.main.code.insert(list + 1, 35);
+    let root = Node::lift(&chunk.main, OptimizationLevel::Roundtrip);
+    assert!(!has_capture_scope(
+      &root,
+      "0",
+      &HashSet::from(["0".to_owned()])
+    ));
+
+    let bytes = lua
+      .load(
+        r#"
+      function Make()
+        local result
+        do
+          local value = 1
+          result = function() return value end
+        end
+        return result
+      end
+    "#,
+      )
+      .into_function()?
+      .dump(true);
+    let chunk = Chunk::decode(&bytes)?;
+    let root = Node::lift(&chunk.main, OptimizationLevel::Roundtrip);
+    assert!(has_capture_scope(
+      &root,
+      "0",
+      &HashSet::from(["0.0".to_owned()])
+    ));
+    Ok(())
+  }
+
+  #[test]
+  fn a_layout_site_selects_the_same_statement_in_an_independent_lift() -> Result<()> {
+    let lua = Lua::new();
+    let bytes = lua
+      .load(
+        r#"
+      function Select(source, text)
+        local result = false
+        if not source or not text or text == "" then
+          result = true
+        else
+          result = Lookup(source, text)
+        end
+        return result
+      end
+      function Other(source, text)
+        local result = false
+        if not source or not text or text == "" then
+          result = true
+        else
+          result = Lookup(source, text)
+        end
+        return result
+      end
+    "#,
+      )
+      .into_function()?
+      .dump(true);
+    let chunk = Chunk::decode(&bytes)?;
+    let first = Node::lift(&chunk.main, OptimizationLevel::Roundtrip);
+    let second = Node::lift(&chunk.main, OptimizationLevel::Roundtrip);
+    let defaults = render(chunk.layout, &first, &[])?;
+    assert_eq!(defaults.sites, render(chunk.layout, &second, &[])?.sites);
+    let (_, other) = std::str::from_utf8(&defaults.source)?
+      .split_once("function Other")
+      .expect("fixture should render the second prototype as a global function");
+    let mut exercised = false;
+    for site in defaults
+      .sites
+      .iter()
+      .filter(|site| site.prototype() == "0.0")
+    {
+      let selected = std::slice::from_ref(site);
+      let first_source = render(chunk.layout, &first, selected)?.source;
+      if first_source != defaults.source {
+        assert_eq!(
+          first_source,
+          render(chunk.layout, &second, selected)?.source
+        );
+        assert!(first_source.ends_with(other.as_bytes()));
+        exercised = true;
+      }
+    }
+    assert!(
+      exercised,
+      "the fixture should expose an alternative in its first prototype"
+    );
+    Ok(())
+  }
 
   #[test]
   fn rejected_candidates_count_toward_the_shared_compilation_budget() -> Result<()> {
@@ -392,6 +471,7 @@ mod tests {
       },
       differences: HashSet::from(["0".to_owned()]),
       root: Node::lift(&original.main, OptimizationLevel::Roundtrip),
+      lift_options: LiftAlternatives::new(),
       selected: Vec::new(),
       lifted_sources: HashSet::new(),
     };

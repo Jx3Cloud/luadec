@@ -5,6 +5,7 @@ use super::{
 };
 use crate::bytecode::fields;
 use crate::ir::{Expr, LocalScopeEnd, Node, Stmt};
+use crate::pass::Plan;
 use crate::registers::{range, slot, Registers};
 use anyhow::{Context, Result};
 use std::ops::Range;
@@ -28,60 +29,84 @@ pub(super) enum LocalBlock<'a> {
   Deferred(usize),
 }
 
-pub(super) fn plan_local_block<'a>(
-  statement: &'a Stmt,
-  n: &Node,
-  frame: &RegisterFrame,
-  mut choose: impl FnMut(&Stmt, LayoutChoice) -> bool,
-) -> Result<Option<LocalBlock<'a>>> {
-  let Stmt::Locals(bindings, body, _) = statement else {
-    return Ok(None);
-  };
-  if let Some((earlier, nested, start)) = earlier_nested_locals(body, *bindings) {
-    if choose(statement, LayoutChoice::NestedDeclarationOrder) {
-      let (prefix, suffix) = nested.split_at(start);
-      return Ok(Some(LocalBlock::Reordered {
-        earlier,
-        prefix,
-        suffix,
-      }));
-    }
-  }
-  if let Some((first, rest)) = body.split_first() {
-    if let Some(guard) =
-      block::initialized_guard(first, *bindings, n, frame, |choice| choose(first, choice))
-    {
-      return Ok(Some(LocalBlock::InitializedGuard { guard, rest }));
-    }
-  }
-  let outer = frame.locals | n.cells;
-  let steps = block_steps(std::slice::from_ref(statement), outer | n.captured);
-  if let Some(plan) = select_exits(steps, n, outer, &mut choose)? {
-    return Ok(Some(LocalBlock::Shortened(plan)));
-  }
-  Ok(
-    deferred_initializer(body, *bindings, n)
-      .filter(|_| choose(statement, LayoutChoice::DeferLocals))
-      .map(LocalBlock::Deferred),
-  )
+pub(super) struct PlanLocalBlock<'stmt, 'context, 'code> {
+  pub statement: &'stmt Stmt,
+  pub node: &'context Node<'code>,
+  pub frame: &'context RegisterFrame,
 }
 
-pub(super) fn prototype_entry<'a>(
-  body: &'a [Stmt],
-  n: &Node,
-  locals: Registers,
-  mut choose: impl FnMut(&Stmt, LayoutChoice) -> bool,
-) -> Result<(Registers, Option<ScopeExits<'a>>)> {
-  let mut entry = n.entry_locals;
-  if let Some(slots) = entry_return_locals(body, n, locals | entry) {
-    if choose(&body[0], LayoutChoice::EntryReturnLocals) {
-      entry |= slots;
+impl<'stmt, Choose: FnMut(&Stmt, LayoutChoice) -> bool> Plan<Choose>
+  for PlanLocalBlock<'stmt, '_, '_>
+{
+  type Output = Result<Option<LocalBlock<'stmt>>>;
+
+  fn plan(&self, mut choose: Choose) -> Self::Output {
+    let Self {
+      statement,
+      node: n,
+      frame,
+    } = *self;
+    let Stmt::Locals(bindings, body, _) = statement else {
+      return Ok(None);
+    };
+    if let Some((earlier, nested, start)) = earlier_nested_locals(body, *bindings) {
+      if choose(statement, LayoutChoice::NestedDeclarationOrder) {
+        let (prefix, suffix) = nested.split_at(start);
+        return Ok(Some(LocalBlock::Reordered {
+          earlier,
+          prefix,
+          suffix,
+        }));
+      }
     }
+    if let Some((first, rest)) = body.split_first() {
+      if let Some(guard) =
+        block::initialized_guard(first, *bindings, n, frame, |choice| choose(first, choice))
+      {
+        return Ok(Some(LocalBlock::InitializedGuard { guard, rest }));
+      }
+    }
+    let outer = frame.locals | n.cells;
+    let steps = block_steps(std::slice::from_ref(statement), outer | n.captured);
+    if let Some(plan) = select_exits(steps, n, outer, &mut choose)? {
+      return Ok(Some(LocalBlock::Shortened(plan)));
+    }
+    Ok(
+      deferred_initializer(body, *bindings, n)
+        .filter(|_| choose(statement, LayoutChoice::DeferLocals))
+        .map(LocalBlock::Deferred),
+    )
   }
-  let outer = locals | n.cells;
-  let steps = prototype_steps(body, entry, outer);
-  let plan = select_exits(steps, n, outer, choose)?;
-  Ok((entry, plan))
+}
+
+pub(super) struct PlanPrototypeEntry<'stmt, 'context, 'code> {
+  pub body: &'stmt [Stmt],
+  pub node: &'context Node<'code>,
+  pub locals: Registers,
+}
+
+impl<'stmt, Choose: FnMut(&Stmt, LayoutChoice) -> bool> Plan<Choose>
+  for PlanPrototypeEntry<'stmt, '_, '_>
+{
+  type Output = Result<(Registers, Option<ScopeExits<'stmt>>)>;
+
+  fn plan(&self, mut choose: Choose) -> Self::Output {
+    let Self {
+      body,
+      node: n,
+      locals,
+    } = *self;
+    let mut entry = n.entry_locals;
+    if let Some(slots) = entry_return_locals(body, n, locals | entry) {
+      if choose(&body[0], LayoutChoice::EntryReturnLocals) {
+        entry |= slots;
+      }
+    }
+    let outer = locals | n.cells;
+    let steps = prototype_steps(body, entry, outer);
+    let plan = select_exits(steps, n, outer, choose)?;
+    Ok((entry, plan))
+  }
 }
 
 fn select_exits<'a>(
@@ -186,22 +211,33 @@ impl DeclarationPlan {
 
 /// Later branches may continue a register's lifetime in distinct bindings.
 #[derive(Default)]
-pub(super) struct DeclarationPlanner {
+pub(super) struct PendingDeclarations {
   rebindings: Vec<BranchRebinding>,
 }
 
-impl DeclarationPlanner {
-  pub fn plan(
-    &mut self,
-    statement: &Stmt,
-    following: &[Stmt],
-    index: usize,
-    needed: Registers,
-    register_count: usize,
-    mut select: impl FnMut(LayoutChoice) -> bool,
-  ) -> DeclarationPlan {
+pub(super) struct PlanDeclarations<'stmt> {
+  pub statement: &'stmt Stmt,
+  pub following: &'stmt [Stmt],
+  pub index: usize,
+  pub needed: Registers,
+  pub register_count: usize,
+}
+
+impl<Choose: FnMut(LayoutChoice) -> bool> Plan<(&mut PendingDeclarations, Choose)>
+  for PlanDeclarations<'_>
+{
+  type Output = DeclarationPlan;
+
+  fn plan(&self, (pending, mut select): (&mut PendingDeclarations, Choose)) -> Self::Output {
+    let Self {
+      statement,
+      following,
+      index,
+      needed,
+      register_count,
+    } = *self;
     let mut plan = DeclarationPlan::new(needed);
-    self.rebindings.retain(|binding| {
+    pending.rebindings.retain(|binding| {
       if binding.index == index {
         plan.slots &= !binding.slots;
         plan.initializers.extend(&binding.initializers);
@@ -233,7 +269,7 @@ impl DeclarationPlanner {
           for binding in &mut later {
             binding.index += index + 1;
           }
-          self.rebindings.extend(later);
+          pending.rebindings.extend(later);
         }
       }
     }

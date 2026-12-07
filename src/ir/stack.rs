@@ -239,9 +239,9 @@ struct CallFrameInput<'state, 'code> {
 }
 
 impl Plan<CallFrameInput<'_, '_>> for PlanCallFrame {
-  type Edit = (Expr, OperandGroup);
+  type Output = Option<(Expr, OperandGroup)>;
 
-  fn plan(&self, input: CallFrameInput<'_, '_>) -> Option<Self::Edit> {
+  fn plan(&self, input: CallFrameInput<'_, '_>) -> Self::Output {
     let CallFrameInput {
       lift,
       instruction,

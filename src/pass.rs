@@ -9,9 +9,9 @@ pub(crate) trait Analyze<Input> {
 
 /// Build a candidate edit using the input and its current facts.
 pub(crate) trait Plan<Input> {
-  type Edit;
+  type Output;
 
-  fn plan(&self, input: Input) -> Option<Self::Edit>;
+  fn plan(&self, input: Input) -> Self::Output;
 }
 
 /// Lift a group or apply an IR rewrite and return its result to the caller.

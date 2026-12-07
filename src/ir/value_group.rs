@@ -40,9 +40,9 @@ impl Transform<ValueGroupPlan> for LiftValueGroup {
 }
 
 impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
-  type Edit = ValueGroupPlan;
+  type Output = Option<ValueGroupPlan>;
 
-  fn plan(&self, input: ValueGroupInput<'_, '_>) -> Option<Self::Edit> {
+  fn plan(&self, input: ValueGroupInput<'_, '_>) -> Self::Output {
     let ValueGroupInput {
       lift,
       region,

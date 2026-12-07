@@ -6,6 +6,7 @@ use super::{
 use crate::bytecode::fields;
 use crate::func::{Constant, Layout};
 use crate::ir::{binary, Expr, Node, Stmt, UnaryOp};
+use crate::pass::Plan;
 use crate::registers::{range, Registers};
 
 pub(super) enum ReturnPlan<'a> {
@@ -23,51 +24,62 @@ pub(super) enum ReturnPlan<'a> {
   Values(Vec<Expr>),
 }
 
-pub(super) fn returned<'a>(
-  stmt: &Stmt,
-  base: Option<usize>,
-  values: &'a [Expr],
-  n: &Node,
-  frame: &RegisterFrame,
-  mut choose: impl FnMut(LayoutChoice) -> bool,
-) -> Option<ReturnPlan<'a>> {
-  if let [value] = values {
-    if let Some(operand) = fallback::for_consumer(stmt, value, None, n, frame.locals) {
-      if choose(LayoutChoice::MaterializeFallback(0)) {
-        return Some(ReturnPlan::Materialized(operand));
-      }
-    }
-    if let Some(target) = base {
-      if let Some((first, fields)) = returned_array(value, target, n, frame.locals) {
-        if choose(LayoutChoice::ReturnedArray) {
-          return Some(ReturnPlan::Array { first, fields });
+pub(super) struct PlanReturn<'stmt, 'context, 'code> {
+  pub statement: &'stmt Stmt,
+  pub node: &'context Node<'code>,
+  pub frame: &'context RegisterFrame,
+}
+
+impl<'stmt, Choose: FnMut(LayoutChoice) -> bool> Plan<Choose> for PlanReturn<'stmt, '_, '_> {
+  type Output = Option<ReturnPlan<'stmt>>;
+
+  fn plan(&self, mut choose: Choose) -> Self::Output {
+    let Self {
+      statement: stmt,
+      node: n,
+      frame,
+    } = *self;
+    let Stmt::Return { base, values } = stmt else {
+      return None;
+    };
+    if let [value] = values.as_slice() {
+      if let Some(operand) = fallback::for_consumer(stmt, value, None, n, frame.locals) {
+        if choose(LayoutChoice::MaterializeFallback(0)) {
+          return Some(ReturnPlan::Materialized(operand));
         }
       }
-      if let Some(coerced) = whole_boolean(
-        value,
-        target,
-        &n.f.code,
-        |word| matches!(fields(word), (30, result, 2, ..) if result == target),
-      ) {
-        if choose(LayoutChoice::BooleanReturn) {
-          return Some(ReturnPlan::Value(coerced));
+      if let Some(target) = *base {
+        if let Some((first, fields)) = returned_array(value, target, n, frame.locals) {
+          if choose(LayoutChoice::ReturnedArray) {
+            return Some(ReturnPlan::Array { first, fields });
+          }
         }
-      }
-      let bound = frame.locals.contains(target);
-      if (bound || matches!(value, Expr::Reg(_) | Expr::RetainedLocal(_)))
-        && !(n.captured | frame.cells).contains(target)
-        && return_local_write(&n.f.code, target, value)
-        && choose(LayoutChoice::ReturnLocal)
-      {
-        return Some(ReturnPlan::Local {
-          target,
+        if let Some(coerced) = whole_boolean(
           value,
-          declare: !bound,
-        });
+          target,
+          &n.f.code,
+          |word| matches!(fields(word), (30, result, 2, ..) if result == target),
+        ) {
+          if choose(LayoutChoice::BooleanReturn) {
+            return Some(ReturnPlan::Value(coerced));
+          }
+        }
+        let bound = frame.locals.contains(target);
+        if (bound || matches!(value, Expr::Reg(_) | Expr::RetainedLocal(_)))
+          && !(n.captured | frame.cells).contains(target)
+          && return_local_write(&n.f.code, target, value)
+          && choose(LayoutChoice::ReturnLocal)
+        {
+          return Some(ReturnPlan::Local {
+            target,
+            value,
+            declare: !bound,
+          });
+        }
       }
     }
+    false_fallback_values(values, choose).map(ReturnPlan::Values)
   }
-  false_fallback_values(values, choose).map(ReturnPlan::Values)
 }
 
 fn returned_array<'a>(

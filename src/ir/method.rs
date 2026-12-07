@@ -55,9 +55,9 @@ pub(super) struct CapturedMethod {
 pub(super) struct PlanCapturedMethod;
 
 impl Plan<CapturedMethodInput<'_, '_>> for PlanCapturedMethod {
-  type Edit = CapturedMethod;
+  type Output = Option<CapturedMethod>;
 
-  fn plan(&self, mut input: CapturedMethodInput<'_, '_>) -> Option<Self::Edit> {
+  fn plan(&self, mut input: CapturedMethodInput<'_, '_>) -> Self::Output {
     let budget = input.lift.graph_budget;
     let group = self.group(&mut input);
     if group.is_none() {

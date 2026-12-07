@@ -28,7 +28,7 @@ pub(crate) use nodes::{
   CloseKind, ConditionalScope, Expr, IterationCaptures, LocalScopeEnd, Node, Stmt, UnaryOp,
 };
 use prototype::entry_method_setup;
-pub(crate) use prototype::LiftAlternatives;
+pub(crate) use prototype::{LiftAlternatives, LiftOptions};
 
 use crate::bytecode::{fields, jump_target, InstructionGraph};
 use crate::func::{Constant, Function};

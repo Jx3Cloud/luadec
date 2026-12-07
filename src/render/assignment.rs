@@ -7,6 +7,7 @@ use super::{
 use crate::bytecode::fields;
 use crate::func::Function;
 use crate::ir::{binary, invert_guard, Expr, Node, Stmt, UnaryOp};
+use crate::pass::Plan as PlanPass;
 use crate::registers::{slot, Registers};
 use std::borrow::Cow;
 use Expr::*;
@@ -61,45 +62,61 @@ pub(super) enum Plan<'a> {
   },
 }
 
-pub(super) fn plan<'a>(
-  statement: &Stmt,
-  targets: &'a [Expr],
-  values: &'a [Expr],
-  n: &Node,
-  frame: &RegisterFrame,
-  local: bool,
-  mut choose: impl FnMut(LayoutChoice) -> Option<usize>,
-) -> Option<Plan<'a>> {
-  let [value] = values else {
-    return None;
-  };
-  if !local {
-    if let [target @ (Reg(_) | Up(_) | Global(_) | Field(..))] = targets {
-      if let Some(operand) = fallback::for_consumer(statement, value, Some(target), n, frame.locals)
-      {
-        if choose(LayoutChoice::MaterializeFallback(0)).is_some() {
-          return Some(Plan::Materialized { target, operand });
+pub(super) struct PlanAssignment<'stmt, 'context, 'code> {
+  pub statement: &'stmt Stmt,
+  pub node: &'context Node<'code>,
+  pub frame: &'context RegisterFrame,
+  pub local: bool,
+}
+
+impl<'stmt, Choose: FnMut(LayoutChoice) -> Option<usize>> PlanPass<Choose>
+  for PlanAssignment<'stmt, '_, '_>
+{
+  type Output = Option<Plan<'stmt>>;
+
+  fn plan(&self, mut choose: Choose) -> Self::Output {
+    let Self {
+      statement,
+      node: n,
+      frame,
+      local,
+    } = *self;
+    let Stmt::Set(targets, values) = statement else {
+      return None;
+    };
+    let targets = targets.as_slice();
+    let [value] = values.as_slice() else {
+      return None;
+    };
+    if !local {
+      if let [target @ (Reg(_) | Up(_) | Global(_) | Field(..))] = targets {
+        if let Some(operand) =
+          fallback::for_consumer(statement, value, Some(target), n, frame.locals)
+        {
+          if choose(LayoutChoice::MaterializeFallback(0)).is_some() {
+            return Some(Plan::Materialized { target, operand });
+          }
         }
       }
     }
-  }
-  if let Some(plan) = arithmetic(targets, value, n, frame, local, &mut choose) {
-    return Some(plan);
-  }
-  if let ([Reg(target)], Binary(operator @ ("and" | "or"), ..)) = (targets, value) {
-    return logical(*target, operator, value, n, frame, local, &mut choose);
-  }
-  if let [Field(receiver, key)] = targets {
-    if matches!(receiver.as_ref(), Call(..) | Method(..) | Table { .. }) {
-      return choose(LayoutChoice::Receiver).map(|index| Plan::Receiver {
-        index,
-        receiver,
-        key,
-        value,
-      });
+    if let Some(plan) = arithmetic(targets, value, n, frame, local, &mut choose) {
+      return Some(plan);
     }
+    if let ([Reg(target)], Binary(operator @ ("and" | "or"), ..)) = (targets, value) {
+      return logical(*target, operator, value, n, frame, local, &mut choose);
+    }
+    if let [Field(receiver, key)] = targets {
+      if matches!(receiver.as_ref(), Call(..) | Method(..) | Table { .. }) {
+        return choose(LayoutChoice::Receiver).map(|index| Plan::Receiver {
+          index,
+          receiver,
+          key,
+          value,
+        });
+      }
+    }
+    None
   }
-  None
 }
 
 fn arithmetic<'a>(

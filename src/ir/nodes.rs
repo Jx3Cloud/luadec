@@ -215,6 +215,7 @@ pub(crate) struct Node<'a> {
   pub cells: Registers,
   // Registers captured by child prototypes in the original instructions.
   pub captured: Registers,
+  pub has_explicit_close: bool,
   pub entry_locals: Registers,
   pub parameter_names: Vec<Option<&'a str>>,
   // A local in this function must leave these global accesses visible in

@@ -23,9 +23,9 @@ pub(super) struct PlanStagedAssignment<'settings, 'constants> {
 }
 
 impl Plan<(&[Stmt], &[(Stmt, Live)])> for PlanStagedAssignment<'_, '_> {
-  type Edit = RecoveredAssignment;
+  type Output = Option<RecoveredAssignment>;
 
-  fn plan(&self, (prefix, suffix): (&[Stmt], &[(Stmt, Live)])) -> Option<Self::Edit> {
+  fn plan(&self, (prefix, suffix): (&[Stmt], &[(Stmt, Live)])) -> Self::Output {
     let Self {
       live_in: live,
       following_call_base,

@@ -101,9 +101,9 @@ struct ListBatchInput<'state, 'code> {
 }
 
 impl Plan<ListBatchInput<'_, '_>> for PlanListBatch {
-  type Edit = ConstructorStep;
+  type Output = Option<ConstructorStep>;
 
-  fn plan(&self, input: ListBatchInput<'_, '_>) -> Option<Self::Edit> {
+  fn plan(&self, input: ListBatchInput<'_, '_>) -> Self::Output {
     let ListBatchInput {
       lift,
       instruction,

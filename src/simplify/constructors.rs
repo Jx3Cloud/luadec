@@ -217,9 +217,9 @@ pub(super) struct PlanStagedConstructor<'a> {
 }
 
 impl Plan<(&Stmt, &[(Stmt, Live)])> for PlanStagedConstructor<'_> {
-  type Edit = ConstructorPlan;
+  type Output = Option<ConstructorPlan>;
 
-  fn plan(&self, (stmt, tail): (&Stmt, &[(Stmt, Live)])) -> Option<Self::Edit> {
+  fn plan(&self, (stmt, tail): (&Stmt, &[(Stmt, Live)])) -> Self::Output {
     let Self { pins, constants } = *self;
     let Stmt::Set(to, from) = stmt else {
       return None;

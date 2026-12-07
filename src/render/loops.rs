@@ -2,6 +2,7 @@
 
 use super::{fits_expression, guard, LayoutChoice};
 use crate::ir::{binary, invert_guard, ConditionalScope, Expr, Stmt};
+use crate::pass::Plan;
 use crate::registers::Registers;
 use std::borrow::Cow;
 
@@ -23,60 +24,72 @@ pub(super) enum ExitTest<'a> {
   BreakWhen(Expr),
 }
 
-pub(super) fn while_loop<'a>(
-  setup: &'a [Stmt],
-  condition: &'a Expr,
-  body: &'a [Stmt],
-  scope: Option<&ConditionalScope>,
-  declared: Registers,
-  choose: Option<impl FnOnce(LayoutChoice) -> bool>,
-) -> While<'a> {
-  if setup.is_empty()
-    && matches!(condition, Expr::Bool(true))
-    && scope.is_some_and(|scope| {
-      scope.closes_after_test && captured_until(body, scope.first_local, false)
-    })
-  {
-    return While::CapturedRepeat(body);
-  }
-  let alternative = choose.and_then(|choose| {
-    let (first, rest) = body.split_first()?;
-    let test = guard::break_condition(first)?;
-    let used = condition.reads() | test.reads();
-    let (test, choice) = if setup.is_empty() {
-      (
-        binary("and", condition.clone(), invert_guard(test)),
-        LayoutChoice::LoopHeaderGuard,
-      )
-    } else {
-      (
-        binary("or", invert_guard(condition.clone()), test),
-        LayoutChoice::SharedLoopBreak,
-      )
-    };
-    // The leading break guard has no intervening evaluation or binding.
-    (used & !declared == Registers::EMPTY && fits_expression(&test) && choose(choice))
-      .then_some((test, rest))
-  });
-  match (setup, alternative) {
-    ([], Some((test, body))) => While::Header {
-      condition: Cow::Owned(test),
-      body,
-    },
-    ([], None) => While::Header {
-      condition: Cow::Borrowed(condition),
-      body,
-    },
-    (_, Some((test, body))) => While::Setup {
+pub(super) struct PlanWhile<'stmt, 'context> {
+  pub setup: &'stmt [Stmt],
+  pub condition: &'stmt Expr,
+  pub body: &'stmt [Stmt],
+  pub scope: Option<&'context ConditionalScope>,
+  pub declared: Registers,
+}
+
+impl<'stmt, Choose: FnOnce(LayoutChoice) -> bool> Plan<Option<Choose>> for PlanWhile<'stmt, '_> {
+  type Output = While<'stmt>;
+
+  fn plan(&self, choose: Option<Choose>) -> Self::Output {
+    let Self {
       setup,
-      test: ExitTest::BreakWhen(test),
+      condition,
       body,
-    },
-    (_, None) => While::Setup {
-      setup,
-      test: ExitTest::ContinueWhen(condition),
-      body,
-    },
+      scope,
+      declared,
+    } = *self;
+    if setup.is_empty()
+      && matches!(condition, Expr::Bool(true))
+      && scope.is_some_and(|scope| {
+        scope.closes_after_test && captured_until(body, scope.first_local, false)
+      })
+    {
+      return While::CapturedRepeat(body);
+    }
+    let alternative = choose.and_then(|choose| {
+      let (first, rest) = body.split_first()?;
+      let test = guard::break_condition(first)?;
+      let used = condition.reads() | test.reads();
+      let (test, choice) = if setup.is_empty() {
+        (
+          binary("and", condition.clone(), invert_guard(test)),
+          LayoutChoice::LoopHeaderGuard,
+        )
+      } else {
+        (
+          binary("or", invert_guard(condition.clone()), test),
+          LayoutChoice::SharedLoopBreak,
+        )
+      };
+      // The leading break guard has no intervening evaluation or binding.
+      (used & !declared == Registers::EMPTY && fits_expression(&test) && choose(choice))
+        .then_some((test, rest))
+    });
+    match (setup, alternative) {
+      ([], Some((test, body))) => While::Header {
+        condition: Cow::Owned(test),
+        body,
+      },
+      ([], None) => While::Header {
+        condition: Cow::Borrowed(condition),
+        body,
+      },
+      (_, Some((test, body))) => While::Setup {
+        setup,
+        test: ExitTest::BreakWhen(test),
+        body,
+      },
+      (_, None) => While::Setup {
+        setup,
+        test: ExitTest::ContinueWhen(condition),
+        body,
+      },
+    }
   }
 }
 
