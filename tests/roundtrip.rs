@@ -21556,6 +21556,63 @@ fn recovers_short_circuit_values_inside_parallel_stores() -> Result<()> {
 }
 
 #[test]
+fn retains_branch_results_when_the_next_operand_frame_is_higher() -> Result<()> {
+  let sample = r#"
+    function Retained(out, get, api, key)
+      local list = get()
+      local present = list and #list > 0
+      out.present = present
+      out.count = api.Count(key)
+      Observe(out.present, out.count)
+    end
+
+    function Temporary(out, get, api, key)
+      local list = get()
+      out.present = list and #list > 0
+      out.count = api.Count(key)
+      Observe(out.present, out.count)
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(message) trace[#trace + 1] = message end
+    for _, input in ipairs({
+      {expected = nil},
+      {list = false, expected = false},
+      {list = {}, expected = false},
+      {list = {"rule"}, expected = true},
+    }) do
+      for _, write in ipairs({Retained, Temporary}) do
+        local values = {}
+        local out = setmetatable({}, {
+          __index = function(_, key)
+            note("read " .. key)
+            return values[key]
+          end,
+          __newindex = function(_, key, value)
+            note("write " .. key .. " " .. tostring(value))
+            values[key] = value
+          end,
+        })
+        local api = {Count = function(key)
+          assert(key == "item" and values.present == input.expected)
+          note("count " .. key)
+          return 21
+        end}
+        function Observe(result, count)
+          assert(result == input.expected and count == 21)
+          note("observe " .. tostring(result))
+        end
+        write(out, function() note("get"); return input.list end, api, "item")
+      end
+    end
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_a_nil_declaration_before_a_returning_target_guard() -> Result<()> {
   let sample = r#"
     function Choose(actor)

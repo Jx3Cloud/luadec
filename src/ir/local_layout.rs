@@ -7,6 +7,7 @@ use super::frames::{
   AnalyzeReassignedInitializerFrame,
 };
 use super::lowering::RegionBounds;
+use super::results::AnalyzeRegisterResult;
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
 use crate::bytecode::{
   Arity, BlockInstruction, Exit, Operand, Operation, RegisterValue, Store, Test,
@@ -36,23 +37,29 @@ impl Analyze<(&Lift<'_>, &[Stmt])> for AnalyzeStoredBinding {
     if lift.optimization != OptimizationLevel::Roundtrip || self.pc + 1 >= self.end {
       return None;
     }
-    let Some(Stmt::Set(targets, values)) = prefix.last() else {
-      return None;
+    let source = match prefix.last()? {
+      Stmt::If(_, yes, no) => {
+        let (source, _) = AnalyzeRegisterResult.analyze(yes.as_slice())?;
+        let (other, _) = AnalyzeRegisterResult.analyze(no.as_slice())?;
+        // A later rewrite can fold both paths into one expression. Keep
+        // the store's register binding visible through that rewrite.
+        (source == other).then_some(source)?
+      }
+      statement => {
+        let (source, value) = AnalyzeRegisterResult.analyze(statement)?;
+        matches!(
+          value,
+          Expr::Call(..)
+            | Expr::Method(..)
+            | Expr::Closure { .. }
+            | Expr::Binary(..)
+            | Expr::Field(..)
+            | Expr::Global(_)
+            | Expr::Up(_)
+        )
+        .then_some(source)?
+      }
     };
-    let (
-      [Expr::Reg(source)],
-      [Expr::Call(..)
-      | Expr::Method(..)
-      | Expr::Closure { .. }
-      | Expr::Binary(..)
-      | Expr::Field(..)
-      | Expr::Global(_)
-      | Expr::Up(_)],
-    ) = (targets.as_slice(), values.as_slice())
-    else {
-      return None;
-    };
-    let source = *source;
     let reads = lift.graph.at(self.pc)?.flow.reads;
     // The store is the local's last bytecode read. A subsequent operand
     // frame above it is evidence that the source slot remains allocated.

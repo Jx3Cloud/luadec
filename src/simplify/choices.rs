@@ -1,6 +1,7 @@
 //! Fold branches into value expressions when the selected value and return arity are preserved.
+use crate::ir::results::AnalyzeRegisterResult;
 use crate::ir::{binary, boolean, negate, Expr, Stmt, UnaryOp};
-use crate::pass::{Plan, Transform};
+use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{slot as bit, Registers as Live};
 use crate::source::OptimizationLevel;
 use Expr::*;
@@ -22,13 +23,10 @@ impl Plan<(&Expr, &[Stmt], &[Stmt])> for PlanAssignedChoice {
       optimization,
     } = *self;
     fn assignment(arm: &[Stmt]) -> Option<(usize, &Expr)> {
-      let [Stmt::Set(to, values)] = arm else {
+      let [statement] = arm else {
         return None;
       };
-      let ([Reg(dst)], [value]) = (&to[..], &values[..]) else {
-        return None;
-      };
-      Some((*dst, value))
+      AnalyzeRegisterResult.analyze(statement)
     }
     let (dst, yes) = assignment(yes)?;
     let unchanged = Reg(dst);
