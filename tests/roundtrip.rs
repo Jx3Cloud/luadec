@@ -110,6 +110,106 @@ fn check(sample: &str, exercise: &str, readable: &[&str]) -> Result<()> {
 }
 
 #[test]
+fn recovers_an_entry_local_reserved_before_a_guard() -> Result<()> {
+  let sample = r#"
+    function Apply(panel, key, field, value)
+      local element
+      if not panel or not panel.Lookup then return end
+      if type(key) == "string" then
+        element = panel:Lookup(key)
+        if not element and panel:GetKind() == "Windows" then
+          element = panel:Lookup("", key)
+        end
+      else
+        element = key
+      end
+      if element and element.SetVisible then
+        element[field] = value
+        local visible = IsVisible(element)
+        element:SetVisible(visible)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local panel, direct, fallback = {}, {}, {}
+    function panel:Lookup(key, child)
+      trace[#trace + 1] = "lookup:" .. key .. ":" .. tostring(child)
+      if key == "hit" then return direct end
+      if key == "" and child == "fallback" then return fallback end
+    end
+    function panel:GetKind() return "Windows" end
+    function IsVisible(element) return element.enabled end
+    local function show(self, value)
+      trace[#trace + 1] = (self == direct and "direct:" or "fallback:") .. tostring(value)
+    end
+    direct.SetVisible, fallback.SetVisible = show, show
+    Apply(nil, "absent", "enabled", true)
+    Apply({}, "absent", "enabled", true)
+    Apply(panel, "hit", "enabled", true)
+    Apply(panel, "fallback", "enabled", false)
+    Apply(panel, "absent", "enabled", true)
+    Apply(panel, fallback, "enabled", true)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn recovers_iterator_locals_updated_by_a_guard_and_read_by_callbacks() -> Result<()> {
+  let sample = r#"
+    function Build(output, input)
+      for _, item in ipairs(input) do
+        local icon, frame
+        local name = item.name
+        local rank = 0
+        local order = 1
+        if item.type and item.type > 0 then
+          local peer = Types:Search(item.type)
+          if peer and peer.frame and peer.frame >= 0 then
+            icon = "icon"
+            frame = peer.frame
+          end
+        end
+        local point = item.point
+        local entry = {
+          name = name, rank = rank, icon = icon, frame = frame, order = order,
+          fn = function() return item.name, point, icon, frame end
+        }
+        table.insert(output, entry)
+      end
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    Types = { Search = function(_, id)
+      trace[#trace + 1] = "search:" .. id
+      if id < 3 then return { frame = 1 - id } end
+    end }
+    local input = {
+      { name = "first", point = 10, type = 1 },
+      { name = "second", point = 20, type = 2 },
+      { name = "third", point = 30 },
+      { name = "fourth", point = 40, type = 3 }
+    }
+    local output = {}
+    Build(output, input)
+    input[1].name = "updated"
+    for i = #output, 1, -1 do
+      local entry = output[i]
+      local name, point, icon, frame = entry.fn()
+      trace[#trace + 1] = table.concat({
+        entry.name, entry.rank, entry.order, name, point, tostring(icon), tostring(frame)
+      }, ":")
+    end
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn recovers_while_branches_that_jump_back_to_the_same_test() -> Result<()> {
   let exercise = r#"
     local trace = {}
@@ -423,7 +523,7 @@ fn keeps_arithmetic_operands_together_across_a_new_capture() -> Result<()> {
 }
 
 #[test]
-fn solver_places_nil_locals_before_guarded_returns() -> Result<()> {
+fn places_nil_locals_before_guarded_returns() -> Result<()> {
   let sample = r#"
     function Adjust(t, base, change, duration, first, second)
       local tail
@@ -459,17 +559,7 @@ fn solver_places_nil_locals_before_guarded_returns() -> Result<()> {
     return tostring(calls)
   "#;
   check(sample, exercise, &[])?;
-  let lua = Lua::new();
-  let original = lua.load(sample).into_function()?.dump(true);
-  let chunk = Chunk::decode(&original)?;
-  let solved = solve_roundtrip(&chunk, |source| {
-    Chunk::decode(&lua.load(source).into_function()?.dump(true))
-  })?;
-  let source = String::from_utf8(solved.source)?;
-  assert!(solved.solved, "{source}");
-  compare_executable(&chunk.main, &solved.compiled.main, &source);
-  assert_eq!(run(source.as_bytes(), exercise)?, run(&original, exercise)?);
-  Ok(())
+  check_executable_roundtrip(sample)
 }
 
 #[test]
@@ -3649,17 +3739,7 @@ fn closes_a_call_result_and_preceding_locals_after_their_first_capture() -> Resu
     return table.concat(log, ",")
   "#;
   check(sample, exercise, &[])?;
-  let lua = Lua::new();
-  let original = lua.load(sample).into_function()?.dump(true);
-  let chunk = Chunk::decode(&original)?;
-  let result = solve_roundtrip(&chunk, |source| {
-    Chunk::decode(&lua.load(source).into_function()?.dump(true))
-  })?;
-  let source = String::from_utf8(result.source)?;
-  assert!(result.solved, "{source}");
-  compare_executable(&chunk.main, &result.compiled.main, &source);
-  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
-  Ok(())
+  check_executable_roundtrip(sample)
 }
 
 #[test]

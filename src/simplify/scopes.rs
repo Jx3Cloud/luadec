@@ -614,10 +614,22 @@ pub(super) fn preserves_declaration_frame(
 }
 
 fn direct_branch_local_update(stmt: &Stmt, locals: Live) -> bool {
-  // A register copy or a name lookup writes straight into the active local.
-  matches!(stmt, Stmt::Set(to, from)
-    if matches!(to.as_slice(), [Reg(slot) | RetainedLocal(slot)] if locals.contains(*slot))
-      && matches!(from.as_slice(), [Reg(_) | RetainedLocal(_) | Global(_) | Up(_)]))
+  let Stmt::Set(to, from) = stmt else {
+    return false;
+  };
+  let ([Reg(slot) | RetainedLocal(slot)], [value]) = (to.as_slice(), from.as_slice()) else {
+    return false;
+  };
+  // These simple assignments write straight into the active local.
+  locals.contains(*slot)
+    && match value {
+      Reg(_) | RetainedLocal(_) | Global(_) | Up(_) | K(_) | Bool(_) | Nil => true,
+      Field(table, key) => {
+        matches!(table.as_ref(), Reg(_) | RetainedLocal(_))
+          && matches!(key.as_ref(), Reg(_) | RetainedLocal(_) | K(_))
+      }
+      _ => false,
+    }
 }
 
 fn prepare_adjacent_locals(

@@ -20,6 +20,33 @@ pub(super) struct AnalyzeGuardedScalarFrame {
   pub end: usize,
 }
 
+pub(super) struct AnalyzeEntryGuardFrame;
+
+impl Analyze<(&Lift<'_>, usize)> for AnalyzeEntryGuardFrame {
+  type Facts = Option<usize>;
+
+  fn analyze(&self, (lift, guard): (&Lift<'_>, usize)) -> Self::Facts {
+    let parameters = usize::from(lift.f.signature[1]);
+    let stack = usize::from(lift.f.signature[3]);
+    if lift.f.signature[2] != 0
+      || !matches!(lift.graph.lift(guard).ok()?.operation, Operation::Test(_))
+    {
+      return None;
+    }
+    // An entry guard can use parameters before the first register load.
+    // Until a path allocates, the next frame still starts after the
+    // locals whose nil initialization the compiler omitted at entry.
+    first_frame(
+      lift,
+      &[guard],
+      lift.f.code.len(),
+      parameters,
+      Some(parameters),
+    )
+    .filter(|base| (parameters + 1..stack).contains(base))
+  }
+}
+
 impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeGuardedScalarFrame {
   type Facts = bool;
 
@@ -54,11 +81,7 @@ impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeGuardedScalarF
           }
           // A direct guard uses existing registers. The next allocation
           // along its continuing edges can reveal the whole reserved group.
-          let frontier = AnalyzeFrameFrontier {
-            reserved: top,
-            end: self.end,
-          };
-          return frontier.first_frame(lift, &[next], Some(register)) == Some(top + 1)
+          return first_frame(lift, &[next], self.end, top + 1, Some(register)) == Some(top + 1)
             && !lift.enters_span_after_start(literal.pc, next);
         }
         _ => return false,
@@ -129,77 +152,75 @@ impl Analyze<(&Lift<'_>, &[usize])> for AnalyzeFrameFrontier {
   type Facts = Option<usize>;
 
   fn analyze(&self, (lift, entries): (&Lift<'_>, &[usize])) -> Self::Facts {
-    self.first_frame(lift, entries, None)
+    first_frame(lift, entries, self.end, self.reserved + 1, None)
   }
 }
 
-impl AnalyzeFrameFrontier {
-  fn first_frame(
-    &self,
-    lift: &Lift<'_>,
-    entries: &[usize],
-    guarded_base: Option<usize>,
-  ) -> Option<usize> {
-    if lift.optimization != OptimizationLevel::Roundtrip {
+fn first_frame(
+  lift: &Lift<'_>,
+  entries: &[usize],
+  end: usize,
+  minimum_base: usize,
+  guarded_base: Option<usize>,
+) -> Option<usize> {
+  if lift.optimization != OptimizationLevel::Roundtrip {
+    return None;
+  }
+  let writes_below = guarded_base.unwrap_or(minimum_base.saturating_sub(1));
+  let higher = !Registers::below(minimum_base);
+  let mut pending: BTreeSet<_> = entries.iter().copied().collect();
+  let mut lowest: Option<usize> = None;
+  for _ in 0..64 {
+    let Some(pc) = pending.pop_first() else {
+      return lowest;
+    };
+    if pc >= end {
       return None;
     }
-    let reserved = self.reserved;
-    let writes_below = guarded_base.unwrap_or(reserved);
-    let higher = !Registers::below(reserved + 1);
-    let mut pending: BTreeSet<_> = entries.iter().copied().collect();
-    let mut lowest: Option<usize> = None;
-    for _ in 0..64 {
-      let Some(pc) = pending.pop_first() else {
-        return lowest;
-      };
-      if pc >= self.end {
-        return None;
+    let instruction = lift.graph.lift(pc).ok()?;
+    let flow = lift.graph.at(pc)?.flow;
+    match (instruction.operation, instruction.exit) {
+      (Operation::Return(values), _)
+        if matches!(values.count, Arity::Fixed(0 | 1))
+          && flow.reads & higher == Registers::EMPTY => {}
+      (Operation::Jump, Exit::Jump(target)) if target > pc => {
+        pending.insert(target);
       }
-      let instruction = lift.graph.lift(pc).ok()?;
-      let flow = lift.graph.at(pc)?.flow;
-      match (instruction.operation, instruction.exit) {
-        (Operation::Return(values), _)
-          if matches!(values.count, Arity::Fixed(0 | 1))
-            && flow.reads & higher == Registers::EMPTY => {}
-        (Operation::Jump, Exit::Jump(target)) if target > pc => {
-          pending.insert(target);
+      (Operation::Test(_), Exit::Branch { taken, skipped })
+        if flow.reads & higher == Registers::EMPTY
+          && matches!(lift.graph.lift(taken).ok()?.operation, Operation::Jump) =>
+      {
+        pending.extend([taken, skipped]);
+      }
+      (Operation::Store(_), Exit::Next) if flow.reads & higher == Registers::EMPTY => {
+        pending.insert(instruction.end);
+      }
+      (Operation::Load { destination, .. }, Exit::Next)
+        if destination < writes_below && flow.reads & higher == Registers::EMPTY =>
+      {
+        pending.insert(instruction.end);
+      }
+      _ => {
+        let base = lift
+          .prepared_value_base(pc, end)
+          .or_else(|| lift.assignment_reuse_base(pc, end, false))
+          .or_else(|| {
+            // A branch entered with no live higher operands can begin
+            // with a plain value load, before a call or an indexed store.
+            let (Operation::Load { destination, .. }, Exit::Next) =
+              (instruction.operation, instruction.exit)
+            else {
+              return None;
+            };
+            (guarded_base.is_some() && lift.live_at(pc) & higher == Registers::EMPTY)
+              .then_some(destination)
+          })?;
+        if base < minimum_base {
+          return None;
         }
-        (Operation::Test(_), Exit::Branch { taken, skipped })
-          if flow.reads & higher == Registers::EMPTY
-            && matches!(lift.graph.lift(taken).ok()?.operation, Operation::Jump) =>
-        {
-          pending.extend([taken, skipped]);
-        }
-        (Operation::Store(_), Exit::Next) if flow.reads & higher == Registers::EMPTY => {
-          pending.insert(instruction.end);
-        }
-        (Operation::Load { destination, .. }, Exit::Next)
-          if destination < writes_below && flow.reads & higher == Registers::EMPTY =>
-        {
-          pending.insert(instruction.end);
-        }
-        _ => {
-          let base = lift
-            .prepared_value_base(pc, self.end)
-            .or_else(|| lift.assignment_reuse_base(pc, self.end, false))
-            .or_else(|| {
-              // A branch entered with no live higher operands can begin
-              // with a plain value load, before a call or an indexed store.
-              let (Operation::Load { destination, .. }, Exit::Next) =
-                (instruction.operation, instruction.exit)
-              else {
-                return None;
-              };
-              (guarded_base.is_some() && lift.live_at(pc) & higher == Registers::EMPTY)
-                .then_some(destination)
-            })?;
-          if base <= reserved {
-            return None;
-          }
-          lowest = Some(lowest.map_or(base, |prior| prior.min(base)));
-        }
+        lowest = Some(lowest.map_or(base, |prior| prior.min(base)));
       }
     }
-    None
   }
+  None
 }

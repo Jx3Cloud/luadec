@@ -1,5 +1,6 @@
 //! Recover register reservations left by initializers and parallel copies.
 
+use super::super::frames::AnalyzeEntryGuardFrame;
 use crate::bytecode::{Arity, Exit, Operand, Operation, RegisterValue, Store, Test};
 use crate::ir::{Expr, Lift, LocalScopeEnd, Stmt};
 use crate::pass::{Analyze, Plan, Transform};
@@ -31,37 +32,42 @@ impl Analyze<&Lift<'_>> for AnalyzeEntryNilAfterPrefix {
     if prefix == 0 {
       return entry_nil_after_parameter_setup(lift, parameters);
     }
-    let input = |operand| match operand {
-      Operand::Register(register) => register < parameters,
-      Operand::Constant(index) => index < lift.f.constants.len(),
-    };
-    let stack = usize::from(lift.f.signature[3]);
-    let clear = lift.graph.lift(prefix).ok()?;
-    let Operation::Clear { first, last } = clear.operation else {
-      return None;
-    };
-    if first <= parameters || first > last || last >= stack {
-      return None;
-    }
-    for pc in (0..prefix).step_by(2) {
-      let test = lift.graph.lift(pc).ok()?;
-      let reads_inputs = match test.operation {
-        Operation::Test(Test::Compare { left, right, .. }) => input(left) && input(right),
-        Operation::Test(Test::Truth { register, .. }) => register < parameters,
-        _ => false,
-      };
-      let jump = lift.graph.lift(pc + 1).ok()?;
-      if !reads_inputs
-        || !matches!(jump.exit, Exit::Jump(target)
-          if target > jump.pc && lift.graph.at(target).is_some())
-      {
-        return None;
-      }
-    }
-    // The guard emitted only tests of incoming values. Any locals below
-    // this first clear had to reserve their slots before the guard.
-    Some(first)
+    entry_nil_before_clear(lift, parameters, prefix)
+      .or_else(|| AnalyzeEntryGuardFrame.analyze((lift, 0)))
   }
+}
+
+fn entry_nil_before_clear(lift: &Lift<'_>, parameters: usize, prefix: usize) -> Option<usize> {
+  let input = |operand| match operand {
+    Operand::Register(register) => register < parameters,
+    Operand::Constant(index) => index < lift.f.constants.len(),
+  };
+  let stack = usize::from(lift.f.signature[3]);
+  let clear = lift.graph.lift(prefix).ok()?;
+  let Operation::Clear { first, last } = clear.operation else {
+    return None;
+  };
+  if first <= parameters || first > last || last >= stack {
+    return None;
+  }
+  for pc in (0..prefix).step_by(2) {
+    let test = lift.graph.lift(pc).ok()?;
+    let reads_inputs = match test.operation {
+      Operation::Test(Test::Compare { left, right, .. }) => input(left) && input(right),
+      Operation::Test(Test::Truth { register, .. }) => register < parameters,
+      _ => false,
+    };
+    let jump = lift.graph.lift(pc + 1).ok()?;
+    if !reads_inputs
+      || !matches!(jump.exit, Exit::Jump(target)
+          if target > jump.pc && lift.graph.at(target).is_some())
+    {
+      return None;
+    }
+  }
+  // The guard emitted only tests of incoming values. Any locals below
+  // this first clear had to reserve their slots before the guard.
+  Some(first)
 }
 
 fn entry_nil_after_parameter_setup(lift: &Lift<'_>, parameters: usize) -> Option<usize> {
@@ -69,6 +75,9 @@ fn entry_nil_after_parameter_setup(lift: &Lift<'_>, parameters: usize) -> Option
   let mut pc = 0;
   loop {
     let instruction = lift.graph.lift(pc).ok()?;
+    if matches!(instruction.operation, Operation::Test(_)) {
+      return AnalyzeEntryGuardFrame.analyze((lift, pc));
+    }
     let flow = lift.graph.at(pc)?.flow;
     let [Some((next, writes)), None] = flow.successors else {
       return None;
