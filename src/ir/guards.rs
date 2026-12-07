@@ -8,7 +8,7 @@ mod operands;
 use super::frames::{AnalyzeFrameFrontier, AnalyzeInitializerFrame};
 use super::{binary, negate, Constant, Expr, Lift, OptimizationLevel, Stmt};
 use crate::bytecode::{Arity, Comparison, Exit, Operand, Operation, RegisterValue, Store, Test};
-use crate::pass::Analyze;
+use crate::pass::{Analyze, Transform};
 use crate::registers::{range, slot, Registers};
 use crate::structure::short_circuit::{GuardReducer, ShortCircuit, MAX_GUARD_TERMS};
 
@@ -1236,6 +1236,16 @@ impl Lift<'_> {
     };
     let mut written = Registers::EMPTY;
     let captured = self.captured_at(start);
+    if setup.iter().any(|stmt| {
+      matches!(stmt, Stmt::List(..))
+        || matches!(stmt, Stmt::Set(to, _) if matches!(to.as_slice(), [Expr::Field(..)]))
+    }) {
+      return (operands::FoldConstructorOperand {
+        instructions: start..end,
+        captured,
+      })
+      .apply((self, setup, consumer));
+    }
     for stmt in setup.into_iter().rev() {
       let Stmt::Set(lhs, rhs) = stmt else {
         return None;

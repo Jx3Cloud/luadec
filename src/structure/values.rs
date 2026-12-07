@@ -1,7 +1,11 @@
 //! Recover short-circuit paths that deliver a value to a common register.
 use super::ControlFlowGraph;
-use crate::bytecode::{Arity, Exit, InstructionGraph, Operation, RegisterCopy, Test, Values};
+use crate::bytecode::{
+  Arity, BlockInstruction, Exit, InstructionFlow, InstructionGraph, Operation, RegisterCopy, Store,
+  Test, Values,
+};
 use crate::pass::Analyze;
+use crate::registers::{slot, Registers};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,15 +209,15 @@ impl AnalyzeValueRegion<'_, '_> {
   }
 
   fn end_of_setup(&self, mut pc: usize, join: usize) -> Option<usize> {
+    let mut setup = OperandSetup::default();
     while pc < join {
       let instruction = self.instructions.lift(pc).ok()?;
-      // Closure binding words belong to the producer. Choice branches
-      // inside a call argument also belong to this operand's setup.
-      if matches!(instruction.operation, Operation::Closure { .. })
-        || instruction.value_destination().is_some()
-      {
+      if setup.advance(instruction, self.instructions.at(pc)?.flow) {
         pc = instruction.end;
       } else if let Some(call_end) = self.argument_call_end(pc, join) {
+        // The call skipped a branch. Any pending constructor may have
+        // escaped on one of its paths.
+        setup = OperandSetup::default();
         pc = call_end;
       } else {
         return Some(pc);
@@ -304,6 +308,39 @@ impl AnalyzeValueRegion<'_, '_> {
       literal_true: Some(pc..jump.end),
       ..self.boolean_tail(skip, end)?
     })
+  }
+}
+
+#[derive(Default)]
+struct OperandSetup {
+  fresh_constructors: Registers,
+}
+
+impl OperandSetup {
+  fn advance(&mut self, instruction: BlockInstruction<'_>, flow: InstructionFlow) -> bool {
+    let initialized = match instruction.operation {
+      Operation::Store(Store::Field { table, .. }) => slot(table) & self.fresh_constructors,
+      Operation::List(batch) => slot(batch.table) & self.fresh_constructors,
+      _ => Registers::EMPTY,
+    };
+    if initialized == Registers::EMPTY
+      && !matches!(instruction.operation, Operation::Closure { .. })
+      && instruction.value_destination().is_none()
+    {
+      return false;
+    }
+    let [Some((_, writes)), None] = flow.successors else {
+      return false;
+    };
+    // A constructor belongs to this operand until its register is reused
+    // or the table is read by something other than its initialization.
+    self.fresh_constructors &= !(writes | (flow.reads & !initialized));
+    match instruction.operation {
+      Operation::NewTable { target, .. } => self.fresh_constructors |= slot(target),
+      Operation::Call { callee, .. } => self.fresh_constructors &= Registers::below(callee),
+      _ => {}
+    }
+    true
   }
 }
 

@@ -23322,6 +23322,78 @@ fn preserves_a_boolean_assignment_with_a_local_fallback() -> Result<()> {
 }
 
 #[test]
+fn groups_constructor_arguments_inside_boolean_value_guards() -> Result<()> {
+  let sample = r#"
+    local settings
+    function SetSettings(value) settings = value end
+    function Record(out, info, present, canUnlock)
+      Notify(out)
+      out.disabled = not present
+        and (settings.credits < info.required
+          or Compare({ value = info.item, extra = 0 }, settings.wallet) > 0)
+        and not canUnlock
+    end
+
+    function List(out, present, enough, canUnlock)
+      out.disabled = not present and (enough or Compare({ Read(out), 0 }, "list") > 0)
+        and not canUnlock
+    end
+
+    function SeparateStore(out, present, enough, canUnlock)
+      if not present and not enough then out.count = Read(out) end
+      out.disabled = not canUnlock
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function note(value) trace[#trace + 1] = tostring(value) end
+    local comparison = { __lt = function(a, b)
+      note("compare " .. b.value)
+      return a.value < b.value
+    end }
+    local function amount(value) return setmetatable({ value = value }, comparison) end
+    SetSettings(setmetatable({}, { __index = function(_, key)
+      note(key)
+      if key == "credits" then return amount(1) end
+      return "wallet"
+    end }))
+    local out = setmetatable({}, { __newindex = function(_, key, value)
+      assert(key ~= "disabled" or type(value) == "boolean")
+      note(key .. "=" .. tostring(value))
+    end })
+    function Notify(object) assert(object == out); note("notify") end
+    function Read(object) assert(object == out); note("read"); return 4, 5 end
+    function Compare(values, source)
+      if source == "list" then
+        assert(values[1] == 4 and values[2] == 0 and values[3] == nil)
+        note("list")
+        return 1
+      end
+      assert(source == "wallet" and values.extra == 0)
+      note("record " .. values.value)
+      return values.value - 3
+    end
+    local info = setmetatable({}, { __index = function(_, key)
+      note(key)
+      return key == "required" and amount(1) or 4
+    end })
+    Record(out, { item = 4, required = amount(2) }, false, false)
+    Record(out, info, nil, false)
+    Record(out, { item = 1, required = amount(1) }, false, false)
+    Record(out, info, false, true)
+    Record(out, info, true, false)
+    List(out, false, false, false)
+    List(out, false, true, false)
+    List(out, true, false, false)
+    SeparateStore(out, false, false, true)
+    SeparateStore(out, false, true, false)
+    return table.concat(trace, ",")
+  "#;
+  check(sample, exercise, &[" or Compare({", ".count = Read("])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn restores_boolean_assignments_that_share_a_jump_with_break() -> Result<()> {
   let sample = r#"
     function Neither(first, second)

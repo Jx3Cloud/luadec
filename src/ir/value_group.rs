@@ -1,4 +1,6 @@
 //! Plan short-circuit value groups in instruction order and preserve live outputs.
+mod guard;
+
 use super::{
   binary, invert_guard, negate, retain_local_operand, Expr, Lift, OptimizationLevel, Stmt,
 };
@@ -6,6 +8,7 @@ use crate::bytecode::{Arity, Operand, Operation, RegisterValue, Store, Values};
 use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{slot, Registers};
 use crate::structure::{AnalyzeValueRegion, ValueRegion, ValueTerm, ValueTest};
+use guard::PlanGuardedFallback;
 use std::ops::Range;
 
 pub(super) struct PlanValueGroup;
@@ -145,36 +148,15 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
       fallback: &region.fallback,
       literal_true: region.literal_true.as_ref().map(|operand| operand.start),
     };
-    let mut groups = Vec::new();
-    for term in &region.terms {
-      let retained = retained.filter(|_| term.setup.end == first);
-      context
-        .plan_operand(lift, term, retained)?
-        .merge(&mut groups);
-    }
-    if let Some(instructions) = region.literal_true {
-      // The jump contributes a true value to its preceding test. The other
-      // edge is where that test can still select the fallback.
-      ValueGroup {
-        no: instructions.end,
-        instructions,
-        yes: join,
-        value: Expr::Bool(true),
-        live_hidden_writes: Registers::EMPTY,
-      }
-      .merge(&mut groups);
-    }
-    context
-      .plan_fallback(lift, keeps_old_value)?
-      .merge(&mut groups);
-    let group = groups.pop()?;
-    if !groups.is_empty()
-      || group.yes != join
-      || group.no != join
-      || group.live_hidden_writes != Registers::EMPTY
-    {
-      return None;
-    }
+    let operands = region
+      .terms
+      .iter()
+      .map(|term| context.plan_operand(lift, term, retained.filter(|_| term.setup.end == first)))
+      .collect::<Option<Vec<_>>>()?;
+    let fallback = context.plan_fallback(lift, keeps_old_value)?;
+    let regrouped = (PlanGuardedFallback { region: &region }).plan((&operands, &fallback));
+    let group =
+      ValueGroup::assemble(operands, region.literal_true, fallback, join).or(regrouped)?;
     Some(ValueGroupPlan { result: dst, group })
   }
 }
@@ -421,6 +403,37 @@ struct ValueGroup {
   live_hidden_writes: Registers,
 }
 impl ValueGroup {
+  fn assemble(
+    operands: Vec<Self>,
+    literal_true: Option<Range<usize>>,
+    fallback: Self,
+    join: usize,
+  ) -> Option<Self> {
+    let mut groups = Vec::new();
+    for operand in operands {
+      operand.merge(&mut groups);
+    }
+    if let Some(instructions) = literal_true {
+      // The jump contributes a true value to its preceding test. The other
+      // edge is where that test can still select the fallback.
+      Self {
+        no: instructions.end,
+        instructions,
+        yes: join,
+        value: Expr::Bool(true),
+        live_hidden_writes: Registers::EMPTY,
+      }
+      .merge(&mut groups);
+    }
+    fallback.merge(&mut groups);
+    let group = groups.pop()?;
+    (groups.is_empty()
+      && group.yes == join
+      && group.no == join
+      && group.live_hidden_writes == Registers::EMPTY)
+      .then_some(group)
+  }
+
   fn merge(mut self, groups: &mut Vec<Self>) {
     while let Some(left) = groups.last() {
       let op = if left.yes == self.instructions.start && left.no == self.no {

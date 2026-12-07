@@ -1,8 +1,10 @@
 //! Recognize branches that compute an operand before the next guard test.
 
-use super::Lift;
+use super::{Expr, Lift, Stmt};
 use crate::bytecode::{Arity, Exit, Operation, RegisterValue, Values};
-use crate::pass::Analyze;
+use crate::pass::{Analyze, Transform};
+use crate::registers::Registers;
+use std::ops::Range;
 
 pub(super) struct AnalyzeBooleanCallArgument {
   pub stop: usize,
@@ -52,5 +54,49 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeBooleanCallArgument {
       && (first..first + count).contains(&destination)
       && !lift.has_external_entry(test, call))
     .then_some(call)
+  }
+}
+
+pub(super) struct FoldConstructorOperand {
+  pub instructions: Range<usize>,
+  pub captured: Registers,
+}
+
+impl Transform<(&Lift<'_>, Vec<Stmt>, Stmt)> for FoldConstructorOperand {
+  type Output = Option<(Expr, Registers)>;
+
+  fn apply(&self, (lift, mut setup, consumer): (&Lift<'_>, Vec<Stmt>, Stmt)) -> Self::Output {
+    if !setup
+      .iter()
+      .all(|stmt| matches!(stmt, Stmt::Set(..) | Stmt::List(..)))
+    {
+      return None;
+    }
+    // The expression can hide writes that the simplifier removes. Keep
+    // their original slots for the caller's liveness check on each edge.
+    let mut written = Registers::EMPTY;
+    for step in lift.graph.lift_block(self.instructions.clone()) {
+      let flow = lift.graph.at(step.ok()?.pc)?.flow;
+      for (_, writes) in flow.successors.into_iter().flatten() {
+        written |= writes;
+      }
+    }
+    if written & self.captured != Registers::EMPTY {
+      return None;
+    }
+    setup.push(consumer);
+    crate::simplify::block(
+      &mut setup,
+      &lift.f.constants,
+      self.captured,
+      Registers::below(usize::from(lift.f.signature[1])),
+      lift.optimization,
+      false,
+      false,
+    );
+    let [Stmt::Return { values, .. }] = setup.as_mut_slice() else {
+      return None;
+    };
+    Some((values.pop()?, written))
   }
 }
