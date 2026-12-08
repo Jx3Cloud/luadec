@@ -27211,6 +27211,35 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn keeps_reassigned_locals_consumed_by_stores() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function WriteMessage(output, key, label)
+        local message = Format(label)
+        message = message .. FormatSuffix()
+        output[key] = message
+      end
+
+      function CreateWriter(last)
+        return function(label)
+          local message = Format(label)
+          message = message .. FormatSuffix()
+          last = message
+        end, function() return last end
+      end
+
+      function WriteNext(output, key, label)
+        local message = Format(label)
+        output[key] = message
+        local suffix = FormatSuffix()
+        message = Format(suffix)
+        output[key + 1] = message
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_comparison_local_before_a_branch_with_initialized_locals() -> Result<()> {
   check_executable_roundtrip(
     r#"

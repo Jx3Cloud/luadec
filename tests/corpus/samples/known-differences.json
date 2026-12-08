@@ -1549,7 +1549,6 @@
     "samples": [
       "mason.nvim/lua/mason-core/async/init.lua",
       "neo-tree.nvim/lua/neo-tree/sources/common/preview.lua",
-      "snacks.nvim/lua/snacks/meta/docs.lua",
       "snacks.nvim/lua/snacks/picker/core/finder.lua"
     ]
   },

@@ -36,7 +36,7 @@ impl Analyze<(&Lift<'_>, &[Stmt])> for AnalyzeStoredBinding {
   type Facts = Option<usize>;
 
   fn analyze(&self, (lift, prefix): (&Lift<'_>, &[Stmt])) -> Self::Facts {
-    if lift.optimization != OptimizationLevel::Roundtrip || self.pc + 1 >= self.end {
+    if lift.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
     let reads = lift.graph.at(self.pc)?.flow.reads;
@@ -68,9 +68,22 @@ impl Analyze<(&Lift<'_>, &[Stmt])> for AnalyzeStoredBinding {
         // The last statement can fill a field of the stored constructor.
         .or_else(|| (remaining_record_fields(prefix, stored) == Some(0)).then_some(stored))?,
     };
+    if source != stored {
+      return None;
+    }
+    // Concatenation can write directly into an existing local below its
+    // operands. Inlining the store would put the result in the operand frame.
+    if self.pc.checked_sub(1).is_some_and(|previous| {
+      matches!(lift.graph.lift(previous), Ok(BlockInstruction {
+        operation: Operation::Load { destination, value: RegisterValue::Concat { first, .. } }, ..
+      }) if destination == source && destination < first)
+        && !lift.has_external_entry(previous, self.pc + 1)
+    }) {
+      return Some(source);
+    }
     // The store is the local's last bytecode read. A subsequent operand
     // frame above it is evidence that the source slot remains allocated.
-    if source != stored || lift.live_at(self.pc + 1).contains(source) {
+    if self.pc + 1 >= self.end || lift.live_at(self.pc + 1).contains(source) {
       return None;
     }
     let frontier = AnalyzeFrameFrontier {

@@ -8,7 +8,7 @@ The sample folders retain the upstream copyright and license notices.
 The expanded collection covers Lua modules and runtime files from the releases below, skipping
 byte-identical duplicates and files that require syntax beyond Lua 5.1.
 
-Both Lua 5.1.5 and Lua 5.1.2 have 9,096 exact recompilations and 1,282 chunks with differences.
+Both Lua 5.1.5 and Lua 5.1.2 have 9,098 exact recompilations and 1,280 chunks with differences.
 All original chunks decode and serialize byte for byte. The expected differing prototypes and counts
 are shared by each sample's debug and stripped variants. [Lua 5.1.5 baseline](known-differences.json) · [Lua 5.1.2 overrides](known-differences-5.1.2.json)
 

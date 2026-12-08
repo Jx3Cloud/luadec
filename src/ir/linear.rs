@@ -103,6 +103,7 @@ impl Lift<'_> {
     let RegionBounds { start, end, .. } = *bounds;
     let binding = AnalyzeStoredBinding { pc, end };
     let stored_binding = binding.analyze((self, body));
+    let assigned_call = self.assigned_call_result_before_store(pc, store);
     let ordered_value = AnalyzeStoredValueOrder {
       start,
       store_pc: pc,
@@ -114,28 +115,24 @@ impl Lift<'_> {
         name: bx,
         source: a,
       } => {
-        let value = if stored_binding == Some(a)
-          || self.assigned_call_result_before_store(pc) == Some(a)
-          || ordered_value == Some(a)
-        {
-          Expr::RetainedLocal(a)
-        } else {
-          Reg(a)
-        };
+        let value =
+          if stored_binding == Some(a) || assigned_call == Some(a) || ordered_value == Some(a) {
+            Expr::RetainedLocal(a)
+          } else {
+            Reg(a)
+          };
         Stmt::Set(vec![Expr::Global(bx)], vec![value])
       }
       Store::Upvalue {
         index: b,
         source: a,
       } => {
-        let value = if stored_binding == Some(a)
-          || self.assigned_call_result_before_store(pc) == Some(a)
-          || ordered_value == Some(a)
-        {
-          Expr::RetainedLocal(a)
-        } else {
-          Reg(a)
-        };
+        let value =
+          if stored_binding == Some(a) || assigned_call == Some(a) || ordered_value == Some(a) {
+            Expr::RetainedLocal(a)
+          } else {
+            Reg(a)
+          };
         Stmt::Set(vec![Expr::Up(b)], vec![value])
       }
       Store::Field {
@@ -144,7 +141,6 @@ impl Lift<'_> {
         value,
       } => {
         let (b, c) = (key.encoded(), value.encoded());
-        let assigned_call = self.assigned_call_result_before_store(pc);
         let before_method = self.optimization == OptimizationLevel::Roundtrip
           && pc
             .checked_sub(1)

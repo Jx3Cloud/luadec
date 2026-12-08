@@ -34,7 +34,7 @@ pub(crate) use nodes::{
 use prototype::entry_method_setup;
 pub(crate) use prototype::{LiftAlternatives, LiftOptions};
 
-use crate::bytecode::{fields, jump_target, InstructionGraph};
+use crate::bytecode::{fields, jump_target, Exit, InstructionGraph, Operand, Store};
 use crate::func::{Constant, Function};
 use crate::pass::Transform;
 use crate::registers::Registers;
@@ -295,19 +295,45 @@ impl<'a> Lift<'a> {
       }
     })
   }
-  fn assigned_call_result_before_store(&self, pc: usize) -> Option<usize> {
+  fn assigned_call_result_before_store(&self, pc: usize, store: Store) -> Option<usize> {
     // The call fills a temporary, then a MOVE updates the binding that
     // supplies an operand to the store.
-    if self.optimization != OptimizationLevel::Roundtrip || pc < 2 {
+    if self.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
-    let (28, base, _, 2, _) = self.ins(pc - 2)? else {
+    let copied_result = |copy: usize| {
+      let (28, base, _, 2, _) = self.ins(copy.checked_sub(1)?)? else {
+        return None;
+      };
+      let (0, dst, src, ..) = self.ins(copy)? else {
+        return None;
+      };
+      (base == src && dst < src).then_some((dst, base))
+    };
+    let previous = pc.checked_sub(1)?;
+    if let Some((dst, _)) = copied_result(previous) {
+      return Some(dst);
+    }
+    let Store::Field {
+      table,
+      key: Operand::Register(key),
+      value: Operand::Register(source),
+    } = store
+    else {
       return None;
     };
-    let (0, dst, src, ..) = self.ins(pc - 1)? else {
-      return None;
-    };
-    (base == src && dst < src).then_some(dst)
+    let call = pc.checked_sub(3)?;
+    let (dst, base) = copied_result(call + 1)?;
+    // A computed key can reuse the result's temporary after its value
+    // has moved into the local used by the store.
+    (dst == source
+      && base == key
+      && table < key
+      && self.graph.value_destination(previous) == Some(key)
+      && self.graph.lift(previous).ok()?.exit == Exit::Next
+      && self.graph.at(previous)?.flow.reads & !Registers::below(key) == Registers::EMPTY
+      && !self.has_external_entry(call, pc + 1))
+    .then_some(source)
   }
   fn retains_assigned_field_receiver(&self, pc: usize, table: usize, result: usize) -> bool {
     // The first call assigns its result to an existing local. The next
