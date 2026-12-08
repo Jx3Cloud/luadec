@@ -363,6 +363,7 @@ impl Lift<'_> {
           .or_else(|| AnalyzeInitializerFrame { end: jump }.analyze((self, start)))
           .or_else(|| self.reassigned_guard_base(test, start, jump))
           .or_else(|| self.disjunction_value_base(test, start, jump))
+          .or_else(|| self.arithmetic_local_before_join_binding(test, jump))
           .or_else(|| self.comparison_base_before_flag(test, start, jump))
           .or_else(|| self.comparison_base_before_choice(test, start, jump))
           .or_else(|| self.comparison_base_before_loop_break(test, start, jump))
@@ -712,6 +713,36 @@ impl Lift<'_> {
       && self.target(start + 1) == Some(join)
       && matches!(self.ins(start + 2), Some((1, dst, ..)) if dst == base)
       && self.prepared_value_base(join, end) == Some(base + 1))
+    .then_some(base)
+  }
+
+  fn arithmetic_local_before_join_binding(&self, test: usize, join: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip || join <= test + 2 {
+      return None;
+    }
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let (12..=17, result, ..) = self.ins(test.checked_sub(1)?)? else {
+      return None;
+    };
+    if left != result && right != result {
+      return None;
+    }
+    let (1, base, ..) = self.ins(join)? else {
+      return None;
+    };
+    let (23..=25, _, left, right, _) = self.ins(join + 1)? else {
+      return None;
+    };
+    // The join starts a new initializer. The next guard only reads
+    // older operands and its first frame starts above that initializer.
+    let lower = |operand| operand < base || operand >= 256;
+    let arm_end = self.plain_jump_target(join + 2)?;
+    (base == result + 1
+      && lower(left)
+      && lower(right)
+      && self.prepared_value_base(join + 3, arm_end) == Some(base + 1))
     .then_some(base)
   }
 

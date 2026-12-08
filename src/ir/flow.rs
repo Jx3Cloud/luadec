@@ -752,6 +752,37 @@ impl Lift<'_> {
       })
   }
 
+  pub(super) fn guarded_arithmetic_reads_initializer(
+    &self,
+    pc: usize,
+    end: usize,
+    register: usize,
+  ) -> bool {
+    let operand = register + 1;
+    let start = pc + 1;
+    if !matches!(self.ins(pc), Some((1, into, _, _, constant))
+      if into == register && constant < 256)
+      || !matches!(self.ins(start), Some((4..=6, into, ..)) if into == operand)
+    {
+      return false;
+    }
+    let Some(test) = self.next_guard_test(start, end) else {
+      return false;
+    };
+    // The call and its fallback allocate above the initialized local.
+    // The update then reads the old binding together with that result.
+    let update = test + 3;
+    update < end
+      && matches!(self.ins(test - 1), Some((28, callee, _, 2, _)) if callee == operand)
+      && matches!(self.ins(test), Some((26, tested, _, 1, _)) if tested == operand)
+      && self.plain_jump_target(test + 1) == Some(update)
+      && matches!(self.ins(test + 2), Some((1, into, ..)) if into == operand)
+      && matches!(self.ins(update), Some((12..=17, into, left, right, _))
+        if into == register
+          && ((left == register && right == operand) || (right == register && left == operand)))
+      && !self.has_external_entry(pc, update + 1)
+  }
+
   pub(super) fn field_store_reuses_slot_above_nil_group(
     &self,
     pc: usize,

@@ -26187,6 +26187,53 @@ fn preserves_adjacent_jumps_out_of_nested_repeat_arms() -> Result<()> {
 }
 
 #[test]
+fn retains_arithmetic_locals_across_guarded_values_and_joins() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Accumulate(n)
+        for index = 1, n do
+          local value = 0
+          value = value + (Compute(index) or 0)
+          Record(value)
+        end
+      end
+
+      function Pick(a, b, list)
+        local index = 0
+        local total = a + b
+        if total >= 4 then
+          if a == 4 then
+            index = 4
+          elseif b == 4 then
+            index = 7
+          else
+            index = Draw(4) == 7 and 7 or 4
+          end
+        end
+        local result = 0
+        if index == 7 and #list > 0 then
+          result = list[Draw(#list)]
+        elseif index == 4 then
+          result = 4
+        end
+        return result
+      end
+
+      function AccumulateMore(n)
+        for index = 1, n do
+          local value = 0
+          local change = Compute(index) or 0
+          value = value + change
+          local count = 0
+          if (Other() or 1) > 0 then count = 1 end
+          Record(value, count)
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

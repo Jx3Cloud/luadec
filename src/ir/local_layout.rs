@@ -597,6 +597,7 @@ impl Lift<'_> {
       || self.literal_after_call_copy(pc, register)
       || self.literal_before_result_copy(pc, end, register)
       || self.literal_before_copy_and_guard(pc, end, register)
+      || self.guarded_arithmetic_reads_initializer(pc, end, register)
       || self.arithmetic_reassigns_below_literal(pc, end, register)
   }
 

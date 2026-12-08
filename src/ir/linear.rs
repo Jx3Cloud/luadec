@@ -272,6 +272,22 @@ impl Lift<'_> {
         if dst == a && constant < 256
           && matches!(self.f.constants.get(constant), Some(Constant::Number(_))))
       && !self.enters_span_after_start(pc - 1, pc);
+    let guard_result = a + 1;
+    let initialized_before_guard = self.optimization == OptimizationLevel::Roundtrip
+      && ((b == a && c == guard_result) || (c == a && b == guard_result))
+      && matches!(pc.checked_sub(3).and_then(|at| self.ins(at)),
+        Some((26, tested, _, 1, _)) if tested == guard_result)
+      && (pc.saturating_sub(super::guards::MAX_GUARD_SETUP)..pc)
+        .rev()
+        .find(|&at| matches!(self.ins(at), Some((1, into, ..)) if into == a))
+        .is_some_and(|at| self.guarded_arithmetic_reads_initializer(at, pc + 1, a));
+    // The next literal is live and its guard allocates above it.
+    // The preceding result therefore still occupies its own slot.
+    let held_guard_result = initialized_before_guard
+      && matches!(self.ins(pc + 1), Some((1, into, ..)) if into == guard_result + 1)
+      && matches!(self.ins(pc + 2), Some((4..=6, into, ..)) if into == guard_result + 2)
+      && self.live_at(pc + 2).contains(guard_result + 1)
+      && !self.has_external_entry(pc, pc + 3);
     // A computation in a higher temporary can assign back to a local
     // before a second expression reads it into a lower destination.
     let reassigned = if self.optimization == OptimizationLevel::Roundtrip && pc >= start + 2 {
@@ -283,7 +299,11 @@ impl Lift<'_> {
     };
     let binding = AnalyzeArithmeticOperandBinding { start, pc, end };
     let operand = |slot| {
-      if ((initializes_result || matches!(layout, Some(FieldArithmetic::ResultLocal))) && slot == a)
+      if ((initializes_result
+        || initialized_before_guard
+        || matches!(layout, Some(FieldArithmetic::ResultLocal)))
+        && slot == a)
+        || held_guard_result && slot == guard_result
         || reassigned == Some(slot)
         || binding.analyze((self, a, slot))
       {
