@@ -240,7 +240,13 @@ fn edge_copy_runs_before_the_taken_arm_and_keeps_exact_lua_values() -> Result<()
     fallback.body = None;
     fallback.children[0].body = None;
     let mut output = Vec::new();
-    write_node(chunk.layout, &fallback, &mut output, None)?;
+    write_node(
+      chunk.layout,
+      &fallback,
+      &mut output,
+      OptimizationLevel::Roundtrip,
+      None,
+    )?;
     let reconstructed: Function = lua.load(&output).eval()?;
     let actual: String = execute.call(reconstructed)?;
     assert_eq!(actual, expected, "fallback with sense {sense}");

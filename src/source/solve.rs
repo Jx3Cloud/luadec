@@ -122,6 +122,7 @@ fn render_selection(
     layout,
     root,
     &mut source,
+    OptimizationLevel::Roundtrip,
     Some(RenderSelection {
       sites: selected,
       iteration_scopes,

@@ -1263,6 +1263,84 @@ fn keeps_comparison_locals_below_allocations_inside_the_branch() -> Result<()> {
 }
 
 #[test]
+fn preserves_assignments_to_locals_before_a_test_or_return() -> Result<()> {
+  let sample = r#"
+    function IsAvailable(find, key)
+      local available = false
+      local entry = find(key)
+      if not entry then
+        available = true
+        return available
+      end
+      if entry.ready then
+        available = true
+      end
+      return available
+    end
+
+    function IsEditable(load)
+      local editable = false
+      local document = load()
+      if not document then
+        return
+      end
+      editable = document.stage == "draft" or document.stage == "review"
+      return editable
+    end
+
+    function Classify(read, limits, row)
+      local category = 0
+      local low = limits.low
+      local current = row.value
+      local high = limits.high
+      if not current then
+        return
+      end
+      current = read(row).value
+      if current <= low then
+        category = 1
+      elseif low <= high then
+        category = 2
+      else
+        category = 3
+      end
+      return category
+    end
+  "#;
+  let exercise = r#"
+    local entries = { empty = {}, ready = {ready = true} }
+    local function find(key) return entries[key], "unused result" end
+    assert(IsAvailable(find, "missing") == true)
+    assert(IsAvailable(find, "empty") == false)
+    assert(IsAvailable(find, "ready") == true)
+    assert(select('#', IsEditable(function() end)) == 0)
+    for _, stage in ipairs({"draft", "review", "closed"}) do
+      local reads = 0
+      local document = setmetatable({}, {__index = function(_, key)
+        assert(key == "stage")
+        reads = reads + 1
+        return stage
+      end})
+      assert(IsEditable(function() return document end) == (stage ~= "closed"))
+      assert(reads == (stage == "draft" and 1 or 2))
+    end
+    local row = { value = 5 }
+    local function read(actual)
+      assert(actual == row)
+      return {value = 4}, "unused result"
+    end
+    assert(Classify(read, {low = 5, high = 10}, row) == 1)
+    assert(Classify(read, {low = 3, high = 10}, row) == 2)
+    assert(Classify(read, {low = 3, high = 2}, row) == 3)
+    row.value = nil
+    assert(select('#', Classify(read, {low = 5, high = 10}, row)) == 0)
+    return "checked"
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
 fn keeps_arithmetic_operands_together_across_a_new_capture() -> Result<()> {
   let sample = r#"
     local output = {}

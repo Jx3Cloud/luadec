@@ -30,6 +30,7 @@ pub(crate) use sites::{RenderSelection, RenderSite};
 
 struct Render<'a> {
   layout: Layout,
+  optimization: OptimizationLevel,
   encoding: TextEncoding,
   out: String,
   helpers: bool,
@@ -1833,11 +1834,17 @@ impl Render<'_> {
         return Ok(());
       }
       Stmt::Return { values, .. } => {
+        let frame = s.register_frame();
+        if self.optimization == OptimizationLevel::Roundtrip {
+          if let Some(plan) = value::assigned_boolean(stmt, n, &frame) {
+            return self.write_return_plan(plan, n, s, id, d);
+          }
+        }
         if self.choices.is_some() {
           if let Some(plan) = (value::PlanReturn {
             statement: stmt,
             node: n,
-            frame: &s.register_frame(),
+            frame: &frame,
           })
           .plan(|choice| self.choose(stmt, choice).is_some())
           {
@@ -2247,17 +2254,19 @@ fn prefix(e: &Expr, s: String) -> String {
 }
 pub fn write_chunk(c: &Chunk, out: &mut impl Write, optimization: OptimizationLevel) -> Result<()> {
   let root = Node::lift(&c.main, optimization);
-  write_node(c.layout, &root, out, None).map(|_| ())
+  write_node(c.layout, &root, out, optimization, None).map(|_| ())
 }
 
 pub(super) fn write_node(
   layout: Layout,
   root: &Node,
   out: &mut impl Write,
+  optimization: OptimizationLevel,
   selected: Option<RenderSelection<'_>>,
 ) -> Result<Vec<RenderSite>> {
   let mut r = Render {
     layout,
+    optimization,
     encoding: TextEncoding::infer(root.f),
     out: String::new(),
     helpers: false,

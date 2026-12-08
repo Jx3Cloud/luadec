@@ -570,6 +570,12 @@ fn keeps_result_slot(
     };
   // Reuse a local already returned by the preceding guard.
   let returns_slot = |stmt: &Stmt| matches!(stmt, Stmt::Return { values: v, .. } if matches!(v.as_slice(), [Reg(dst)] if dst == r));
+  // A return reads the existing binding after the write. Inlining a
+  // literal would allocate its result above the inherited locals.
+  let returns_outer_assignment = keep_unused_initializers
+    && returns_slot(next)
+    && (settings.branch_inputs | loop_outer_slots).contains(*r)
+    && matches!(value, K(_) | Bool(_) | Nil);
   let returned_early = returns_slot(next)
     && matches!(remaining.last(), Some(Stmt::If(_, yes, no))
       if [yes, no].into_iter().any(|arm| matches!(arm.as_slice(), [stmt] if returns_slot(stmt))));
@@ -612,6 +618,7 @@ fn keeps_result_slot(
       _ => false,
     };
   assigns_call_result
+    || returns_outer_assignment
     || returned_early
     || returns_reassigned_local
     || overwrites_call_result

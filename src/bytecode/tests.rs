@@ -246,7 +246,13 @@ fn structured_and_fallback_sources_execute_the_same_block_operations() -> Result
   let mut root = Node::lift(&chunk.main, OptimizationLevel::Roundtrip);
   assert!(root.body.is_some());
   let mut structured = Vec::new();
-  crate::render::write_node(chunk.layout, &root, &mut structured, None)?;
+  crate::render::write_node(
+    chunk.layout,
+    &root,
+    &mut structured,
+    OptimizationLevel::Roundtrip,
+    None,
+  )?;
 
   fn use_blocks(node: &mut Node<'_>) {
     node.body = None;
@@ -254,7 +260,13 @@ fn structured_and_fallback_sources_execute_the_same_block_operations() -> Result
   }
   use_blocks(&mut root);
   let mut fallback = Vec::new();
-  crate::render::write_node(chunk.layout, &root, &mut fallback, None)?;
+  crate::render::write_node(
+    chunk.layout,
+    &root,
+    &mut fallback,
+    OptimizationLevel::Roundtrip,
+    None,
+  )?;
 
   for source in [sample.as_slice(), &structured, &fallback] {
     let lua = Lua::new();

@@ -198,6 +198,34 @@ fn boolean_call_argument(call: &Expr, code: &[u32]) -> Option<Expr> {
   })
 }
 
+pub(super) fn assigned_boolean<'stmt>(
+  statement: &'stmt Stmt,
+  node: &Node,
+  frame: &RegisterFrame,
+) -> Option<ReturnPlan<'stmt>> {
+  let Stmt::Return {
+    base: Some(target),
+    values,
+  } = statement
+  else {
+    return None;
+  };
+  let [value @ Expr::Binary(..)] = values.as_slice() else {
+    return None;
+  };
+  // Lua wrote the boolean into an existing local before returning it.
+  // Returning the expression directly would allocate above that local.
+  (frame.locals.contains(*target)
+    && !(node.captured | frame.cells).contains(*target)
+    && value.is_boolean()
+    && return_local_write(&node.f.code, *target, value))
+  .then_some(ReturnPlan::Local {
+    target: *target,
+    value,
+    declare: false,
+  })
+}
+
 fn return_local_write(code: &[u32], dst: usize, value: &Expr) -> bool {
   if matches!(value, Expr::Binary(..)) && value.is_boolean() {
     return code.windows(3).any(|words| {

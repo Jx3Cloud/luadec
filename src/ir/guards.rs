@@ -14,9 +14,9 @@ use crate::structure::short_circuit::{GuardReducer, ShortCircuit, MAX_GUARD_TERM
 
 pub(super) const MAX_GUARD_SETUP: usize = 32;
 
-struct AnalyzeTestedCallLocal;
+struct AnalyzeTestedAssignment;
 
-impl Analyze<(&Lift<'_>, usize)> for AnalyzeTestedCallLocal {
+impl Analyze<(&Lift<'_>, usize)> for AnalyzeTestedAssignment {
   type Facts = Option<usize>;
 
   fn analyze(&self, (lift, test): (&Lift<'_>, usize)) -> Self::Facts {
@@ -30,15 +30,31 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeTestedCallLocal {
       if instruction.exit != Exit::Next || !inputs.contains(destination) {
         break;
       }
-      if let RegisterValue::Copy(source) = value {
-        if destination < source && tested.contains(destination) {
-          if let Some(call) = call_producing_guard_result(lift, pc, source) {
-            // A join at the test can read the same local on either path.
-            // Only the contiguous result writes need a single entry.
-            if !lift.has_external_entry(call, test) {
-              return Some(destination);
-            }
+      if tested.contains(destination) {
+        let producer = match value {
+          RegisterValue::Copy(source) if destination < source => {
+            call_producing_guard_result(lift, pc, source)
           }
+          RegisterValue::Field { table, key }
+            if destination < table
+              && !matches!(key, Operand::Register(key) if key > destination) =>
+          {
+            // The call's receiver is temporary. The lookup writes
+            // directly to the lower local tested by the condition.
+            pc.checked_sub(1).filter(|&call| {
+              lift.graph.lift(call).is_ok_and(|instruction| {
+                instruction.end == pc
+                  && matches!(instruction.operation,
+                    Operation::Call { callee, results: Arity::Fixed(1), .. } if callee == table)
+              })
+            })
+          }
+          _ => None,
+        };
+        // A join at the test can read the same local on either path.
+        // Only the contiguous result writes need a single entry.
+        if producer.is_some_and(|start| !lift.has_external_entry(start, test)) {
+          return Some(destination);
         }
       }
       // The other comparison operand can be prepared after the assignment.
@@ -870,7 +886,7 @@ impl Lift<'_> {
     // TESTSET already accounts for the short-circuit copy.
     let assigned = (self.optimization == OptimizationLevel::Roundtrip
       && matches!(instruction.operation, Operation::Test(_)))
-    .then(|| AnalyzeTestedCallLocal.analyze((self, pc)))
+    .then(|| AnalyzeTestedAssignment.analyze((self, pc)))
     .flatten();
     let register = |register| {
       if Some(register) == assigned
