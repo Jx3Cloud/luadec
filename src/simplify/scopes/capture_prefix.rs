@@ -58,6 +58,7 @@ impl Transform<&mut Vec<Stmt>> for FoldPrivateCaptureSetup<'_> {
   fn apply(&self, arm: &mut Vec<Stmt>) {
     let Some((end, needed)) = (AnalyzePrivateCaptureSetup {
       captured: self.captured,
+      allow_branches: self.optimization == OptimizationLevel::Roundtrip,
     })
     .analyze(arm.as_slice()) else {
       return;
@@ -76,6 +77,7 @@ impl Transform<&mut Vec<Stmt>> for FoldPrivateCaptureSetup<'_> {
 
 struct AnalyzePrivateCaptureSetup {
   captured: Registers,
+  allow_branches: bool,
 }
 
 impl Analyze<&[Stmt]> for AnalyzePrivateCaptureSetup {
@@ -93,7 +95,11 @@ impl Analyze<&[Stmt]> for AnalyzePrivateCaptureSetup {
           )
         });
       }
-      if !matches!(statement, Stmt::Set(..) | Stmt::Call { .. }) {
+      if !matches!(statement, Stmt::Set(..) | Stmt::Call { .. })
+        && !(self.allow_branches
+          && opened == Registers::EMPTY
+          && matches!(statement, Stmt::If(..) | Stmt::ElseIf(..)))
+      {
         break;
       }
     }

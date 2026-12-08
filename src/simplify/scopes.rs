@@ -5,8 +5,8 @@ mod declaration_setup;
 
 use super::allocation::{choice_tests_register, operand_frame_base};
 use super::{
-  before, block, captures, expression_captures, fold_captured_calls, live_in, new_captures,
-  simplify, Simplification,
+  before, block, captures, captures_reusing_branch_slots, expression_captures, fold_captured_calls,
+  live_in, new_captures, simplify, Simplification,
 };
 use crate::func::Constant;
 use crate::ir::{CloseKind, Expr, IterationCaptures, LocalScopeEnd, Stmt};
@@ -205,6 +205,7 @@ fn scope_terminal_arm(
     incoming,
     captured,
     ends_function,
+    optimization,
   }
   .plan(arm);
   plan.apply(arm)
@@ -252,6 +253,7 @@ struct PlanTerminalBindings {
   incoming: Live,
   captured: Live,
   ends_function: bool,
+  optimization: OptimizationLevel,
 }
 
 struct TerminalBindings {
@@ -264,6 +266,11 @@ impl Plan<&[Stmt]> for PlanTerminalBindings {
 
   fn plan(&self, arm: &[Stmt]) -> Self::Output {
     let mut seen = self.incoming | before(arm, Live::EMPTY, Live::ALL);
+    let reused = if self.optimization == OptimizationLevel::Roundtrip {
+      captures_reusing_branch_slots(arm, seen, self.captured)
+    } else {
+      Live::EMPTY
+    };
     let initializers: Vec<_> = arm
       .iter()
       .enumerate()
@@ -271,7 +278,15 @@ impl Plan<&[Stmt]> for PlanTerminalBindings {
         let fresh = stmt
           .local_initializer()
           .filter(|slots| *slots & seen == Live::EMPTY && *slots & self.captured != Live::EMPTY);
-        seen |= stmt.free_registers();
+        seen |= match stmt {
+          Stmt::If(..)
+          | Stmt::ElseIf(..)
+          | Stmt::For(..)
+          | Stmt::Each(..)
+          | Stmt::While(..)
+          | Stmt::Repeat(..) => stmt.free_registers() & !reused,
+          _ => stmt.free_registers(),
+        };
         fresh.map(|slots| (index, slots))
       })
       .collect();

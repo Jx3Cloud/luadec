@@ -27211,6 +27211,33 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn scopes_a_capture_after_reusing_temporary_slots_in_branch_arms() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local factory = Factory
+      function LoadPanel(mode)
+        if mode == 0 then
+          local handle = CurrentPanel()
+          Notice(handle)
+          local value = handle.lookup()
+          Save(value)
+        else
+          local title = factory.title
+          if mode == 1 then
+            title = CreateTitle('day')
+          else
+            title = CreateTitle('night')
+          end
+          local result = factory.prepare()
+          title = title .. Smile(title, result)
+          Stage({ title = title, paint = function() return result end })
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_a_returning_guard_local_before_iterator_initializers() -> Result<()> {
   check_executable_roundtrip(
     r#"
