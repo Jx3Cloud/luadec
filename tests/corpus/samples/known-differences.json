@@ -580,7 +580,6 @@
       "neo-tree.nvim/lua/neo-tree/setup/init.lua",
       "neo-tree.nvim/lua/neo-tree/trash/freedesktop.lua",
       "nvim-cmp/lua/cmp/utils/str.lua",
-      "nvim-ufo/lua/ufo/model/buffer.lua",
       "snacks.nvim/lua/snacks/image/inline.lua",
       "snacks.nvim/lua/snacks/picker/source/lsp/config.lua",
       "snacks.nvim/lua/snacks/terminal.lua",

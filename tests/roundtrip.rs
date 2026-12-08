@@ -10067,7 +10067,7 @@ fn solves_materialized_lookups_and_explicit_value_branches() -> Result<()> {
 }
 
 #[test]
-fn solves_guard_locals_across_writes_later_arms_and_returns() -> Result<()> {
+fn roundtrips_guard_locals_in_a_foreign_layout() -> Result<()> {
   let sample = r#"
     local flags = {fail = 1, found = 2, missing = 3}
     function NoCallInArm(provider, item)
@@ -10148,13 +10148,15 @@ fn solves_guard_locals_across_writes_later_arms_and_returns() -> Result<()> {
     ..chunk.layout
   };
   let input = Chunk::decode(&chunk.encode(foreign)?)?;
-  let solved = solve_roundtrip(&input, |source| {
-    Chunk::decode(&lua.load(source).into_function()?.dump(true))
-  })?;
-  let source = String::from_utf8(solved.source)?;
-  assert!(solved.solved, "{source}");
-  compare_executable(&input.main, &solved.compiled.main, &source);
-  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+  let mut source = Vec::new();
+  reconstruct(&input, &mut source)?;
+  let rebuilt = Chunk::decode(&lua.load(&source).into_function()?.dump(true))?;
+  compare_executable(
+    &input.main,
+    &rebuilt.main,
+    &String::from_utf8_lossy(&source),
+  );
+  assert_eq!(run(&original, exercise)?, run(&source, exercise)?);
   Ok(())
 }
 
@@ -27208,6 +27210,32 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
     &[],
   )?;
   check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_a_guard_local_below_the_next_arithmetic_comparison() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Fit(screen, shape)
+        local x, y = shape.x, shape.y
+        local dx, dy = shape.width, shape.height
+        local width, height = screen:Size()
+        local left, top
+        local edge = x + dx + width
+        if width < edge then
+          left = x - width
+        else
+          left = x + dx
+        end
+        if height < y + dy + height then
+          top = height - dy
+        else
+          top = y + dy
+        end
+        screen:Place(left, top)
+      end
+    "#,
+  )
 }
 
 #[test]

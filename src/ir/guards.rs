@@ -735,6 +735,8 @@ impl Lift<'_> {
     let (first, base, last, ..) = self.ins(start)?;
     self.graph.value_destination(start)?;
     let roundtrip = self.optimization == OptimizationLevel::Roundtrip;
+    let computes_value =
+      matches!(first, 12..=21) && !self.graph.at(start)?.flow.reads.contains(base);
     let mut constructor_slots = Registers::EMPTY;
     let mut prepared = if staged_stores && first == 3 {
       range(base, last + 1)
@@ -755,9 +757,11 @@ impl Lift<'_> {
       let ready = |operand| operand < base || operand >= 256 || prepared.contains(operand);
       let uses_base = (count == base && ready(other)) || (other == base && ready(count));
       let nested_comparison = roundtrip && matches!(op, 23..=25) && uses_base;
-      // A captured table can start the next test above an existing guard local.
-      let tested = (matches!(first, 5 | 6) || roundtrip && first == 4)
-        && (op == 26 && dest == base || nested_comparison)
+      // A value loaded for a test, or arithmetic prepared for a comparison,
+      // can start above the local used by an earlier guard.
+      let loaded_value = matches!(first, 5 | 6) || roundtrip && first == 4;
+      let tested = (loaded_value && op == 26 && dest == base
+        || nested_comparison && (loaded_value || computes_value))
         && matches!(self.ins(pc + 1), Some((22, ..)));
       let indexed_store = roundtrip && op == 9 && dest < base && uses_base;
       // TESTSET can pass the prepared operand directly to a lower local.
