@@ -1,7 +1,7 @@
 //! Reconstruct table constructors from staged register and field writes.
 
 use super::assignments::assignment_constants_in_order;
-use super::{captures, reads, simplify, Simplification};
+use super::{captures, new_captures, reads, simplify, Simplification};
 use crate::bytecode::FIELDS_PER_SETLIST;
 use crate::func::Constant;
 use crate::ir::{Expr, Stmt};
@@ -106,13 +106,14 @@ fn append_record(table: &mut Expr, store: &mut Stmt) {
 
 pub(super) fn fold_adjacent_fields(
   body: &mut Vec<Stmt>,
-  captured: Live,
+  mut captured: Live,
   constants: &[Constant],
 ) -> bool {
   let mut merged = Vec::with_capacity(body.len());
   let mut list_length = None;
   let mut changed = false;
   for mut stmt in body.drain(..) {
+    captured |= new_captures(&stmt);
     if let Some(Stmt::Set(lhs, values)) = merged.last_mut() {
       if let ([Reg(owner)], [table]) = (lhs.as_slice(), values.as_mut_slice()) {
         if !captured.contains(*owner) {

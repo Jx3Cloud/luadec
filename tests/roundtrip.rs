@@ -25885,6 +25885,34 @@ fn retains_a_field_fallback_staged_before_a_branch_copy() -> Result<()> {
 }
 
 #[test]
+fn rejoins_large_record_fields_before_a_later_capture_reuses_the_slot() -> Result<()> {
+  use std::fmt::Write;
+
+  let mut sample = String::from("Decorators = {}\nOptions = {\n");
+  for index in 0..2400 {
+    writeln!(
+      sample,
+      "[{}] = {{ first = {}, second = 0, enabled = true }},",
+      index + 1500,
+      (index + 13) % 7
+    )?;
+  }
+  sample.push_str(
+    r#"}
+      local state = nil
+      local pending = nil
+      local retries = 0
+      function NextUpdate(value)
+        state, pending = pending, value
+        retries = retries + 1
+        return state, retries
+      end
+    "#,
+  );
+  check_executable_roundtrip(&sample)
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

@@ -155,7 +155,7 @@ pub fn block(
     // Once the nested values have been simplified, adjacent writes can
     // finish the outer constructor across the original window boundaries.
     let captured = captures(body) | cells;
-    constructors::fold_adjacent_fields(body, captured, constants);
+    let merged = constructors::fold_adjacent_fields(body, cells, constants);
     if captured == Live::EMPTY {
       // Coalescing fields can shrink a long block enough for one window.
       // Let the same rewrites see setup and consumers that were split apart.
@@ -166,6 +166,11 @@ pub fn block(
         rewrite::block(body, Live::EMPTY, Live::EMPTY, captured, &settings);
       }
       constructors::fold_exported_table(body);
+    } else if merged && body.len() <= windows::OPTIMIZATION_WINDOW {
+      // A later closure can capture the slot after a table has been
+      // exported. Rebuild the capture windows for the shorter block.
+      let plan = windows::AnalyzeCaptureWindows.analyze((body.as_slice(), &settings));
+      windows::SimplifyCaptureWindows.apply((plan, body, &settings));
     }
   }
   scopes::prune_unused_closes(body, cells);
