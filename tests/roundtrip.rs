@@ -25621,6 +25621,23 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn keeps_field_receiver_setup_with_the_closure_store() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Install(self, input)
+        local function ready() return input end
+        self.first.Out = function() return ready end
+        self.second.Out = function() return ready end
+        self.first.Clear = function() end
+        self.second.Clear = function() end
+        local owner = self
+        function Expose() return owner end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn wide_field_keys_stay_temporary_when_the_closure_captures_the_receiver() -> Result<()> {
   let constants = (0..275)
     .map(|index| format!("\"unused_{index}\""))

@@ -85,8 +85,13 @@ fn loaded_field_closure_start(
   let (Reg(slot), value) = single_store(&body[start])? else {
     return None;
   };
+  let field_receiver = matches!(value, Field(table, key)
+    if matches!(table.as_ref(), Reg(table) | RetainedLocal(table) if table < receiver)
+      && matches!(key.as_ref(), K(index) if *index < 256));
   if slot != receiver
-    || !(matches!(value, Global(_)) || try_register_lifetimes && matches!(value, Up(_)))
+    || !(matches!(value, Global(_))
+      || field_receiver
+      || try_register_lifetimes && matches!(value, Up(_)))
   {
     return None;
   }

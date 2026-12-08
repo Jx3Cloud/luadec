@@ -194,7 +194,6 @@
       "apisix/apisix/plugins/proxy-rewrite.lua",
       "apisix/apisix/utils/router.lua",
       "avante.nvim/lua/avante/providers/bedrock.lua",
-      "avante.nvim/lua/avante/utils/root.lua",
       "blink.cmp/plugin/blink-cmp.lua",
       "date/date.lua",
       "gitsigns.nvim/lua/gitsigns/async.lua",
@@ -231,7 +230,6 @@
       "lua-resty-openssl/lib/resty/openssl/auxiliary/compat.lua",
       "lua-resty-openssl/lib/resty/openssl/auxiliary/nginx_c.lua",
       "lua-resty-session/lib/resty/session/file.lua",
-      "luacheck/format.lua",
       "luacov/src/luacov/reporter/html.lua",
       "luaposix/lib/posix/_strict.lua",
       "luarocks/src/luarocks/admin/cache.lua",
@@ -301,9 +299,7 @@
       "pgmoon/pgmoon/bit.lua",
       "pgmoon/pgmoon/cqueues.lua",
       "pgmoon/pgmoon/crypto.lua",
-      "plenary.nvim/lua/plenary/bit.lua",
       "plenary.nvim/lua/plenary/strings.lua",
-      "trouble.nvim/lua/trouble/sources/lsp.lua",
       "vusted/lua/vusted/helper.lua"
     ]
   },
@@ -319,7 +315,6 @@
       "kong/kong/router/fields.lua",
       "kong/kong/tools/rand.lua",
       "kong/kong/tools/table.lua",
-      "kulala.nvim/lua/kulala/test_helper/assert.lua",
       "lapis/lapis/db/pagination.lua",
       "lapis/lapis/util/functions.lua",
       "lapis/lapis/util/utf8.lua",
@@ -327,7 +322,6 @@
       "lua-resty-openssl/lib/resty/openssl/auxiliary/nginx_legacy.lua",
       "lua_cliargs/src/cliargs/core.lua",
       "nvim-cmp/lua/cmp/utils/char.lua",
-      "nvim-lspconfig/lua/lspconfig/util.lua",
       "orgmode/lua/orgmode/colors/colors.lua",
       "penlight/xml.lua"
     ]
@@ -582,7 +576,6 @@
       "nvim-cmp/lua/cmp/utils/str.lua",
       "snacks.nvim/lua/snacks/image/inline.lua",
       "snacks.nvim/lua/snacks/picker/source/lsp/config.lua",
-      "snacks.nvim/lua/snacks/terminal.lua",
       "trouble.nvim/lua/trouble/spec.lua",
       "trouble.nvim/lua/trouble/view/text.lua",
       "which-key.nvim/lua/which-key/icons.lua"
