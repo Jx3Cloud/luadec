@@ -347,7 +347,8 @@ impl<'code> Transform<(GroupInput<'_, 'code>, StatementEdit<'code>)> for Publish
     state.origins.finish_instruction(
       next,
       state.body.len(),
-      raw_assignment,
+      raw_assignment
+        || lift.tracks_assignment_operands() && matches!(operation, Operation::List(_)),
       raw_setup || matches!(operation, Operation::List(_)),
     );
     if returns {

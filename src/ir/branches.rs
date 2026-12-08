@@ -386,6 +386,11 @@ impl Lift<'_> {
         return Some(BranchStep::plain(join, chain));
       }
     }
+    let budget = self.graph_budget;
+    if let Some((join, value)) = self.guarded_nil_value(first, end, depth) {
+      return Some(BranchStep::value(join, value));
+    }
+    self.graph_budget = budget;
     let value_end = self
       .plain_jump_target(first + 1)
       .filter(|&target| {

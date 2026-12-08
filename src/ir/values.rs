@@ -119,6 +119,50 @@ impl Lift<'_> {
     (join <= end).then_some((reg, value != 0, join, pc == start && skip == 0))
   }
 
+  pub(super) fn guarded_nil_value(
+    &mut self,
+    first: usize,
+    end: usize,
+    depth: usize,
+  ) -> Option<(usize, Stmt)> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (26, tested, ..) = self.ins(first)? else {
+      return None;
+    };
+    let fallback = self.plain_jump_target(first + 1)?;
+    let (3, dst, last, ..) = self.ins(fallback)? else {
+      return None;
+    };
+    let join = fallback + 1;
+    let tail = fallback.checked_sub(2)?;
+    let start = first + 2;
+    // Both false edges select the same nil. The truthy edge carries
+    // the prepared value into the test that consumes the result.
+    if tested >= dst
+      || dst != last
+      || tail <= start
+      || join >= end
+      || !matches!(self.ins(tail), Some((26, register, _, 1, _)) if register == dst)
+      || self.plain_jump_target(tail + 1) != Some(join)
+      || !matches!(self.ins(join), Some((26, register, ..)) if register == dst)
+      || !matches!(self.ins(start), Some((4..=6, into, ..)) if into == dst)
+      || self.has_external_entry(first, join)
+    {
+      return None;
+    }
+    let (value, written) = self.inline_operand(start, tail, Expr::Reg(dst), depth)?;
+    if written & self.captured_at(start) != Registers::EMPTY
+      || (written & !slot(dst)) & self.live_at(join) != Registers::EMPTY
+    {
+      return None;
+    }
+    let guard = self.predicate_with_base(first, dst)?;
+    let value = binary("or", binary("and", guard, value), Expr::Nil);
+    Some((join, Stmt::Set(vec![Expr::Reg(dst)], vec![value])))
+  }
+
   pub(super) fn boolean_value(
     &self,
     first: usize,

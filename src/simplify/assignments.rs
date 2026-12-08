@@ -636,9 +636,12 @@ fn staged_assignment_values(
 pub(super) fn assignment_setup_start(body: &[Stmt], base: usize) -> usize {
   body
     .iter()
-    .rposition(|stmt| {
-      !matches!(stmt, Stmt::Set(to, _) if to.iter().all(|target|
-        matches!(target, Reg(reg) if *reg >= base)))
+    .rposition(|stmt| match stmt {
+      Stmt::Set(to, _) => !to
+        .iter()
+        .all(|target| matches!(target, Reg(reg) if *reg >= base)),
+      Stmt::List(table, ..) => *table < base,
+      _ => true,
     })
     .map_or(0, |index| index + 1)
 }
@@ -655,6 +658,7 @@ fn simplify_assignment_setup(
     .iter()
     .map(|stmt| match stmt {
       Stmt::Set(to, from) => Stmt::Set(to.clone(), from.clone()),
+      Stmt::List(table, offset, values) => Stmt::List(*table, *offset, values.clone()),
       _ => unreachable!(),
     })
     .collect();
@@ -675,10 +679,12 @@ fn simplify_assignment_setup(
 
 fn assignment_setup_writes(setup: &[Stmt]) -> Live {
   setup.iter().fold(Live::EMPTY, |slots, stmt| {
-    let Stmt::Set(to, _) = stmt else {
-      unreachable!();
-    };
-    slots | reads(to)
+    slots
+      | match stmt {
+        Stmt::Set(to, _) => reads(to),
+        Stmt::List(table, ..) => bit(*table),
+        _ => unreachable!(),
+      }
   })
 }
 
@@ -842,6 +848,7 @@ pub(crate) fn parallel_assignment(
       matches!(stmt, Stmt::Set(_, values)
       if reads(values) & scratch != Live::EMPTY
         || matches!(values.as_slice(), [Call(..) | Method(..)]))
+        || matches!(stmt, Stmt::List(..))
     }) {
       return None;
     }

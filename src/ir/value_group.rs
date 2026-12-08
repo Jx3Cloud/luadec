@@ -104,7 +104,12 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
     let stored_test = matches!(lift.ins(join), Some((26, test, ..)) if test == dst);
     let operand = join == end && operand_results.contains(dst)
       || AnalyzeValueRegion::new(&lift.graph, lift.blocks.as_ref())
-        .is_fixed_argument(join, end, dst);
+        .is_fixed_argument(join, end, dst)
+      || join < end
+        && lift.optimization == OptimizationLevel::Roundtrip
+        && matches!(lift.ins(join), Some((6, into, table, key, _))
+          if into < dst && table < dst && key == dst)
+        && !(lift.live_at(join + 1) | lift.captured_at(join)).contains(dst);
     let single_test_in_place = matches!(
       region.terms.as_slice(),
       [ValueTerm {

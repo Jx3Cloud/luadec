@@ -489,6 +489,18 @@ impl Lift<'_> {
     }
   }
   fn guarded_assignment_reuse_base(&self, pc: usize, end: usize) -> Option<usize> {
+    if let Some(test) = self.test_set_for_lift(pc) {
+      let base = test.copy.destination;
+      let join = self.plain_jump_target(pc + 1)?;
+      // A new short-circuit field value can reuse the preceding
+      // assignment's slots while testing an older binding.
+      return (join < end
+        && join > pc + 2
+        && test.copy.source < base
+        && matches!(self.ins(join), Some((9, table, key, value, _))
+          if table < base && (key < base || key >= 256) && value == base))
+      .then_some(base);
+    }
     let (op, tested, left, right, _) = self.ins(pc)?;
     if !matches!(op, 23..=26) || self.ins(pc + 1)?.0 != 22 {
       return None;

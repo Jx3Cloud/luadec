@@ -26524,6 +26524,48 @@ fn keeps_nil_groups_before_lower_updates_and_field_choices() -> Result<()> {
 }
 
 #[test]
+fn keeps_list_constructors_in_parallel_field_assignments() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Record(first, force, item)
+        local state = {}
+        state.Items, state.Label = {first}, 'ready'
+        state.Enabled = force or (item and item.Size < Default.Size or nil)
+        state.Comment = item.Note or ''
+        return state
+      end
+
+      function Update(context, first, item)
+        local state = Make('initial')
+        state.Caption, state.Items, state.Value = 'empty', {first}, item.Value
+        state.Visible, state.Tooltip = true, item.Tooltip
+        state.Color = 'blue'
+        for _, value in pairs(context) do
+          if value.Value == first then return state end
+        end
+        return state
+      end
+    "#,
+  )
+}
+
+#[test]
+fn recovers_a_guarded_lookup_with_a_nil_fallback() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local values = Values
+      function Choose(item, old)
+        local first = Check(item.First)
+        local okay = item.Kind == Kinds.Hidden
+        local value = not okay and values[Lookup(item.Name) or 'none'] or nil
+        local name = value and Lookup(value.Name) or 'none'
+        return first, value, name, old
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
