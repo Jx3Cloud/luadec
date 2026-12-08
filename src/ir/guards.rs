@@ -309,6 +309,7 @@ impl Lift<'_> {
           .or_else(|| self.disjunction_value_base(test, start, jump))
           .or_else(|| self.comparison_base_before_flag(test, start, jump))
           .or_else(|| self.comparison_base_before_choice(test, start, jump))
+          .or_else(|| self.comparison_base_before_loop_break(test, start, jump))
           .or_else(|| self.comparison_base_after_update(test, start, jump))
           .or_else(|| self.comparison_base_after_reset(test, start, jump))
           .or_else(|| self.branch_base_after_writes(test, start, jump))
@@ -684,6 +685,43 @@ impl Lift<'_> {
       })
       && self.prepared_value_base(update + 3, end) == Some(flag + 1))
     .then_some(flag)
+  }
+
+  fn comparison_base_before_loop_break(
+    &self,
+    test: usize,
+    start: usize,
+    join: usize,
+  ) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip || start + 1 != join {
+      return None;
+    }
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let tested = left.max(right);
+    if !matches!(self.ins(test.checked_sub(1)?), Some((1, slot, ..)) if slot == tested)
+      || !matches!(self.ins(test.checked_sub(3)?), Some((26, slot, ..)) if slot == tested)
+      || self.plain_jump_target(test - 2) != Some(test)
+    {
+      return None;
+    }
+    let exit = self.plain_jump_target(start)?;
+    let latch = exit.checked_sub(1)?;
+    if join >= latch || !matches!(self.ins(latch), Some((31, ..))) {
+      return None;
+    }
+    let (9, receiver, key, value, _) = self.ins(join)? else {
+      return None;
+    };
+    let lower = |operand| operand < tested || operand >= 256;
+    // The continuing edge stores only existing operands. Its next field
+    // lookup starts above the fallback local used by the comparison.
+    (receiver < tested
+      && lower(key)
+      && lower(value)
+      && self.prepared_value_base(join + 1, latch) == Some(tested + 1))
+    .then_some(tested + 1)
   }
 
   fn branch_base_after_writes(&self, test: usize, start: usize, end: usize) -> Option<usize> {

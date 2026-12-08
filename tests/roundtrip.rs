@@ -25621,6 +25621,48 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_comparison_fallback_local_across_a_conditional_break() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Scan(rows, start, limit, target)
+        local result = { last = 0, index = 0, moved = false }
+        if rows then
+          local first = rows[start] and rows[start].Level or 0
+          local stop = rows.Length or Default
+          for index = start + 1, stop do
+            if rows[index] then
+              local priority = rows[index].Level or 0
+              if limit < priority then break end
+              result.last = index
+              local feature = rows[index].Data
+              if feature then
+                if target < Score(feature.Left, feature.Top, feature.Width, feature.Height, feature.Scale, feature.Flags) then
+                  break
+                end
+              end
+              result.index = index
+            end
+          end
+          if result.index == 0 and start == Default and start + 1 <= result.last then
+            result.index = start + 1
+            result.moved = true
+          end
+          if start == stop and stop < Default and not result.moved then
+            if rows[start + 1] and (rows[start + 1].Level or 0) <= limit then
+              result.index = stop + 1
+              result.moved = true
+            end
+          end
+          local entry = rows[result.index]
+          if entry and entry.Data then Save(result, entry, first) end
+        end
+        return result
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_field_receiver_setup_with_the_closure_store() -> Result<()> {
   check_executable_roundtrip(
     r#"
