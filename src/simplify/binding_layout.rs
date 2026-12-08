@@ -74,6 +74,14 @@ pub(super) fn keeps_nil_group(
           (Some(Reg(first)), Some(Reg(last)), [Reg(dst)], [Field(receiver, _)])
             if dst == first && live.contains(*last)
               && matches!(receiver.as_ref(), Reg(table) | RetainedLocal(table) if table < first));
+      // A constant assignment can update the last declared local before
+      // the next call allocates its operands immediately above the group.
+      let updates_last_before_call = matches!(
+        (slots.last(), to.as_slice(), from.as_slice(), later.last()),
+        (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_)], Some((Stmt::Set(_, values), _)))
+          if last == dst && matches!(values.as_slice(), [Call(_, _, base) | Method(_, _, _, base)]
+            if *base == *last + 1)
+      );
       let reserves_next_slot = matches!((slots.last(), to.as_slice(), from.as_slice()),
           (Some(Reg(last)), [Reg(dst)], [K(_) | Bool(_) | RetainedInitializer(_) | Field(..) | Call(..) | Method(..)]) if *dst == *last + 1);
       let before_table = matches!((slots.last(), to.as_slice(), from.as_slice()),
@@ -104,6 +112,7 @@ pub(super) fn keeps_nil_group(
               if slots.iter().all(|slot| matches!(slot,
                 Reg(r) if after_branch.contains(*r) && !live.contains(*r)))));
       fills_first
+        || updates_last_before_call
         || returned_from_group
         || before_branch_results
         || (reserves_next_slot || before_table || before_stored_value || before_copies)

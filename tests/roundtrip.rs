@@ -8383,6 +8383,43 @@ fn retains_a_nil_group_before_an_adjacent_table() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_branch_nil_group_when_its_last_local_is_updated_before_a_call() -> Result<()> {
+  let sample = r#"
+    function ReadEntry(store, enabled)
+      if store.exists("entry") == 0 then
+        local entry, note, count
+        count = 0
+        local session = store.open("readonly")
+        if enabled then entry = store.value end
+        Observe(session, entry, note, count)
+      end
+    end
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(
+    sample,
+    r#"
+      local trace, status = {}, 0
+      local store = {
+        exists = function(key) trace[#trace + 1] = key; return status end,
+        open = function(mode) trace[#trace + 1] = mode; return 5 end,
+        value = "chosen",
+      }
+      function Observe(session, entry, note, count)
+        assert(session == 5 and note == nil and count == 0)
+        trace[#trace + 1] = tostring(entry)
+      end
+      ReadEntry(store, true)
+      ReadEntry(store, false)
+      status = 2
+      ReadEntry(store, true)
+      return table.concat(trace, ',')
+    "#,
+    &[],
+  )
+}
+
+#[test]
 fn retains_a_nil_group_before_scalar_assignments_to_each_local() -> Result<()> {
   let sample = r#"
     function ApplyEffect(option, targetID)
