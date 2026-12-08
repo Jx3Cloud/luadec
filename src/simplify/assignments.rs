@@ -780,7 +780,7 @@ pub(crate) fn retained_staged_stores(
 pub(crate) fn parallel_assignment(
   body: &[Stmt],
   first_temporary: usize,
-  at_entry: bool,
+  entry_parameters: Option<usize>,
   registers_at_end: impl FnOnce() -> (Live, Live),
   constants: &[Constant],
 ) -> Option<(usize, Stmt)> {
@@ -821,7 +821,7 @@ pub(crate) fn parallel_assignment(
     }
   }
   let scratch = range(first_temporary, base + staged_count);
-  let may_omit_initial_nil = at_entry && first_temporary == base;
+  let may_omit_initial_nil = entry_parameters.is_some() && first_temporary == base;
   let operands = |body: &[Stmt], last_staged_target: Option<&Expr>, last_value_reads: Live| {
     if let Some((start, values)) = staged_assignment_values(
       body,
@@ -873,7 +873,33 @@ pub(crate) fn parallel_assignment(
     (reads(&values) & scratch == Live::EMPTY).then_some((start, values))
   };
   let before_stores = &body[..body.len() - staged_count];
-  let staged = operands(before_stores, targets.last().copied(), Live::EMPTY);
+  let unchanged_parameter = Reg(0);
+  let staged = operands(before_stores, targets.last().copied(), Live::EMPTY).or_else(|| {
+    let parameters = entry_parameters?;
+    if parameters == 0
+      || first_temporary != base
+      || staged_count < 2
+      || !targets.iter().all(|target| matches!(target, Up(_)))
+    {
+      return None;
+    }
+    let (0, mut values) = staged_assignment_values(before_stores, base, staged_count, false, None)?
+    else {
+      return None;
+    };
+    if !values
+      .iter()
+      .all(|value| matches!(value, Reg(source) | RetainedLocal(source) if *source < parameters))
+    {
+      return None;
+    }
+    // A final parameter assigned to itself emits no store. It still
+    // makes Lua stage all the preceding values and intern their upvalues
+    // from left to right before storing them in reverse order.
+    targets.push(&unchanged_parameter);
+    values.push(unchanged_parameter.clone());
+    Some((0, values))
+  });
   let (producer, values) = if let Some((producer, mut values)) = staged {
     // The compiler stores the padded values from registers. Supplying
     // an explicit last nil could instead make the final SETTABLE use RK.

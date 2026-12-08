@@ -335,11 +335,12 @@ impl Plan<(&[Stmt], &StatementOrigins)> for PlanParallelAssignment<'_, '_> {
       next,
     } = *self;
     let incoming = usize::from(lift.f.signature[1]) + usize::from(lift.f.signature[2] & 4 != 0);
-    let at_entry = origins.starts_at_function_entry() && frame.base >= incoming;
+    let entry_parameters = (origins.starts_at_function_entry() && frame.base >= incoming)
+      .then_some(usize::from(lift.f.signature[1]));
     let (start, statement) = crate::simplify::parallel_assignment(
       body,
       frame.base,
-      at_entry,
+      entry_parameters,
       || (lift.live_at(next), lift.captured_at(pc)),
       &lift.f.constants,
     )?;

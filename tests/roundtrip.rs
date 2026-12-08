@@ -25809,6 +25809,24 @@ fn reserves_an_entry_nil_local_before_global_function_declarations() -> Result<(
 }
 
 #[test]
+fn preserves_upvalue_order_for_entry_assignments_with_a_self_copy() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local width, height, depth, cache
+      function Prepare(w, h, d, reserve, flags)
+        width, height, depth, reserve = w, h, d, reserve
+        cache = cache or {}
+        local timestamp = Time.Now()
+        local another, later
+        local id = NextId()
+        if Validate(id) then return end
+        Store(cache, timestamp, width, height, depth, flags)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
