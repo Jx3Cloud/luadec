@@ -19414,6 +19414,36 @@ fn preserves_an_explicit_empty_else_without_adding_one_to_other_branches() -> Re
 }
 
 #[test]
+fn preserves_jumps_from_empty_constant_else_if_arms() -> Result<()> {
+  let exercise = r#"
+    local trace, flag = {}, true
+    function Check() trace[#trace + 1] = "check"; return flag end
+    function Act() trace[#trace + 1] = "act" end
+    function Continue() trace[#trace + 1] = "continue" end
+    Run(true)
+    Run(false)
+    flag = false
+    Run(nil)
+    return table.concat(trace, ',')
+  "#;
+  for count in 0..=2 {
+    let empty_arms = "  elseif true then\n".repeat(count);
+    let sample = format!(
+      "function Run(ready)
+         if (ready or Check()) and ready then
+           Act()
+       {empty_arms}  else
+         end
+         Continue()
+       end"
+    );
+    check_executable_roundtrip(&sample)?;
+    check(&sample, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn preserves_call_result_assignments_to_existing_locals() -> Result<()> {
   let sample = r#"
     function Follow(flag, selectedId, sourceId)

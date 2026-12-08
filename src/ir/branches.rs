@@ -696,8 +696,15 @@ impl Transform<BranchInput<'_, '_>> for LiftBranchRegion {
       condition,
       retain_copy_source,
     } = input;
-    let then_arm = lift.region(region.then_arm.start, region.then_arm.end, depth, loop_exit)?;
+    let then_end = empty_else_jump_start(lift, &region).unwrap_or(region.then_arm.end);
+    let then_arm = lift.region(region.then_arm.start, then_end, depth, loop_exit)?;
     let mut else_arm = match region.else_arm {
+      Some(BranchElse::Lexical(_)) if then_end < region.then_arm.end => {
+        let arms = (then_end..region.then_arm.end)
+          .map(|_| (Expr::Bool(true), Vec::new()))
+          .collect();
+        vec![Stmt::ElseIf(arms, vec![Stmt::Empty])]
+      }
       Some(BranchElse::Lexical(arm)) if arm.is_empty() => vec![Stmt::Empty],
       Some(BranchElse::Lexical(arm)) => lift.else_region(arm.start, arm.end, depth, loop_exit)?,
       Some(BranchElse::Shared(arm)) => lift.region(arm.start, arm.end, depth, loop_exit)?,
@@ -711,6 +718,35 @@ impl Transform<BranchInput<'_, '_>> for LiftBranchRegion {
     }
     Some((Stmt::If(condition, then_arm, else_arm), region.continuation))
   }
+}
+
+fn empty_else_jump_start(lift: &Lift<'_>, region: &BranchRegion) -> Option<usize> {
+  let Some(BranchElse::Lexical(otherwise)) = &region.else_arm else {
+    return None;
+  };
+  let end = region.then_arm.end;
+  let join = region.continuation;
+  if lift.optimization != OptimizationLevel::Roundtrip
+    || region.on_jump_copy.is_some()
+    || !otherwise.is_empty()
+    || end + 1 != join
+    || lift.plain_jump_target(end) != Some(join)
+  {
+    return None;
+  }
+  // The compiler threads the failed test past empty constant arms but
+  // retains their unconditional jumps. Don't consume a jump paired with
+  // a test or an iterator, which still controls the preceding arm.
+  let first = (region.then_arm.start..end)
+    .rev()
+    .take_while(|&pc| {
+      lift.plain_jump_target(pc) == Some(join)
+        && !matches!(lift.ins(pc.saturating_sub(1)), Some((23..=27 | 33, ..)))
+    })
+    .last()?;
+  ((first == region.then_arm.start || !lift.cuts_loop(region.then_arm.start, first))
+    && !lift.has_external_entry(first, join))
+  .then_some(first)
 }
 
 fn copy_operand(copy: RegisterCopy, retain: bool) -> Expr {
