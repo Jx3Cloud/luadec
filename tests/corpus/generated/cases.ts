@@ -20,6 +20,26 @@ function* matrix<A, B, C>(
 }
 
 export function* generatedSamples(): Generator<GeneratedSample> {
+  yield {
+    path: "generated/guards/skipped-returns.lua",
+    source: `
+function Audit(item, active)
+  if item.mode ~= 0 and false then
+    Notify(item)
+    return
+  elseif item.weight > Limit and active and false then
+    Notify(item.weight)
+    return
+  elseif item.priority > Limit and active then
+    Notify(item.priority)
+  else
+    Finish()
+  end
+  Reset()
+end
+`.trimStart(),
+  };
+
   yield* matrix("guards", {
     truth: "value",
     inverted: "not value",

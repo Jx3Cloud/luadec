@@ -4,7 +4,7 @@ use super::lowering::{LowerRegion, LowerRetainedRange, RegionBounds, RegionInput
 use super::value_group::{
   AnalyzeTestSetBinding, LiftValueGroup, LiftedValueGroup, PlanValueGroup, ValueGroupInput,
 };
-use super::{binary, has_free_break, negate, retained_repeat_test_base, Expr, Lift, Stmt};
+use super::{binary, has_free_break, negate, retained_repeat_test_base, Expr, Lift, Stmt, UnaryOp};
 use crate::bytecode::{BlockInstruction, Comparison, Operation, RegisterCopy, Test, TestSet};
 use crate::func::Constant;
 use crate::pass::{Analyze, Plan, Transform};
@@ -198,13 +198,25 @@ impl Lift<'_> {
         loop_exit,
       })
     };
-    let Some(arm) = arm.filter(|arm| {
+    let Some(mut arm) = arm.filter(|arm| {
       // A lone loop exit can belong to a preceding guard.
       !arm.is_empty() && !matches!(arm.as_slice(), [Stmt::Break] if !body.is_empty())
     }) else {
       self.graph_budget = budget;
       return None;
     };
+    if !owns_prefix && prefix_condition.is_none() {
+      if let Some((test, else_arm, join)) = self.else_after_skipped_return(pc, after, bounds, &arm)
+      {
+        let Some(Stmt::If(_, yes, _)) = arm.pop() else {
+          unreachable!();
+        };
+        // Lua 5.1.2 threads the false term past its own branch. Keep
+        // the following predicate and common else join in the same if.
+        let never = Expr::Unary(UnaryOp::Not, Box::new(Expr::Bool(true)));
+        return Some((Stmt::If(binary("and", never, test), yes, else_arm), join));
+      }
+    }
     let (test, taken) = if let Some((at, outer, taken)) = split {
       *body = outer;
       offsets.retain(|&head, _| head <= at);
@@ -222,6 +234,47 @@ impl Lift<'_> {
       (literal.unwrap_or(Expr::Bool(true)), Vec::new())
     };
     Some((Stmt::If(test, taken, arm), after))
+  }
+
+  fn else_after_skipped_return(
+    &mut self,
+    jump: usize,
+    start: usize,
+    bounds: &RegionBounds,
+    arm: &[Stmt],
+  ) -> Option<(Expr, Vec<Stmt>, usize)> {
+    let [setup @ .., Stmt::If(test, yes, no)] = arm else {
+      return None;
+    };
+    let join = bounds.target(self.plain_jump_target(start.checked_sub(1)?)?);
+    if !no.is_empty()
+      || !matches!(yes.last(), Some(Stmt::Return { .. }))
+      || !(start + 1..=bounds.end).contains(&join)
+      || bounds.loop_exit == Some(join)
+      || self.cuts_loop(start, join)
+      || self.has_external_entry(start, join)
+    {
+      return None;
+    }
+    let budget = self.graph_budget;
+    let lifted = (|| {
+      let test = if setup.is_empty() {
+        test.clone()
+      } else {
+        let guard = self.next_guard_test(jump + 1, start - 1)?;
+        let (test, written) = self.inline_operand(jump + 1, guard, test.clone(), bounds.depth)?;
+        if !self.dead_on_edges(guard, written) {
+          return None;
+        }
+        test
+      };
+      let otherwise = self.else_region(start, join, bounds.depth + 1, bounds.loop_exit)?;
+      (!otherwise.is_empty()).then_some((test, otherwise, join))
+    })();
+    if lifted.is_none() {
+      self.graph_budget = budget;
+    }
+    lifted
   }
 
   pub(super) fn lift_conditional(
@@ -327,6 +380,9 @@ impl Lift<'_> {
     if jump < fall {
       return None;
     }
+    if let Some(branch) = self.lift_skipped_literal_guard(&test, bounds) {
+      return Some(branch);
+    }
 
     // Lua can intern a truthy literal after an equality test even when
     // both edges reach the same instruction.
@@ -402,6 +458,55 @@ impl Lift<'_> {
       depth: bounds.depth + 1,
       loop_exit: bounds.loop_exit,
       condition,
+      retain_copy_source: false,
+    });
+    if lifted.is_none() {
+      self.graph_budget = budget;
+    }
+    lifted.map(|(statement, join)| BranchStep::scoped(join, statement))
+  }
+
+  fn lift_skipped_literal_guard(
+    &mut self,
+    test: &LiftedTest,
+    bounds: &RegionBounds,
+  ) -> Option<BranchStep> {
+    let guard_end = test.fallthrough();
+    let body_start = guard_end + 1;
+    // Lua 5.1.2 emits both the guard's jump and the trailing false
+    // literal's jump. The original body follows the two skipped paths.
+    if self.optimization != OptimizationLevel::Roundtrip
+      || body_start >= test.jump
+      || self
+        .plain_jump_target(guard_end)
+        .map(|target| bounds.target(target))
+        != Some(test.jump)
+      || self.has_external_entry(test.first, body_start)
+      || self.has_external_entry(guard_end, test.jump)
+    {
+      return None;
+    }
+    let then_end = test.jump - 1;
+    let join = bounds.target(self.plain_jump_target(then_end)?);
+    if !matches!(self.ins(then_end.checked_sub(1)?), Some((30, ..)))
+      || !(test.jump + 1..=bounds.end).contains(&join)
+      || self.cuts_loop(body_start, join)
+      || self.has_external_entry(test.jump, join)
+    {
+      return None;
+    }
+    let budget = self.graph_budget;
+    let lifted = LiftBranchRegion.apply(BranchInput {
+      lift: self,
+      region: BranchRegion {
+        then_arm: body_start..then_end,
+        else_arm: Some(BranchElse::Lexical(test.jump..join)),
+        on_jump_copy: None,
+        continuation: join,
+      },
+      depth: bounds.depth + 1,
+      loop_exit: bounds.loop_exit,
+      condition: binary("and", test.predicate.clone(), Expr::Bool(false)),
       retain_copy_source: false,
     });
     if lifted.is_none() {
