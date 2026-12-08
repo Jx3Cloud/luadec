@@ -1333,6 +1333,7 @@ fn scope_branch(
   let Some((
     Stmt::Close {
       slots,
+      base,
       live_after,
       kind,
       ..
@@ -1351,9 +1352,27 @@ fn scope_branch(
   let nested = prefix
     .iter()
     .fold(Live::EMPTY, |m, s| m | crate::ir::closed_slots(s));
-  let private = *slots & !(open | *live_after | nested | before(prefix, Live::EMPTY, Live::ALL));
+  let outside = open | *live_after | nested | before(prefix, Live::EMPTY, Live::ALL);
+  let mut private = *slots & !outside;
   if private == Live::EMPTY || crate::ir::has_free_break(prefix) {
     return;
+  }
+  if settings.optimization == OptimizationLevel::Roundtrip {
+    if let Some(initializer @ Stmt::Set(_, values)) = prefix.first() {
+      if matches!(values.as_slice(), [RetainedInitializer(value)] if matches!(value.as_ref(), Nil))
+      {
+        if let Some(group) = initializer.local_initializer() {
+          // The nil declaration starts at the close base and includes
+          // uncaptured locals that share this scope.
+          if group == range(*base, *base + group.count())
+            && group & outside == Live::EMPTY
+            && private & !group == Live::EMPTY
+          {
+            private = group;
+          }
+        }
+      }
+    }
   }
   let Some(Stmt::Close { slots, .. }) = body.last_mut() else {
     unreachable!()

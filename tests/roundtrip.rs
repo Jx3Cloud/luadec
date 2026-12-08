@@ -30607,3 +30607,33 @@ fn preserves_nil_declaration_width_before_a_field_pair() -> Result<()> {
   "#;
   check_executable_roundtrip(sample)
 }
+
+#[test]
+fn releases_while_setup_results_before_reusing_their_slots() -> Result<()> {
+  let sample = r#"
+    function Read(ready, _events)
+      if ready then
+        local chosen, fallback
+        local round, offset = 0, 1
+        while true do
+          local match, index = Scan(round, offset)
+          if not match then break end
+          round = round + 1
+          if round == 10 then
+            local value = Refine(match, index + 1)
+            if value then chosen, fallback = match, value end
+            break
+          end
+          offset = index + 1
+        end
+        local checked = false
+        if chosen and fallback then
+          local where = chosen + Offset()
+          Send(where, fallback, checked)
+        end
+      end
+      Finalize(ready)
+    end
+  "#;
+  check_executable_roundtrip(sample)
+}

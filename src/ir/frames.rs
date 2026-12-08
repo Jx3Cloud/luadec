@@ -85,6 +85,7 @@ impl Analyze<(&Lift<'_>, usize, Range<usize>)> for AnalyzeNilStatementFrame {
       Operation::Method { destination, .. } if destination == base => {
         discarded_call_end(lift, frame.end, self.end, base, 1)
           .or_else(|| method_statement_after_results(lift, frame.pc, self.end, base))
+          .or_else(|| nil_frame_before_iterator_limit(lift, frame.end, self.end, base))
       }
       Operation::Load { destination, .. }
         if destination == base
@@ -103,6 +104,23 @@ impl Analyze<(&Lift<'_>, usize, Range<usize>)> for AnalyzeNilStatementFrame {
     });
     following.is_some_and(|next| next <= self.end && !lift.has_external_entry(clear, next))
   }
+}
+
+fn nil_frame_before_iterator_limit(
+  lift: &Lift<'_>,
+  call: usize,
+  end: usize,
+  base: usize,
+) -> Option<usize> {
+  let controls = base + 1;
+  // A method computes a local limit before the numeric loop opens its controls.
+  (matches!(lift.ins(call), Some((28, into, 2, 2, _)) if into == base)
+    && matches!(lift.ins(call + 1), Some((1, into, ..)) if into == controls)
+    && matches!(lift.ins(call + 2), Some((0, into, value, ..))
+      if into == controls + 1 && value == base)
+    && matches!(lift.ins(call + 3), Some((1, into, ..)) if into == controls + 2)
+    && (AnalyzeNumericIteratorFrame { end }).analyze((lift, call + 1)) == Some(controls))
+  .then_some(call + 5)
 }
 
 fn nil_frame_before_field_pair(

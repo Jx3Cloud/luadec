@@ -495,7 +495,25 @@ fn scope_while(
     ScopeKind::ConditionalLoop,
     reservations,
   );
-  let outside = earlier | after.surviving_values | reservations.nil;
+  let released = match setup.as_slice() {
+    [statement @ Stmt::Set(targets, values)]
+      if reservations.keep_nil_declarations && targets.len() > 1 =>
+    {
+      match values.as_slice() {
+        [Call(_, _, base) | Method(_, _, _, base)] => statement
+          .local_initializer()
+          .filter(|frame| *frame == crate::registers::range(*base, *base + targets.len()))
+          .filter(|frame| *frame & test.reads() != Live::EMPTY)
+          .filter(|frame| *frame & (earlier | after.live | reservations.captured) == Live::EMPTY)
+          .unwrap_or(Live::EMPTY),
+        _ => Live::EMPTY,
+      }
+    }
+    _ => Live::EMPTY,
+  };
+  // Direct results are fresh locals at the loop's call frame. Later
+  // statements can allocate these slots again once the loop has exited.
+  let outside = (earlier | after.surviving_values | reservations.nil) & !released;
   let declarations = plan_declarations(setup, outside, ScopeKind::ConditionalLoop, reservations);
   if setup.is_empty() || (declarations.is_empty() && !matches!(test, Bool(true))) {
     return;
