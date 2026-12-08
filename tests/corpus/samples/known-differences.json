@@ -289,11 +289,9 @@
       "nui.nvim/lua/nui/text/init.lua",
       "nui.nvim/lua/nui/tree/init.lua",
       "nvim-cmp/lua/cmp/utils/misc.lua",
-      "nvim-lspconfig/lsp/gopls.lua",
       "nvim-lspconfig/plugin/lspconfig.lua",
       "onedark.nvim/lua/onedark/highlights.lua",
       "penlight/Set.lua",
-      "pgmoon/pgmoon/bit.lua",
       "pgmoon/pgmoon/cqueues.lua",
       "pgmoon/pgmoon/crypto.lua",
       "plenary.nvim/lua/plenary/strings.lua",
@@ -1025,7 +1023,6 @@
     "prototypes": ["main.6"],
     "counts": {"signature":1,"instructions":1,"constants":0,"child_count":0},
     "samples": [
-      "lapis/lapis/cqueues.lua",
       "mason.nvim/lua/mason/api/command.lua"
     ]
   },

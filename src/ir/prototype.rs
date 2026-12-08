@@ -144,9 +144,20 @@ impl<'a> Node<'a> {
     entry_after_prefix: Option<usize>,
     optimization: OptimizationLevel,
   ) -> Registers {
+    // A closure allocated above the incoming parameters can follow
+    // nil declarations that the compiler leaves to the VM at entry.
+    let closure_base = match self.f.code.first().copied().map(fields) {
+      Some((36, base, ..))
+        if optimization == OptimizationLevel::Roundtrip && self.f.signature[2] & 4 == 0 =>
+      {
+        Some(base)
+      }
+      _ => None,
+    };
     let first_write = entry_assignment_base
       .or(entry_after_prefix)
-      .or_else(|| self.f.initial_write_base(0));
+      .or_else(|| self.f.initial_write_base(0))
+      .or(closure_base);
     let entry = first_write.or_else(|| {
       if optimization == OptimizationLevel::Roundtrip {
         guarded_entry_write_base(self.f, body)
@@ -195,7 +206,8 @@ impl<'a> Node<'a> {
     // Lua clears entry locals implicitly. A first write above the parameters
     // leaves an allocated prefix even if no later statement reads it.
     let bare = candidates & (bare | returned_local);
-    let preserve_prefix = optimization == OptimizationLevel::Roundtrip && self.f.signature[2] == 0;
+    let preserve_prefix = optimization == OptimizationLevel::Roundtrip
+      && (self.f.signature[2] == 0 || self.f.signature[2] == 2 && closure_base.is_some());
     if bare == candidates || preserve_prefix && (bare != Registers::EMPTY || first_write.is_some())
     {
       candidates

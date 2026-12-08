@@ -25796,6 +25796,19 @@ fn keeps_an_arithmetic_update_to_the_first_of_two_live_call_results() -> Result<
 }
 
 #[test]
+fn reserves_an_entry_nil_local_before_global_function_declarations() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local current
+      function First() return 1 end
+      function Second() return 2 end
+      current = Build()
+      Register(current)
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
