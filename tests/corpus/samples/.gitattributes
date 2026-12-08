@@ -1,4 +1,8 @@
 # Preserve the upstream bytes and whitespace in copied sources and notices.
 *.lua -text -whitespace
 LICENSE* -text -whitespace
+LICENCE* -text -whitespace
+license* -text -whitespace
 COPYING* -text -whitespace
+COPYRIGHT* -text -whitespace
+NOTICE* -text -whitespace

@@ -1,9 +1,9 @@
 import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { generatedSamples } from "./generate";
-import generatedDifferences from "./generated-differences.json";
-import { knownDifferences } from "./known-differences";
+import { generatedSamples } from "./generated/cases";
+import generatedDifferences from "./generated/known-differences.json";
+import sampleDifferences from "./samples/known-differences.json";
 
 const project = resolve(import.meta.dir, "../..");
 const working = join(project, "target/corpus");
@@ -28,7 +28,7 @@ const exact: Differences = {
   counts: { signature: 0, instructions: 0, constants: 0, child_count: 0 },
 };
 
-async function compileSamples(scratch: string, compiler: string) {
+async function compileSamples(scratch: string, compiler: string, generated: boolean) {
   const version = Bun.spawnSync([compiler, "-v"]);
   const banner = version.stdout.toString() + version.stderr.toString();
   if (!version.success || !/\bLua 5\.1\.5\b/.test(banner)) {
@@ -37,16 +37,6 @@ async function compileSamples(scratch: string, compiler: string) {
 
   const chunks = join(scratch, "chunks");
   const samples = new Map<string, string>();
-  const vendored = new Bun.Glob("**/*.lua").scanSync({
-    cwd: sampleDirectory,
-    onlyFiles: true,
-  });
-  for (const file of vendored) {
-    const path = process.platform === "win32" ? file.replaceAll("\\", "/") : file;
-    samples.set(path, join(sampleDirectory, path));
-  }
-  if (!samples.size) throw new Error("No Lua samples found in the checked-in corpus");
-
   const directories = new Set<string>();
   async function prepareParent(file: string) {
     const directory = dirname(file);
@@ -55,16 +45,24 @@ async function compileSamples(scratch: string, compiler: string) {
     directories.add(directory);
   }
 
-  for (const { path, source } of generatedSamples()) {
-    if (samples.has(path)) throw new Error(`Duplicate corpus sample ${path}`);
-    const file = join(scratch, "sources", path);
-    await prepareParent(file);
-    await Bun.write(file, source);
-    samples.set(path, file);
+  if (generated) {
+    for (const { path, source } of generatedSamples()) {
+      if (samples.has(path)) throw new Error(`Duplicate corpus sample ${path}`);
+      const file = join(scratch, "sources", path);
+      await prepareParent(file);
+      await Bun.write(file, source);
+      samples.set(path, file);
+    }
+  } else {
+    for (const file of new Bun.Glob("**/*.lua").scanSync({ cwd: sampleDirectory, onlyFiles: true })) {
+      const path = process.platform === "win32" ? file.replaceAll("\\", "/") : file;
+      samples.set(path, join(sampleDirectory, path));
+    }
   }
+  if (!samples.size) throw new Error("No Lua samples found in the selected corpus");
 
-  const baseline = new Map<string, Differences>(knownDifferences);
-  for (const { samples: paths, prototypes, counts } of generatedDifferences) {
+  const baseline = new Map<string, Differences>();
+  for (const { samples: paths, prototypes, counts } of generated ? generatedDifferences : sampleDifferences) {
     const differences = { prototypes, counts };
     for (const path of paths) {
       if (baseline.has(path)) throw new Error(`Duplicate baseline entry ${path}`);
@@ -141,20 +139,23 @@ async function main() {
     chunks: { type: "string" },
     luac: { type: "string" },
     baseline: { type: "string" },
+    generated: { type: "boolean" },
     help: { type: "boolean", short: "h" },
   } });
   if (values.help) {
-    console.log(`bun tests/corpus/run.ts [--luac PROGRAM]
+    console.log(`bun tests/corpus/run.ts [--generated] [--luac PROGRAM]
 bun tests/corpus/run.ts --chunks PATH [--luac PROGRAM] [--baseline REPORT.jsonl]`);
     return;
   }
   if (values.baseline && !values.chunks) throw new Error("--baseline requires --chunks");
   if (values.chunks === "") throw new Error("--chunks requires a nonempty path");
+  if (values.generated && values.chunks) throw new Error("--generated and --chunks select different corpora");
 
   const external = values.chunks ? resolve(values.chunks) : undefined;
   const program = values.luac ?? (external ? undefined : "luac5.1");
   const compiler = program && /[/\\]/.test(program) ? resolve(program) : program;
-  const report = join(working, external ? "external.jsonl" : "samples.jsonl");
+  const reportName = external ? "external" : values.generated ? "generated" : "samples";
+  const report = join(working, `${reportName}.jsonl`);
   const output = values.baseline ? join(dirname(report), "external-current.jsonl") : report;
   if (values.baseline && resolve(values.baseline) === output) {
     throw new Error("Move the baseline report to a separate path before comparing");
@@ -166,7 +167,7 @@ bun tests/corpus/run.ts --chunks PATH [--luac PROGRAM] [--baseline REPORT.jsonl]
   try {
     const { chunks, expected } = external
       ? { chunks: external, expected: baseline }
-      : await compileSamples(scratch, compiler!);
+      : await compileSamples(scratch, compiler!, values.generated ?? false);
     const child = Bun.spawn([
       "cargo", "run", "--quiet", "--locked", "--release", "--",
       "--roundtrip", "--roundtrip-details",
