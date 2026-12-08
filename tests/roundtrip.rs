@@ -25621,6 +25621,43 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn keeps_callback_slots_local_to_consecutive_closed_scopes() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      do
+        local enabled = true
+        local function first() return enabled end
+        Watch('on', first)
+        Watch('off', first)
+        function ReadFirst() return enabled, first end
+        local function other() return 5 end
+        Watch('off', other)
+        local function nested() return other end
+        Watch('next', nested)
+      end
+
+      do
+        local enabled = true
+        local function second() return enabled end
+        Watch('on', second)
+        Watch('off', second)
+      end
+
+      do
+        local enabled = true
+        local function third() return enabled end
+        Watch('on', third)
+        Watch('off', third)
+      end
+
+      local function finished() return false end
+      Watch('on', finished)
+      Watch('off', finished)
+    "#,
+  )
+}
+
+#[test]
 fn closed_locals_keep_sibling_writes_and_separate_loop_iterations() -> Result<()> {
   let fixture = include_str!("corpus/fixtures/captured_locals.lua");
   check(

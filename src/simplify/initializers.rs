@@ -133,12 +133,17 @@ fn scope_statement(
       after.reusable_nils(),
       reservations,
     ),
-    Stmt::Locals(slots, body, ..) => scope_suffix(
-      body,
-      earlier | after.used | *slots,
-      ScopeKind::Arm,
-      reservations,
-    ),
+    Stmt::Locals(slots, body, ..) => {
+      let later = if reservations.keep_nil_declarations {
+        // Later scopes can reuse higher slots once this scope closes.
+        // Writes to enclosing slots still belong to their outer bindings.
+        let enclosing = slots.iter().next().map_or(Live::ALL, Live::below);
+        after.live | (after.used & enclosing)
+      } else {
+        after.used
+      };
+      scope_suffix(body, earlier | later | *slots, ScopeKind::Arm, reservations);
+    }
     Stmt::If(test, yes, no) => scope_if_arms(yes, no, live | test.reads(), after, reservations),
     Stmt::ElseIf(arms, tail) => scope_ladder(arms, tail, live, reservations),
     Stmt::While(setup, test, body, ..) => {
