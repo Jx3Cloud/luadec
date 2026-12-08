@@ -18,6 +18,19 @@ pub(crate) enum ValueTest {
   },
 }
 
+impl ValueTest {
+  fn result_on_jump(self) -> Option<usize> {
+    match self {
+      Self::Register {
+        source,
+        on_jump_copy,
+        ..
+      } => Some(on_jump_copy.map_or(source, |copy| copy.destination)),
+      Self::Comparison => None,
+    }
+  }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ValueTerm {
   pub setup: Range<usize>,
@@ -68,7 +81,7 @@ impl Analyze<Range<usize>> for AnalyzeValueRegion<'_, '_> {
     let Range { start: first, end } = requested;
     let mut terms = Vec::new();
     let (mut start, mut test_pc, mut join) = (first, first, first);
-    let tail = loop {
+    let (tail, has_boolean_tail) = loop {
       if terms.len() >= 24 {
         return None;
       }
@@ -87,7 +100,20 @@ impl Analyze<Range<usize>> for AnalyzeValueRegion<'_, '_> {
       start = skipped;
       test_pc = self.end_of_setup(start, join)?;
       if test_pc == join {
-        break None;
+        break (None, false);
+      }
+      if self.comparison_result(test_pc, join).is_some_and(|result| {
+        terms
+          .iter()
+          .find(|term| term.taken == join)
+          .is_some_and(|term| {
+            matches!(term.test,
+            ValueTest::Register { on_jump_copy: Some(copy), .. } if copy.destination == result)
+          })
+      }) {
+        // TESTSET supplies the result on the short-circuit edge. The
+        // comparison's tests and loads supply it on the fallback edge.
+        break (None, true);
       }
       if let Some(tail) = self.boolean_tail(test_pc, end).or_else(|| {
         if test_pc == start {
@@ -100,11 +126,10 @@ impl Analyze<Range<usize>> for AnalyzeValueRegion<'_, '_> {
           return None;
         }
         join = tail.continuation;
-        break Some(tail);
+        break (Some(tail), true);
       }
     };
 
-    let has_boolean_tail = tail.is_some();
     let (result, fallback_end, literal_true) = if let Some(tail) = tail {
       for term in &mut terms {
         if (tail.fallback_end + 1..join).contains(&term.taken) {
@@ -120,18 +145,7 @@ impl Analyze<Range<usize>> for AnalyzeValueRegion<'_, '_> {
       (tail.result, tail.fallback_end, tail.literal_true)
     } else {
       let term = terms.iter().find(|term| term.taken == join)?;
-      match term.test {
-        ValueTest::Register {
-          source,
-          on_jump_copy,
-          ..
-        } => (
-          on_jump_copy.map_or(source, |copy| copy.destination),
-          join,
-          None,
-        ),
-        ValueTest::Comparison => return None,
-      }
+      (term.test.result_on_jump()?, join, None)
     };
     Some(ValueRegion {
       terms,
@@ -145,6 +159,30 @@ impl Analyze<Range<usize>> for AnalyzeValueRegion<'_, '_> {
 }
 
 impl AnalyzeValueRegion<'_, '_> {
+  fn comparison_result(&self, pc: usize, join: usize) -> Option<usize> {
+    if pc + 4 != join {
+      return None;
+    }
+    let (ValueTest::Comparison, taken, skipped) = self.test_edges(pc)? else {
+      return None;
+    };
+    if taken != pc + 3 || skipped != pc + 2 {
+      return None;
+    }
+    let result = self
+      .instructions
+      .lift(skipped)
+      .ok()?
+      .boolean_load(false, true)?;
+    (self
+      .instructions
+      .lift(taken)
+      .ok()?
+      .boolean_load(true, false)
+      == Some(result))
+    .then_some(result)
+  }
+
   pub(crate) fn is_fixed_argument(&self, start: usize, end: usize, argument: usize) -> bool {
     let mut pc = start;
     let mut open_tail = None;

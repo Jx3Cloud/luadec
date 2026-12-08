@@ -19686,6 +19686,50 @@ fn keeps_explicit_guard_returns_followed_by_boolean_expressions() -> Result<()> 
 }
 
 #[test]
+fn keeps_a_materialized_comparison_in_an_unused_short_circuit_value() -> Result<()> {
+  let sample = r#"
+    function Available(count)
+      local available = count and count > 0
+      if not count or count == 0 then
+        Empty()
+      else
+        Receive()
+      end
+      return available
+    end
+
+    function IsBlocked(device)
+      local blocked = false
+      blocked = blocked or device.kind() == "reserved"
+      blocked = blocked or device.busy()
+      return blocked
+    end
+  "#;
+  let unused = sample.replace("return available", "");
+  let exercise = r#"
+    local trace = {}
+    function Empty() trace[#trace + 1] = "empty" end
+    function Receive() trace[#trace + 1] = "receive" end
+    local function record(...)
+      trace[#trace + 1] = select('#', ...) .. '/' .. tostring((...))
+    end
+    record(Available(nil))
+    record(Available(false))
+    record(Available(-1))
+    record(Available(0))
+    record(Available(2))
+    record(IsBlocked({kind = function() return "reserved" end, busy = function() error("busy") end}))
+    record(IsBlocked({kind = function() return "regular" end, busy = function() return false end}))
+    return table.concat(trace, ',')
+  "#;
+  for variant in [sample, &unused] {
+    check_executable_roundtrip(variant)?;
+    check(variant, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_materialized_comparisons_before_a_truth_test() -> Result<()> {
   let sample = r#"
     function Discount(row, item)
