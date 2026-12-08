@@ -25,8 +25,6 @@
       "penlight/strict.lua",
       "snacks.nvim/lua/snacks/bufdelete.lua",
       "snacks.nvim/lua/snacks/gh/init.lua",
-      "snacks.nvim/lua/snacks/input.lua",
-      "snacks.nvim/lua/snacks/picker/resume.lua",
       "snacks.nvim/lua/snacks/picker/source/explorer.lua",
       "snacks.nvim/lua/snacks/picker/source/grep.lua",
       "snacks.nvim/lua/snacks/picker/util/diff.lua"

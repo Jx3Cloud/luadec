@@ -414,7 +414,10 @@ impl Lift<'_> {
     if !reuses_slot
       && !(op == 6
         && self.optimization == OptimizationLevel::Roundtrip
-        && self.assignment_reuse_base(first, jump, false) == Some(result))
+        && self
+          .assignment_reuse_base(first, jump, false)
+          .or_else(|| self.prepared_value_base(first, jump))
+          == Some(result))
     {
       return None;
     }

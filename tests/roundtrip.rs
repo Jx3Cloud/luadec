@@ -25621,6 +25621,26 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn frees_a_field_guard_slot_before_a_call_with_callback_arguments() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Install(panel)
+        local entries = { action = function() end }
+        local region = panel:Child('region')
+        if region.Open then
+          View.Setup(entries, { style = Styles.Open, action = function() return region end })
+        else
+          View.Setup(entries, { style = Styles.Closed, action = function() return panel, region end })
+        end
+        View.Setup(entries, { style = 'default' })
+        local label = panel:Child('label'):Find()
+        function Expose() return label end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn ends_arithmetic_local_scopes_before_a_compound_guard_reuses_the_frame() -> Result<()> {
   check_executable_roundtrip(
     r#"
