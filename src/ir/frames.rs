@@ -243,15 +243,27 @@ impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeDeadInitialize
     // An overwritten value can still have occupied its own slot while
     // the next operand frame was being prepared.
     let next = initializer.end;
-    initializer.exit == Exit::Next
-      && !(lift.live_at(next) | lift.captured_at(initializer.pc)).contains(slot)
-      && (AnalyzeFrameFrontier {
-        reserved: slot,
-        end: self.end,
-      })
-      .analyze((lift, &[next]))
-      .or_else(|| lift.closure_frame_base(next, self.end))
-        == Some(slot + 1)
+    if initializer.exit != Exit::Next
+      || (lift.live_at(next) | lift.captured_at(initializer.pc)).contains(slot)
+    {
+      return false;
+    }
+    let base = (AnalyzeFrameFrontier {
+      reserved: slot,
+      end: self.end,
+    })
+    .analyze((lift, &[next]))
+    .or_else(|| lift.closure_frame_base(next, self.end));
+    if base == Some(slot + 1) {
+      return true;
+    }
+    // An unread flag update can leave several existing locals below
+    // the next frame, or reach an adjacent nil declaration at the join.
+    matches!(initializer.operation, Operation::Load { value: RegisterValue::Boolean(_), .. })
+      && (base.is_some_and(|base| base > slot)
+        || lift.graph.lift(next).is_ok_and(|instruction| {
+          matches!(instruction.operation, Operation::Clear { first, .. } if first == slot + 1)
+        }))
   }
 }
 

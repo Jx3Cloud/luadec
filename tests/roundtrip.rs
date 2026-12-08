@@ -19363,6 +19363,65 @@ fn keeps_a_nil_declaration_inside_the_guard_that_owns_its_slots() -> Result<()> 
 }
 
 #[test]
+fn preserves_unread_flag_updates_before_allocating_later_locals() -> Result<()> {
+  let sample = r#"
+    function Paint(view, data, key)
+      local label = view.label
+      local flagged = false
+      local other = data.current()
+      local color = {1, 1, 1}
+      if other and view.level > 0 and view.level > other.level then
+        label = label .. Format(view.level)
+        flagged = true
+        color = {2, 2, 2}
+      else
+        flagged = false
+        local alternate = data[key]
+        if alternate then
+          label = label .. Format(alternate.level)
+          color = {3, 4, 5}
+        end
+      end
+      Draw(label, color, other)
+    end
+
+    function Show(view, record)
+      local active = false
+      if view.ready then
+        Process(record)
+        if view.enabled then Update(record) end
+        active = true
+      end
+      local caption
+      if view.title then
+        caption = Describe(view.title)
+      end
+      Record(caption)
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    function Format(level) return ":" .. level end
+    function Draw(label, color, other)
+      trace[#trace + 1] = label .. ":" .. table.concat(color, ',') .. ":" .. tostring(other.level)
+    end
+    function Process(value) trace[#trace + 1] = "process:" .. value end
+    function Update(value) trace[#trace + 1] = "update:" .. value end
+    function Describe(value) return "description:" .. value end
+    function Record(value) trace[#trace + 1] = tostring(value) end
+    local data = {current = function() return {level = 2} end, alt = {level = 5}}
+    Paint({label = "first", level = 3}, data, "alt")
+    Paint({label = "second", level = 0}, data, "alt")
+    Paint({label = "third", level = 0}, data, "missing")
+    Show({ready = true, enabled = true, title = "title"}, "item")
+    Show({ready = false}, "other")
+    return table.concat(trace, '/')
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(sample, exercise, &[])
+}
+
+#[test]
 fn preserves_an_explicit_empty_else_without_adding_one_to_other_branches() -> Result<()> {
   let sample = r#"
     function Explicit(actor, matched)
