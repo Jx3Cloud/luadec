@@ -26074,6 +26074,31 @@ fn keeps_a_field_receiver_below_a_record_constructor_and_return() -> Result<()> 
 }
 
 #[test]
+fn preserves_staged_fields_before_subsequent_stores_and_calls() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Refresh(record, source)
+        if record.Version ~= source then
+          record.Version = source
+          record.A, record.B, record.C, record.D = {}, {}, {}, {}
+          record.Wait, record.Message = nil, 'ready'
+          record.Size = source
+        end
+        record.Flags = record.Flags or {}
+        return record
+      end
+
+      function Build(record, first, second)
+        local saved
+        saved = { first = first.Field, second = second.Field, count = NextCount() }
+        record.Saved = saved
+        Send(record, first, second)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

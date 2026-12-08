@@ -213,7 +213,18 @@ impl Lift<'_> {
           && matches!(self.ins(pc + 1), Some((23..=26, ..)))
           && matches!(self.ins(pc + 2), Some((22, ..)))
           && self.branch_value_base(pc + 1) == Some(c + 1);
+        // A constructor can move into a local before the field store.
+        // The next expression still allocates above that binding.
+        let assigned_record = self.optimization == OptimizationLevel::Roundtrip
+          && a < c
+          && matches!(pc.checked_sub(1).and_then(|at| self.ins(at)),
+            Some((0, into, from, ..)) if into == c && from == c + 1)
+          && body.split_last().is_some_and(|(_, prefix)| {
+            super::constructors::remaining_record_fields(prefix, c + 1).is_some()
+          })
+          && self.prepared_value_base(pc + 1, end) == Some(c + 1);
         let value = if table_after_close
+          || assigned_record
           || stored_binding == Some(c)
           || assigned_call == Some(c)
           || ordered_value == Some(c)

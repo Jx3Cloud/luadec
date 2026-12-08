@@ -194,10 +194,17 @@ impl Analyze<usize> for AnalyzeAssignmentFrame<'_, '_> {
     if let Some(base) = reused {
       return Some(AssignmentFrame { base, reused: true });
     }
-    // Even without another allocation, the last store can consume a
-    // staged register. Check its base and the intervening reads.
-    let base = stores
-      .constant_values
+    // A constant field written before a staged nil can be part of the
+    // same assignment even when later stores finish the arm.
+    let staged_nil = following == end
+      && pc >= 2
+      && matches!(lift.ins(pc), Some((9, table, key, source, _))
+        if key >= 256 && source < 256
+          && matches!(lift.ins(pc - 1), Some((9, receiver, key, value, _))
+            if receiver == table && key >= 256 && value >= 256)
+          && matches!(lift.ins(pc - 2), Some((3, first, last, ..))
+            if first == source && last == source));
+    let base = (stores.constant_values || staged_nil)
       .then(|| lift.terminal_assignment_base(pc, following, end))
       .flatten()
       .or_else(|| {
