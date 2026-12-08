@@ -2,7 +2,7 @@
 
 use crate::bytecode::{InstructionFlow, Operand, Operation, Store};
 use crate::ir::constructors::remaining_record_fields;
-use crate::ir::{Lift, Stmt};
+use crate::ir::{Expr, Lift, Stmt};
 use crate::pass::Analyze;
 use crate::registers::{range, slot, Registers};
 use crate::source::OptimizationLevel;
@@ -56,6 +56,39 @@ impl Analyze<(&Lift<'_>, Range<usize>)> for AnalyzeParallelNameOrder {
 pub(in crate::ir) struct AnalyzeStoredValueOrder {
   pub start: usize,
   pub store_pc: usize,
+  pub value_start: Option<usize>,
+}
+
+// A direct assignment interns its target before the RHS. A smaller
+// reference index first used in the value proves it was evaluated separately.
+fn references_before_store<'a>(
+  lift: &'a Lift<'_>,
+  store: Store,
+  pc: usize,
+) -> Option<(usize, &'a [usize])> {
+  let references = lift.first_references();
+  let (source, target, references) = match store {
+    Store::Global { name, source } => (source, name, &references.constants),
+    Store::Upvalue { index, source } => (source, index, &references.upvalues),
+    Store::Field {
+      table,
+      key: Operand::Constant(index),
+      value: Operand::Register(source),
+    } if table < source => (source, index, &references.constants),
+    _ => return None,
+  };
+  (references.get(target) == Some(&pc)).then(|| (source, &references[..target]))
+}
+
+pub(in crate::ir) fn ordered_store_source(lift: &Lift<'_>, value: Range<usize>) -> Option<usize> {
+  let Operation::Store(store) = lift.graph.lift(value.end).ok()?.operation else {
+    return None;
+  };
+  let (source, preceding) = references_before_store(lift, store, value.end)?;
+  preceding
+    .iter()
+    .any(|at| value.contains(at))
+    .then_some(source)
 }
 
 impl Analyze<(&Lift<'_>, Store, &[Stmt])> for AnalyzeStoredValueOrder {
@@ -65,20 +98,7 @@ impl Analyze<(&Lift<'_>, Store, &[Stmt])> for AnalyzeStoredValueOrder {
     if lift.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
-    let references = lift.first_references();
-    let (base, target, references) = match store {
-      Store::Global { name, source } => (source, name, &references.constants),
-      Store::Upvalue { index, source } => (source, index, &references.upvalues),
-      Store::Field {
-        table,
-        key: Operand::Constant(index),
-        value: Operand::Register(source),
-      } if table < source => (source, index, &references.constants),
-      _ => return None,
-    };
-    if references.get(target) != Some(&self.store_pc) {
-      return None;
-    }
+    let (base, preceding) = references_before_store(lift, store, self.store_pc)?;
     if matches!(store, Store::Field { table, .. } if remaining_record_fields(body, table).is_some_and(|fields| fields != 0))
     {
       // An enclosing constructor's key can be interned before this field
@@ -86,9 +106,22 @@ impl Analyze<(&Lift<'_>, Store, &[Stmt])> for AnalyzeStoredValueOrder {
       return None;
     }
 
-    // Walk back over the value's dependencies. The compiler interns a
-    // direct assignment's destination before parsing the value. A first
-    // reference in the value with a smaller index proves the reverse order.
+    // A short-circuit value can reach the store through a jump from an
+    // earlier operand. Check the entire value span for references and entries.
+    if let Some(first) = self.value_start {
+      if matches!(body.last(), Some(Stmt::Set(to, from))
+        if matches!((to.as_slice(), from.as_slice()),
+          ([Expr::Reg(dst)], [Expr::Binary("and" | "or", ..)]) if *dst == base))
+        && preceding
+          .iter()
+          .any(|at| (first..self.store_pc).contains(at))
+        && !lift.has_external_entry(first, self.store_pc + 1)
+      {
+        return Some(base);
+      }
+    }
+
+    // Walk back over the value's dependencies for a straight-line producer.
     let mut needed = slot(base);
     for at in (self.start..self.store_pc).rev() {
       lift.graph.value_destination(at)?;
@@ -109,7 +142,7 @@ impl Analyze<(&Lift<'_>, Store, &[Stmt])> for AnalyzeStoredValueOrder {
       if needed & writes == Registers::EMPTY {
         return None;
       }
-      if references[..target].contains(&at) {
+      if preceding.contains(&at) {
         return (!lift.has_external_entry(at, self.store_pc + 1)).then_some(base);
       }
       needed = ((needed & !writes) | reads) & !Registers::below(base);

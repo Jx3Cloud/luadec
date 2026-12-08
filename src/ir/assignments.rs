@@ -2,7 +2,7 @@
 mod order;
 mod window;
 
-pub(super) use order::AnalyzeStoredValueOrder;
+pub(super) use order::{ordered_store_source, AnalyzeStoredValueOrder};
 pub(crate) use window::AssignmentWindowRecovery;
 
 use super::origins::{OperandGroup, StatementOrigins};

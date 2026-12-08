@@ -98,6 +98,7 @@ impl Lift<'_> {
     pc: usize,
     bounds: &RegionBounds,
     body: &[Stmt],
+    value_start: Option<usize>,
   ) -> Stmt {
     let RegionBounds { start, end, .. } = *bounds;
     let binding = AnalyzeStoredBinding { pc, end };
@@ -105,6 +106,7 @@ impl Lift<'_> {
     let ordered_value = AnalyzeStoredValueOrder {
       start,
       store_pc: pc,
+      value_start,
     }
     .analyze((self, store, body));
     match store {

@@ -2,13 +2,15 @@
 
 use super::super::assignments::{LiftNilAssignment, NilAssignment};
 use super::super::constructors::{ConstructorInput, LiftConstructor};
+use super::super::local_layout::AnalyzeStoredChoiceScope;
 use super::super::method::{LiftMethodOperands, MethodCallInput, MethodSetup, PlanMethodCall};
 use super::super::stack::{LiftStackOperation, StackInput, StackOutput};
-use super::super::{Capture, Expr, Stmt};
+use super::super::{Capture, Expr, LocalScopeEnd, Stmt};
 use super::schedule::ScheduledInstruction;
 use super::{spend_step, Boundary, GroupInput, PublishStatement, StatementEdit};
 use crate::bytecode::Operation;
-use crate::pass::{Plan, Transform};
+use crate::pass::{Analyze, Plan, Transform};
+use crate::source::OptimizationLevel;
 
 pub(super) struct LowerLinearBlock;
 
@@ -70,7 +72,35 @@ fn lower_statement<'code>(
     Operation::Load { destination, value } => {
       lift.lift_register_load(destination, value, pc, bounds)?
     }
-    Operation::Store(store) => lift.lift_store(store, pc, bounds, &state.body),
+    Operation::Store(store) => {
+      let value_start = state
+        .body
+        .len()
+        .checked_sub(1)
+        .and_then(|index| state.origins.operand_at(index))
+        .map(|origin| origin.instruction);
+      let statement = lift.lift_store(store, pc, bounds, &state.body, value_start);
+      if lift.optimization == OptimizationLevel::Roundtrip {
+        if let Some((start, bindings)) = (AnalyzeStoredChoiceScope {
+          next,
+          end: bounds.end,
+        })
+        .analyze((lift, &state.body, &state.origins, &statement))
+        {
+          let mut inner = state.body.split_off(start);
+          inner.push(statement);
+          state
+            .body
+            .push(Stmt::Locals(bindings, inner, LocalScopeEnd::Inferred));
+          state.offsets.retain(|_, &mut index| index <= start);
+          state
+            .origins
+            .finish_instruction(next, state.body.len(), false, false);
+          return Some(Boundary::Continue(next));
+        }
+      }
+      statement
+    }
     Operation::Clear { first, last } => {
       match (LiftNilAssignment {
         lift,

@@ -5,9 +5,10 @@ use super::constructors::remaining_record_fields;
 use super::frames::{
   AnalyzeConditionOperandFrame, AnalyzeDeadInitializerFrame, AnalyzeFrameFrontier,
   AnalyzeGuardedScalarFrame, AnalyzeNilStatementFrame, AnalyzeNumericIteratorFrame,
-  AnalyzeReassignedInitializerFrame,
+  AnalyzeReassignedInitializerFrame, AnalyzeReusedOperandFrame,
 };
 use super::lowering::RegionBounds;
+use super::origins::StatementOrigins;
 use super::results::AnalyzeRegisterResult;
 use super::{CloseKind, Expr, Lift, LocalScopeEnd, Stmt, UnaryOp};
 use crate::bytecode::{
@@ -106,6 +107,59 @@ impl AnalyzeStoredBinding {
       })
       .analyze((lift, &[self.pc + 1]))
         == Some(receiver + 1)
+  }
+}
+
+pub(super) struct AnalyzeStoredChoiceScope {
+  pub next: usize,
+  pub end: usize,
+}
+
+impl Analyze<(&Lift<'_>, &[Stmt], &StatementOrigins, &Stmt)> for AnalyzeStoredChoiceScope {
+  type Facts = Option<(usize, Registers)>;
+
+  fn analyze(
+    &self,
+    (lift, prefix, origins, store): (&Lift<'_>, &[Stmt], &StatementOrigins, &Stmt),
+  ) -> Self::Facts {
+    let (Stmt::Set(_, stored), Some((Stmt::Set(to, from), leading))) = (store, prefix.split_last())
+    else {
+      return None;
+    };
+    let ([Expr::RetainedLocal(base)], [Expr::Reg(result)], [Expr::Binary("and" | "or", ..)]) =
+      (stored.as_slice(), to.as_slice(), from.as_slice())
+    else {
+      return None;
+    };
+    if base != result
+      || !(AnalyzeReusedOperandFrame {
+        base: *base,
+        end: self.end,
+      })
+      .analyze((lift, self.next))
+    {
+      return None;
+    }
+    let frame = !Registers::below(*base);
+    // Include the setup of an in-place test before closing the choice's
+    // scope. Its first write has no incoming value in the reused frame.
+    for start in (0..=leading.len()).rev() {
+      let origin = origins.operand_at(start)?.instruction;
+      if lift.live_at(origin) & frame == Registers::EMPTY {
+        let fresh = !prefix[..start]
+          .iter()
+          .any(|stmt| stmt.free_registers().contains(*base));
+        return (fresh && !lift.has_external_entry(origin, self.next))
+          .then_some((start, slot(*base)));
+      }
+      let Stmt::Set(targets, _) = leading.get(start.checked_sub(1)?)? else {
+        return None;
+      };
+      if !matches!(targets.as_slice(), [Expr::Reg(register)] if *register >= *base) {
+        return None;
+      }
+    }
+    None
   }
 }
 

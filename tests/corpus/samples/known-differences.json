@@ -418,13 +418,6 @@
     ]
   },
   {
-    "prototypes": ["main.11"],
-    "counts": {"signature":0,"instructions":1,"constants":1,"child_count":0},
-    "samples": [
-      "avante.nvim/lua/avante/providers/copilot.lua"
-    ]
-  },
-  {
     "prototypes": ["main.2","main.8"],
     "counts": {"signature":1,"instructions":2,"constants":0,"child_count":0},
     "samples": [
@@ -1642,13 +1635,6 @@
     "counts": {"signature":0,"instructions":2,"constants":0,"child_count":0},
     "samples": [
       "mini.nvim/lua/mini/bracketed.lua"
-    ]
-  },
-  {
-    "prototypes": ["main.51"],
-    "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
-    "samples": [
-      "mini.nvim/lua/mini/clue.lua"
     ]
   },
   {

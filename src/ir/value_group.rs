@@ -1,6 +1,7 @@
 //! Plan short-circuit value groups in instruction order and preserve live outputs.
 mod guard;
 
+use super::assignments::ordered_store_source;
 use super::frames::{AnalyzeAdjacentValueFrames, AnalyzeStoreRun};
 use super::{
   binary, invert_guard, negate, retain_local_operand, Expr, Lift, OptimizationLevel, Stmt,
@@ -122,6 +123,9 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
         .analyze((&*lift, join))
         .staged_sources
         .is_some_and(|range| *range.end() == dst && *range.start() < dst);
+    let ordered_store = single_test_in_place
+      && lift.optimization == OptimizationLevel::Roundtrip
+      && ordered_store_source(lift, first..join) == Some(dst);
     // The next operand frame can show that an unread fallback result
     // still reserves a local.
     let reserved_result = single_test_in_place
@@ -139,12 +143,15 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
         && !stored_test
         && !reserved_result
         && !argument
-        && !staged_store)
+        && !staged_store
+        && !ordered_store)
       || ((region.has_boolean_tail || single_test_in_place) && lift.has_external_entry(first, join))
     {
       return None;
     }
-    let retained = AnalyzeTestSetBinding.analyze((&*lift, first, join));
+    let retained = AnalyzeTestSetBinding
+      .analyze((&*lift, first, join))
+      .or_else(|| tested_store_binding(lift, &region));
     let keeps_old_value = region.terms.iter().any(|term| {
       term.taken == join
         && matches!(term.test,
@@ -169,6 +176,32 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
       ValueGroup::assemble(operands, region.literal_true, fallback, join).or(regrouped)?;
     Some(ValueGroupPlan { result: dst, group })
   }
+}
+
+fn tested_store_binding(lift: &Lift<'_>, region: &ValueRegion) -> Option<usize> {
+  if lift.optimization != OptimizationLevel::Roundtrip {
+    return None;
+  }
+  let term = region.terms.first()?;
+  let ValueTest::Register {
+    source,
+    on_jump_copy: None,
+    ..
+  } = term.test
+  else {
+    return None;
+  };
+  let store = lift.graph.lift(region.continuation).ok()?;
+  // A truth test can read a local while both values of a later choice
+  // use the temporary that the store consumes above that local.
+  (term.setup.is_empty()
+    && term.taken != region.continuation
+    && source < region.result
+    && matches!(store.operation,
+      Operation::Store(Store::Global { source, .. } | Store::Upvalue { source, .. })
+      | Operation::Store(Store::Field { value: Operand::Register(source), .. })
+        if source == region.result))
+  .then_some(source)
 }
 
 struct ValueGroupContext<'a> {

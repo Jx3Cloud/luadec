@@ -2244,7 +2244,7 @@ fn solver_keeps_a_guard_local_and_a_staged_arithmetic_initializer() -> Result<()
 }
 
 #[test]
-fn solver_materializes_a_comparison_before_a_field_value() -> Result<()> {
+fn keeps_a_comparison_local_before_a_field_value() -> Result<()> {
   let sample = r#"
     function SetStatus(out, expected)
       local matches = ReadLeader() == expected
@@ -2271,7 +2271,80 @@ fn solver_materializes_a_comparison_before_a_field_value() -> Result<()> {
     assert(reads == "leader,confirm,leader,cancel,leader,confirm,cancel")
     return reads
   "#;
-  check_solved_roundtrip(sample, exercise)
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_the_locals_and_key_order_of_stored_choices() -> Result<()> {
+  let sample = r#"
+    local registry
+
+    function Install(entries)
+      registry = entries
+    end
+
+    function Apply(target, key)
+      local selected = registry.entries[key]
+      local choice = selected and Theme.bright or Theme.dim
+      target.mode = choice
+    end
+
+    function Label(rows)
+      for _, row in ipairs(rows) do
+        local title = Resolve().title(row.key) or "unlisted"
+        row.label = title
+      end
+    end
+
+    function Commit(row)
+      do
+        local value = row.preferred or row.fallback
+        row.result = value
+      end
+      if row.result then return row.result end
+      return row.default
+    end
+  "#;
+  let exercise = r#"
+    local trace = {}
+    local function record(event) trace[#trace + 1] = event end
+    local items = setmetatable({}, {__index = function(_, key)
+      record(key)
+      return key == "selected"
+    end})
+    Install({entries = items})
+    Theme = setmetatable({}, {__index = function(_, key)
+      record(key)
+      if key == "bright" then return false end
+      return "grey"
+    end})
+    local target = setmetatable({}, {__newindex = function(_, key, value)
+      record(key .. "=" .. value)
+    end})
+    Apply(target, "selected")
+    Apply(target, "inactive")
+    function Resolve()
+      record("resolve")
+      return { title = function(key)
+        record(key)
+        if key == "known" then return "title" end
+        return nil
+      end }
+    end
+    local rows = {{key = "known"}, {key = "unknown"}}
+    Label(rows)
+    assert(rows[1].label == "title" and rows[2].label == "unlisted")
+    local row = {preferred = false, fallback = "saved", default = "default"}
+    assert(Commit(row) == "saved" and row.result == "saved")
+    row.fallback = nil
+    assert(Commit(row) == "default" and row.result == nil)
+    local result = table.concat(trace, ",")
+    assert(result == "selected,bright,dim,mode=grey,inactive,dim,mode=grey,resolve,known,resolve,unknown")
+    return result
+  "#;
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]
@@ -10186,13 +10259,12 @@ fn solves_setters_with_locals_live_after_the_store() -> Result<()> {
 fn keeps_verified_source_when_an_earlier_prototype_cannot_roundtrip() -> Result<()> {
   let lua = Lua::new();
   let sample = r#"
-    function First(receiver, value)
-      local matches = ReadLeader() == value
-      receiver.first = matches and Labels.confirm or Labels.cancel
+    function First(receiver, key)
+      Check(receiver)
+      return not not (receiver.cache[key] or receiver.parent and receiver.parent:Find(key))
     end
-    function Second(receiver, value)
-      local matches = ReadLeader() == value
-      receiver.second = matches and Labels.confirm or Labels.cancel
+    function Second(view, allowed, active)
+      view:Show(not not (allowed and active))
     end
     function Done()
       return true

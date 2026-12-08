@@ -422,6 +422,9 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
       local matches = ReadLeader() == expected
       out.action = matches and Labels.confirm or Labels.cancel
     end
+    function SetEnabled(view, allowed, active)
+      view:Enable(not not (allowed and active))
+    end
   "#,
     )
     .into_function()?
@@ -446,15 +449,15 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
   assert_eq!(row["status"], "different");
   let differing = row["prototype_differences"].as_array().unwrap();
   assert_eq!(differing.len(), 1);
-  assert_eq!(differing[0]["prototype"], "main.4");
-  assert_eq!(row["ir"]["resolved_match"], true);
+  assert_eq!(differing[0]["prototype"], "main.5");
+  assert_eq!(row["ir"]["first_difference"], "main.5");
   let direct = run(&["--source"])?;
   assert!(direct.status.success(), "{:?}", direct.stderr);
   let direct = std::str::from_utf8(&direct.stdout)?;
-  assert!(direct.contains("-- Executable bytecode: different (first at main.4)"));
+  assert!(direct.contains("-- Executable bytecode: different (first at main.5)"));
   assert!(direct
     .lines()
-    .any(|line| line.starts_with("-- IR:") && line.ends_with("resolved=match")));
+    .any(|line| line.starts_with("-- IR:") && line.contains("resolved=different")));
   let verified = run(&[
     "--roundtrip",
     "--compare-ir",
