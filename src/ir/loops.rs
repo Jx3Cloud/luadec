@@ -564,6 +564,7 @@ impl Lift<'_> {
             lexical: Registers::EMPTY,
             carried: lift.captured_at(head),
             reusable: Registers::EMPTY,
+            live_at_exit: lift.live_at(exit),
           },
           closes_after_test: false,
         })

@@ -463,10 +463,12 @@ impl<'a> Lift<'a> {
       lexical: Registers::EMPTY,
       carried: self.captured_at(start),
       reusable: Registers::EMPTY,
+      live_at_exit: Registers::ALL,
     };
     if self.all_captures == Registers::EMPTY {
       return captures;
     }
+    captures.live_at_exit = self.live_at(exit);
     let targets = if self.graph_budget.is_some() {
       self.exit_targets(exit)
     } else {
@@ -479,7 +481,7 @@ impl<'a> Lift<'a> {
       captures.carried | self.captured_at(latch),
       |open, &target| open | self.captured_at(target),
     );
-    let private = self.all_captures & !(open | self.live_at(exit));
+    let private = self.all_captures & !(open | captures.live_at_exit);
     // A close at the latch may end the visible iterator bindings. Other
     // close instructions can end a body-local scope anywhere in the loop.
     let at_latch = matches!(body.last(), Some(Stmt::Close { pc, .. }) if *pc + 1 == latch);

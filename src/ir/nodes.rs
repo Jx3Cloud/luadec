@@ -60,6 +60,7 @@ pub(crate) struct IterationCaptures {
   pub carried: Registers,
   // Slots captured elsewhere can hold private locals in this iterator.
   pub reusable: Registers,
+  pub live_at_exit: Registers,
 }
 
 #[derive(Debug, PartialEq)]

@@ -30550,3 +30550,22 @@ fn reserves_nil_slots_before_guarded_indexed_updates() -> Result<()> {
   "#;
   check_executable_roundtrip(sample)
 }
+
+#[test]
+fn closes_captured_iterator_locals_after_an_early_break() -> Result<()> {
+  let sample = r#"
+    local states = States
+    function Process(groups, limit)
+      for _, group in pairs(groups) do
+        for key, value in pairs(group.Members) do
+          if key > limit then break end
+          local info = states[value]
+          local _name = info.Name
+          value.Resume = function() Play(info.Name) end
+        end
+        Report(group)
+      end
+    end
+  "#;
+  check_executable_roundtrip(sample)
+}

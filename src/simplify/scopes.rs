@@ -506,7 +506,9 @@ fn scope_iteration(
 ) -> Live {
   let scope = IterationScope {
     reserved: Live::below(first_body_local),
-    on_break: after,
+    // When an enclosing iteration has unknown live values, the bytecode
+    // exit still shows which slots an early break can carry out.
+    on_break: after & slots.live_at_exit,
   };
   trim_closes(body, open | slots.carried, Live::ALL, Some(scope), settings);
   // The lift already decided which iterator bindings close lexically.
