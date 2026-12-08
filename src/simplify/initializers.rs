@@ -5,7 +5,7 @@ mod captures;
 use super::frame_scopes::RecoverFrameScopes;
 use super::liveness::{before, live_in, reads};
 use super::scopes::{scope_before_slot_reuse, scope_reused_loop_slots};
-use crate::ir::{negate, Expr, Stmt};
+use crate::ir::{negate, Expr, LocalScopeEnd, Stmt};
 use crate::pass::{Plan, Transform};
 use crate::registers::{slot, Registers as Live};
 pub(crate) use captures::captures_reusing_branch_slots;
@@ -135,7 +135,7 @@ fn scope_statement(
       captures.reusable,
       reservations,
     ),
-    Stmt::Locals(slots, body, ..) => {
+    Stmt::Locals(slots, body, end) => {
       let later = if reservations.keep_nil_declarations {
         // Later scopes can reuse higher slots once this scope closes.
         // Writes to enclosing slots still belong to their outer bindings.
@@ -144,6 +144,9 @@ fn scope_statement(
       } else {
         after.used
       };
+      if reservations.keep_nil_declarations && *end == LocalScopeEnd::Inferred {
+        scope_capture_initializers(slots, body, earlier | later, reservations.captured);
+      }
       scope_suffix(body, earlier | later | *slots, ScopeKind::Arm, reservations);
     }
     Stmt::If(test, yes, no) => scope_if_arms(yes, no, live | test.reads(), after, reservations),
@@ -153,6 +156,60 @@ fn scope_statement(
     }
     Stmt::Repeat(body, test, _, base) => scope_repeat(body, test, base, live, reservations),
     _ => {}
+  }
+}
+
+fn scope_capture_initializers(
+  scope: &mut Live,
+  body: &mut Vec<Stmt>,
+  mut seen: Live,
+  captured: Live,
+) {
+  if scope.count() < 2
+    || *scope & !captured != Live::EMPTY
+    || body.first().and_then(Stmt::local_initializer) == Some(*scope)
+  {
+    return;
+  }
+  let first = scope.iter().next().unwrap();
+  if *scope == crate::registers::range(first, first + scope.count()) {
+    return;
+  }
+  let mut pending = *scope;
+  let mut declarations = Vec::new();
+  for (index, statement) in body.iter().enumerate() {
+    if let Some(frame) = statement.local_initializer() {
+      let start = frame.iter().next().unwrap();
+      if start >= first
+        && frame == crate::registers::range(start, start + frame.count())
+        && frame & pending != Live::EMPTY
+        && frame & seen == Live::EMPTY
+      {
+        pending &= !frame;
+        declarations.push((index, frame));
+      }
+    }
+    let used = statement.free_registers();
+    if used & pending != Live::EMPTY {
+      return;
+    }
+    seen |= used;
+    if pending == Live::EMPTY {
+      break;
+    }
+  }
+  if pending != Live::EMPTY {
+    return;
+  }
+  let [(0, first), rest @ ..] = declarations.as_slice() else {
+    return;
+  };
+  // Bind each initializer at its original position. The nested
+  // declarations stay in scope through the same closing boundary.
+  *scope = *first;
+  for (index, frame) in rest.iter().rev() {
+    let suffix = body.split_off(*index);
+    body.push(Stmt::Locals(*frame, suffix, LocalScopeEnd::Shared));
   }
 }
 
