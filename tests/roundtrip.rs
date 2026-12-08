@@ -26329,6 +26329,25 @@ fn recovers_grouped_method_results_before_later_captures() -> Result<()> {
 }
 
 #[test]
+fn reuses_assignment_slots_for_an_indexed_upvalue_initializer() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local profiles = Profiles
+      local settings = Settings
+
+      function Refresh(layout, props, panel)
+        layout.Width, layout.Height = props.Width, props.Height
+        local profile = profiles[settings.Profile]
+        panel:Child('title'):Set(profile.Title)
+        local footer = panel:Child('footer')
+        footer:Set(profile.Footer)
+        return footer
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

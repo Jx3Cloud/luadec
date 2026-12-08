@@ -229,10 +229,23 @@ impl Analyze<usize> for AnalyzeAssignmentFrame<'_, '_> {
 
 impl Lift<'_> {
   fn field_initializer_after_assignment(&self, start: usize, end: usize) -> Option<usize> {
-    let (6, base, table, key, _) = self.ins(start)? else {
-      return None;
+    let (op, base, table, key, _) = self.ins(start)?;
+    let next = match op {
+      6 if table < base && (key < base || key >= 256) => start + 1,
+      // An indexed upvalue can evaluate the key in the adjacent slot
+      // and then initialize the local in the first slot.
+      4 if matches!(self.ins(start + 1), Some((4, into, ..)) if into == base + 1)
+        && matches!(self.ins(start + 2), Some((6, into, receiver, key, _))
+          if into == base + 1 && receiver == into && key >= 256)
+        && matches!(self.ins(start + 3), Some((6, into, receiver, key, _))
+          if into == base && receiver == base && key == base + 1)
+        && !self.has_external_entry(start, start + 4) =>
+      {
+        start + 4
+      }
+      _ => return None,
     };
-    if table >= base || (key >= base && key < 256) || start + 1 >= end {
+    if next >= end {
       return None;
     }
     // When the next operand frames start above this field value, the
@@ -241,7 +254,7 @@ impl Lift<'_> {
       reserved: base,
       end,
     };
-    (frontier.analyze((self, &[start + 1])) == Some(base + 1)).then_some(base)
+    (frontier.analyze((self, &[next])) == Some(base + 1)).then_some(base)
   }
 
   fn staged_length_copy(
