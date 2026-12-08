@@ -25621,6 +25621,45 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn keeps_comparison_operands_below_a_boolean_updated_in_the_branch() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Check(source, kind, status)
+        if status == 'ready' then
+          local limit = Threshold('recent', 8, 9, 10)
+          local time = Now()
+          if time < limit then
+            local accepted = false
+            if kind == 'all' or kind == 'visible' or kind == 'preview' then
+              accepted = true
+            end
+            if accepted then
+              source.Apply('visible', 'first', 'last')
+            end
+          end
+        end
+        return Finish()
+      end
+
+      function CheckUnless(source, kind, status)
+        if status == 'ready' then
+          local limit = Threshold('recent', 8, 9, 10)
+          local time = Now()
+          if time < limit then
+            local accepted = true
+            if kind == 'hidden' then accepted = false end
+            if not accepted then
+              source.Apply('visible', 'first', 'last')
+            end
+          end
+        end
+        return Finish()
+      end
+    "#,
+  )
+}
+
+#[test]
 fn retains_comparison_locals_below_branch_operands() -> Result<()> {
   check_executable_roundtrip(
     r#"

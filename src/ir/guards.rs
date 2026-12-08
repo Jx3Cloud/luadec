@@ -262,6 +262,7 @@ impl Lift<'_> {
           .or_else(|| AnalyzeInitializerFrame { end: jump }.analyze((self, start)))
           .or_else(|| self.reassigned_guard_base(test, start, jump))
           .or_else(|| self.disjunction_value_base(test, start, jump))
+          .or_else(|| self.comparison_base_before_flag(test, start, jump))
           .or_else(|| self.comparison_base_before_choice(test, start, jump))
           .or_else(|| self.comparison_base_after_update(test, start, jump))
           .or_else(|| self.comparison_base_after_reset(test, start, jump))
@@ -607,6 +608,37 @@ impl Lift<'_> {
       && matches!(self.ins(start + 2), Some((1, dst, ..)) if dst == base)
       && self.prepared_value_base(join, end) == Some(base + 1))
     .then_some(base)
+  }
+
+  fn comparison_base_before_flag(&self, test: usize, start: usize, end: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let (2, flag, initial @ (0 | 1), 0, _) = self.ins(start)? else {
+      return None;
+    };
+    if flag != left.max(right) + 1 {
+      return None;
+    }
+    let lower = |operand| operand < flag || operand >= 256;
+    let tests = start + 1;
+    let update = (tests..end.min(tests + 16)).step_by(2).find(|&pc| {
+      !matches!(self.ins(pc), Some((23..=25, _, left, right, _)) if lower(left) && lower(right))
+    })?;
+    // The inner comparisons either change the flag or skip its update.
+    // The later test and allocation confirm the flag's original slot.
+    (update > tests
+      && matches!(self.ins(update), Some((2, dst, value, 0, _)) if dst == flag && value == 1 - initial)
+      && matches!(self.ins(update + 1), Some((26, tested, ..)) if tested == flag)
+      && self.plain_jump_target(update + 2) == Some(end)
+      && (tests..update).step_by(2).all(|pc| {
+        matches!(self.plain_jump_target(pc + 1), Some(target) if target == update || target == update + 1)
+      })
+      && self.prepared_value_base(update + 3, end) == Some(flag + 1))
+    .then_some(flag)
   }
 
   fn branch_base_after_writes(&self, test: usize, start: usize, end: usize) -> Option<usize> {
