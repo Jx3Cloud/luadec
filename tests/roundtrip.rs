@@ -26257,6 +26257,45 @@ fn keeps_a_tested_field_local_below_a_nil_binding() -> Result<()> {
 }
 
 #[test]
+fn preserves_an_unused_nil_above_a_conditional_arithmetic_update() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function MaxEnabled(items)
+        local best = 0
+        for _, item in pairs(items) do
+          if item.Enabled then
+            Touch(item)
+            local score = item:Rank() + 1
+            local unused
+            if best < score then best = score end
+          end
+          Touch(item)
+        end
+        return best
+      end
+    "#,
+  )
+}
+
+#[test]
+fn reuses_a_guarded_field_slot_for_a_recursive_closure() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Refresh(record)
+        if not record.Update then
+          record.Update = function() return record.Source end
+        end
+        local function EmitNext(item)
+          if item.Next then EmitNext(item.Next) end
+        end
+        EmitNext(record)
+        Finish(record)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

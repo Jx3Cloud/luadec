@@ -577,7 +577,10 @@ impl Lift<'_> {
         return InitializerLayout::RetainValue;
       }
     }
-    if nil_end.is_some_and(|last| self.nil_initializer_reserves_slots(pc, end, base, last)) {
+    if nil_end.is_some_and(|last| {
+      self.nil_initializer_reserves_slots(pc, end, base, last)
+        || base == last && self.nil_before_comparison_update(pc, end, base)
+    }) {
       return InitializerLayout::RetainValue;
     }
     InitializerLayout::Ordinary
@@ -599,6 +602,23 @@ impl Lift<'_> {
       || self.literal_before_copy_and_guard(pc, end, register)
       || self.guarded_arithmetic_reads_initializer(pc, end, register)
       || self.arithmetic_reassigns_below_literal(pc, end, register)
+  }
+
+  fn nil_before_comparison_update(&self, pc: usize, end: usize, base: usize) -> bool {
+    let (Some(result), Some(producer)) = (base.checked_sub(1), pc.checked_sub(1)) else {
+      return false;
+    };
+    let join = pc + 4;
+    // The clear opens a local above the result that the comparison
+    // uses to update an older binding.
+    join <= end
+      && matches!(self.ins(producer), Some((12..=17, dst, ..)) if dst == result)
+      && matches!(self.ins(pc + 1), Some((23..=25, _, left, right, _))
+        if (left == result && right < result) || (right == result && left < result))
+      && self.plain_jump_target(pc + 2) == Some(join)
+      && matches!(self.ins(pc + 3), Some((0, dst, source, ..))
+        if dst < result && source == result)
+      && !self.has_external_entry(producer, join)
   }
 
   fn nil_initializer_reserves_slots(

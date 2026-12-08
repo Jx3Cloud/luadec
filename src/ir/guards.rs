@@ -478,13 +478,21 @@ impl Lift<'_> {
       && count == 2
       && stores.reads & !Registers::below(result) == Registers::EMPTY
       && matches!(self.ins(stores.next), Some((36, dst, ..)) if dst == result);
+    let closure_store = self.optimization == OptimizationLevel::Roundtrip
+      && op == 6
+      && self.graph.lift(first).is_ok_and(|closure| {
+        matches!(closure.operation, Operation::Closure { target, .. } if target == result)
+          && closure.end + 1 == jump
+          && matches!(self.ins(closure.end), Some((9, table, key, value, _))
+            if table == input && key == count && value == result)
+      });
     let reuses_slot = match self.ins(first)? {
       (11, base, ..) => base == result,
       (4..=6, dst, ..) if dst == result => {
         matches!(self.ins(first + 1), Some((11, base, receiver, ..))
           if base == result && receiver == result)
       }
-      _ => prepares_closure,
+      _ => prepares_closure || closure_store,
     };
     if !self.all_captures.contains(result) || !condition.reads().contains(result) {
       return None;
@@ -565,7 +573,14 @@ impl Lift<'_> {
     // The guard's value is dead on both exits. A later closure can bind
     // that slot to a new local, independently of the guard's temporary.
     let (expression, written) = self.inline_operand(begin, test, condition.clone(), depth)?;
-    if !self.dead_on_edges(test, written) {
+    let overwritten_at_recursive_join = closure_store
+      && written == slot(result)
+      && !self.captured_at(test).contains(result)
+      && !self.live_at(first).contains(result)
+      && matches!(self.ins(jump), Some((36, target, ..)) if target == result)
+      // A self-capture refers to the closure written into the slot.
+      && self.graph.captures_in(jump..jump + 1).contains(result);
+    if !overwritten_at_recursive_join && !self.dead_on_edges(test, written) {
       return None;
     }
     *condition = expression;
