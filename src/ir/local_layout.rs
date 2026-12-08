@@ -579,7 +579,9 @@ impl Lift<'_> {
     }
     if nil_end.is_some_and(|last| {
       self.nil_initializer_reserves_slots(pc, end, base, last)
-        || base == last && self.nil_before_comparison_update(pc, end, base)
+        || base == last
+          && (self.nil_before_comparison_update(pc, end, base)
+            || self.nil_before_method_loop(pc, end, base))
     }) {
       return InitializerLayout::RetainValue;
     }
@@ -619,6 +621,38 @@ impl Lift<'_> {
       && matches!(self.ins(pc + 3), Some((0, dst, source, ..))
         if dst < result && source == result)
       && !self.has_external_entry(producer, join)
+  }
+
+  fn nil_before_method_loop(&self, pc: usize, end: usize, base: usize) -> bool {
+    let head = pc + 1;
+    let Some(join) = self.plain_jump_target(head + 1) else {
+      return false;
+    };
+    let first = head + 2;
+    let scratch = base + 1;
+    if join <= first
+      || join > end
+      || !matches!(self.ins(head), Some((26, tested, _, 0, _)) if tested + 1 == base)
+      || self.unconditional_back_edge(join - 1) != Some(head)
+      || !matches!(self.ins(first), Some((11, callee, receiver, ..))
+        if callee == scratch && receiver + 1 == base)
+    {
+      return false;
+    }
+    let call = (first + 1..join.min(first + 16)).find(|&at| {
+      self
+        .graph
+        .value_destination(at)
+        .is_none_or(|destination| destination < scratch + 2)
+    });
+    // The loop updates the nil binding from a method result evaluated
+    // above it. Keep the declaration outside the loop's test and body.
+    call.is_some_and(|call| {
+      matches!(self.ins(call), Some((28, callee, _, 2, _)) if callee == scratch)
+        && matches!(self.ins(call + 1), Some((0, dst, value, ..))
+          if dst == base && value == scratch)
+        && !self.has_external_entry(head, call + 2)
+    })
   }
 
   fn nil_initializer_reserves_slots(

@@ -674,13 +674,13 @@ impl Lift<'_> {
     let local_target = |target| bounds.target(target);
     if test.is_single() {
       test.predicate = self.branch_predicate(test.last)?;
-      let budget = self.graph_budget;
-      if self
-        .inline_guard_before_capture(test.last, start, bounds.depth, body, &mut test.predicate)
-        .is_none()
-      {
-        self.graph_budget = budget;
-      }
+    }
+    let budget = self.graph_budget;
+    if self
+      .inline_guard_before_capture(test.first, start, bounds.depth, body, &mut test.predicate)
+      .is_none()
+    {
+      self.graph_budget = budget;
     }
     let allow_shared = self.graph_budget.is_some();
     if test.raw_jump == test.jump {

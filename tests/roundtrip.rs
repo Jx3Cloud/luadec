@@ -26402,6 +26402,48 @@ fn reuses_field_assignment_slots_in_following_lookups_and_guards() -> Result<()>
 }
 
 #[test]
+fn keeps_guard_operands_private_and_reserves_nil_before_a_method_loop() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local state = State
+      function Refresh(record)
+        Observe(record)
+        if not state.NoRefresh and not record.Ignore and (record.Ready or record.Alternate) then
+          local item = record:Open()
+          if not item.Hidden then
+            local selected = Find(item)
+            Add(function() return item, selected end)
+          end
+        end
+      end
+
+      function Collect(selected, name)
+        if not Gate.Ready() then
+          Failed()
+          return false
+        else
+          local results = {}
+          if name then
+            results = {name, 0}
+          else
+            local list = Build(Prepare(Pick(selected)))
+            local item = list:First()
+            local current
+            while item do
+              current = item:Read('left')
+              if current:Valid() then Add(results, current) end
+              item = item:Next()
+            end
+          end
+          Publish(results)
+          return true
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

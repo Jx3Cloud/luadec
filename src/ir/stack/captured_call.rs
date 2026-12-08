@@ -59,7 +59,8 @@ impl Plan<&CallFrameInput<'_, '_>> for PlanCapturedCallFrame {
       live_after: lift.live_at(continuation) & !range(callee, callee + results),
       cells: Registers::EMPTY,
       constants: &lift.f.constants,
-      require_argument_capture: results == 0,
+      require_argument_capture: results == 0
+        && !discarded_call_before_field_test(lift, instruction.pc, continuation, callee, arguments),
     })?;
     let origin = input.origins.operand_at(start)?;
     if lift.has_external_entry(origin.instruction, continuation)
@@ -75,4 +76,28 @@ impl Plan<&CallFrameInput<'_, '_>> for PlanCapturedCallFrame {
       },
     ))
   }
+}
+
+fn discarded_call_before_field_test(
+  lift: &crate::ir::Lift<'_>,
+  call: usize,
+  next: usize,
+  callee: usize,
+  arguments: usize,
+) -> bool {
+  let Some(start) = call.checked_sub(arguments + 1) else {
+    return false;
+  };
+  // The call copies older bindings into its frame. A following field
+  // test overwrites the callee before a later closure can capture it.
+  matches!(lift.ins(start), Some((5, into, ..)) if into == callee)
+    && (start + 1..call).enumerate().all(|(offset, pc)| {
+      matches!(lift.ins(pc), Some((0, into, from, ..))
+        if into == callee + 1 + offset && from < callee)
+    })
+    && matches!(lift.ins(next), Some((4 | 5, into, ..)) if into == callee)
+    && matches!(lift.ins(next + 1), Some((6, into, receiver, ..))
+      if into == callee && receiver == callee)
+    && matches!(lift.ins(next + 2), Some((26, tested, ..)) if tested == callee)
+    && lift.plain_jump_target(next + 3).is_some()
 }
