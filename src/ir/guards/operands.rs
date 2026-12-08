@@ -1,9 +1,10 @@
 //! Recognize branches that compute an operand before the next guard test.
 
 use super::{Expr, Lift, Stmt};
-use crate::bytecode::{Arity, Exit, Operation, RegisterValue, Values};
+use crate::bytecode::{Arity, Exit, Operation, RegisterValue, Test, Values};
 use crate::pass::{Analyze, Transform};
 use crate::registers::Registers;
+use crate::structure::AnalyzeValueRegion;
 use std::ops::Range;
 
 pub(super) struct AnalyzeBooleanCallArgument {
@@ -54,6 +55,35 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeBooleanCallArgument {
       && (first..first + count).contains(&destination)
       && !lift.has_external_entry(test, call))
     .then_some(call)
+  }
+}
+
+pub(super) struct AnalyzeComparisonOperand {
+  pub stop: usize,
+}
+
+impl Analyze<(&Lift<'_>, usize)> for AnalyzeComparisonOperand {
+  type Facts = Option<usize>;
+
+  fn analyze(&self, (lift, test): (&Lift<'_>, usize)) -> Self::Facts {
+    let value =
+      AnalyzeValueRegion::new(&lift.graph, lift.blocks.as_ref()).analyze(test..self.stop)?;
+    let comparison = value.continuation;
+    let consumer = lift.graph.at(comparison)?;
+    // The short-circuit tests feed a value into the comparison. Keep
+    // their instructions in the setup so operand lifting can fold them.
+    (comparison < self.stop
+      && matches!(
+        lift.graph.lift(comparison).ok()?.operation,
+        Operation::Test(Test::Compare { .. })
+      )
+      && matches!(
+        lift.graph.lift(comparison + 1).ok()?.operation,
+        Operation::Jump
+      )
+      && consumer.flow.reads.contains(value.result)
+      && !lift.has_external_entry(test, comparison + 1))
+    .then_some(comparison)
   }
 }
 

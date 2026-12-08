@@ -1742,7 +1742,7 @@ fn prepares_array_values_before_the_returned_constructor() -> Result<()> {
 }
 
 #[test]
-fn solver_shares_early_returns_across_nested_guards() -> Result<()> {
+fn shares_early_returns_across_nested_guards() -> Result<()> {
   let sample = r#"
     function Apply(record, mode)
       local now = Now()
@@ -1779,17 +1779,7 @@ fn solver_shares_early_returns_across_nested_guards() -> Result<()> {
     return result
   "#;
   check(sample, exercise, &[])?;
-  let lua = Lua::new();
-  let original = lua.load(sample).into_function()?.dump(true);
-  let chunk = Chunk::decode(&original)?;
-  let solved = solve_roundtrip(&chunk, |source| {
-    Chunk::decode(&lua.load(source).into_function()?.dump(true))
-  })?;
-  let source = String::from_utf8(solved.source)?;
-  assert!(solved.solved, "{source}");
-  compare_executable(&chunk.main, &solved.compiled.main, &source);
-  assert_eq!(run(source.as_bytes(), exercise)?, run(&original, exercise)?);
-  Ok(())
+  check_executable_roundtrip(sample)
 }
 
 #[test]
@@ -9603,7 +9593,7 @@ fn solves_shared_short_circuit_fallbacks_and_retains_concat_operands() -> Result
 }
 
 #[test]
-fn solves_guards_that_share_several_statements() -> Result<()> {
+fn recovers_guards_that_share_several_statements() -> Result<()> {
   let sample = r#"
     function AppendEntry(active, previous, probe, record)
       if not active or previous >= (probe("current") or 0) then
@@ -9651,17 +9641,7 @@ fn solves_guards_that_share_several_statements() -> Result<()> {
     return observed
   "#;
   check(sample, exercise, &[])?;
-  let lua = Lua::new();
-  let original = lua.load(sample).into_function()?.dump(true);
-  let chunk = Chunk::decode(&original)?;
-  let solved = solve_roundtrip(&chunk, |source| {
-    Chunk::decode(&lua.load(source).into_function()?.dump(true))
-  })?;
-  let source = String::from_utf8(solved.source)?;
-  assert!(solved.solved, "{source}");
-  compare_executable(&chunk.main, &solved.compiled.main, &source);
-  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
-  Ok(())
+  check_executable_roundtrip(sample)
 }
 
 #[test]
@@ -10931,7 +10911,7 @@ fn solves_separate_logical_assignments_and_guards_before_else() -> Result<()> {
 }
 
 #[test]
-fn solves_shared_terminal_guards_with_and_without_an_explicit_else() -> Result<()> {
+fn recovers_shared_terminal_guards_with_and_without_an_explicit_else() -> Result<()> {
   let exercise = r#"
     local trace = {}
     local function invoke(first, second, value)
@@ -10970,16 +10950,7 @@ fn solves_shared_terminal_guards_with_and_without_an_explicit_else() -> Result<(
        end"
     );
     check(&sample, exercise, &[])?;
-    let lua = Lua::new();
-    let original = lua.load(&sample).into_function()?.dump(true);
-    let chunk = Chunk::decode(&original)?;
-    let solved = solve_roundtrip(&chunk, |source| {
-      Chunk::decode(&lua.load(source).into_function()?.dump(true))
-    })?;
-    let source = String::from_utf8(solved.source)?;
-    assert!(solved.solved, "{source}");
-    compare_executable(&chunk.main, &solved.compiled.main, &source);
-    assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
+    check_executable_roundtrip(&sample)?;
   }
   Ok(())
 }
@@ -25862,6 +25833,52 @@ fn grouped_guards_keep_short_circuit_calls_in_bytecode_order() -> Result<()> {
       "elseif ",
       ".used >= 0.5 * ",
     ],
+  )
+}
+
+#[test]
+fn guards_share_a_return_after_a_comparison_with_a_fallback() -> Result<()> {
+  let sample = r#"
+    function Accept(record, value)
+      if not record or value < (record.limit or 3) then
+        return
+      end
+      Record(value)
+    end
+
+    function Reset(record, value, state)
+      if not record or value < (record.limit or DefaultLimit()) or value == 11 then
+        state.count = 0
+        Record(value)
+        return
+      end
+      state.count = value
+    end
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(
+    sample,
+    r#"
+      local calls = {}
+      function Record(value) calls[#calls + 1] = "record:" .. value end
+      function DefaultLimit() calls[#calls + 1] = "default"; return 5 end
+      for _, limit in ipairs({false, 0, 5}) do
+        local record = setmetatable({}, {__index = function(_, key)
+          calls[#calls + 1] = key
+          return limit
+        end})
+        for _, value in ipairs({0, 4, 11}) do
+          local state = {}
+          Accept(record, value)
+          Reset(record, value, state)
+          calls[#calls + 1] = state.count
+        end
+      end
+      Accept(nil, 9)
+      Reset(nil, 9, {})
+      return table.concat(calls, ',')
+    "#,
+    &[],
   )
 }
 

@@ -6,6 +6,7 @@ pub(super) mod loop_break;
 mod operands;
 
 use super::frames::{AnalyzeFrameFrontier, AnalyzeInitializerFrame, AnalyzeStoreRun};
+use super::lowering::{LowerOperandRegion, RegionInput};
 use super::{binary, negate, Constant, Expr, Lift, OptimizationLevel, Stmt};
 use crate::bytecode::{Arity, Comparison, Exit, Operand, Operation, RegisterValue, Store, Test};
 use crate::pass::{Analyze, Transform};
@@ -1192,12 +1193,16 @@ impl Lift<'_> {
     let mut pc = start;
     while pc < stop {
       let (op, _, _, _, prototype) = self.ins(pc)?;
-      if matches!(op, 23..=26) {
+      if matches!(op, 23..=27) {
         if let Some(call) = (operands::AnalyzeBooleanCallArgument { stop }).analyze((self, pc)) {
           pc = call;
           continue;
         }
-        return (self.ins(pc + 1)?.0 == 22).then_some(pc);
+        if let Some(comparison) = (operands::AnalyzeComparisonOperand { stop }).analyze((self, pc))
+        {
+          return Some(comparison);
+        }
+        return (op != 27 && self.ins(pc + 1)?.0 == 22).then_some(pc);
       }
       if op == 36 {
         // These instructions bind the closure's upvalues. They are part of
@@ -1239,7 +1244,24 @@ impl Lift<'_> {
   ) -> Option<(Expr, Registers)> {
     // A later test can use a local introduced inside the preceding arm.
     let predicate = self.branch_predicate(test)?;
-    let (cond, written) = self.inline_operand(start, test, predicate, depth)?;
+    let (cond, written) = if matches!(self.ins(test), Some((23..=25, ..))) {
+      let setup = (LowerOperandRegion {
+        results: predicate.reads(),
+      })
+      .apply(RegionInput {
+        lift: self,
+        start,
+        end: test,
+        depth: depth + 1,
+        loop_exit: None,
+      })?;
+      if setup.continuation != test {
+        return None;
+      }
+      self.fold_operand_setup(start, test, setup.statements, predicate)?
+    } else {
+      self.inline_operand(start, test, predicate, depth)?
+    };
     self.dead_on_edges(test, written).then_some((cond, written))
   }
 
@@ -1251,6 +1273,16 @@ impl Lift<'_> {
     depth: usize,
   ) -> Option<(Expr, Registers)> {
     let setup = self.region(start, end, depth + 1, None)?;
+    self.fold_operand_setup(start, end, setup, operand)
+  }
+
+  fn fold_operand_setup(
+    &self,
+    start: usize,
+    end: usize,
+    setup: Vec<Stmt>,
+    operand: Expr,
+  ) -> Option<(Expr, Registers)> {
     let mut consumer = Stmt::Return {
       base: None,
       values: vec![operand],

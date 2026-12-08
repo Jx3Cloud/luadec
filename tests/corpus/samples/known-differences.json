@@ -729,7 +729,6 @@
       "kong/kong/cluster_events/init.lua",
       "kong/kong/conf_loader/init.lua",
       "kong/kong/resty/mlcache/ipc.lua",
-      "kulala.nvim/lua/kulala/ui/image/placement.lua",
       "lua-resty-dns-client/src/resty/dns/balancer/least_connections.lua",
       "lua-resty-mlcache/lib/resty/mlcache/ipc.lua",
       "neo-tree.nvim/lua/neo-tree/git/parser.lua",

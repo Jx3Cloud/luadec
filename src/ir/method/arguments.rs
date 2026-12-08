@@ -209,7 +209,10 @@ fn inline_argument(
   depth: usize,
   numeric: Registers,
 ) -> Option<Expr> {
-  let body = LowerOperandRegion { result: arg.slot }.apply(RegionInput {
+  let body = (LowerOperandRegion {
+    results: slot(arg.slot),
+  })
+  .apply(RegionInput {
     lift,
     start: arg.words.start,
     end: arg.words.end,

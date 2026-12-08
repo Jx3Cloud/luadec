@@ -61,7 +61,7 @@ pub(super) struct ValueGroupInput<'lift, 'code> {
   pub region: ValueRegion,
   pub end: usize,
   pub depth: usize,
-  pub operand_result: Option<usize>,
+  pub operand_results: Registers,
 }
 
 pub(super) struct ValueGroupPlan {
@@ -96,13 +96,13 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
       region,
       end,
       depth,
-      operand_result,
+      operand_results,
     } = input;
     let first = region.terms.first()?.setup.start;
     let dst = region.result;
     let join = region.continuation;
     let stored_test = matches!(lift.ins(join), Some((26, test, ..)) if test == dst);
-    let argument = join == end && operand_result == Some(dst)
+    let operand = join == end && operand_results.contains(dst)
       || AnalyzeValueRegion::new(&lift.graph, lift.blocks.as_ref())
         .is_fixed_argument(join, end, dst);
     let single_test_in_place = matches!(
@@ -137,12 +137,12 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
           && matches!(lift.ins(join), Some((36, base, ..)) if base == dst + 1));
     if dst >= lift.f.signature[3] as usize
       || lift.crosses_loop_header(first, join)
-      || (!argument && lift.discarded_guard_result(&region, end))
+      || (!operand && lift.discarded_guard_result(&region, end))
       || (!region.has_boolean_tail
         && single_test_in_place
         && !stored_test
         && !reserved_result
-        && !argument
+        && !operand
         && !staged_store
         && !ordered_store)
       || ((region.has_boolean_tail || single_test_in_place) && lift.has_external_entry(first, join))
@@ -551,7 +551,7 @@ mod tests {
           region,
           end,
           depth: 0,
-          operand_result: None,
+          operand_results: Registers::EMPTY,
         })
         .map(|plan| LiftValueGroup.apply(plan)),
     )

@@ -11,6 +11,7 @@ use super::stack::OpenValues;
 use super::{Lift, Stmt};
 use crate::bytecode::{Operation, RegisterValue};
 use crate::pass::{Analyze, Transform};
+use crate::registers::Registers;
 use crate::source::OptimizationLevel;
 use crate::structure::LoopRegion;
 use linear::LowerLinearBlock;
@@ -27,7 +28,7 @@ pub(super) struct RegionBounds {
   pub end: usize,
   pub depth: usize,
   pub loop_exit: Option<usize>,
-  pub operand_result: Option<usize>,
+  pub operand_results: Registers,
   pub threaded_arm_join: Option<usize>,
   join: Option<usize>,
   back_edge: Option<(usize, usize)>,
@@ -99,7 +100,7 @@ impl Analyze<(&Lift<'_>, usize, usize, usize, Option<usize>)> for AnalyzeRegionB
       end,
       depth,
       loop_exit,
-      operand_result: None,
+      operand_results: Registers::EMPTY,
       threaded_arm_join: lift.threaded_arm_join(end, loop_exit),
       join,
       back_edge,
@@ -127,28 +128,24 @@ impl Transform<RegionInput<'_, '_>> for LowerRegion {
   type Output = Option<RegionOutput>;
 
   fn apply(&self, input: RegionInput<'_, '_>) -> Self::Output {
-    self.lower(input, None)
+    self.lower(input, Registers::EMPTY)
   }
 }
 
 pub(super) struct LowerOperandRegion {
-  pub result: usize,
+  pub results: Registers,
 }
 
 impl Transform<RegionInput<'_, '_>> for LowerOperandRegion {
   type Output = Option<RegionOutput>;
 
   fn apply(&self, input: RegionInput<'_, '_>) -> Self::Output {
-    LowerRegion.lower(input, Some(self.result))
+    LowerRegion.lower(input, self.results)
   }
 }
 
 impl LowerRegion {
-  fn lower(
-    &self,
-    input: RegionInput<'_, '_>,
-    operand_result: Option<usize>,
-  ) -> Option<RegionOutput> {
+  fn lower(&self, input: RegionInput<'_, '_>, operand_results: Registers) -> Option<RegionOutput> {
     let RegionInput {
       lift,
       start,
@@ -160,7 +157,7 @@ impl LowerRegion {
       return None;
     }
     let mut bounds = AnalyzeRegionBounds.analyze((&*lift, start, end, depth, loop_exit));
-    bounds.operand_result = operand_result;
+    bounds.operand_results = operand_results;
     let schedule = Rc::clone(
       lift
         .lowering
