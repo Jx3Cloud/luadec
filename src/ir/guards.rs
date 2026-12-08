@@ -941,7 +941,9 @@ impl Lift<'_> {
         if !instruction.has_structured_operands(self.f) {
           return None;
         }
-        let value = if self.retains_truth_operand(pc, source, jump_on_truthy) {
+        let value = if self.retains_truth_operand(pc, source, jump_on_truthy)
+          || self.fallback_copies_into_stored_choice(pc, source)
+        {
           Expr::RetainedLocal(source)
         } else {
           register(source)
@@ -955,6 +957,19 @@ impl Lift<'_> {
     } else {
       predicate
     })
+  }
+
+  fn fallback_copies_into_stored_choice(&self, test: usize, register: usize) -> bool {
+    let Some(fallback) = self.test_set_for_lift(test + 3) else {
+      return false;
+    };
+    // The fallback prepares its value above the tested local, then
+    // copies it into that local on one edge to the common join.
+    fallback.copy.destination == register
+      && fallback.copy.source > register
+      && self.target(test + 4) == self.target(test + 1)
+      && self.graph.value_destination(test + 2) == Some(fallback.copy.source)
+      && self.test_reads_stored_choice(test, register)
   }
 
   fn retains_truth_operand(&self, pc: usize, register: usize, jump_on_truthy: bool) -> bool {

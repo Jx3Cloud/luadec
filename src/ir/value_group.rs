@@ -151,7 +151,8 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
     }
     let retained = AnalyzeTestSetBinding
       .analyze((&*lift, first, join))
-      .or_else(|| tested_store_binding(lift, &region));
+      .or_else(|| tested_store_binding(lift, &region))
+      .or_else(|| tested_choice_reassignment(lift, &region));
     let keeps_old_value = region.terms.iter().any(|term| {
       term.taken == join
         && matches!(term.test,
@@ -201,6 +202,26 @@ fn tested_store_binding(lift: &Lift<'_>, region: &ValueRegion) -> Option<usize> 
       Operation::Store(Store::Global { source, .. } | Store::Upvalue { source, .. })
       | Operation::Store(Store::Field { value: Operand::Register(source), .. })
         if source == region.result))
+  .then_some(source)
+}
+
+fn tested_choice_reassignment(lift: &Lift<'_>, region: &ValueRegion) -> Option<usize> {
+  let [term] = region.terms.as_slice() else {
+    return None;
+  };
+  let ValueTest::Register {
+    source,
+    on_jump_copy: None,
+    ..
+  } = term.test
+  else {
+    return None;
+  };
+  (source == region.result
+    && term.taken == region.continuation
+    && term.setup.is_empty()
+    && region.fallback.len() == 1
+    && lift.test_reads_stored_choice(term.setup.end, source))
   .then_some(source)
 }
 
@@ -326,6 +347,26 @@ impl ValueGroupContext<'_> {
 }
 
 impl Lift<'_> {
+  pub(super) fn test_reads_stored_choice(&self, test: usize, source: usize) -> bool {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return false;
+    }
+    let Some(earlier) = test.checked_sub(3) else {
+      return false;
+    };
+    // Both paths of the preceding choice write the tested slot before
+    // the next guard. Inlining would lose the copy on the taken edge.
+    self
+      .test_set_for_lift(earlier)
+      .is_some_and(|test| test.copy.destination == source)
+      && self.target(earlier + 1) == Some(test)
+      && self
+        .graph
+        .at(earlier + 2)
+        .is_some_and(|fallback| fallback.flow.successors == [Some((test, slot(source))), None])
+      && !self.has_external_entry(earlier, test + 1)
+  }
+
   fn discarded_guard_result(&self, region: &ValueRegion, end: usize) -> bool {
     let dst = region.result;
     let join = region.continuation;

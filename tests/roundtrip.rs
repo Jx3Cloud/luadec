@@ -12180,6 +12180,52 @@ fn retains_call_results_when_argument_constants_precede_the_store_key() -> Resul
 }
 
 #[test]
+fn keeps_a_stored_choice_before_reassignment() -> Result<()> {
+  let sample = r#"
+    function Resolve(key, fallback)
+      key = Normalize(key)
+      local rows = SelectRows()
+      local found = rows and rows[key]
+      found = found or Cache and Cache.current
+      return found and found.label or "unknown"
+    end
+  "#;
+  let direct = sample.replace("Cache and Cache.current", "fallback");
+  let exercise = r#"
+    local trace, rows = {}
+    function Normalize(key)
+      trace[#trace + 1] = "normalize"
+      return key:lower()
+    end
+    function SelectRows()
+      trace[#trace + 1] = "select"
+      return rows
+    end
+    Cache = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      return {label = "cache"}
+    end})
+    local fallback = {label = "fallback"}
+    trace[#trace + 1] = Resolve("FIRST", fallback)
+    rows = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      if key == "first" then return {label = "row"} end
+      return false
+    end})
+    trace[#trace + 1] = Resolve("FIRST", fallback)
+    trace[#trace + 1] = Resolve("SECOND", fallback)
+    Cache = false
+    trace[#trace + 1] = Resolve("SECOND", false)
+    return table.concat(trace, ',')
+  "#;
+  for variant in [sample, &direct] {
+    check_executable_roundtrip(variant)?;
+    check(variant, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn retains_a_stored_result_below_the_next_operand_frame() -> Result<()> {
   let sample = r#"
     local state = {}
