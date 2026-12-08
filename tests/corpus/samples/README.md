@@ -138,4 +138,4 @@ bitwise syntax. The corpus covers its other backends with Lua 5.1.
 | zen-mode.nvim 1.4.1-1 | [v1.4.1](https://github.com/folke/zen-mode.nvim/tree/v1.4.1) | 5 |
 
 To extend the corpus, add the Lua 5.1 source with its upstream notice and record the release here.
-Run `bun tests/corpus/run.ts` to check the bytecode and record any measured differences in the baseline.
+Run `bun tests/corpus/run.ts luarocks` to check the bytecode and record any measured differences in the baseline.

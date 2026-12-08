@@ -10,11 +10,11 @@ mod repeated;
 #[path = "operand_frame_replay.rs"]
 mod replay;
 
-const ASSIGNMENT_EXERCISE: &str = include_str!("../fixtures/assignment_operand_windows.lua");
-const BRANCH_EXERCISE: &str = include_str!("../fixtures/branch_operand_frames.lua");
-const REPEATED_EXERCISE: &str = include_str!("../fixtures/repeated_operand_patterns.lua");
+const ASSIGNMENT_EXERCISE: &str = include_str!("../corpus/fixtures/assignment_operand_windows.lua");
+const BRANCH_EXERCISE: &str = include_str!("../corpus/fixtures/branch_operand_frames.lua");
+const REPEATED_EXERCISE: &str = include_str!("../corpus/fixtures/repeated_operand_patterns.lua");
 const REPEATED_DIFFERENCES: &str =
-  include_str!("../fixtures/repeated_operand_pattern_differences.txt");
+  include_str!("../corpus/fixtures/repeated_operand_pattern_differences.txt");
 
 const TAIL_CALL: &str = "return notify(out, slot, key)";
 const EARLY_RETURN: &str = "if not active then return out, slot end\nreturn notify(out, slot, key)";

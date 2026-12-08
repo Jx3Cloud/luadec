@@ -2,8 +2,8 @@ use super::{FixtureChecks, Fixtures};
 use anyhow::{bail, ensure, Context, Result};
 use mlua::Lua;
 
-pub(super) const EXERCISE: &str = include_str!("../fixtures/operand_frames_replay.lua");
-const MANIFEST: &str = include_str!("../fixtures/operand_frames_replay.txt");
+pub(super) const EXERCISE: &str = include_str!("../corpus/fixtures/operand_frames_replay.lua");
+const MANIFEST: &str = include_str!("../corpus/fixtures/operand_frames_replay.txt");
 const PROLOGUE: &str = "return function(make, read, input, notify, active, ...)\nlocal out = make()\nlocal key, slot = 1, 4";
 
 const TARGETS: &[(&str, &str)] = &[

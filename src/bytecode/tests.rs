@@ -46,7 +46,7 @@ fn check_graph(function: &Function) {
 
 #[test]
 fn builds_instruction_graphs_for_the_roundtrip_fixtures() -> Result<()> {
-  let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+  let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/fixtures");
   let mut checked = 0;
   for entry in std::fs::read_dir(path)? {
     let entry = entry?;

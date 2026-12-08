@@ -69,66 +69,68 @@ The export preserves each original chunk's serialized layout and copies accompan
 
 ## Regression corpus
 
-Run the LuaRocks regression corpus with Bun and a Lua 5.1.5 compiler.
+Select a corpus by name.
 
 ```sh
-bun tests/corpus/run.ts
+bun tests/corpus/run.ts luarocks
+bun tests/corpus/run.ts generated
+bun tests/corpus/run.ts fixtures
+bun tests/corpus/run.ts all
 ```
 
-The LuaRocks corpus has 5,189 checked-in Lua files from 109 releases. The runner compiles each file with and without debug information for 10,378 chunks and writes `target/corpus/samples.jsonl`. [Sample sources and baseline](tests/corpus/samples/README.md)
+- `luarocks` compiles 5,189 checked-in Lua sources from 109 releases with and without debug information for 10,378 chunks. [Sample sources and baseline](tests/corpus/samples/README.md)
+- `generated` compiles 4,736 generated Lua sources with and without debug information for 9,472 chunks. [Generated corpus](tests/corpus/generated/README.md)
+- `fixtures` runs the Rust round-trip integration tests with the bundled compiler, including runtime and solver checks for the 1,139 operand and replay cases. [Fixture sources](tests/corpus/fixtures)
+- `all` runs the three checked-in suites and checks each suite against its own expectations.
 
-Run the 9,472 generated chunks with their own baseline. [Generated corpus](tests/corpus/generated/README.md)
+The LuaRocks and generated suites use Lua 5.1.5 and write `target/corpus/luarocks.jsonl` and `target/corpus/generated.jsonl`. Each chunk is checked for bytecode decoding, serialization, and source recompilation. A newly differing prototype or an increase in any difference count fails the check. Use `--luac /path/to/luac` to select the compiler for these suites.
+
+Store Lua source when it reproduces the case with the corpus compiler. This keeps samples readable and lets the runner build both debug and stripped variants. Store original bytecode when a regression depends on a specific compiler output or serialized layout. LuaRocks samples use Lua source.
+
+The `bytecode` corpus takes an existing compiled chunk or directory of chunks. Use the Lua 5.1 compiler release that produced the inputs. The default report is `target/corpus/external.jsonl`.
 
 ```sh
-bun tests/corpus/run.ts --generated
-```
-
-Each chunk is checked for bytecode decoding, serialization, and source recompilation. A newly differing prototype or an increase in any difference count fails the check. Use `--luac /path/to/luac` if Lua 5.1.5 is installed under a name other than `luac5.1`.
-
-For a local corpus, pass an already extracted directory or a single compiled chunk. Use the Lua 5.1 compiler release that produced the inputs. The default report is `target/corpus/external.jsonl`.
-
-```sh
-bun tests/corpus/run.ts --chunks /path/to/compiled-scripts --luac /path/to/luac
-bun tests/corpus/run.ts --chunks /path/to/compiled-scripts --luac /path/to/luac \
+bun tests/corpus/run.ts bytecode /path/to/compiled-scripts --luac /path/to/luac
+bun tests/corpus/run.ts bytecode /path/to/compiled-scripts --luac /path/to/luac \
   --baseline target/corpus/external.jsonl
 ```
 
 Compare reports for the same inputs and compiler. A comparison checks that the chunk paths match and writes `target/corpus/external-current.jsonl`. Keep private inputs wherever they were extracted. The runner reads them in place and stores its reports under the ignored `target/` directory.
 
-## Small fixtures
+## Runtime fixtures
 
-The iteration-local sample checks that a temporary introduced inside a loop stays in the loop even when a later assignment reuses its register. It compares the original register assignments and verifies that callbacks retain the shared value of a local captured across iterations. [Sample source](tests/fixtures/iteration_locals.lua)
+The iteration-local sample checks that a temporary introduced inside a loop stays in the loop even when a later assignment reuses its register. It compares the original register assignments and verifies that callbacks retain the shared value of a local captured across iterations. [Sample source](tests/corpus/fixtures/iteration_locals.lua)
 
 ```sh
 cargo test
 ```
 
-The tests compile small Lua programs with the bundled Lua 5.1 compiler and execute the original bytecode and recovered source in separate VMs. The [sample programs](tests/fixtures) cover short-circuit guards, branches that share an exit, unreachable statements and exits from nested loops. The [test harness](tests/roundtrip.rs) checks call order, return values and the expected source constructs. It also reconstructs each sample with debug names stripped and with an alternate serialized layout.
+The tests compile small Lua programs with the bundled Lua 5.1 compiler and execute the original bytecode and recovered source in separate VMs. The [sample programs](tests/corpus/fixtures) cover short-circuit guards, branches that share an exit, unreachable statements and exits from nested loops. The [test harness](tests/roundtrip.rs) checks call order, return values and the expected source constructs. It also reconstructs each sample with debug names stripped and with an alternate serialized layout.
 
-The grouped guard sample uses callbacks that read the same state more than once. Its tests vary the values returned by successive getter calls. The harness also compares the call trace for every way to group five predicates with `and` and `or`, and checks the operand order seen by Lua comparison metamethods. [Sample source](tests/fixtures/grouped_guards.lua)
+The grouped guard sample uses callbacks that read the same state more than once. Its tests vary the values returned by successive getter calls. The harness also compares the call trace for every way to group five predicates with `and` and `or`, and checks the operand order seen by Lua comparison metamethods. [Sample source](tests/corpus/fixtures/grouped_guards.lua)
 
-When a stripped local holds a predicate result, the renderer can name it from the call. For example, `IsServiceReady()` yields `isServiceReady` and `UI_IsDrawerOpen()` yields `uiIsDrawerOpen`. The original value and its Lua type are preserved. A register reused for different predicates keeps a neutral name. [Local name sample](tests/fixtures/local_names.lua)
+When a stripped local holds a predicate result, the renderer can name it from the call. For example, `IsServiceReady()` yields `isServiceReady` and `UI_IsDrawerOpen()` yields `uiIsDrawerOpen`. The original value and its Lua type are preserved. A register reused for different predicates keeps a neutral name. [Local name sample](tests/corpus/fixtures/local_names.lua)
 
-The return guard sample distinguishes truth tests from expressions whose callers observe the result type. For example, `a < b and b < c` already returns a boolean. A field lookup can return a string or nil, so a function returning its truth value can still need `not not row.flag`. [Sample source](tests/fixtures/return_guards.lua)
+The return guard sample distinguishes truth tests from expressions whose callers observe the result type. For example, `a < b and b < c` already returns a boolean. A field lookup can return a string or nil, so a function returning its truth value can still need `not not row.flag`. [Sample source](tests/corpus/fixtures/return_guards.lua)
 
-The numeric sample checks signed constants in table keys, loops and powers, including the different results of `(-x) ^ -2` and `-x ^ -2`. The harness also reconstructs four-byte and eight-byte floating-point constants in both byte orders and checks their values in Lua. [Sample source](tests/fixtures/numeric_literals.lua)
+The numeric sample checks signed constants in table keys, loops and powers, including the different results of `(-x) ^ -2` and `-x ^ -2`. The harness also reconstructs four-byte and eight-byte floating-point constants in both byte orders and checks their values in Lua. [Sample source](tests/corpus/fixtures/numeric_literals.lua)
 
-The closure sample exercises callbacks after their creating function or loop has finished. It checks that sibling callbacks see each other's writes, including `false` and `nil`, and that separate iterations retain independent values. The decompiler uses lexical locals for proven branch and loop lifetimes. Where a close can change the binding on just one control-flow path, a one-element Lua table tracks the shared value. [Sample source](tests/fixtures/captured_locals.lua)
+The closure sample exercises callbacks after their creating function or loop has finished. It checks that sibling callbacks see each other's writes, including `false` and `nil`, and that separate iterations retain independent values. The decompiler uses lexical locals for proven branch and loop lifetimes. Where a close can change the binding on just one control-flow path, a one-element Lua table tracks the shared value. [Sample source](tests/corpus/fixtures/captured_locals.lua)
 
-The value-choice sample covers expressions such as `enabled and task.startTime or task.endTime`. The tests check which fields and functions Lua evaluates, which operand it returns, and how many values reach the caller. They also exercise all 224 ways to group five operands with `and` and `or` in both branch and return expressions. [Sample source](tests/fixtures/value_choices.lua)
+The value-choice sample covers expressions such as `enabled and task.startTime or task.endTime`. The tests check which fields and functions Lua evaluates, which operand it returns, and how many values reach the caller. They also exercise all 224 ways to group five operands with `and` and `or` in both branch and return expressions. [Sample source](tests/corpus/fixtures/value_choices.lua)
 
-The boolean branch sample checks which paths return a strict boolean and which preserve a selected value, including nil. A guarded loop checks method lookup order, how often the receiver is evaluated, and how many arguments reach the method. The vararg case captures the Lua 5.1 implicit argument table and checks its identity, length and nil entries. [Sample source](tests/fixtures/boolean_branches.lua)
+The boolean branch sample checks which paths return a strict boolean and which preserve a selected value, including nil. A guarded loop checks method lookup order, how often the receiver is evaluated, and how many arguments reach the method. The vararg case captures the Lua 5.1 implicit argument table and checks its identity, length and nil entries. [Sample source](tests/corpus/fixtures/boolean_branches.lua)
 
 To cover another reconstruction pattern, add a Lua sample, exercise both sides of its branches, and assert the source construct a reader should see.
 
-The forward-join sample follows guards whose paths return different Lua values, build a table, or return early. Its loops remove adjacent rows and wrap indices across multiple iterations. The harness checks which field reads and callbacks occur on each path. [Sample source](tests/fixtures/forward_joins.lua)
+The forward-join sample follows guards whose paths return different Lua values, build a table, or return early. Its loops remove adjacent rows and wrap indices across multiple iterations. The harness checks which field reads and callbacks occur on each path. [Sample source](tests/corpus/fixtures/forward_joins.lua)
 
 The harness also generates functions that capture locals on both sides of register 128 and a table initializer with over 12,000 instructions. These exercise the register tracking and branch analysis on the same alternate serialized layouts as the smaller samples.
 
-The callback options sample creates two entries with callbacks and passes positional arguments that include nil. The table tests also compare Lua 5.1 iteration order for keyed records and check when a positional value is read relative to a later named field. [Callback options sample](tests/fixtures/callback_options.lua)
+The callback options sample creates two entries with callbacks and passes positional arguments that include nil. The table tests also compare Lua 5.1 iteration order for keyed records and check when a positional value is read relative to a later named field. [Callback options sample](tests/corpus/fixtures/callback_options.lua)
 
-The loop-exit sample checks which rows an iterator visits before a forwarded `break` and which code runs after the loop. A generated 300-event dispatcher checks the first, middle, last and unmatched cases, including callbacks that return `nil` or `false`. [Loop-exit sample](tests/fixtures/loop_exits.lua)
+The loop-exit sample checks which rows an iterator visits before a forwarded `break` and which code runs after the loop. A generated 300-event dispatcher checks the first, middle, last and unmatched cases, including callbacks that return `nil` or `false`. [Loop-exit sample](tests/corpus/fixtures/loop_exits.lua)
 
-For stripped generic loops, the renderer uses `index, item` for `ipairs` and `key, value` for `pairs` when those names are available. An unused result can appear as `_` in its original position. The iterator sample covers nested callbacks, a three-result custom iterator, globals named `_` and `item`, and the names recorded in a chunk with debug information. [Iterator sample](tests/fixtures/iterator_bindings.lua)
+For stripped generic loops, the renderer uses `index, item` for `ipairs` and `key, value` for `pairs` when those names are available. An unused result can appear as `_` in its original position. The iterator sample covers nested callbacks, a three-result custom iterator, globals named `_` and `item`, and the names recorded in a chunk with debug information. [Iterator sample](tests/corpus/fixtures/iterator_bindings.lua)
 
-Lua 5.1 can clear an upvalue by copying a fresh stack slot into it. The decompiler renders that assignment as `saved = nil`. The sample also checks conditional writes, captured locals, the implicit vararg table and trailing nil return values. [Initial nil sample](tests/fixtures/initial_nil.lua)
+Lua 5.1 can clear an upvalue by copying a fresh stack slot into it. The decompiler renders that assignment as `saved = nil`. The sample also checks conditional writes, captured locals, the implicit vararg table and trailing nil return values. [Initial nil sample](tests/corpus/fixtures/initial_nil.lua)

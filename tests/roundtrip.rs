@@ -15503,7 +15503,7 @@ fn keeps_iterator_captures_lexical_after_a_preceding_branch_closes() -> Result<(
 
 #[test]
 fn localizes_iteration_initializers_without_moving_live_or_captured_values() -> Result<()> {
-  let sample = include_str!("fixtures/iteration_locals.lua");
+  let sample = include_str!("corpus/fixtures/iteration_locals.lua");
   check(
     sample,
     r#"
@@ -15552,7 +15552,7 @@ fn localizes_iteration_initializers_without_moving_live_or_captured_values() -> 
 
 #[test]
 fn discovers_the_names_actually_exported_by_a_package_module() -> Result<()> {
-  let sample = include_str!("fixtures/module_exports.lua");
+  let sample = include_str!("corpus/fixtures/module_exports.lua");
   check(
     sample,
     r#"
@@ -15590,7 +15590,7 @@ fn discovers_the_names_actually_exported_by_a_package_module() -> Result<()> {
 #[test]
 fn implicit_nil_keeps_arguments_captures_and_multiple_results() -> Result<()> {
   check(
-    include_str!("fixtures/initial_nil.lua"),
+    include_str!("corpus/fixtures/initial_nil.lua"),
     r##"
     StoredGlobal=19
     assert(SaveArgument(false)==false and SaveArgument(31)==31)
@@ -16083,7 +16083,7 @@ fn keeps_nil_locals_inside_conditional_loops() -> Result<()> {
 
 #[test]
 fn iterator_names_preserve_scopes_captures_and_result_positions() -> Result<()> {
-  let sample = include_str!("fixtures/iterator_bindings.lua");
+  let sample = include_str!("corpus/fixtures/iterator_bindings.lua");
   check(
     sample,
     r#"
@@ -16131,7 +16131,7 @@ fn iterator_names_preserve_scopes_captures_and_result_positions() -> Result<()> 
 #[test]
 fn numeric_literals_preserve_power_precedence_and_signs() -> Result<()> {
   check(
-    include_str!("fixtures/numeric_literals.lua"),
+    include_str!("corpus/fixtures/numeric_literals.lua"),
     r#"
       local base, exponent = PowerPair(2)
       assert(base==4 and exponent==0.125)
@@ -16220,7 +16220,7 @@ fn floating_point_literals_round_trip_across_exponents_and_layouts() -> Result<(
 #[test]
 fn function_declarations_keep_recursive_bindings_and_table_lookup_order() -> Result<()> {
   check(
-    include_str!("fixtures/function_declarations.lua"),
+    include_str!("corpus/fixtures/function_declarations.lua"),
     r#"
       local trace, installed = {}, {}
       local callbacks = setmetatable({}, {
@@ -16300,7 +16300,7 @@ fn list_constructor_does_not_keep_slots_reserved_for_a_later_recursive_local() -
 #[test]
 fn field_function_declarations_keep_captured_receivers_and_shared_handlers() -> Result<()> {
   check(
-    include_str!("fixtures/field_functions.lua"),
+    include_str!("corpus/fixtures/field_functions.lua"),
     r#"
       local target, stored, trace = {}, {}, {}
       local original = setmetatable({}, {__newindex=function(self, key, fn)
@@ -19411,7 +19411,7 @@ fn keeps_a_local_through_consecutive_bare_return_guards() -> Result<()> {
 
 #[test]
 fn terminal_guards_preserve_predicate_evaluation_and_return_arity() -> Result<()> {
-  let sample = include_str!("fixtures/return_guards.lua");
+  let sample = include_str!("corpus/fixtures/return_guards.lua");
   check(
     sample,
     r#"
@@ -19552,7 +19552,7 @@ fn list_constructors_keep_evaluation_order_and_open_results() -> Result<()> {
 #[test]
 fn option_constructors_preserve_callbacks_and_nil_arguments() -> Result<()> {
   check(
-    include_str!("fixtures/callback_options.lua"),
+    include_str!("corpus/fixtures/callback_options.lua"),
     r#"
       local trace = {}
       local token = "first"
@@ -20010,7 +20010,7 @@ fn list_write_uses_the_destination_left_by_the_element_call() -> Result<()> {
 #[test]
 fn forward_joins_preserve_values_returns_and_each_loop_visit() -> Result<()> {
   check(
-    include_str!("fixtures/forward_joins.lua"),
+    include_str!("corpus/fixtures/forward_joins.lua"),
     r#"
     local trace = {}
     local function log(v) trace[#trace+1] = tostring(v) end
@@ -20061,7 +20061,7 @@ fn forward_joins_preserve_values_returns_and_each_loop_visit() -> Result<()> {
 #[test]
 fn forwarded_breaks_preserve_iterator_visits_and_the_shared_continuation() -> Result<()> {
   check(
-    include_str!("fixtures/loop_exits.lua"),
+    include_str!("corpus/fixtures/loop_exits.lua"),
     r#"
     local log = {}
     local function visit(key) log[#log+1] = tostring(key) end
@@ -24640,7 +24640,7 @@ fn preserves_method_receiver_locals_and_inlines_temporary_receivers() -> Result<
 #[test]
 fn boolean_arms_method_receivers_and_legacy_varargs() -> Result<()> {
   check(
-    include_str!("fixtures/boolean_branches.lua"),
+    include_str!("corpus/fixtures/boolean_branches.lua"),
     r#"
     local trace = {}
     local function record(value) trace[#trace+1] = tostring(value) end
@@ -24915,7 +24915,7 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 
 #[test]
 fn closed_locals_keep_sibling_writes_and_separate_loop_iterations() -> Result<()> {
-  let fixture = include_str!("fixtures/captured_locals.lua");
+  let fixture = include_str!("corpus/fixtures/captured_locals.lua");
   check(
     fixture,
     r#"
@@ -25562,7 +25562,7 @@ fn a_conditional_close_can_detach_a_captured_parameter() -> Result<()> {
 #[test]
 fn grouped_guards_keep_short_circuit_calls_in_bytecode_order() -> Result<()> {
   check(
-    include_str!("fixtures/grouped_guards.lua"),
+    include_str!("corpus/fixtures/grouped_guards.lua"),
     r#"
       local records = {}
       on_remove(nil)
@@ -25637,7 +25637,7 @@ fn reversed_comparisons_preserve_lookup_and_metamethod_order() -> Result<()> {
 #[test]
 fn nested_branches_share_a_join_and_skip_dead_code() -> Result<()> {
   check(
-    include_str!("fixtures/shared_join.lua"),
+    include_str!("corpus/fixtures/shared_join.lua"),
     r#"
       local log = {}
       local function record(event) log[#log + 1] = event end
@@ -25668,7 +25668,7 @@ fn nested_branches_share_a_join_and_skip_dead_code() -> Result<()> {
 #[test]
 fn short_circuit_guards_keep_each_call_lazy() -> Result<()> {
   check(
-    include_str!("fixtures/guards.lua"),
+    include_str!("corpus/fixtures/guards.lua"),
     r#"
     local results = {}
     for _, a in ipairs({false, true, "skip"}) do
@@ -26174,7 +26174,7 @@ fn generated_loop_guards_recover_forwarded_break_arms() -> Result<()> {
 #[test]
 fn breaks_exit_their_own_loops_with_live_values() -> Result<()> {
   check(
-    include_str!("fixtures/break.lua"),
+    include_str!("corpus/fixtures/break.lua"),
     r#"
     local results = {}
     for stop=0,6 do
@@ -27412,7 +27412,7 @@ fn keeps_branch_guard_when_a_call_updates_an_outer_local() -> Result<()> {
 #[test]
 fn value_choices_keep_lazy_lookups_and_return_one_value() -> Result<()> {
   check(
-    include_str!("fixtures/value_choices.lua"),
+    include_str!("corpus/fixtures/value_choices.lua"),
     r#"
     local log = {}
     local function get(name, value)
@@ -27569,7 +27569,7 @@ fn a_condition_can_write_a_register_used_after_the_join() -> Result<()> {
 #[test]
 fn localized_labels_keep_their_bytes_and_use_chunk_wide_encoding_hints() -> Result<()> {
   check(
-    include_str!("fixtures/labels.lua"),
+    include_str!("corpus/fixtures/labels.lua"),
     r#"
       local bytes = {}
       for _, label in ipairs({labels()}) do
@@ -27598,7 +27598,7 @@ fn string_literals_preserve_whitespace_binary_data_and_comment_delimiters() -> R
     return table.concat(values, "|")
   "#;
   check(
-    include_str!("fixtures/string_literals.lua"),
+    include_str!("corpus/fixtures/string_literals.lua"),
     exercise,
     &[
       r"中文\t一\r\n十",
@@ -27618,7 +27618,7 @@ fn string_literals_preserve_whitespace_binary_data_and_comment_delimiters() -> R
 #[test]
 fn local_names_follow_getters_and_lexically_visible_globals() -> Result<()> {
   check(
-    include_str!("fixtures/local_names.lua"),
+    include_str!("corpus/fixtures/local_names.lua"),
     r#"
       arg1, rowCount, zoom = "event", 19, 99
       Panel = { GetZoom = function() return 2 end }
@@ -27657,7 +27657,7 @@ fn local_names_follow_getters_and_lexically_visible_globals() -> Result<()> {
 
 #[test]
 fn stripped_parameter_names_follow_consistent_field_stores() -> Result<()> {
-  let sample = include_str!("fixtures/parameter_names.lua");
+  let sample = include_str!("corpus/fixtures/parameter_names.lua");
   check(
     sample,
     r#"

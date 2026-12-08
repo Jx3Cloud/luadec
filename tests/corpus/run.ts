@@ -15,6 +15,9 @@ type Differences = {
   counts: Record<(typeof differenceKinds)[number], number>;
 };
 
+type SourceCorpus = "luarocks" | "generated";
+type RoundtripInput = { chunks: string; expected?: Map<string, Differences> };
+
 type ReportRow = {
   path: string;
   status: string;
@@ -28,11 +31,11 @@ const exact: Differences = {
   counts: { signature: 0, instructions: 0, constants: 0, child_count: 0 },
 };
 
-async function compileSamples(scratch: string, compiler: string, generated: boolean) {
+async function compileSamples(scratch: string, compiler: string, corpus: SourceCorpus) {
   const version = Bun.spawnSync([compiler, "-v"]);
   const banner = version.stdout.toString() + version.stderr.toString();
   if (!version.success || !/\bLua 5\.1\.5\b/.test(banner)) {
-    throw new Error(`The public baseline uses Lua 5.1.5. Set --luac to its compiler (${compiler}).`);
+    throw new Error(`The ${corpus} baseline uses Lua 5.1.5. Set --luac to its compiler (${compiler}).`);
   }
 
   const chunks = join(scratch, "chunks");
@@ -45,7 +48,7 @@ async function compileSamples(scratch: string, compiler: string, generated: bool
     directories.add(directory);
   }
 
-  if (generated) {
+  if (corpus === "generated") {
     for (const { path, source } of generatedSamples()) {
       if (samples.has(path)) throw new Error(`Duplicate corpus sample ${path}`);
       const file = join(scratch, "sources", path);
@@ -62,7 +65,8 @@ async function compileSamples(scratch: string, compiler: string, generated: bool
   if (!samples.size) throw new Error("No Lua samples found in the selected corpus");
 
   const baseline = new Map<string, Differences>();
-  for (const { samples: paths, prototypes, counts } of generated ? generatedDifferences : sampleDifferences) {
+  const groups = corpus === "generated" ? generatedDifferences : sampleDifferences;
+  for (const { samples: paths, prototypes, counts } of groups) {
     const differences = { prototypes, counts };
     for (const path of paths) {
       if (baseline.has(path)) throw new Error(`Duplicate baseline entry ${path}`);
@@ -134,40 +138,16 @@ function checkRegression(actual: Map<string, Differences>, expected: Map<string,
   if (failures.length) throw new Error(failures.join("\n"));
 }
 
-async function main() {
-  const { values } = parseArgs({ options: {
-    chunks: { type: "string" },
-    luac: { type: "string" },
-    baseline: { type: "string" },
-    generated: { type: "boolean" },
-    help: { type: "boolean", short: "h" },
-  } });
-  if (values.help) {
-    console.log(`bun tests/corpus/run.ts [--generated] [--luac PROGRAM]
-bun tests/corpus/run.ts --chunks PATH [--luac PROGRAM] [--baseline REPORT.jsonl]`);
-    return;
-  }
-  if (values.baseline && !values.chunks) throw new Error("--baseline requires --chunks");
-  if (values.chunks === "") throw new Error("--chunks requires a nonempty path");
-  if (values.generated && values.chunks) throw new Error("--generated and --chunks select different corpora");
-
-  const external = values.chunks ? resolve(values.chunks) : undefined;
-  const program = values.luac ?? (external ? undefined : "luac5.1");
-  const compiler = program && /[/\\]/.test(program) ? resolve(program) : program;
-  const reportName = external ? "external" : values.generated ? "generated" : "samples";
-  const report = join(working, `${reportName}.jsonl`);
-  const output = values.baseline ? join(dirname(report), "external-current.jsonl") : report;
-  if (values.baseline && resolve(values.baseline) === output) {
-    throw new Error("Move the baseline report to a separate path before comparing");
-  }
-  const baseline = values.baseline ? readReport(await Bun.file(values.baseline).text()) : undefined;
-
+async function runRoundtrip(
+  report: string,
+  compiler: string | undefined,
+  prepare: (scratch: string) => RoundtripInput | Promise<RoundtripInput>,
+) {
   await mkdir(working, { recursive: true });
   const scratch = await mkdtemp(join(working, "run-"));
+  const output = join(working, report);
   try {
-    const { chunks, expected } = external
-      ? { chunks: external, expected: baseline }
-      : await compileSamples(scratch, compiler!, values.generated ?? false);
+    const { chunks, expected } = await prepare(scratch);
     const child = Bun.spawn([
       "cargo", "run", "--quiet", "--locked", "--release", "--",
       "--roundtrip", "--roundtrip-details",
@@ -186,6 +166,68 @@ bun tests/corpus/run.ts --chunks PATH [--luac PROGRAM] [--baseline REPORT.jsonl]
     console.log(`Checked ${actual.size} chunks${expected ? " against the baseline" : ""}.`);
   } finally {
     await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+async function runFixtures() {
+  const child = Bun.spawn([
+    "cargo", "test", "--quiet", "--locked", "--test", "roundtrip", "--", "--nocapture",
+  ], { cwd: project, stdout: "inherit", stderr: "inherit" });
+  const exit = await child.exited;
+  if (exit !== 0) throw new Error(`Fixture tests exited with status ${exit}`);
+}
+
+const usage = `bun tests/corpus/run.ts <luarocks|generated|all> [--luac PROGRAM]
+bun tests/corpus/run.ts fixtures
+bun tests/corpus/run.ts bytecode PATH [--luac PROGRAM] [--baseline REPORT.jsonl]`;
+
+async function main() {
+  const { positionals, values } = parseArgs({ allowPositionals: true, options: {
+    chunks: { type: "string" },
+    luac: { type: "string" },
+    baseline: { type: "string" },
+    help: { type: "boolean", short: "h" },
+  } });
+  if (values.help) {
+    console.log(usage);
+    return;
+  }
+
+  const [corpus = values.chunks !== undefined ? "bytecode" : "", input, ...extra] = positionals;
+  const compiler = values.luac && /[/\\]/.test(values.luac) ? resolve(values.luac) : values.luac;
+  if (compiler === "" || values.baseline === "") throw new Error("Options require a nonempty path");
+  if (extra.length || (input !== undefined && corpus !== "bytecode")) throw new Error(usage);
+  if (corpus === "bytecode") {
+    if (input !== undefined && values.chunks !== undefined) throw new Error("Provide one bytecode path");
+    const path = input ?? values.chunks;
+    if (!path) throw new Error("The bytecode corpus requires a file or directory");
+    const report = values.baseline ? "external-current.jsonl" : "external.jsonl";
+    if (values.baseline && resolve(values.baseline) === join(working, report)) {
+      throw new Error("Move the baseline report to a separate path before comparing");
+    }
+    const expected = values.baseline ? readReport(await Bun.file(values.baseline).text()) : undefined;
+    await runRoundtrip(report, compiler, () => ({ chunks: resolve(path), expected }));
+    return;
+  }
+  if (values.baseline !== undefined || values.chunks !== undefined) {
+    throw new Error("--baseline and --chunks require a bytecode run");
+  }
+  if (corpus === "fixtures") {
+    if (compiler !== undefined) throw new Error("The fixtures corpus uses the bundled Lua compiler");
+    await runFixtures();
+    return;
+  }
+  if (corpus !== "luarocks" && corpus !== "generated" && corpus !== "all") throw new Error(usage);
+
+  const sourceCompiler = compiler ?? "luac5.1";
+  const sources: SourceCorpus[] = corpus === "all" ? ["luarocks", "generated"] : [corpus];
+  for (const name of sources) {
+    console.log(`Running ${name} corpus`);
+    await runRoundtrip(`${name}.jsonl`, sourceCompiler, (scratch) => compileSamples(scratch, sourceCompiler, name));
+  }
+  if (corpus === "all") {
+    console.log("Running fixtures corpus");
+    await runFixtures();
   }
 }
 
