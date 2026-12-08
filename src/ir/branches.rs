@@ -367,7 +367,16 @@ impl Lift<'_> {
         return Some(BranchStep::plain(join, chain));
       }
     }
-    let region = AnalyzeValueRegion::new(&self.graph, self.blocks.as_ref()).analyze(first..end);
+    let value_end = self
+      .plain_jump_target(first + 1)
+      .filter(|&target| {
+        target < end
+          && matches!(self.ins(first), Some((26, register, _, 0, _))
+          if self.materialized_fallback_binding(target, end) == Some(register))
+      })
+      .unwrap_or(end);
+    let region =
+      AnalyzeValueRegion::new(&self.graph, self.blocks.as_ref()).analyze(first..value_end);
     if let Some(plan) = region.and_then(|region| {
       PlanValueGroup.plan(ValueGroupInput {
         lift: self,

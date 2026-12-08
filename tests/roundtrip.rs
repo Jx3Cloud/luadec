@@ -25931,6 +25931,47 @@ fn retains_the_final_close_of_a_block_with_multiple_captures() -> Result<()> {
 }
 
 #[test]
+fn retains_a_field_choice_local_through_nested_branch_operands() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function SumMatching(kind, cursor)
+        local node = cursor:Seek() or nil
+        local label = node and node.Category or ''
+        if label == kind then
+          local visits = node and node.Count or 0
+          local total = 0
+          if cursor.Items then
+            for index = 1, visits + 1 do
+              total = total + (cursor.Items[index] or 0)
+            end
+          end
+          Publish(total, visits)
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
+fn preserves_a_short_circuit_binding_separate_from_its_later_fallback() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Score(order)
+        local score = 0
+        for _, index in ipairs(order) do
+          local points = Offers and Offers.Meta and Offers.Meta[index]
+          if not points then
+            points = Offers and Offers.Default or 0
+          end
+          score = score + points
+        end
+        return score
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

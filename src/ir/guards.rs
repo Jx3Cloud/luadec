@@ -210,6 +210,7 @@ impl Lift<'_> {
   pub(super) fn branch_predicate(&self, pc: usize) -> Option<Expr> {
     let base = self
       .fallback_updates_local(pc)
+      .or_else(|| self.materialized_fallback_binding(pc, self.f.code.len()))
       .or_else(|| self.literal_updates_local(pc))
       .map(|slot| slot + 1)
       .or_else(|| self.branch_value_base(pc))
@@ -845,6 +846,7 @@ impl Lift<'_> {
     }
     let result = match self.ins(test.checked_sub(1)?)? {
       (28, result, _, 2, _) | (4..=6, result, ..) => result,
+      (1, result, ..) if self.field_choice_ends_before(test, result) => result,
       _ => return None,
     };
     let tests_result = match self.ins(test)? {
@@ -903,6 +905,19 @@ impl Lift<'_> {
       }
     }
     None
+  }
+
+  fn field_choice_ends_before(&self, test: usize, result: usize) -> bool {
+    let Some(start) = test.checked_sub(6) else {
+      return false;
+    };
+    // A lower local and its field can both skip to a default load.
+    // The comparison reads the same result slot on either path.
+    matches!((self.ins(start), self.ins(start + 2), self.ins(start + 3)),
+      (Some((26, source, _, 0, _)), Some((6, field, receiver, ..)), Some((26, held, _, 1, _)))
+        if source < result && source == receiver && field == result && held == result)
+      && self.plain_jump_target(start + 1) == Some(test - 1)
+      && self.plain_jump_target(start + 4) == Some(test)
   }
 
   pub(super) fn prepared_value_base(&self, start: usize, end: usize) -> Option<usize> {

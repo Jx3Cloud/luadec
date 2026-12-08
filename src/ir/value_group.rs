@@ -146,6 +146,7 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
           && matches!(lift.ins(join), Some((36, base, ..)) if base == dst + 1));
     if dst >= lift.f.signature[3] as usize
       || lift.crosses_loop_header(first, join)
+      || lift.materialized_fallback_binding(first, end).is_some()
       || single_test_in_place && lift.literal_updates_local(first) == Some(dst)
       || (!operand && lift.discarded_guard_result(&region, end))
       || (!region.has_boolean_tail
@@ -366,6 +367,37 @@ impl ValueGroupContext<'_> {
 }
 
 impl Lift<'_> {
+  pub(super) fn materialized_fallback_binding(&self, test: usize, end: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (26, local, _, 1, _) = self.ins(test)? else {
+      return None;
+    };
+    let join = self.plain_jump_target(test + 1)?;
+    if join > end || join < test + 6 {
+      return None;
+    }
+    let copy = self.test_set_for_lift(join - 3)?;
+    if copy.copy.destination != local
+      || copy.copy.source != local + 1
+      || copy.jump_on_truthy() != Some(true)
+      || self.plain_jump_target(join - 2) != Some(join)
+      || !matches!(self.ins(join - 1), Some((1, into, ..)) if into == local)
+      || self.graph.value_destination(test.checked_sub(1)?) != Some(local)
+    {
+      return None;
+    }
+    // Earlier terms branch to this test, while the fallback copies its
+    // result down into the slot that the test already reads.
+    (test.saturating_sub(16)..test - 1)
+      .any(|earlier| {
+        matches!(self.ins(earlier), Some((26, tested, _, 0, _)) if tested == local)
+          && self.plain_jump_target(earlier + 1) == Some(test)
+      })
+      .then_some(local)
+  }
+
   pub(super) fn test_reads_stored_choice(&self, test: usize, source: usize) -> bool {
     if self.optimization != OptimizationLevel::Roundtrip {
       return false;

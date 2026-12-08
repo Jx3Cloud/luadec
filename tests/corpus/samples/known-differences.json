@@ -468,13 +468,6 @@
     ]
   },
   {
-    "prototypes": ["main.5.1"],
-    "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
-    "samples": [
-      "busted/busted/core.lua"
-    ]
-  },
-  {
     "prototypes": ["main.0.14"],
     "counts": {"signature":1,"instructions":1,"constants":0,"child_count":0},
     "samples": [
