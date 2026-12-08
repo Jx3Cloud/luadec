@@ -715,6 +715,24 @@ impl Lift<'_> {
     let source = copy_operand(copy, retain);
     let sense = test.jump_on_truthy();
     if jump == fall {
+      // A failed copy leaves the previous value in the lower slot.
+      // Keep that assignment when a following store reads the slot.
+      let destination = if self.optimization == OptimizationLevel::Roundtrip
+        && sense.is_some()
+        && copy.destination < copy.source
+        && self
+          .graph
+          .lift(jump)
+          .is_ok_and(|instruction| matches!(instruction.operation, Operation::Store(_)))
+        && self
+          .graph
+          .at(jump)
+          .is_some_and(|instruction| instruction.flow.reads.contains(copy.destination))
+      {
+        Expr::RetainedLocal(copy.destination)
+      } else {
+        Expr::Reg(copy.destination)
+      };
       let value = match sense {
         Some(truthy) => binary(
           if truthy { "or" } else { "and" },
@@ -723,7 +741,7 @@ impl Lift<'_> {
         ),
         None => source,
       };
-      return Some((copy_statement(copy, value), jump));
+      return Some((Stmt::Set(vec![destination], vec![value]), jump));
     }
     let condition = match sense {
       Some(true) => negate(source.clone()),

@@ -27213,6 +27213,22 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn keeps_a_choice_assignment_that_updates_a_table_key_local() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Track(seen, rows)
+        for i = 1, #rows do
+          local row = rows[i]
+          local key = row:Key()
+          key = Normalize(key) or key
+          seen[key] = true
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn retains_a_literal_write_before_copying_an_earlier_assignment_value() -> Result<()> {
   check_executable_roundtrip(
     r#"
