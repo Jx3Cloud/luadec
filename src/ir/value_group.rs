@@ -115,6 +115,15 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
         ..
       }]
     );
+    // A short-circuit assignment patches its jump to the end of the
+    // arm. An if statement would thread that jump past the sibling arm.
+    let direct_arm_join = single_test_in_place
+      && !region.has_boolean_tail
+      && lift.optimization == OptimizationLevel::Roundtrip
+      && join == end
+      && lift
+        .plain_jump_target(join)
+        .is_some_and(|after| after > join + 1);
     // The last RHS can be a short-circuit value prepared in place.
     // Keep its producer available to the descending stores that consume
     // the assignment's staged operands.
@@ -143,6 +152,7 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
         && single_test_in_place
         && !stored_test
         && !reserved_result
+        && !direct_arm_join
         && !operand
         && !staged_store
         && !ordered_store)
@@ -150,8 +160,9 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
     {
       return None;
     }
-    let retained = AnalyzeTestSetBinding
-      .analyze((&*lift, first, join))
+    let retained = direct_arm_join
+      .then_some(dst)
+      .or_else(|| AnalyzeTestSetBinding.analyze((&*lift, first, join)))
       .or_else(|| tested_store_binding(lift, &region))
       .or_else(|| tested_choice_reassignment(lift, &region));
     // A test of an in-place concatenation selects the value its operand
@@ -179,7 +190,7 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
       .iter()
       .map(|term| context.plan_operand(lift, term, retained.filter(|_| term.setup.end == first)))
       .collect::<Option<Vec<_>>>()?;
-    let fallback = context.plan_fallback(lift, keeps_old_value)?;
+    let fallback = context.plan_fallback(lift, keeps_old_value && !direct_arm_join)?;
     let regrouped = (PlanGuardedFallback { region: &region }).plan((&operands, &fallback));
     let group =
       ValueGroup::assemble(operands, region.literal_true, fallback, join).or(regrouped)?;

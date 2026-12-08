@@ -354,7 +354,6 @@
     "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
     "samples": [
       "avante.nvim/lua/avante/repo_map.lua",
-      "avante.nvim/lua/avante/utils/file.lua",
       "grug-far.nvim/lua/grug-far/engine/astgrep/search.lua",
       "kong/kong/llm/drivers/llama2.lua",
       "kong/kong/plugins/zipkin/span.lua",
@@ -412,7 +411,6 @@
     "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
     "samples": [
       "avante.nvim/lua/avante/utils/curl.lua",
-      "blink.cmp/lua/blink/cmp/completion/accept/prefix.lua",
       "blink.cmp/lua/blink/cmp/sources/snippets/default/scan.lua",
       "fidget.nvim/lua/fidget/notification/window.lua",
       "grug-far.nvim/lua/grug-far/engine/ripgrep/replace.lua",
@@ -571,7 +569,6 @@
       "mini.nvim/lua/mini/comment.lua",
       "neo-tree.nvim/lua/neo-tree/setup/init.lua",
       "neo-tree.nvim/lua/neo-tree/trash/freedesktop.lua",
-      "nvim-cmp/lua/cmp/utils/str.lua",
       "snacks.nvim/lua/snacks/image/inline.lua",
       "snacks.nvim/lua/snacks/picker/source/lsp/config.lua",
       "trouble.nvim/lua/trouble/spec.lua",

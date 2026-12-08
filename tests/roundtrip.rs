@@ -25678,6 +25678,24 @@ fn releases_a_parallel_call_result_slot_before_a_guarded_field_local() -> Result
 }
 
 #[test]
+fn keeps_short_circuit_assignment_jumps_to_the_end_of_the_arm() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Update(active, item)
+        local selected, spare = Initial(), false
+        if active then
+          selected = Limit <= item.size
+          selected = selected or Approve(item)
+        else
+          item:Reset('none')
+        end
+        Finish(selected, spare)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
