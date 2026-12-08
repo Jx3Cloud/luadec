@@ -349,13 +349,23 @@ impl Lift<'_> {
         }
       }
     }
-    let captures = self.iteration_captures(
+    let mut captures = self.iteration_captures(
       &mut body,
-      region.body,
+      region.body.clone(),
       region.continuation,
       region.base,
       bindings,
     );
+    let candidates = self.all_captures & !Registers::below(first + count);
+    if self.optimization == OptimizationLevel::Roundtrip && candidates != Registers::EMPTY {
+      // A capture elsewhere cannot hold these slots open in this loop.
+      // Recover the locals above the controls inside the loop body.
+      captures.reusable = candidates
+        & !(self.live_at(region.entry)
+          | self.live_at(region.continuation)
+          | captures.carried
+          | self.graph.captures_in(region.body));
+    }
     let controls = regs(region.base, 3);
     Some(match region.kind {
       IteratorKind::Numeric => Stmt::For(first, controls, body, captures),
@@ -553,6 +563,7 @@ impl Lift<'_> {
           captures: IterationCaptures {
             lexical: Registers::EMPTY,
             carried: lift.captured_at(head),
+            reusable: Registers::EMPTY,
           },
           closes_after_test: false,
         })

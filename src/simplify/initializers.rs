@@ -121,16 +121,18 @@ fn scope_statement(
 ) {
   let live = earlier | after.live;
   match statement {
-    Stmt::For(first, bounds, body, _) => scope_iterator(
+    Stmt::For(first, bounds, body, captures) => scope_iterator(
       body,
       live | reads(bounds) | Live::below(*first + 1),
       after.reusable_nils(),
+      captures.reusable,
       reservations,
     ),
-    Stmt::Each(first, count, iter, body, _) => scope_iterator(
+    Stmt::Each(first, count, iter, body, captures) => scope_iterator(
       body,
       live | reads(iter) | Live::below(*first + *count),
       after.reusable_nils(),
+      captures.reusable,
       reservations,
     ),
     Stmt::Locals(slots, body, ..) => {
@@ -158,13 +160,16 @@ fn scope_iterator(
   body: &mut Vec<Stmt>,
   outside: Live,
   later_nil: Live,
+  reusable_captures: Live,
   reservations: ScopeReservations,
 ) {
   // The iterator's controls and inputs already occupy the lower slots.
   // A later nil declaration can reuse a private slot after iteration ends.
+  let outside = outside & !reusable_captures;
   let reusable = later_nil & !(outside | reservations.entry | reservations.captured);
   let reservations = ScopeReservations {
     nil: reservations.nil & !reusable,
+    captured: reservations.captured & !reusable_captures,
     ..reservations
   };
   scope_suffix(body, outside, ScopeKind::Iterator, reservations);

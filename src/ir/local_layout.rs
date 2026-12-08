@@ -676,6 +676,7 @@ impl Lift<'_> {
         == Some(last + 1);
     reserves_frame
       || base < last && self.nil_group_before_field_update(next, end, base, last)
+      || base < last && self.nil_group_before_indexed_branches(next, end, base, last)
       || (AnalyzeNilStatementFrame { end }).analyze((self, pc, base..last + 1))
       || base < last
         && (self.call_reassigns_nil_group(pc, end, base, last)
@@ -713,6 +714,48 @@ impl Lift<'_> {
                   && test.jump_on_truthy() == Some(true)
               })))
       })
+  }
+
+  fn nil_group_before_indexed_branches(
+    &self,
+    mut at: usize,
+    end: usize,
+    base: usize,
+    last: usize,
+  ) -> bool {
+    let scratch = last + 1;
+    let field_chain = |start, destination, limit| {
+      if !matches!(self.ins(start), Some((4, into, ..)) if into == scratch) {
+        return None;
+      }
+      let reads_field = |pc, out| {
+        matches!(self.ins(pc), Some((6, into, table, key, _))
+          if into == out && table == scratch && (key < base || key >= 256))
+      };
+      let finish = (start + 1..limit).find(|&pc| !reads_field(pc, scratch))?;
+      (finish > start + 1 && reads_field(finish, destination)).then_some(finish + 1)
+    };
+    // One field chain updates the first local. Subsequent comparison
+    // guards can skip updates to the remaining locals, leaving them nil.
+    let Some(next) = field_chain(at, base, end) else {
+      return false;
+    };
+    at = next;
+    for destination in base + 1..=last {
+      let Some(skip) = self.plain_jump_target(at + 1) else {
+        return false;
+      };
+      if skip > end
+        || !matches!(self.ins(at), Some((23..=25, _, left, right, _))
+          if (left < base && right >= 256) || (right < base && left >= 256))
+        || field_chain(at + 2, destination, skip) != Some(skip)
+        || self.has_external_entry(at + 2, skip)
+      {
+        return false;
+      }
+      at = skip;
+    }
+    true
   }
 
   pub(super) fn lift_local_close(

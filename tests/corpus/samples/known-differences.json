@@ -407,7 +407,6 @@
       "blink.cmp/lua/blink/cmp/sources/snippets/default/scan.lua",
       "fidget.nvim/lua/fidget/notification/window.lua",
       "grug-far.nvim/lua/grug-far/engine/ripgrep/replace.lua",
-      "grug-far.nvim/lua/grug-far/engine/ripgrep/search.lua",
       "kong/kong/conf_loader/parse.lua",
       "kong/kong/llm/drivers/azure.lua",
       "kong/kong/llm/drivers/mistral.lua",

@@ -462,6 +462,7 @@ impl<'a> Lift<'a> {
     let mut captures = IterationCaptures {
       lexical: Registers::EMPTY,
       carried: self.captured_at(start),
+      reusable: Registers::EMPTY,
     };
     if self.all_captures == Registers::EMPTY {
       return captures;

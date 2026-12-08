@@ -58,6 +58,8 @@ pub(crate) enum Expr {
 pub(crate) struct IterationCaptures {
   pub lexical: Registers,
   pub carried: Registers,
+  // Slots captured elsewhere can hold private locals in this iterator.
+  pub reusable: Registers,
 }
 
 #[derive(Debug, PartialEq)]

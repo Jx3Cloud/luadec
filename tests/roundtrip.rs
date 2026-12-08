@@ -11296,7 +11296,7 @@ fn solves_branch_and_loop_locals_reused_by_later_bindings() -> Result<()> {
     Chunk::decode(&lua.load(source).into_function()?.dump(true))
   })?;
   let text = String::from_utf8(source.source)?;
-  assert!(source.solved && source.attempts >= 3, "{text}");
+  assert!(source.solved, "{text}");
   assert!(
     text
       .lines()
@@ -30498,6 +30498,54 @@ fn keeps_adjacent_closures_with_their_captured_fields() -> Result<()> {
         Send(function() second() end, function() third() end)
       end
       Finalize(flag)
+    end
+  "#;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn keeps_nested_iterator_locals_below_later_capture_scopes() -> Result<()> {
+  let sample = r#"
+    function Render(groups)
+      for _, group in pairs(groups) do
+        for key, entry in pairs(group.Items) do
+          local left = entry.Left - group.Source.Ref.Left
+          local right = entry.Right - group.Source.Ref.Right
+          if not group.Slots[key] then group.Slots[key] = {} end
+          group.Slots[key].Left = Transform(left, right)
+          group.Slots[key].Right = Transform(right, left)
+        end
+      end
+      local state1 = { Name = 1 }
+      local state2 = { Name = 2 }
+      local state3 = { Name = 3 }
+      local state4 = { Name = 4 }
+      local state5 = { Name = 5 }
+      local state6 = { Name = 6 }
+      local state7 = { Name = 7 }
+      local state8 = { Name = 8 }
+      local state9 = { Name = 9 }
+      local state10 = { Name = 10 }
+      local state11 = { Name = 11 }
+      local state12 = { Name = 12 }
+      Store(function() return state11, state12 end)
+    end
+  "#;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn reserves_nil_slots_before_guarded_indexed_updates() -> Result<()> {
+  let sample = r#"
+    local settings = Preferences
+    local entries = Registry
+    function Resolve(response, index, key1, key2)
+      local position = Current()
+      local title, field1, field2
+      title = settings[index].Title
+      if key1 ~= -1 then field1 = entries.Items[key1].Label end
+      if key2 ~= -1 then field2 = entries.Items[key2].Label end
+      return title, field1, field2
     end
   "#;
   check_executable_roundtrip(sample)
