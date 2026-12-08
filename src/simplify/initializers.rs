@@ -8,6 +8,7 @@ use super::scopes::{scope_before_slot_reuse, scope_reused_loop_slots};
 use crate::ir::{negate, Expr, Stmt};
 use crate::pass::{Plan, Transform};
 use crate::registers::{slot, Registers as Live};
+pub(crate) use captures::captures_reusing_branch_slots;
 use captures::PlanDeferredCapture;
 use Expr::*;
 

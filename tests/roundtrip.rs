@@ -1880,7 +1880,7 @@ fn solver_joins_a_leading_break_into_the_while_header() -> Result<()> {
 }
 
 #[test]
-fn solver_reuses_a_branch_slot_before_declaring_a_captured_local() -> Result<()> {
+fn reuses_a_branch_slot_before_declaring_a_captured_local() -> Result<()> {
   let sample = r#"
     function Schedule(widget, mode, delay)
       if mode == "long" then
@@ -1936,17 +1936,7 @@ fn solver_reuses_a_branch_slot_before_declaring_a_captured_local() -> Result<()>
     return result
   "#;
   check(sample, exercise, &[])?;
-  let lua = Lua::new();
-  let original = lua.load(sample).into_function()?.dump(true);
-  let chunk = Chunk::decode(&original)?;
-  let result = solve_roundtrip(&chunk, |source| {
-    Chunk::decode(&lua.load(source).into_function()?.dump(true))
-  })?;
-  let source = String::from_utf8(result.source)?;
-  assert!(result.solved, "{source}");
-  compare_executable(&chunk.main, &result.compiled.main, &source);
-  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
-  Ok(())
+  check_executable_roundtrip(sample)
 }
 
 #[test]
@@ -5767,6 +5757,66 @@ fn solver_keeps_a_negation_inside_its_guarded_update() -> Result<()> {
     return "checked"
   "#;
   check_solved_roundtrip(sample, exercise)
+}
+
+#[test]
+fn reuses_branch_slots_before_declaring_captured_results() -> Result<()> {
+  let sample = r#"
+    function Configure(device)
+      local binding
+      if Mode.enabled() then
+        local selected, context = Mode.select(device)
+        if not selected then
+          ReportMissing(device)
+          return
+        end
+        device = selected
+        binding = context
+      else
+        binding = Mode.default(device)
+      end
+      local width, height = Display.size()
+      local panel = CreatePanel()
+      panel:resize(width, height)
+      panel:callback(function() return device, binding, width, height end)
+    end
+  "#;
+  let literals = sample.replace(
+    "local width, height = Display.size()",
+    "Remember(device)\n      local width, height = 12, 18",
+  );
+  let exercise = r#"
+    local trace, callbacks, enabled, valid = {}, {}, true, true
+    Mode = {
+      enabled = function() return enabled end,
+      select = function(device) if valid then return device .. "-selected", "primary" end end,
+      default = function(device) return device .. "-default" end,
+    }
+    Display = {size = function() return 12, 18 end}
+    function ReportMissing(device) trace[#trace + 1] = "missing:" .. device end
+    function Remember(device) trace[#trace + 1] = "remember:" .. device end
+    function CreatePanel()
+      return {
+        resize = function(_, w, h) assert(w == 12 and h == 18) end,
+        callback = function(_, fn) callbacks[#callbacks + 1] = fn end,
+      }
+    end
+    Configure("first")
+    valid = false
+    Configure("second")
+    enabled = false
+    Configure("third")
+    assert(#callbacks == 2)
+    for _, callback in ipairs(callbacks) do
+      trace[#trace + 1] = table.concat({callback()}, ':')
+    end
+    return table.concat(trace, ',')
+  "#;
+  for variant in [sample, &literals] {
+    check_executable_roundtrip(variant)?;
+    check(variant, exercise, &[])?;
+  }
+  Ok(())
 }
 
 #[test]

@@ -1,8 +1,58 @@
 //! Place captured closure declarations after the lower bindings they share a close with.
 
+use super::super::{live_in, new_captures};
 use crate::ir::{Expr, LocalScopeEnd, Stmt};
 use crate::pass::{Plan, Transform};
-use crate::registers::{slot, Registers};
+use crate::registers::{range, slot, Registers};
+
+pub(crate) fn captures_reusing_branch_slots(
+  body: &[Stmt],
+  mut occupied: Registers,
+  captured: Registers,
+) -> Registers {
+  let mut nested_uses = Registers::EMPTY;
+  let mut reused = Registers::EMPTY;
+  for statement in body {
+    if captured & !occupied == Registers::EMPTY {
+      break;
+    }
+    occupied |= new_captures(statement);
+    let used = statement.free_registers();
+    match statement {
+      Stmt::If(..)
+      | Stmt::ElseIf(..)
+      | Stmt::For(..)
+      | Stmt::Each(..)
+      | Stmt::While(..)
+      | Stmt::Repeat(..) => {
+        occupied |= live_in(statement, Registers::EMPTY, Registers::EMPTY);
+        nested_uses |= used;
+      }
+      Stmt::Set(targets, values) => {
+        if let [Expr::Call(_, _, base) | Expr::Method(_, _, _, base)] = values.as_slice() {
+          let slots = range(*base, *base + targets.len());
+          // A call that writes its results directly declares new locals.
+          // Earlier control flow can reuse those slots before the capture.
+          if slots & occupied == Registers::EMPTY && statement.local_initializer() == Some(slots) {
+            reused |= slots & nested_uses & captured;
+          }
+        }
+        occupied |= used;
+      }
+      Stmt::Call { base, .. } => {
+        let frame = !Registers::below(*base);
+        // A call can reuse the branch's slots as temporaries before
+        // later declarations make them visible to a closure.
+        if used & frame == Registers::EMPTY {
+          reused |= frame & nested_uses & captured & !occupied;
+        }
+        occupied |= used;
+      }
+      _ => occupied |= used,
+    }
+  }
+  reused
+}
 
 pub(super) struct PlanDeferredCapture {
   pub captured: Registers,

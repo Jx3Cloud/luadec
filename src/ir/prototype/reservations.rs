@@ -8,8 +8,8 @@ use crate::ir::{Expr, Lift, LocalScopeEnd, Stmt};
 use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{range, slot, Registers};
 use crate::simplify::{
-  count_scoped_nil, scope_initializers, RecoverLiteralFrameScopes, RecoverTableFrameScopes,
-  ScopeReservations,
+  captures_reusing_branch_slots, count_scoped_nil, scope_initializers, RecoverLiteralFrameScopes,
+  RecoverTableFrameScopes, ScopeReservations,
 };
 use crate::source::OptimizationLevel;
 
@@ -343,6 +343,12 @@ impl Transform<(&mut Vec<Stmt>, NilReservations)> for RecoverDeclarations<'_, '_
       }
       .apply(body);
     }
+    let reused = if reservations.keep_nil_declarations {
+      captures_reusing_branch_slots(body, incoming | nil.implicit, outer & lift.all_captures)
+    } else {
+      Registers::EMPTY
+    };
+    let outer = outer & !reused;
     scope_initializers(body, outer, reservations);
     // Slots whose writes all became lexical can be reused after those scopes.
     let reusable = nil.reusable_slots(body);
