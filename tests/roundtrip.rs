@@ -25751,6 +25751,33 @@ fn preserves_parallel_field_names_when_the_call_reads_the_same_fields() -> Resul
 }
 
 #[test]
+fn releases_parallel_results_before_field_stores_with_default_values() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Configure(view, panel)
+        local left, right, selected = Defaults()
+        if view.Ready then
+          local info = panel.Info
+          if info and Ready(info) then
+            info.Left = left
+            info.Right = right
+          end
+        end
+        if panel.Settings.Current then
+          left, right = panel.Settings:Current()
+          panel.Settings.Left = left or 0
+          panel.Settings.Right = right or 0
+        else
+          panel.Settings.Left = 0
+          panel.Settings.Right = 0
+        end
+        view:Apply(selected)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

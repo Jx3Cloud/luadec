@@ -996,13 +996,14 @@ impl Lift<'_> {
           continue;
         }
       }
-      // A truthy argument can skip a single default load into its own slot.
-      // The default and the value it replaces both leave the call base intact.
+      // An operand can skip its default load when its current value or
+      // a copied lower local is truthy. Both paths keep the frame base.
+      let defaults_operand = op == 26 && prepared.contains(dest)
+        || op == 27 && count < base && self.test_set_for_lift(pc).is_some();
       if roundtrip
-        && op == 26
+        && defaults_operand
         && other == 1
         && dest > base
-        && prepared.contains(dest)
         && pc + 2 < end
         && matches!(self.ins(pc + 1), Some((22, ..)))
         && self.target(pc + 1) == Some(pc + 3)

@@ -2052,13 +2052,6 @@
     ]
   },
   {
-    "prototypes": ["main.51"],
-    "counts": {"signature":1,"instructions":1,"constants":0,"child_count":0},
-    "samples": [
-      "penlight/stringx.lua"
-    ]
-  },
-  {
     "prototypes": ["main","main.10.0"],
     "counts": {"signature":1,"instructions":2,"constants":0,"child_count":0},
     "samples": [
