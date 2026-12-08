@@ -27211,6 +27211,31 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn keeps_comparison_local_before_a_branch_with_initialized_locals() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local settings = Settings
+      function Select(key)
+        local current = Current
+        if current == settings.mode then
+          local index = 0
+          local chosen = nil
+          for i, entry in ipairs(settings.entries) do
+            if entry.key == key then
+              index = i
+              chosen = entry
+              break
+            end
+          end
+          if not chosen then return end
+          Publish(index, chosen)
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_guard_locals_before_call_argument_defaults() -> Result<()> {
   let sample = r#"
     function Send(item, preset)

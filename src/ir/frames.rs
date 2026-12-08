@@ -377,21 +377,22 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeInitializerFrame {
     if lift.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
-    let instruction = lift.graph.lift(start).ok()?;
-    let (first, last) = match (instruction.operation, instruction.exit) {
-      (
-        Operation::Load {
-          destination,
-          value: RegisterValue::Constant(_) | RegisterValue::Boolean(_),
-        },
-        Exit::Next,
-      ) => (destination, destination),
-      (Operation::Clear { first, last }, Exit::Next) => (first, last),
-      _ => return None,
-    };
-    let next = last + 1;
-    if lift.prepared_value_base(instruction.end, self.end) != Some(next) {
-      return None;
+    let mut instruction = lift.graph.lift(start).ok()?;
+    let slots = fixed_initializer_slots(instruction)?;
+    let first = slots.start;
+    let mut next = slots.end;
+    while lift.prepared_value_base(instruction.end, self.end) != Some(next) {
+      // Consecutive literals and nil declarations can occupy several slots
+      // before the next call, as in the setup for a generic loop.
+      if instruction.end >= self.end {
+        return None;
+      }
+      instruction = lift.graph.lift(instruction.end).ok()?;
+      let slots = fixed_initializer_slots(instruction)?;
+      if slots.start != next {
+        return None;
+      }
+      next = slots.end;
     }
     // The initializer remains live beyond the next call or test. Its
     // slot is already set aside when the later operand frame opens.
@@ -424,6 +425,20 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeInitializerFrame {
       }
     }
     None
+  }
+}
+
+fn fixed_initializer_slots(instruction: BlockInstruction<'_>) -> Option<Range<usize>> {
+  match (instruction.operation, instruction.exit) {
+    (
+      Operation::Load {
+        destination,
+        value: RegisterValue::Constant(_) | RegisterValue::Boolean(_),
+      },
+      Exit::Next,
+    ) => Some(destination..destination + 1),
+    (Operation::Clear { first, last }, Exit::Next) => Some(first..last + 1),
+    _ => None,
   }
 }
 
