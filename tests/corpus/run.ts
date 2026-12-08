@@ -4,32 +4,24 @@ import { parseArgs } from "node:util";
 import { generatedSamples } from "./generated/cases";
 import generatedLua512Differences from "./generated/known-differences-5.1.2.json";
 import generatedDifferences from "./generated/known-differences.json";
+import { differenceKinds, readRoundtripRows, type DifferenceCounts } from "../../tools/roundtrip-report";
 import sampleLua512Differences from "./samples/known-differences-5.1.2.json";
 import sampleDifferences from "./samples/known-differences.json";
 
 const project = resolve(import.meta.dir, "../..");
 const working = join(project, "target/corpus");
 const sampleDirectory = join(import.meta.dir, "samples");
-const differenceKinds = ["signature", "instructions", "constants", "child_count"] as const;
 const defaultLuaVersion = "5.1.5";
 
 type Differences = {
   prototypes: string[];
-  counts: Record<(typeof differenceKinds)[number], number>;
+  counts: DifferenceCounts;
 };
 
 type SourceCorpus = "luarocks" | "generated";
 type LuaVersion = typeof defaultLuaVersion | "5.1.2";
 type DifferenceGroup = Differences & { samples: string[] };
 type RoundtripInput = { chunks: string; expected?: Map<string, Differences> };
-
-type ReportRow = {
-  path: string;
-  status: string;
-  binary_identical: boolean;
-  differences: Differences["counts"];
-  prototype_differences: { prototype: string }[];
-};
 
 const exact: Differences = {
   prototypes: [],
@@ -100,25 +92,19 @@ async function compileSamples(scratch: string, compiler: string, corpus: SourceC
 
 function readReport(text: string) {
   const reports = new Map<string, Differences>();
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    const row = JSON.parse(line) as ReportRow;
-    if (typeof row.path !== "string" || !row.path) throw new Error("Missing chunk path in report");
-    const path = process.platform === "win32" ? row.path.replaceAll("\\", "/") : row.path;
-    if (reports.has(path)) throw new Error(`Duplicate report path ${path}`);
+  for (const [path, row] of readRoundtripRows(text)) {
     if (!row.binary_identical || (row.status !== "identical" && row.status !== "different")) {
       throw new Error(`${path}: incompatible round trip (${row.status})`);
     }
-    if (!Array.isArray(row.prototype_differences) ||
-      differenceKinds.some((kind) => !Number.isInteger(row.differences?.[kind]))) {
+    const { differences, prototype_differences: prototypes } = row;
+    if (!prototypes || !differences || differenceKinds.some((kind) => !Number.isInteger(differences[kind]))) {
       throw new Error(`${path}: expected a report from --roundtrip-details`);
     }
     reports.set(path, {
-      prototypes: row.prototype_differences.map(({ prototype }) => prototype),
-      counts: row.differences,
+      prototypes: prototypes.map(({ prototype }) => prototype),
+      counts: differences,
     });
   }
-  if (!reports.size) throw new Error("No Lua chunks found in the corpus report");
   return reports;
 }
 

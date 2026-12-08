@@ -103,6 +103,21 @@ bun tests/corpus/run.ts bytecode /path/to/compiled-scripts --luac /path/to/luac 
 
 Compare reports for the same inputs and compiler. A comparison checks that the chunk paths match and writes `target/corpus/external-current.jsonl`. Store local fixture copies and baselines under the Git-ignored `tests/corpus/private/` directory. The runner also accepts an extraction directory directly.
 
+## Helper tools
+
+Summarize a round-trip report or compare two reports that cover the same chunk paths. The comparison shows exact-bytecode gains and losses, new differing prototypes when both reports use `--roundtrip-details`, and IR changes when both include `--compare-ir`. Use the same compiler and options when checking a decompiler change.
+
+```sh
+bun tools/roundtrip-report.ts roundtrip.jsonl
+bun tools/roundtrip-report.ts before.jsonl after.jsonl
+```
+
+Compare runtime traces with a Lua exercise that loads the input path from `arg[1]` and prints the observed results. The helper runs each input in a separate Lua process and compares stdout byte for byte. Pass `--lua PROGRAM` to choose the interpreter. For a batch, pass both input directories and `--paths FILE` with one shared relative path per line.
+
+```sh
+bun tools/compare-runtime.ts exercise.lua original.luac recovered.lua
+```
+
 ## Runtime fixtures
 
 The iteration-local sample checks that a temporary introduced inside a loop stays in the loop even when a later assignment reuses its register. It compares the original register assignments and verifies that callbacks retain the shared value of a local captured across iterations. [Sample source](tests/corpus/fixtures/iteration_locals.lua)
