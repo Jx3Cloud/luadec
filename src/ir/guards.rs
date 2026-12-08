@@ -760,7 +760,19 @@ impl Lift<'_> {
         && (op == 26 && dest == base || nested_comparison)
         && matches!(self.ins(pc + 1), Some((22, ..)));
       let indexed_store = roundtrip && op == 9 && dest < base && uses_base;
-      if tested || indexed_store || dest == base && (call || computed_return || store) {
+      // TESTSET can pass the prepared operand directly to a lower local.
+      let copied_choice = roundtrip
+        && matches!(first, 0 | 4..=6)
+        && op == 27
+        && count == base
+        && dest < base
+        && self.test_set_for_lift(pc).is_some()
+        && self.dead_on_edges(pc, slot(base));
+      if tested
+        || indexed_store
+        || copied_choice
+        || dest == base && (call || computed_return || store)
+      {
         return Some(base);
       }
       if staged_stores

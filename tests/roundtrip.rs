@@ -27211,6 +27211,32 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn retains_nil_locals_below_a_choice_assigned_to_an_older_binding() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Update(source, value)
+        local main = source and source.main
+        local leaves = source and source.leaves
+        local target, alternate
+        if not value then value = 'none' end
+        if value == 'none' then
+          value = main and main.name or 'none'
+        end
+        if not leaves or value == 'none' then return value end
+        target = leaves:Lookup('primary')
+        if not target then target = leaves:Lookup('fallback') end
+        if not target then
+          alternate = leaves:Lookup('alternate')
+          target = alternate and alternate:Lookup('child')
+        end
+        if target then target:Use(value) end
+        return value
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_a_stored_call_result_below_a_short_circuit_store() -> Result<()> {
   check_executable_roundtrip(
     r#"
