@@ -110,6 +110,45 @@ impl Transform<(&mut Expr, &mut [Stmt])> for FoldSharedLoopBreak {
 }
 
 impl Lift<'_> {
+  pub(super) fn fold_iterator_before_capture(
+    &self,
+    head: usize,
+    end: usize,
+    setup: &mut Vec<Stmt>,
+    iterator: &mut Stmt,
+  ) -> Option<()> {
+    let Stmt::Each(first, _, inputs, body, _) = iterator else {
+      return None;
+    };
+    let base = first.checked_sub(3)?;
+    let call = head.checked_sub(1)?;
+    let slots = range(base, *first);
+    // A later closure can reserve the same slots after the loop has exited.
+    if self.optimization != OptimizationLevel::Roundtrip
+      || self.all_captures & slots == Registers::EMPTY
+      || (self.live_at(end) | self.captured_at(head)) & slots != Registers::EMPTY
+      || !matches!(self.ins(call), Some((28, callee, _, 4, _)) if callee == base)
+      || self.has_external_entry(call, head + 1)
+      || body
+        .iter()
+        .any(|stmt| stmt.free_registers() & slots != Registers::EMPTY)
+    {
+      return None;
+    }
+    let init @ Stmt::Set(_, values) = setup.last()? else {
+      return None;
+    };
+    let [value @ (Expr::Call(..) | Expr::Method(..))] = values.as_slice() else {
+      return None;
+    };
+    if init.local_initializer() != Some(slots) {
+      return None;
+    }
+    *inputs = vec![Expr::Spread(Box::new(value.clone()))];
+    setup.pop();
+    Some(())
+  }
+
   fn lift_while_latch(&mut self, head: usize, latch: usize, depth: usize) -> Option<Stmt> {
     let exit = latch + 1;
     let mut body = self.region(head, latch, depth + 1, Some(exit))?;

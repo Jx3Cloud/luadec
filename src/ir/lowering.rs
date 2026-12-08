@@ -176,9 +176,15 @@ impl LowerRegion {
           waiting_for_open_values: state.operands.is_pending(),
         })? {
           LoopEntry::Lifted {
-            statement,
+            mut statement,
             continuation: next,
           } => {
+            if lift
+              .fold_iterator_before_capture(continuation, next, &mut state.body, &mut statement)
+              .is_some()
+            {
+              state.origins.replace_suffix(state.body.len(), false);
+            }
             state.body.push(statement);
             continuation = next;
             continue;
@@ -322,6 +328,13 @@ impl<'code> Transform<(GroupInput<'_, 'code>, StatementEdit<'code>)> for Publish
       && matches!(operation, Operation::Store(_))
       && lift
         .retain_discarded_assignment_values(pc, bounds.end, &mut state.body, &mut statement)
+        .is_some()
+    {
+      state.origins.complete_assignment(state.body.len());
+    }
+    if matches!(operation, Operation::Store(_))
+      && lift
+        .fold_field_before_reused_call(pc, next, &mut state.body, &mut statement)
         .is_some()
     {
       state.origins.complete_assignment(state.body.len());

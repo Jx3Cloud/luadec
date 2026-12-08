@@ -262,14 +262,44 @@ impl Lift<'_> {
   }
 
   pub(super) fn branch_predicate(&self, pc: usize) -> Option<Expr> {
-    let base = self
-      .fallback_updates_local(pc)
-      .or_else(|| self.materialized_fallback_binding(pc, self.f.code.len()))
-      .or_else(|| self.guard_updates_initialized_local(pc))
-      .map(|slot| slot + 1)
-      .or_else(|| self.branch_value_base(pc))
-      .or_else(|| self.frame_after_control_flow(pc));
+    let base = self.released_comparison_operand(pc).or_else(|| {
+      self
+        .fallback_updates_local(pc)
+        .or_else(|| self.materialized_fallback_binding(pc, self.f.code.len()))
+        .or_else(|| self.guard_updates_initialized_local(pc))
+        .map(|slot| slot + 1)
+        .or_else(|| self.branch_value_base(pc))
+        .or_else(|| self.frame_after_control_flow(pc))
+    });
     self.predicate_with_base(pc, base.unwrap_or(0))
+  }
+
+  fn released_comparison_operand(&self, test: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let result = left.max(right);
+    let prior = test.checked_sub(1)?;
+    let jump = self.plain_jump_target(test + 1)?;
+    // Both successors use the highest comparison operand as a fresh slot.
+    if result >= 256
+      || left == right
+      || jump <= test + 2
+      || !matches!(self.ins(prior), Some((4, into, ..)) if into == result)
+      || !matches!(self.ins(test + 2), Some((6, into, table, ..))
+        if into == result && table < result)
+      || !self.dead_on_edges(test, slot(result))
+    {
+      return None;
+    }
+    let end = self.f.code.len();
+    self
+      .assignment_reuse_base(jump, end, false)
+      .or_else(|| self.prepared_value_base(jump, end))
+      .filter(|&base| base == result)
   }
 
   pub(super) fn guard_updates_initialized_local(&self, test: usize) -> Option<usize> {
@@ -478,6 +508,26 @@ impl Lift<'_> {
     body: &mut Vec<Stmt>,
     condition: &mut Expr,
   ) -> Option<()> {
+    if self
+      .inline_return_guard_pair(test, start, depth, body, condition)
+      .is_some()
+    {
+      return Some(());
+    }
+    if self.released_comparison_operand(test).is_some() {
+      let prior = test.checked_sub(1)?;
+      if prior >= start && !body.is_empty() && !self.has_external_entry(prior, test + 1) {
+        let budget = self.graph_budget;
+        if let Some((value, written)) = self.inline_operand(prior, test, condition.clone(), depth) {
+          if self.dead_on_edges(test, written) {
+            *condition = value;
+            body.pop();
+            return Some(());
+          }
+        }
+        self.graph_budget = budget;
+      }
+    }
     let prev = test.checked_sub(1)?;
     let (op, result, input, count, _) = self.ins(prev)?;
     let first = test + 2;
@@ -595,6 +645,51 @@ impl Lift<'_> {
     }
     *condition = expression;
     body.truncate(body.len() - statements);
+    Some(())
+  }
+
+  fn inline_return_guard_pair(
+    &mut self,
+    test: usize,
+    start: usize,
+    depth: usize,
+    body: &mut Vec<Stmt>,
+    condition: &mut Expr,
+  ) -> Option<()> {
+    if self.optimization != OptimizationLevel::Roundtrip
+      || !matches!(self.ins(test + 2), Some((30, _, 1, ..)))
+    {
+      return None;
+    }
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let base = left.min(right);
+    let begin = test.checked_sub(4)?;
+    if left.max(right) != base + 1
+      || !self.all_captures.contains(base + 1)
+      || begin < start
+      || body.len() < 4
+      || self.has_external_entry(begin, test + 1)
+      || !(0..2).all(|offset| {
+        let slot = base + offset;
+        let pc = begin + offset * 2;
+        matches!(self.ins(pc), Some((4 | 5, into, ..)) if into == slot)
+          && matches!(self.ins(pc + 1), Some((6, into, table, key, _))
+            if into == slot && table == slot && key >= 256)
+      })
+    {
+      return None;
+    }
+    let budget = self.graph_budget;
+    let folded = self.inline_operand(begin, test, condition.clone(), depth);
+    let Some((expression, _)) = folded.filter(|(_, written)| self.dead_on_edges(test, *written))
+    else {
+      self.graph_budget = budget;
+      return None;
+    };
+    *condition = expression;
+    body.truncate(body.len() - 4);
     Some(())
   }
 

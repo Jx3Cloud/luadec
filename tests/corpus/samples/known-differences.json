@@ -157,8 +157,7 @@
       "kong/kong/llm/plugin/shared-filters/normalize-request.lua",
       "lapis/lapis/cmd/templates/rockspec.lua",
       "lapis/lapis/spec/server.lua",
-      "lazy.nvim/lua/lazy/pkg/rockspec.lua",
-      "orgmode/lua/orgmode/org/links/types/headline_search.lua"
+      "lazy.nvim/lua/lazy/pkg/rockspec.lua"
     ]
   },
   {

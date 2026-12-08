@@ -128,6 +128,7 @@ pub(crate) struct ScopeTerminalCaptures<'a> {
   pub incoming: Live,
   pub constants: &'a [Constant],
   pub optimization: OptimizationLevel,
+  pub revisit_nested: bool,
 }
 
 impl Transform<&mut [Stmt]> for ScopeTerminalCaptures<'_> {
@@ -138,6 +139,7 @@ impl Transform<&mut [Stmt]> for ScopeTerminalCaptures<'_> {
       incoming: mut used,
       constants,
       optimization,
+      revisit_nested,
     } = *self;
     let mut scoped = Live::EMPTY;
     let last_guard = if matches!(body.last(), Some(Stmt::Return { values, .. }) if values.is_empty())
@@ -148,20 +150,27 @@ impl Transform<&mut [Stmt]> for ScopeTerminalCaptures<'_> {
     };
     for (index, stmt) in body.iter_mut().enumerate() {
       let ends_function = Some(index) == last_guard;
+      let scope = |arm: &mut Vec<Stmt>, incoming| {
+        if revisit_nested
+          && (ends_function || !matches!(arm.as_slice(), [Stmt::If(..) | Stmt::Locals(..)]))
+        {
+          return Live::EMPTY;
+        }
+        scope_terminal_arm(arm, incoming, constants, optimization, ends_function)
+      };
       match stmt {
         Stmt::If(test, yes, no) => {
           let incoming = used | test.reads();
-          scoped |= scope_terminal_arm(yes, incoming, constants, optimization, ends_function)
-            | scope_terminal_arm(no, incoming, constants, optimization, ends_function);
+          scoped |= scope(yes, incoming) | scope(no, incoming);
         }
         Stmt::ElseIf(arms, tail) => {
           let incoming = arms
             .iter()
             .fold(used, |live, (test, _)| live | test.reads());
           for (_, arm) in arms {
-            scoped |= scope_terminal_arm(arm, incoming, constants, optimization, ends_function);
+            scoped |= scope(arm, incoming);
           }
-          scoped |= scope_terminal_arm(tail, incoming, constants, optimization, ends_function);
+          scoped |= scope(tail, incoming);
         }
         _ => {}
       }
@@ -178,16 +187,35 @@ fn scope_terminal_arm(
   optimization: OptimizationLevel,
   ends_function: bool,
 ) -> Live {
-  if !ends_function && !matches!(arm.last(), Some(Stmt::Return { .. })) {
-    return Live::EMPTY;
-  }
-  if ends_function {
-    // An elseif is still a nested if here. Its arms also exit the function.
-    if let [Stmt::If(test, yes, no)] = arm.as_mut_slice() {
+  match arm.as_mut_slice() {
+    [Stmt::If(test, yes, no)] => {
+      // An elseif is still a nested if here. Each arm can end independently.
       let incoming = incoming | test.reads();
-      return scope_terminal_arm(yes, incoming, constants, optimization, true)
-        | scope_terminal_arm(no, incoming, constants, optimization, true);
+      return scope_terminal_arm(yes, incoming, constants, optimization, ends_function)
+        | scope_terminal_arm(no, incoming, constants, optimization, ends_function);
     }
+    [Stmt::Locals(locals, inner, ..)] => {
+      return scope_terminal_arm(
+        inner,
+        incoming | *locals,
+        constants,
+        optimization,
+        ends_function,
+      );
+    }
+    _ => {}
+  }
+  let mut tail = arm.as_slice();
+  while let Some(Stmt::Locals(_, inner, ..)) = tail.last() {
+    tail = inner;
+  }
+  if !ends_function
+    && !matches!(
+      tail,
+      [.., Stmt::Return { .. }] | [.., Stmt::Return { .. }, Stmt::Close { .. }]
+    )
+  {
+    return Live::EMPTY;
   }
   let captured = capture_prefix::AnalyzeTerminalCaptures.analyze(arm.as_slice());
   if captured == Live::EMPTY {

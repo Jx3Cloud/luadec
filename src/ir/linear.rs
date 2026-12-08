@@ -9,6 +9,7 @@ use super::{binary, retain_local_operand, Expr, Lift, Stmt, UnaryOp};
 use crate::bytecode::{Arithmetic, Operand, RegisterValue, Store, Unary};
 use crate::func::Constant;
 use crate::pass::Analyze;
+use crate::registers::{range, Registers};
 use crate::source::OptimizationLevel;
 use Expr::{Reg, K};
 
@@ -248,6 +249,75 @@ impl Lift<'_> {
         Stmt::Set(vec![field(receiver, key)], vec![value])
       }
     }
+  }
+
+  pub(super) fn fold_field_before_reused_call(
+    &self,
+    pc: usize,
+    next: usize,
+    body: &mut Vec<Stmt>,
+    statement: &mut Stmt,
+  ) -> Option<()> {
+    let (9, table, key, value, _) = self.ins(pc)? else {
+      return None;
+    };
+    let start = pc.checked_sub(3)?;
+    if self.optimization != OptimizationLevel::Roundtrip
+      || value != table + 1
+      || key < 256
+      || !matches!(self.ins(start), Some((4, into, ..)) if into == table)
+      || !matches!(self.ins(start + 1), Some((5, into, ..)) if into == value)
+      || !matches!(self.ins(start + 2), Some((6, into, receiver, key, _))
+        if into == value && receiver == value && key >= 256)
+      || !matches!(self.ins(next), Some((4 | 5, into, ..)) if into == table)
+      || !matches!(self.ins(next + 1), Some((28, callee, 1, 1, _)) if callee == table)
+      || (self.live_at(next) | self.captured_at(start)) & range(table, value + 1)
+        != Registers::EMPTY
+      || self.has_external_entry(start, next)
+    {
+      return None;
+    }
+    let before = body.len().checked_sub(3)?;
+    let [Stmt::Set(up, upvalue), Stmt::Set(global, global_value), Stmt::Set(out, field_value)] =
+      &body[before..]
+    else {
+      return None;
+    };
+    let ([Reg(table_slot)], [upvalue @ Expr::Up(_)]) = (up.as_slice(), upvalue.as_slice()) else {
+      return None;
+    };
+    let ([Reg(global_slot)], [global_value @ Expr::Global(_)]) =
+      (global.as_slice(), global_value.as_slice())
+    else {
+      return None;
+    };
+    let ([Reg(field_slot)], [Expr::Field(receiver, member)]) =
+      (out.as_slice(), field_value.as_slice())
+    else {
+      return None;
+    };
+    if *table_slot != table
+      || *global_slot != value
+      || *field_slot != value
+      || !matches!(receiver.as_ref(), Reg(slot) if *slot == value)
+    {
+      return None;
+    }
+    let target = field(upvalue.clone(), K(key - 256));
+    let operand = field(global_value.clone(), member.as_ref().clone());
+    let references = self.first_constant_references();
+    if !crate::simplify::assignment_constants_in_order(
+      &body[..before],
+      std::slice::from_ref(&target),
+      std::slice::from_ref(&operand),
+      &self.f.constants,
+      |index| references.get(index).is_some_and(|&pc| pc < start),
+    ) {
+      return None;
+    }
+    body.truncate(before);
+    *statement = Stmt::Set(vec![target], vec![operand]);
+    Some(())
   }
 
   fn arithmetic_operand(

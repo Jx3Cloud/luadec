@@ -30412,3 +30412,70 @@ fn keeps_nil_locals_below_closures_and_separate_call_frames() -> Result<()> {
   check(&sample, exercise, &[])?;
   check_executable_roundtrip(&sample)
 }
+
+#[test]
+fn reuses_operand_slots_after_terminal_branch_captures() -> Result<()> {
+  let sample = r#"
+    local choices = Choices
+    local current = Current
+    local offset = Offset
+    local notify = Notify
+
+    function Update(command, input)
+      local enabled = false
+      for _, value in Enumerate(choices) do
+        if command == value then
+          enabled = true
+          break
+        end
+      end
+      if not enabled then return end
+      Progress('received', command, input)
+      if command == choices.Inspect then
+        if current.Mode == Modes.Inactive then return end
+        local when = current.Time
+        if when and offset < Now() - when then return end
+        if current.Ready then
+          current.Done()
+          Ack()
+        else
+          current.Reset()
+          Progress('skipped')
+        end
+        return
+      elseif command == choices.Update then
+        local node = current.Shared
+        if not node then
+          Progress('missing')
+          return
+        end
+        local path = Path() .. choices.Extension
+        local title = Title()
+        path = path .. title
+        local request = Prepare()
+        local details = { Title = title }
+        Publish(function() return path, details end)
+        Finish(path, request)
+        return
+      end
+      local result, state = Lookup(input)
+      if not result then return end
+      local kind = result.Kind
+      if not kind then return end
+      if kind == choices.Basic then
+        Progress(command, kind)
+        return
+      elseif command == choices.Confirm then
+        if kind == choices.Required then
+          local item = result.Item
+          Progress(item)
+        else
+          current.Mode = Modes.Ready
+          notify()
+        end
+      end
+      Save(result, state)
+    end
+  "#;
+  check_executable_roundtrip(sample)
+}

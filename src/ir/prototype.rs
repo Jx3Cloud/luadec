@@ -293,6 +293,7 @@ impl PrototypeLayout {
           incoming: parameters,
           constants: &f.constants,
           optimization: self.optimization,
+          revisit_nested: false,
         }
         .apply(body.as_mut_slice());
       }
@@ -360,10 +361,11 @@ impl PrototypeLayout {
     // Close trimming can already have put a capture inside a lexical
     // scope. A sibling arm is free to reuse that register.
     let unscoped_captures = crate::simplify::captures(body);
-    let branch_captures = ScopeTerminalCaptures {
+    let mut branch_captures = ScopeTerminalCaptures {
       incoming: Registers::below(incoming),
       constants: &f.constants,
       optimization,
+      revisit_nested: false,
     }
     .apply(body.as_mut_slice());
     let count = unused_entry_locals(f, body, incoming, optimization);
@@ -387,6 +389,19 @@ impl PrototypeLayout {
       fresh: range(incoming, f.signature[3] as usize) & !(lift.all_captures | entry),
     }
     .apply(body);
+    if optimization == OptimizationLevel::Roundtrip
+      && unscoped_captures & !branch_captures != Registers::EMPTY
+    {
+      // Folding the arm's operands can expose its original local
+      // initializers for a capture that could not be placed earlier.
+      branch_captures |= ScopeTerminalCaptures {
+        incoming: Registers::below(incoming),
+        constants: &f.constants,
+        optimization,
+        revisit_nested: true,
+      }
+      .apply(body.as_mut_slice());
+    }
     let incoming_slots = Registers::below(incoming) | cells | returned_local;
     let outer = incoming_slots | (unscoped_captures & !branch_captures);
     let reserved = reservations::AnalyzeNilReservations {
