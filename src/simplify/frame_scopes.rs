@@ -83,14 +83,23 @@ impl AnalyzeLiteralFrameExits {
     let Stmt::Set(targets, values) = &body[end] else {
       return None;
     };
-    let ([Expr::Global(_) | Expr::Up(_)], [Expr::Closure { base, .. }]) =
-      (targets.as_slice(), values.as_slice())
-    else {
+    let ([target], [Expr::Closure { base, .. }]) = (targets.as_slice(), values.as_slice()) else {
       return None;
     };
     // A store of a newly allocated closure can start below the preceding
     // operand frame. The slots it reuses must be free at this point.
-    let base = *base;
+    let base = match target {
+      Expr::Global(_) | Expr::Up(_) => *base,
+      Expr::Field(receiver, key) if matches!(receiver.as_ref(), Expr::Global(_)) => {
+        let Expr::K(index) = key.as_ref() else {
+          return None;
+        };
+        // The receiver takes one slot before the closure. A key that
+        // exceeds the RK range takes a second slot.
+        base.checked_sub(1 + usize::from(*index >= 256))?
+      }
+      _ => return None,
+    };
     let top = operand_frame_base(body.get(end.checked_sub(1)?)?)?;
     if base >= top || top > first_uses.len() || live & !Live::below(base) != Live::EMPTY {
       return None;

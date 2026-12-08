@@ -25972,6 +25972,29 @@ fn preserves_a_short_circuit_binding_separate_from_its_later_fallback() -> Resul
 }
 
 #[test]
+fn ends_a_literal_scope_before_a_wide_field_closure_store() -> Result<()> {
+  let constants = (0..275)
+    .map(|index| format!("\"sample_{index}\""))
+    .collect::<Vec<_>>()
+    .join(",");
+  let mut sample = format!("Publish({{{constants}}})\n");
+  sample.push_str(
+    r#"
+      do
+        local prefix, first, second, suffix = 'part', 0, 0, 'done'
+        for index, value in pairs(Data.Items) do
+          first = Decode(value)
+          if second > first then Show(prefix, index, suffix) end
+        end
+      end
+      Registry.Finish = function() return 'complete' end
+      Registry.Read = function() return 'ready' end
+    "#,
+  );
+  check_executable_roundtrip(&sample)
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
