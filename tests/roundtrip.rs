@@ -5928,6 +5928,51 @@ fn preserves_an_unread_initializer_before_a_local_function() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_call_operand_local_after_assigning_a_comparison() -> Result<()> {
+  let direct = r#"
+    function Compare(pool, index)
+      local changed = false
+      if index > 0 then
+        local actual = pool.read(index)
+        changed = actual ~= pool.expected
+        local result = pool.advance(index)
+        Record(not result)
+      end
+      return changed
+    end
+  "#;
+  let method = direct.replace("pool.read(index)", "pool:read(index)");
+  let exercise = r#"
+    local trace = {}
+    local meta = {__eq = function(left, right)
+      trace[#trace + 1] = "compare"
+      return left.value == right.value
+    end}
+    local fields = {
+      read = function(first, second)
+        return setmetatable({value = second or first}, meta)
+      end,
+      expected = setmetatable({value = 2}, meta),
+      advance = function(index) return index == 2 end,
+    }
+    local pool = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      return fields[key]
+    end})
+    function Record(value) trace[#trace + 1] = tostring(value) end
+    assert(Compare(pool, 0) == false)
+    assert(Compare(pool, 1) == true)
+    assert(Compare(pool, 2) == false)
+    return table.concat(trace, ',')
+  "#;
+  for sample in [direct, &method] {
+    check_executable_roundtrip(sample)?;
+    check(sample, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_call_result_below_the_nested_comparison_operands() -> Result<()> {
   let sample = r#"
     function Arrive(world, guest)

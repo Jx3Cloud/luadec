@@ -924,6 +924,20 @@ fn keeps_slot_for_following_use(
               ([Reg(dst)], [Call(_, _, base) | Method(_, _, _, base)])
                 if *dst < *r && *base == *r + 1))
       });
+  // A materialized comparison can write to a lower local while its
+  // call operand remains allocated below the next call's frame.
+  let before_comparison_assignment = keep_unused_initializers
+    && matches!(value, Call(_, _, base) | Method(_, _, _, base) if base == r)
+    && matches!(next, Stmt::Set(to, from)
+      if matches!((to.as_slice(), from.as_slice()),
+        ([Reg(dst)], [comparison @ Binary("==" | "~=" | "<" | "<=" | ">" | ">=", ..)])
+          if dst < r && choice_tests_register(comparison, *r)))
+    && following.last().is_some_and(|(stmt, _)| match stmt {
+      Stmt::Call { base, .. } => *base == *r + 1,
+      Stmt::Set(_, from) => matches!(from.as_slice(),
+        [Call(_, _, base) | Method(_, _, _, base)] if *base == *r + 1),
+      _ => false,
+    });
   // A callback receiver can still reserve a local below the
   // next call, even when the callback store is its last use.
   let before_callback_setup = keep_unused_initializers
@@ -934,5 +948,8 @@ fn keeps_slot_for_following_use(
           if matches!(&**receiver, Reg(dst) if dst == r)
             && matches!(&**key, K(_)) && *base == *r + 1))
     && following_call_at(following, *r + 1);
-  before_following_slot || before_arithmetic_use || before_callback_setup
+  before_following_slot
+    || before_arithmetic_use
+    || before_comparison_assignment
+    || before_callback_setup
 }
