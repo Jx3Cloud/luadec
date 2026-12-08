@@ -26140,6 +26140,53 @@ fn recovers_local_assignments_and_lifetimes_around_iterators() -> Result<()> {
 }
 
 #[test]
+fn keeps_list_arguments_in_a_shared_guard() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Refresh(entries, x, y, z, report)
+        for _, entry in pairs(entries) do
+          local source = Find(entry.Input)
+          if source and not Intersects({x, y, z}, {entry.X, entry.Y, entry.Z}, source.Offset) then
+            entry.X = source.Left
+            entry.Y = source.Top
+            entry.Z = source.Depth
+          else
+            report(entry, 'skip')
+          end
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
+fn preserves_adjacent_jumps_out_of_nested_repeat_arms() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Decide(value)
+        local ready = true
+        repeat
+          if Missing(value) then
+            Record('missing')
+            ready = false
+            break
+          elseif Unavailable(value) then
+            if not Usable(value) then
+              Record('invalid')
+              ready = false
+              break
+            end
+            ready = false
+            break
+          end
+        until true
+        if ready then Finish(value) end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

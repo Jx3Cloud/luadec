@@ -1465,8 +1465,9 @@ impl Lift<'_> {
   pub(super) fn next_guard_test(&self, start: usize, end: usize) -> Option<usize> {
     let stop = end.saturating_sub(1).min(start + MAX_GUARD_SETUP);
     let mut pc = start;
+    let mut tables = Registers::EMPTY;
     while pc < stop {
-      let (op, _, _, _, prototype) = self.ins(pc)?;
+      let (op, dst, _, _, prototype) = self.ins(pc)?;
       if matches!(op, 23..=27) {
         if let Some(call) = (operands::AnalyzeBooleanCallArgument { stop }).analyze((self, pc)) {
           pc = call;
@@ -1481,8 +1482,19 @@ impl Lift<'_> {
       if op == 36 {
         // These instructions bind the closure's upvalues. They are part of
         // the operand's allocation, rather than instructions to evaluate.
+        tables &= !slot(dst);
         pc += 1 + usize::from(self.f.children.get(prototype)?.signature[0]);
-      } else if self.graph.value_destination(pc).is_some() {
+      } else if self.optimization == OptimizationLevel::Roundtrip
+        && op == 34
+        && tables.contains(dst)
+      {
+        // A list batch can complete a table argument in a guard setup.
+        pc = self.graph.lift(pc).ok()?.end;
+      } else if let Some(destination) = self.graph.value_destination(pc) {
+        tables &= !slot(destination);
+        if op == 10 {
+          tables |= slot(destination);
+        }
         pc += 1;
       } else {
         break;

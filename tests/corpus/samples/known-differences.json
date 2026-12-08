@@ -44,7 +44,6 @@
     "prototypes": ["main.20"],
     "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
     "samples": [
-      "aerial.nvim/lua/aerial/backends/treesitter/extensions.lua",
       "basexx/basexx.lua",
       "kong/kong/plugins/statsd/log.lua",
       "kong/kong/runloop/plugins_iterator.lua"
@@ -124,7 +123,6 @@
       "lazydev.nvim/lua/lazydev/integrations/coq.lua",
       "lua-resty-aws/src/resty/aws/request/signatures/v4.lua",
       "lua-resty-session/lib/resty/session/redis.lua",
-      "mason-lspconfig.nvim/lua/mason-lspconfig/lsp/julials.lua",
       "mason.nvim/lua/mason-core/fetch.lua",
       "neo-tree.nvim/lua/neo-tree/sources/filesystem/lib/filter.lua",
       "neotest/lua/neotest/logging.lua",
@@ -422,7 +420,6 @@
       "lua-resty-openssl/lib/resty/openssl/provider_key.lua",
       "lua-resty-openssl/lib/resty/openssl.lua",
       "mason.nvim/lua/mason-core/functional/list.lua",
-      "mason.nvim/lua/mason-core/purl.lua",
       "mason.nvim/lua/mason-vendor/zzlib/inflate-bit32.lua",
       "neogit/lua/neogit/lib/graph/kitty.lua",
       "nvim-ufo/lua/ufo/fold/driver.lua",
@@ -913,7 +910,6 @@
     "prototypes": ["main.17"],
     "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
     "samples": [
-      "kulala.nvim/lua/kulala/cmd/oauth.lua",
       "lazy.nvim/lua/lazy/view/render.lua",
       "oil.nvim/lua/oil/columns.lua",
       "telescope.nvim/lua/telescope/utils.lua"
@@ -1763,13 +1759,6 @@
     "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
     "samples": [
       "snacks.nvim/lua/snacks/picker/source/proc.lua"
-    ]
-  },
-  {
-    "prototypes": ["main.10.9.0"],
-    "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
-    "samples": [
-      "neogit/lua/neogit/config.lua"
     ]
   },
   {

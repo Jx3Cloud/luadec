@@ -93,7 +93,8 @@ impl Lift<'_> {
     offsets: &mut BTreeMap<usize, usize>,
   ) -> Option<JumpStep> {
     let pc = instruction.pc;
-    let target = bounds.target(instruction.exit.jump()?);
+    let jump = instruction.exit.jump()?;
+    let target = bounds.target(jump);
     if Some(target) == bounds.loop_exit {
       return Some(JumpStep::Break);
     }
@@ -109,6 +110,24 @@ impl Lift<'_> {
       }
     }
     if target == bounds.end {
+      if self.optimization == OptimizationLevel::Roundtrip
+        && pc + 1 == bounds.end
+        && jump > pc + 1
+        && self.plain_jump_target(pc) == Some(jump)
+        && (self.plain_jump_target(pc + 1) == Some(jump)
+          || pc
+            .checked_sub(1)
+            .and_then(|previous| self.plain_jump_target(previous))
+            == Some(jump))
+      {
+        // A nested arm can end with two jumps to the same join.
+        // The single-iteration break emits the inner jump in both
+        // Lua 5.1 compilers.
+        return Some(JumpStep::Arm {
+          statement: Stmt::Repeat(vec![Stmt::Break], Expr::Bool(true), None, None),
+          continuation: bounds.end,
+        });
+      }
       return Some(JumpStep::End);
     }
     (self.graph_budget.is_some() && pc < target && target < bounds.end)
