@@ -451,6 +451,18 @@ impl Transform<&mut Stmt> for PreserveGuardLocal {
 }
 
 impl Lift<'_> {
+  pub(super) fn call_key_reserves_slot(&self, pc: usize, end: usize, key: usize) -> bool {
+    // A call result used as an index remains a local when the next
+    // operand frame starts above its slot, even after intervening stores.
+    self.optimization == OptimizationLevel::Roundtrip
+      && pc + 1 < end
+      && pc.checked_sub(1).is_some_and(|previous| {
+        matches!(self.ins(previous), Some((28, callee, _, 2, _)) if callee == key)
+          && !self.has_external_entry(previous, pc + 1)
+      })
+      && (AnalyzeFrameFrontier { reserved: key, end }).analyze((self, &[pc + 1])) == Some(key + 1)
+  }
+
   pub(super) fn preserve_initializer_layout(
     &self,
     instruction: &BlockInstruction<'_>,

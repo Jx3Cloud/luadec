@@ -89,7 +89,15 @@ impl Lift<'_> {
     } else {
       retain_local_operand(b, a)
     };
-    field(table, retain_local_operand(key.encoded(), a))
+    let key = match key {
+      Operand::Register(slot)
+        if a < slot && b < slot && self.call_key_reserves_slot(pc, bounds.end, slot) =>
+      {
+        Expr::RetainedLocal(slot)
+      }
+      _ => retain_local_operand(key.encoded(), a),
+    };
+    field(table, key)
   }
 
   pub(super) fn lift_store(

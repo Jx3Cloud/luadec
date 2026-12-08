@@ -25621,6 +25621,29 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_call_result_used_as_a_key_below_a_later_guard() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Paint(rows, canvas)
+        local chosen, style
+        for index = 1, #rows do
+          local row = rows[index]
+          local options = row.Options
+          local draw = SelectInteger(1, #options)
+          chosen = options[draw]
+          style = row.Style
+          if row.Border and row.Border ~= 'none' then
+            local border = row.Border
+            canvas.Apply(border, 0)
+          end
+        end
+        return chosen, style
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_a_comparison_fallback_local_across_a_conditional_break() -> Result<()> {
   check_executable_roundtrip(
     r#"
