@@ -30637,3 +30637,29 @@ fn releases_while_setup_results_before_reusing_their_slots() -> Result<()> {
   "#;
   check_executable_roundtrip(sample)
 }
+
+#[test]
+fn keeps_uncaptured_call_results_in_the_returning_capture_scope() -> Result<()> {
+  let sample = r#"
+    function Prompt(current, mode)
+      if Available(current) == 0 then
+        Dismiss()
+        return
+      end
+      if current:Lookup("default") == nil then
+        Open(current)
+      elseif mode.Enabled then
+        local panel = current:Find("panel")
+        local callback = function() return mode.Id end
+        local details = { Callback = function() return callback() end }
+        return Publish(panel, details)
+      elseif mode.Pending then
+        local panel = current:Find("panel")
+        local callback = function() return mode.Id end
+        local details = { Callback = function() return callback() end }
+        return Publish(panel, details)
+      end
+    end
+  "#;
+  check_executable_roundtrip(sample)
+}

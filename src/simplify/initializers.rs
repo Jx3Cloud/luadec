@@ -172,7 +172,24 @@ fn scope_capture_initializers(
     return;
   }
   let first = scope.iter().next().unwrap();
-  if *scope == crate::registers::range(first, first + scope.count()) {
+  let lower_results = body
+    .first()
+    .and_then(|statement| {
+      let Stmt::Set(_, values) = statement else {
+        return None;
+      };
+      let [Call(_, _, base) | Method(_, _, _, base)] = values.as_slice() else {
+        return None;
+      };
+      let results = statement.local_initializer()?;
+      (*base < first
+        && results == crate::registers::range(*base, first)
+        && results & seen == Live::EMPTY)
+        .then_some(results)
+    })
+    .unwrap_or(Live::EMPTY);
+  if lower_results == Live::EMPTY && *scope == crate::registers::range(first, first + scope.count())
+  {
     return;
   }
   let mut pending = *scope;
@@ -180,9 +197,9 @@ fn scope_capture_initializers(
   for (index, statement) in body.iter().enumerate() {
     if let Some(frame) = statement.local_initializer() {
       let start = frame.iter().next().unwrap();
-      if start >= first
+      if (start >= first || index == 0 && frame == lower_results)
         && frame == crate::registers::range(start, start + frame.count())
-        && frame & pending != Live::EMPTY
+        && (frame & pending != Live::EMPTY || frame == lower_results)
         && frame & seen == Live::EMPTY
       {
         pending &= !frame;

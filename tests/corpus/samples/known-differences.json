@@ -68,8 +68,7 @@
       "lapis/lapis/cmd/templates/nginx/config.lua",
       "lua-resty-openssl/lib/resty/openssl/dh.lua",
       "lua-resty-openssl/lib/resty/openssl/kdf.lua",
-      "lua-resty-openssl/lib/resty/openssl/rsa.lua",
-      "nvim-autopairs/lua/nvim-autopairs/fastwrap.lua"
+      "lua-resty-openssl/lib/resty/openssl/rsa.lua"
     ]
   },
   {
@@ -897,13 +896,6 @@
     ]
   },
   {
-    "prototypes": ["main.54"],
-    "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
-    "samples": [
-      "kulala.nvim/lua/kulala/cmd/init.lua"
-    ]
-  },
-  {
     "prototypes": ["main.17"],
     "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
     "samples": [
@@ -917,13 +909,6 @@
     "counts": {"signature":1,"instructions":1,"constants":0,"child_count":0},
     "samples": [
       "kulala.nvim/lua/kulala/cmd/websocket.lua"
-    ]
-  },
-  {
-    "prototypes": ["main.33"],
-    "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
-    "samples": [
-      "kulala.nvim/lua/kulala/test_helper/stubs.lua"
     ]
   },
   {
@@ -1003,13 +988,6 @@
     "counts": {"signature":2,"instructions":4,"constants":0,"child_count":0},
     "samples": [
       "lapis/lapis/config.lua"
-    ]
-  },
-  {
-    "prototypes": ["main.6"],
-    "counts": {"signature":1,"instructions":1,"constants":0,"child_count":0},
-    "samples": [
-      "mason.nvim/lua/mason/api/command.lua"
     ]
   },
   {

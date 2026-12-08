@@ -1,8 +1,9 @@
 //! Recover source blocks preserved by the compiler after a terminal statement.
 
-use super::super::{Lift, Stmt};
+use super::super::{CloseKind, Lift, Stmt};
 use super::{LowerRegion, RegionInput, RegionOutput};
 use crate::pass::Transform;
+use crate::registers::Registers;
 use crate::source::OptimizationLevel;
 
 pub(in crate::ir) struct RetainDeadBlock {
@@ -35,13 +36,29 @@ impl Transform<(&mut Lift<'_>, &mut Vec<Stmt>)> for RetainDeadBlock {
         let close = statements_end - 1;
         if close == next && statements_end == end {
           let base = lift.ins(close).unwrap().1;
-          if matches!(body.last(), Some(Stmt::Return { .. }))
-            && crate::simplify::captures(body).contains(base)
-            && !lift.live_at(end).contains(base)
-          {
-            // Keep the scope boundary when the return captures a local
-            // whose register is available again at the branch join.
-            break;
+          if matches!(body.last(), Some(Stmt::Return { .. })) {
+            let captures = crate::simplify::captures(body);
+            let live_after = lift.live_at(end);
+            if captures.contains(base) && !live_after.contains(base) {
+              // Keep the scope boundary when the return captures a local
+              // whose register is available again at the branch join.
+              break;
+            }
+            if base > 0 && !captures.contains(base) {
+              let slots = captures & !(Registers::below(base) | live_after);
+              if slots != Registers::EMPTY {
+                // The close base can be an uncaptured local below the
+                // captures whose lexical scope ends at this return.
+                body.push(Stmt::Close {
+                  slots,
+                  pc: close,
+                  base,
+                  live_after,
+                  kind: CloseKind::Scope(Registers::EMPTY),
+                });
+                return;
+              }
+            }
           }
         }
         let closes_skipped_arm = (next..close).any(|jump| {
