@@ -93,6 +93,9 @@ pub(super) fn simplify_children(
     };
     match s {
       Stmt::If(test, a, b) => {
+        if keep_unused_initializers {
+          retain_matching_arm_literals(a, b, live | pins | parameters);
+        }
         if keep_unused_initializers && loop_outer_slots != Live::EMPTY {
           if let Binary("==" | "~=" | "<" | "<=" | ">" | ">=", left, right, _) = test {
             for operand in [left, right] {
@@ -212,5 +215,29 @@ pub(super) fn simplify_children(
       }
     }
     live = live_in(s, live, on_break) | pins;
+  }
+}
+
+fn retain_matching_arm_literals(yes: &mut [Stmt], no: &mut [Stmt], needed: Live) {
+  let [.., Stmt::If(..), Stmt::Set(yes_to, yes_values)] = yes else {
+    return;
+  };
+  let [.., Stmt::If(..), Stmt::Set(no_to, no_values)] = no else {
+    return;
+  };
+  let ([Reg(slot)], [left @ (K(_) | Bool(_))], [right]) = (
+    yes_to.as_slice(),
+    yes_values.as_mut_slice(),
+    no_values.as_mut_slice(),
+  ) else {
+    return;
+  };
+  if needed.contains(*slot) || yes_to != no_to || left != right {
+    return;
+  }
+  // Each nested guard joins at its own literal initializer. Keep both
+  // writes so the compiler reconstructs those jumps and local slots.
+  for value in [left, right] {
+    *value = RetainedInitializer(Box::new(std::mem::replace(value, Nil)));
   }
 }

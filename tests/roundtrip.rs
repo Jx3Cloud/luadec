@@ -25621,6 +25621,33 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn retains_matching_unused_literals_after_nested_guards() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Configure(label)
+        local item = Resolve(label)
+        if not item then return end
+        local light = item.Read('light')
+        local dark = item.Read('dark')
+        if item.Read('theme') == 'bright' then
+          item.Set('palette', dark)
+          if item.Has('edge', 'outer') then
+            item.Set('edge', 'soft')
+          end
+          local unused = 'ready'
+        else
+          item.Set('palette', light)
+          if item.Has('edge', 'outer') then
+            item.Set('edge', 'hard')
+          end
+          local unused = 'ready'
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn ends_a_guard_scope_before_a_later_branch_reuses_its_call_frame() -> Result<()> {
   check_executable_roundtrip(
     r#"
