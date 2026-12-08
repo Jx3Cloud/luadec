@@ -18,7 +18,7 @@ impl Analyze<(&Lift<'_>, usize, RangeInclusive<usize>)> for AnalyzeNilOperands {
     }
     let slots = range(first, last + 1);
     let next = operand_setup_end(lift, clear + 1, last, slots);
-    leading_return_nils(lift, clear + 1, next, first, last)
+    fixed_return_nils(lift, clear, next, first, last)
       || call_nil_arguments(lift, clear, next, first, last, slots)
       || first == last && parallel_assignment_nil(lift, clear, first)
   }
@@ -74,21 +74,32 @@ fn operand_setup_end(lift: &Lift<'_>, start: usize, last: usize, slots: Register
   pc
 }
 
-fn leading_return_nils(
-  lift: &Lift<'_>,
-  start: usize,
-  end: usize,
-  first: usize,
-  last: usize,
-) -> bool {
-  // A leading nil can share the return range with literals above it.
-  last >= first
-    && end > start
-    && matches!(lift.ins(end), Some((30, base, count, ..))
-      if base == first && count == last - first + end - start + 2)
+fn fixed_return_nils(lift: &Lift<'_>, clear: usize, end: usize, first: usize, last: usize) -> bool {
+  let Ok(instruction) = lift.graph.lift(end) else {
+    return false;
+  };
+  let Operation::Return(Values {
+    first: base,
+    count: Arity::Fixed(count),
+  }) = instruction.operation
+  else {
+    return false;
+  };
+  // Nil can occur anywhere in a fixed return window. Later operands
+  // can be literals or copies of locals below that window.
+  let start = clear + 1;
+  first <= last
+    && (end > start || base < first)
+    && base <= first
+    && base + count == last + 1 + end - start
+    && range(first, last + 1) & lift.captured_at(clear) == Registers::EMPTY
     && (start..end).enumerate().all(|(offset, pc)| {
-      matches!(lift.ins(pc), Some((1, dst, ..) | (2, dst, 0..=1, 0, _))
-        if dst == last + 1 + offset)
+      let expected = last + 1 + offset;
+      match lift.ins(pc) {
+        Some((0, dst, src, ..)) => dst == expected && src < base,
+        Some((1, dst, ..) | (2, dst, 0..=1, 0, _)) => dst == expected,
+        _ => false,
+      }
     })
 }
 

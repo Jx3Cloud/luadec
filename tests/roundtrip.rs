@@ -8803,7 +8803,7 @@ fn keeps_assignments_to_outer_locals_before_returning_from_loops() -> Result<()>
 }
 
 #[test]
-fn solver_places_remaining_declarations_inside_nested_branch_scopes() -> Result<()> {
+fn places_remaining_declarations_inside_nested_branch_scopes() -> Result<()> {
   let sample = r#"
     function Query(key)
       local member = GetMember()
@@ -8844,7 +8844,8 @@ fn solver_places_remaining_declarations_inside_nested_branch_scopes() -> Result<
     assert(id == 42 and hint == 6)
     return table.concat(trace, ",")
   "#;
-  check_solved_roundtrip(sample, exercise)
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]
@@ -9642,6 +9643,44 @@ fn recovers_guards_that_share_several_statements() -> Result<()> {
   "#;
   check(sample, exercise, &[])?;
   check_executable_roundtrip(sample)
+}
+
+#[test]
+fn return_operands_with_nil_leave_later_branch_locals_available() -> Result<()> {
+  let sample = r#"
+    function GetEntry(enabled, key)
+      if not enabled then
+        return key, nil, false
+      end
+      if key then
+        local entries = Open()
+        local item = entries and entries[key] or DefaultItem()
+        if item then return item, nil, true end
+      end
+      return nil, key, false
+    end
+  "#;
+  check_executable_roundtrip(sample)?;
+  check(
+    sample,
+    r#"
+      local calls, entries, default = {}, {id = 0}, "fallback"
+      function Open() calls[#calls + 1] = "open"; return entries end
+      function DefaultItem() calls[#calls + 1] = "default"; return default end
+      local function probe(enabled, key, first, second, third)
+        assert(select('#', GetEntry(enabled, key)) == 3)
+        local a, b, c = GetEntry(enabled, key)
+        assert(a == first and b == second and c == third)
+      end
+      probe(false, "id", "id", nil, false)
+      probe(true, "id", 0, nil, true)
+      probe(true, "missing", "fallback", nil, true)
+      entries, default = false, nil
+      probe(true, "id", nil, "id", false)
+      return table.concat(calls, ',')
+    "#,
+    &[],
+  )
 }
 
 #[test]
@@ -13748,7 +13787,7 @@ fn recovers_indexed_assignments_before_stores_and_block_exits() -> Result<()> {
 }
 
 #[test]
-fn solves_loop_locals_that_first_initialize_inside_a_branch() -> Result<()> {
+fn scopes_loop_locals_that_first_initialize_inside_a_branch() -> Result<()> {
   let sample = r#"
     function Decode(str)
       local result = {}
@@ -13783,17 +13822,7 @@ fn solves_loop_locals_that_first_initialize_inside_a_branch() -> Result<()> {
     return once
   "#;
   check(sample, exercise, &[])?;
-  let lua = Lua::new();
-  let original = lua.load(sample).into_function()?.dump(true);
-  let chunk = Chunk::decode(&original)?;
-  let result = solve_roundtrip(&chunk, |source| {
-    Chunk::decode(&lua.load(source).into_function()?.dump(true))
-  })?;
-  let source = String::from_utf8(result.source)?;
-  assert!(result.solved, "{source}");
-  compare_executable(&chunk.main, &result.compiled.main, &source);
-  assert_eq!(run(&original, exercise)?, run(source.as_bytes(), exercise)?);
-  Ok(())
+  check_executable_roundtrip(sample)
 }
 
 #[test]
