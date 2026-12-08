@@ -25621,6 +25621,43 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn ends_a_guard_scope_before_a_later_branch_reuses_its_call_frame() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Update(handle)
+        local item = Resolve(handle)
+        if not item then return end
+
+        local changed = false
+        do
+          local state = item.State()
+          if not state then
+            changed = true
+          elseif State.IsExpired(state) then
+            changed = true
+          else
+            local metadata = item.Read('info', 'revision')
+            if not metadata then
+              changed = true
+            else
+              local expected = item.Version + item.Build + item.Patch
+              if metadata.Revision ~= expected then
+                changed = true
+              elseif item.Owner() ~= 'default' then
+                changed = true
+              elseif item.Environment ~= App.Environment then
+                changed = true
+              end
+            end
+          end
+        end
+        if changed then item.Write('info', 'revision') end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_callback_slots_local_to_consecutive_closed_scopes() -> Result<()> {
   check_executable_roundtrip(
     r#"

@@ -157,7 +157,14 @@ impl Plan<&[Stmt]> for PlanFrameScopes {
     let mut exits = Vec::new();
     let mut finished: Vec<Range<usize>> = Vec::new();
     for (index, (statement, live)) in body.iter().zip(live_at.into_iter().rev()).enumerate() {
-      if let Some(base) = operand_frame_base(statement).filter(|&base| base < declarations.len()) {
+      let reuse = operand_frame_base(statement).or_else(|| {
+        if self.roundtrip && self.table_reuse.is_none() {
+          guarded_call_frame(statement)
+        } else {
+          None
+        }
+      });
+      if let Some(base) = reuse.filter(|&base| base < declarations.len()) {
         if let Some(declaration) = declarations[base] {
           if let Some(exit) = self.exit(body, declaration, base, index, live) {
             let after = finished.partition_point(|span| span.end <= exit.span.start);
@@ -189,6 +196,17 @@ impl Plan<&[Stmt]> for PlanFrameScopes {
     }
     exits
   }
+}
+
+fn guarded_call_frame(statement: &Stmt) -> Option<usize> {
+  let Stmt::If(Expr::Reg(test) | Expr::RetainedLocal(test), yes, no) = statement else {
+    return None;
+  };
+  let ([Stmt::Call { base, .. }], []) = (yes.as_slice(), no.as_slice()) else {
+    return None;
+  };
+  // Testing an enclosing local leaves the call at the first free slot.
+  (*test < *base).then_some(*base)
 }
 
 impl PlanFrameScopes {
