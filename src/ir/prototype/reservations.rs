@@ -1,6 +1,8 @@
 //! Recover register reservations left by initializers and parallel copies.
 
-use super::super::frames::{AnalyzeEntryBranchFrame, AnalyzeEntryGuardFrame};
+use super::super::frames::{
+  AnalyzeEntryBranchFrame, AnalyzeEntryGuardFrame, AnalyzeInitializerFrame,
+};
 use crate::bytecode::{Arity, Exit, Operand, Operation, RegisterValue, Store, Test};
 use crate::ir::{Expr, Lift, LocalScopeEnd, Stmt};
 use crate::pass::{Analyze, Plan, Transform};
@@ -33,12 +35,38 @@ impl Analyze<&Lift<'_>> for AnalyzeEntryNilAfterPrefix {
     let parameters = usize::from(lift.f.signature[1]);
     let prefix = comparison_prefix(lift);
     if prefix == 0 {
-      return entry_nil_after_parameter_setup(lift, parameters);
+      return entry_nil_after_parameter_copies(lift, parameters)
+        .or_else(|| entry_nil_after_parameter_setup(lift, parameters));
     }
     entry_nil_before_clear(lift, parameters, prefix)
       .or_else(|| AnalyzeEntryBranchFrame.analyze((lift, 0)))
       .or_else(|| AnalyzeEntryGuardFrame.analyze((lift, 0)))
   }
+}
+
+fn entry_nil_after_parameter_copies(lift: &Lift<'_>, parameters: usize) -> Option<usize> {
+  let mut next_local = parameters;
+  let mut pc = 0;
+  while let Ok(instruction) = lift.graph.lift(pc) {
+    if instruction.exit != Exit::Next
+      || !matches!(instruction.operation,
+        Operation::Load { destination, value: RegisterValue::Copy(source) }
+          if destination == next_local && source < parameters)
+    {
+      break;
+    }
+    pc = instruction.end;
+    next_local += 1;
+  }
+  if pc == 0 || lift.f.initial_write_base(pc)? <= next_local {
+    return None;
+  }
+  // An entry declaration can reserve an entire nil group before the
+  // parameter copies. A later initializer above the copies exposes the gap.
+  let end = lift.f.code.len();
+  (AnalyzeInitializerFrame { end })
+    .analyze((lift, pc))
+    .filter(|_| !lift.has_external_entry(0, pc + 1))
 }
 
 fn entry_nil_before_clear(lift: &Lift<'_>, parameters: usize, prefix: usize) -> Option<usize> {

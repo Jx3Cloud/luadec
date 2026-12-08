@@ -27168,6 +27168,41 @@ fn restores_entry_locals_after_in_place_parameter_setup() -> Result<()> {
 }
 
 #[test]
+fn recovers_nil_entry_slots_after_parameter_copies() -> Result<()> {
+  let sample = r#"
+    function Configure(device, width, height)
+      local w, h, reserved
+      w = width
+      h = height
+      local level = 1
+      if device.mode("panel") == 2 then
+        level = 4
+      end
+      device.apply(w, h, level)
+    end
+  "#;
+  let exercise = r#"
+    local calls, mode = {}, 1
+    local device = {
+      mode = function(name) calls[#calls + 1] = name; return mode end,
+      apply = function(w, h, level)
+        calls[#calls + 1] = w .. ',' .. h .. ',' .. level
+      end,
+    }
+    Configure(device, 64, 32)
+    mode = 2
+    Configure(device, 96, 48)
+    return table.concat(calls, '/')
+  "#;
+  let no_gap = sample.replace("local w, h, reserved", "local w, h");
+  for variant in [sample, &no_gap] {
+    check_executable_roundtrip(variant)?;
+    check(variant, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_nil_entry_local_until_return_or_scope_exit() -> Result<()> {
   let sample = r#"
     function ReadImplicit(remember, value)
