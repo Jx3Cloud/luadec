@@ -361,7 +361,12 @@ impl Lift<'_> {
       .checked_sub(1)
       .and_then(|prior| self.ins(prior))
       .is_some_and(|(op, base, _, results, _)| op == 28 && results == 1 && base <= register);
-    if !first_at_entry && !follows_call {
+    let needs_iterator = !first_at_entry && !follows_call;
+    if needs_iterator
+      && !pc.checked_sub(1).is_some_and(
+        |prior| matches!(self.ins(prior), Some((1, local, ..)) if local + 1 == register),
+      )
+    {
       return false;
     }
     let start = pc + 1;
@@ -378,7 +383,7 @@ impl Lift<'_> {
       return false;
     }
     if first == 10 {
-      return !self.has_external_entry(pc, start + 1);
+      return !needs_iterator && !self.has_external_entry(pc, start + 1);
     }
     for at in start + 1..end.min(start + 32) {
       let Some(flow) = self.instruction_flow(at) else {
@@ -393,7 +398,13 @@ impl Lift<'_> {
           || op == 28 && dest == register
           || matches!(op, 23..=27))
       {
-        return !self.has_external_entry(pc, at + 1);
+        // A call followed by its generic loop step reserves the three
+        // iterator slots. The discarded literal occupied the first one.
+        let iterator = matches!(self.ins(at), Some((28, base, _, 4, _)) if base == register)
+          && self
+            .plain_jump_target(at + 1)
+            .is_some_and(|step| matches!(self.ins(step), Some((33, base, ..)) if base == register));
+        return (!needs_iterator || iterator) && !self.has_external_entry(pc, at + 1);
       }
       if writes & slot != Registers::EMPTY || next != at + 1 || other.is_some() {
         return false;

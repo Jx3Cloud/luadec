@@ -72,6 +72,14 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeTestedAssignment {
               })
             })
           }
+          RegisterValue::Field {
+            table,
+            key: Operand::Register(key),
+          } if destination < key && key < table => pc.checked_sub(1).filter(|&lookup| {
+            // The lookup writes straight into the tested local while
+            // borrowing the next slot for its captured receiver.
+            matches!(lift.ins(lookup), Some((4, into, ..)) if into == table)
+          }),
           RegisterValue::Arithmetic { .. }
             if lift.local_arithmetic_reassignment(pc) == Some(destination) =>
           {

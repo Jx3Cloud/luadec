@@ -50,7 +50,13 @@ impl Lift<'_> {
           && self.plain_jump_target(pc - 2) == Some(pc)
           && matches!(self.ins(pc - 1), Some((1, into, ..)) if into == source)
           && !self.has_external_entry(pc - 4, pc + 1);
-        if staged_choice {
+        let staged_negation = self.optimization == OptimizationLevel::Roundtrip
+          && destination < source
+          && matches!(pc.checked_sub(1).and_then(|at| self.ins(at)),
+            Some((19, into, from, ..)) if into == source && from == destination)
+          && matches!(self.ins(pc + 1), Some((31, controls, ..)) if controls > source)
+          && !self.has_external_entry(pc.saturating_sub(1), pc + 1);
+        if staged_choice || staged_negation {
           Expr::RetainedLocal(source)
         } else if list_temporary {
           Reg(source)

@@ -26099,6 +26099,47 @@ fn preserves_staged_fields_before_subsequent_stores_and_calls() -> Result<()> {
 }
 
 #[test]
+fn recovers_local_assignments_and_lifetimes_around_iterators() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Filter(list)
+        local best, rank = 0, 0
+        do local unused = 'unused' end
+        for key, value in pairs(list) do
+          if rank < value then
+            rank = value
+            best = key
+          end
+        end
+        return best
+      end
+
+      local types = Types
+      function Render(items, mode)
+        local state
+        for index = 1, #items do
+          state = types[index]
+          if state or mode then Emit(items[index]) end
+        end
+        Finalize()
+      end
+
+      function Draw(n)
+        local open = false
+        local reverse
+        for row = 1, n do
+          if Visible(row) then
+            reverse = not open
+            open = reverse
+          end
+        end
+        return open
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
