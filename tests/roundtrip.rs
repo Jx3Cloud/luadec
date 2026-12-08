@@ -25621,6 +25621,22 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn groups_concatenations_that_reuse_a_short_circuit_value_slot() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Label(item)
+        local amount = tonumber(item.Count) or 0
+        local title = item.Title
+        local label = amount > 0
+          and ('[' .. amount .. ']' .. Format(item.Tag or 'empty'))
+          or ('Other: ' .. Format(title))
+        Print(label)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_a_call_result_used_as_a_key_below_a_later_guard() -> Result<()> {
   check_executable_roundtrip(
     r#"

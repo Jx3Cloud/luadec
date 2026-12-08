@@ -153,10 +153,17 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
       .analyze((&*lift, first, join))
       .or_else(|| tested_store_binding(lift, &region))
       .or_else(|| tested_choice_reassignment(lift, &region));
+    // A test of an in-place concatenation selects the value its operand
+    // just produced. The fallback can reuse that frame for another value.
     let keeps_old_value = region.terms.iter().any(|term| {
       term.taken == join
         && matches!(term.test,
           ValueTest::Register { source, on_jump_copy: None, .. } if source == dst)
+        && !term.setup.clone().last().is_some_and(|producer| {
+          matches!(lift.graph.lift(producer).map(|instruction| instruction.operation),
+            Ok(Operation::Load { destination, value: RegisterValue::Concat { first, .. } })
+            if destination == dst && first == dst)
+        })
     });
     let context = ValueGroupContext {
       dst,
