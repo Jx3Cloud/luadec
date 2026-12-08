@@ -352,10 +352,12 @@ impl Transform<(&mut Vec<Stmt>, NilReservations)> for RecoverDeclarations<'_, '_
     scope_initializers(body, outer, reservations);
     // Slots whose writes all became lexical can be reused after those scopes.
     let reusable = nil.reusable_slots(body);
-    if reusable != Registers::EMPTY {
+    let released_captures =
+      outer & !incoming & lift.all_captures & !crate::simplify::captures(body);
+    if reusable != Registers::EMPTY || released_captures != Registers::EMPTY {
       scope_initializers(
         body,
-        outer,
+        outer & !released_captures,
         ScopeReservations {
           nil: reserved & !reusable,
           ..reservations

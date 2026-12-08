@@ -30663,3 +30663,31 @@ fn keeps_uncaptured_call_results_in_the_returning_capture_scope() -> Result<()> 
   "#;
   check_executable_roundtrip(sample)
 }
+
+#[test]
+fn releases_a_field_guard_before_both_arms_declare_captured_locals() -> Result<()> {
+  let sample = r#"
+    function Branch(kind, mode)
+      if kind == "change" then
+        if Status.Active then
+          local current = Current
+          local token = Current.Token
+          local details = { Title = Current.Title, Token = token }
+          Attach(details)
+          Store(function() return current.Left end)
+          return true
+        else
+          local current = Current
+          local token = Current.Token
+          local details = { Title = Current.Title, Token = token }
+          Attach(details)
+          Store(function() return current.Right end)
+          return true
+        end
+      elseif kind == "reset" then
+        Clear(mode)
+      end
+    end
+  "#;
+  check_executable_roundtrip(sample)
+}

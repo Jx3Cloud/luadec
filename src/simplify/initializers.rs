@@ -98,6 +98,7 @@ pub(crate) fn scope_initializers(
       {
         plan.apply(statement);
       }
+      release_before_reloaded_arms(statement);
     }
     // A declaration inside a nested block releases its slot when it ends.
     earlier |= statement.free_registers();
@@ -111,6 +112,64 @@ pub(crate) fn scope_initializers(
     scope_before_slot_reuse(body, occupied);
   }
   scope_reused_loop_slots(body, occupied);
+}
+
+fn release_before_reloaded_arms(statement: &mut Stmt) {
+  let Stmt::Locals(slots, body, end) = statement else {
+    return;
+  };
+  if *end == LocalScopeEnd::BeforeReuse {
+    return;
+  }
+  let [Stmt::Set(target, values), Stmt::If(test, yes, no)] = body.as_mut_slice() else {
+    return;
+  };
+  let ([Reg(register)], [value @ Field(receiver, key)]) = (target.as_slice(), values.as_slice())
+  else {
+    return;
+  };
+  if *slots != slot(*register)
+    || !matches!((receiver.as_ref(), key.as_ref()), (Global(_) | Up(_), K(_)))
+  {
+    return;
+  }
+  let matches_test = |test: &Expr| matches!(test, Reg(r) | RetainedLocal(r) if r==register);
+  let predicate = if matches_test(test) {
+    value.clone()
+  } else if matches!(test,Unary(crate::ir::UnaryOp::Not | crate::ir::UnaryOp::MaterializedNot,inner) if matches_test(inner))
+  {
+    negate(value.clone())
+  } else {
+    return;
+  };
+  let reload = |arm: &[Stmt]| {
+    let first = match arm {
+      [Stmt::Locals(bound, inner, ..)] if bound.contains(*register) => inner.first(),
+      _ => arm.first(),
+    };
+    match first {
+      Some(Stmt::Set(to, from)) => match (to.as_slice(), from.as_slice()) {
+        ([Reg(dst)], [Global(index)]) if dst == register => Some(*index),
+        _ => None,
+      },
+      _ => None,
+    }
+  };
+  let Some(reloads) = reload(yes) else {
+    return;
+  };
+  if reload(no) != Some(reloads) {
+    return;
+  }
+  let overwrite = |arm: &mut Vec<Stmt>| {
+    let existing = matches!(arm.as_slice(), [Stmt::Locals(bound,..)] if bound.contains(*register));
+    let mut arm = std::mem::take(arm);
+    if !existing {
+      arm = vec![Stmt::locals(*slots, arm)];
+    }
+    arm
+  };
+  *statement = Stmt::If(predicate, overwrite(yes), overwrite(no));
 }
 
 fn scope_statement(
@@ -172,23 +231,33 @@ fn scope_capture_initializers(
     return;
   }
   let first = scope.iter().next().unwrap();
-  let lower_results = body
+  seen &= !*scope;
+  let lower = body
     .first()
-    .and_then(|statement| {
-      let Stmt::Set(_, values) = statement else {
+    .and_then(|stmt| {
+      let initialized = stmt.local_initializer()?;
+      let Stmt::Set(_, values) = stmt else {
         return None;
       };
       let [Call(_, _, base) | Method(_, _, _, base)] = values.as_slice() else {
         return None;
       };
-      let results = statement.local_initializer()?;
       (*base < first
-        && results == crate::registers::range(*base, first)
-        && results & seen == Live::EMPTY)
-        .then_some(results)
+        && initialized == crate::registers::range(*base, first)
+        && initialized & seen == Live::EMPTY)
+        .then_some(initialized)
     })
     .unwrap_or(Live::EMPTY);
-  if lower_results == Live::EMPTY && *scope == crate::registers::range(first, first + scope.count())
+  let starts_with_private_receiver = matches!(
+    body.first(),
+    Some(Stmt::Set(_, values))
+      if matches!(values.as_slice(), [Global(_) | Up(_)])
+        || matches!(values.as_slice(), [Method(receiver, _, _, base)]
+          if *base == first && matches!(receiver.as_ref(), Global(_) | Up(_) | Call(..) | Method(..)))
+  );
+  if lower == Live::EMPTY
+    && *scope == crate::registers::range(first, first + scope.count())
+    && !starts_with_private_receiver
   {
     return;
   }
@@ -197,9 +266,9 @@ fn scope_capture_initializers(
   for (index, statement) in body.iter().enumerate() {
     if let Some(frame) = statement.local_initializer() {
       let start = frame.iter().next().unwrap();
-      if (start >= first || index == 0 && frame == lower_results)
+      if (start >= first || index == 0 && frame == lower)
         && frame == crate::registers::range(start, start + frame.count())
-        && (frame & pending != Live::EMPTY || frame == lower_results)
+        && (frame & pending != Live::EMPTY || frame == lower)
         && frame & seen == Live::EMPTY
       {
         pending &= !frame;
@@ -438,6 +507,9 @@ fn scope_if_arms(
 ) {
   let yes_inputs = before(yes, Live::EMPTY, Live::EMPTY);
   let no_inputs = before(no, Live::EMPTY, Live::EMPTY);
+  let independent = !(after.live | yes_inputs | no_inputs);
+  let yes_captured_calls = private_call_bindings(yes, independent, reservations);
+  let no_captured_calls = private_call_bindings(no, independent, reservations);
   let yes_nil = nil_initializers(yes);
   let no_nil = nil_initializers(no);
   // The following nil declaration can reuse a temporary for an unused read.
@@ -453,8 +525,48 @@ fn scope_if_arms(
   let reusable = after.reusable_nils();
   let yes_reuse = field_read_slots(yes, no) | reusable;
   let no_reuse = field_read_slots(no, yes) | reusable;
-  scope_arm(yes, outside | no_inputs, no_nil, yes_reuse, reservations);
-  scope_arm(no, outside | yes_inputs, yes_nil, no_reuse, reservations);
+  scope_arm(
+    yes,
+    (outside | no_inputs) & !yes_captured_calls,
+    no_nil,
+    yes_reuse,
+    reservations,
+  );
+  scope_arm(
+    no,
+    (outside | yes_inputs) & !no_captured_calls,
+    yes_nil,
+    no_reuse,
+    reservations,
+  );
+}
+
+fn private_call_bindings(
+  body: &[Stmt],
+  independent: Live,
+  reservations: ScopeReservations,
+) -> Live {
+  if !reservations.keep_nil_declarations || independent & reservations.captured == Live::EMPTY {
+    return Live::EMPTY;
+  }
+  let mut unused = independent;
+  let captured = super::captures(body) & reservations.captured;
+  let mut released = Live::EMPTY;
+  for statement in body {
+    if let Stmt::Set(targets, values) = statement {
+      if let [Call(_, _, base) | Method(_, _, _, base)] = values.as_slice() {
+        let frame = crate::registers::range(*base, *base + targets.len());
+        if statement.local_initializer() == Some(frame)
+          && frame & unused == frame
+          && frame & captured != Live::EMPTY
+        {
+          released |= frame;
+        }
+      }
+    }
+    unused &= !statement.free_registers();
+  }
+  released
 }
 
 fn scope_ladder(

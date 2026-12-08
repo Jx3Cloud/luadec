@@ -262,16 +262,42 @@ impl Lift<'_> {
   }
 
   pub(super) fn branch_predicate(&self, pc: usize) -> Option<Expr> {
-    let base = self.released_comparison_operand(pc).or_else(|| {
-      self
-        .fallback_updates_local(pc)
-        .or_else(|| self.materialized_fallback_binding(pc, self.f.code.len()))
-        .or_else(|| self.guard_updates_initialized_local(pc))
-        .map(|slot| slot + 1)
-        .or_else(|| self.branch_value_base(pc))
-        .or_else(|| self.frame_after_control_flow(pc))
-    });
+    let base = self
+      .released_comparison_operand(pc)
+      .or_else(|| self.released_field_comparison(pc).map(|(_, base)| base))
+      .or_else(|| {
+        self
+          .fallback_updates_local(pc)
+          .or_else(|| self.materialized_fallback_binding(pc, self.f.code.len()))
+          .or_else(|| self.guard_updates_initialized_local(pc))
+          .map(|slot| slot + 1)
+          .or_else(|| self.branch_value_base(pc))
+          .or_else(|| self.frame_after_control_flow(pc))
+      });
     self.predicate_with_base(pc, base.unwrap_or(0))
+  }
+
+  fn released_field_comparison(&self, test: usize) -> Option<(usize, usize)> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let base = left.min(right);
+    let start = test.checked_sub(3)?;
+    let jump = self.plain_jump_target(test + 1)?;
+    (left.max(right) == base + 1
+      && self.all_captures & range(base, base + 2) != Registers::EMPTY
+      && matches!(self.ins(start),Some((4 | 5,dst,..)) if dst == base)
+      && matches!(self.ins(start+1),Some((6,dst,src,key,_))
+        if dst == base && src == base && key >= 256)
+      && matches!(self.ins(start+2),Some((4,dst,..)) if dst == base+1)
+      && [test + 2, jump]
+        .iter()
+        .all(|&pc| matches!(self.ins(pc),Some((4 | 5,dst,..)) if dst == base))
+      && self.dead_on_edges(test, range(base, base + 2)))
+    .then_some((start, base))
   }
 
   fn released_comparison_operand(&self, test: usize) -> Option<usize> {
@@ -508,6 +534,20 @@ impl Lift<'_> {
     body: &mut Vec<Stmt>,
     condition: &mut Expr,
   ) -> Option<()> {
+    if let Some((begin, _)) = self.released_field_comparison(test) {
+      if begin >= start && body.len() >= 3 && !self.enters_span_after_start(begin, test) {
+        let budget = self.graph_budget;
+        if let Some((folded, written)) = self.inline_operand(begin, test, condition.clone(), depth)
+        {
+          if self.dead_on_edges(test, written) {
+            *condition = folded;
+            body.truncate(body.len() - 3);
+            return Some(());
+          }
+        }
+        self.graph_budget = budget;
+      }
+    }
     if self
       .inline_return_guard_pair(test, start, depth, body, condition)
       .is_some()
@@ -548,6 +588,11 @@ impl Lift<'_> {
       });
     let reuses_slot = match self.ins(first)? {
       (11, base, ..) => base == result,
+      (10, base, ..) => op == 6 && base == result,
+      (6, dst, receiver, ..) if op == 28 && dst == result && receiver < result => {
+        matches!(self.ins(first + 1), Some((23..=25, _, left, right, _)) if left == result || right == result)
+          && matches!(self.ins(jump), Some((4..=6, into, ..)) if into == result)
+      }
       (4..=6, dst, ..) if dst == result => {
         matches!(self.ins(first + 1), Some((11, base, receiver, ..))
           if base == result && receiver == result)

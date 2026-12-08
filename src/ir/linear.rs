@@ -258,6 +258,12 @@ impl Lift<'_> {
     body: &mut Vec<Stmt>,
     statement: &mut Stmt,
   ) -> Option<()> {
+    if self
+      .fold_negated_field_update(pc, next, body, statement)
+      .is_some()
+    {
+      return Some(());
+    }
     let (9, table, key, value, _) = self.ins(pc)? else {
       return None;
     };
@@ -317,6 +323,62 @@ impl Lift<'_> {
     }
     body.truncate(before);
     *statement = Stmt::Set(vec![target], vec![operand]);
+    Some(())
+  }
+
+  fn fold_negated_field_update(
+    &self,
+    pc: usize,
+    next: usize,
+    body: &mut Vec<Stmt>,
+    statement: &mut Stmt,
+  ) -> Option<()> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (9, table, key, value, _) = self.ins(pc)? else {
+      return None;
+    };
+    let start = pc.checked_sub(4)?;
+    let (5, target, _, _, global) = self.ins(start)? else {
+      return None;
+    };
+    if target != table
+      || key < 256
+      || value != table + 1
+      || !matches!(self.ins(start+1),Some((5,dst,_,_,same)) if dst==value && same==global)
+      || !matches!(self.ins(start+2),Some((6,dst,receiver,member,_)) if dst==value && receiver==value && member==key)
+      || !matches!(self.ins(start+3),Some((19,dst,from,..)) if dst==value && from==value)
+      || !matches!(self.ins(next),Some((5,dst,..)) if dst==table)
+      || (self.live_at(next) | self.captured_at(start)) & range(table, value + 1)
+        != Registers::EMPTY
+      || self.has_external_entry(start, next)
+    {
+      return None;
+    }
+    let at = body.len().checked_sub(4)?;
+    let [Stmt::Set(lhs, v1), Stmt::Set(rhs, v2), Stmt::Set(load, read), Stmt::Set(to, inverse)] =
+      &body[at..]
+    else {
+      return None;
+    };
+    if lhs.as_slice() != [Reg(table)]
+      || rhs.as_slice() != [Reg(value)]
+      || load.as_slice() != [Reg(value)]
+      || to.as_slice() != [Reg(value)]
+      || v1.as_slice() != [Expr::Global(global)]
+      || v2.as_slice() != [Expr::Global(global)]
+      || read.as_slice() != [field(Reg(value), K(key - 256))]
+      || !matches!(inverse.as_slice(),[Expr::Unary(UnaryOp::MaterializedNot,operand)] if operand.as_ref()==&Reg(value))
+    {
+      return None;
+    }
+    let member = field(Expr::Global(global), K(key - 256));
+    *statement = Stmt::Set(
+      vec![member.clone()],
+      vec![Expr::Unary(UnaryOp::MaterializedNot, Box::new(member))],
+    );
+    body.truncate(at);
     Some(())
   }
 
