@@ -450,6 +450,10 @@ impl Lift<'_> {
       Operation::Load {
         destination,
         value: RegisterValue::Upvalue(_),
+      }
+      | Operation::NewTable {
+        target: destination,
+        record_capacity: 0,
       } => {
         return if (AnalyzeDeadInitializerFrame { end }).analyze((self, *instruction, destination))
           || (AnalyzeGuardedScalarFrame { bounds }).analyze((self, *instruction, destination))

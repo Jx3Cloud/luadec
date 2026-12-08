@@ -27211,6 +27211,39 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn keeps_unused_empty_tables_below_later_operand_frames() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function SendLine(entry)
+        local enabled = entry.enabled
+        local scratch = {}
+        Write(entry.label)
+        if enabled then
+          Write(entry.title)
+        end
+      end
+
+      function PrepareLine(config)
+        local mode = 'normal'
+        local scratch = {}
+        if config.mode == Defaults.mode then
+          local line = CreateLine()
+          line:SetMode(mode)
+        end
+      end
+
+      function SendMany(entry)
+        local first = {}
+        local second = {}
+        local scratch = {}
+        Write(entry.label)
+        Save(first, second)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_reassigned_locals_consumed_by_stores() -> Result<()> {
   check_executable_roundtrip(
     r#"

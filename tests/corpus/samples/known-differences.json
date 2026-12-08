@@ -327,8 +327,6 @@
       "lua-resty-openssl/lib/resty/openssl/auxiliary/nginx_legacy.lua",
       "lua_cliargs/src/cliargs/core.lua",
       "nvim-cmp/lua/cmp/utils/char.lua",
-      "nvim-dap-ui/lua/dapui/components/hover.lua",
-      "nvim-dap-ui/lua/dapui/components/variables.lua",
       "nvim-lspconfig/lua/lspconfig/util.lua",
       "orgmode/lua/orgmode/colors/colors.lua",
       "penlight/xml.lua"
@@ -1797,7 +1795,6 @@
     "prototypes": ["main.0.0"],
     "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
     "samples": [
-      "neogit/lua/neogit/buffers/rebase_editor/init.lua",
       "snacks.nvim/lua/snacks/picker/source/proc.lua"
     ]
   },
