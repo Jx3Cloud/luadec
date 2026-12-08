@@ -8,7 +8,7 @@ use super::super::stack::{LiftStackOperation, StackInput, StackOutput};
 use super::super::{Capture, Expr, LocalScopeEnd, Stmt};
 use super::schedule::ScheduledInstruction;
 use super::{spend_step, Boundary, GroupInput, PublishStatement, StatementEdit};
-use crate::bytecode::Operation;
+use crate::bytecode::{Operand, Operation};
 use crate::pass::{Analyze, Plan, Transform};
 use crate::source::OptimizationLevel;
 
@@ -147,17 +147,27 @@ fn lower_statement<'code>(
       receiver,
       key,
     } => {
-      let setup = MethodSetup {
+      let mut setup = MethodSetup {
         destination,
         receiver,
         key,
       };
+      let loaded_name = state
+        .body
+        .last()
+        .filter(|_| pc > bounds.start)
+        .and_then(|previous| setup.loaded_name(lift, pc, previous));
+      if let Some(name) = loaded_name {
+        setup.key = Operand::Constant(name);
+        state.body.pop();
+        state.origins.replace_suffix(state.body.len(), false);
+      }
       if let Some(group) = PlanMethodCall.plan(MethodCallInput {
         lift,
         setup,
         pc,
         bounds,
-        preceding: state.body.last(),
+        preceding: state.body.last().filter(|_| loaded_name.is_none()),
       }) {
         if group.consumes_receiver {
           state.body.pop();

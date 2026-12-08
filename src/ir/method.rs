@@ -5,7 +5,7 @@ mod arguments;
 use super::linear::field;
 use super::lowering::RegionBounds;
 use super::{entry_method_setup, regs, retain_local_operand, rk, Expr, Lift, Stmt};
-use crate::bytecode::{Arity, Operand, Operation, Values};
+use crate::bytecode::{Arity, Operand, Operation, RegisterValue, Values};
 use crate::func::Constant;
 use crate::pass::{Plan, Transform};
 use crate::registers::{range, Registers};
@@ -16,6 +16,37 @@ pub(super) struct MethodSetup {
   pub destination: usize,
   pub receiver: usize,
   pub key: Operand,
+}
+
+impl MethodSetup {
+  pub(super) fn loaded_name(self, lift: &Lift<'_>, pc: usize, previous: &Stmt) -> Option<usize> {
+    let Operand::Register(key) = self.key else {
+      return None;
+    };
+    let load = lift.graph.lift(pc.checked_sub(1)?).ok()?;
+    let Operation::Load {
+      destination,
+      value: RegisterValue::Constant(name),
+    } = load.operation
+    else {
+      return None;
+    };
+    let Constant::String(bytes) = lift.f.constants.get(name)? else {
+      return None;
+    };
+    crate::source::identifier(bytes)?;
+    // A method name outside the RK constant range is loaded immediately
+    // above SELF's two reserved slots. The argument frame can reuse it.
+    (name >= 256
+      && key == self.destination + 2
+      && key == destination
+      && key != self.receiver
+      && matches!(previous, Stmt::Set(to, from) if matches!((to.as_slice(), from.as_slice()),
+        ([Reg(dst)], [Expr::K(constant)]) if *dst == key && *constant == name))
+      && !(lift.live_at(pc + 1) | lift.captured_at(load.pc)).contains(key)
+      && !lift.enters_span_after_start(load.pc, pc))
+    .then_some(name)
+  }
 }
 
 pub(super) struct LiftMethodOperands;

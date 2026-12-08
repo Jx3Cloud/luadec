@@ -27211,6 +27211,16 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn folds_method_name_loads_outside_the_rk_constant_range() -> Result<()> {
+  let mut sample = String::from("function Complete(line)\n");
+  for index in 0..256 {
+    sample.push_str(&format!("  Remember('marker{index}')\n"));
+  }
+  sample.push_str("  line:Append('tail')\n  OpenLine():Send()\n  return line:Close()\nend\n");
+  check_executable_roundtrip(&sample)
+}
+
+#[test]
 fn keeps_unused_empty_tables_below_later_operand_frames() -> Result<()> {
   check_executable_roundtrip(
     r#"
