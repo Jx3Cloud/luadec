@@ -1,6 +1,6 @@
 # LuaRocks regression samples
 
-These 144 Lua files come from 20 releases published on LuaRocks. The corpus includes the Lua 5.1 modules declared in their rockspecs and Luacheck's installed Lua entry point. The runner compiles each file with Lua 5.1.5, with and without debug information, for 288 chunks. It reads the checked-in sources and needs no LuaRocks installation or downloads for the corpus.
+These 144 Lua files come from 20 releases published on LuaRocks. The corpus includes the Lua 5.1 modules declared in their rockspecs and Luacheck's installed Lua entry point. The runner compiles each file with Lua 5.1.5, with and without debug information, for 288 package chunks. The same run also checks the [generated cases](../generate.ts). It needs no LuaRocks installation or downloads for the corpus.
 
 Each package directory retains its upstream notice in the source or an accompanying license file. Binaryheap and etlua publish their copyright and license notices in their release READMEs. Their accompanying files include those notices with the MIT license text.
 

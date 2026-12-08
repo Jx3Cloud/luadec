@@ -69,13 +69,15 @@ The export preserves each original chunk's serialized layout and copies accompan
 
 ## Regression corpus
 
-Run the [checked-in corpus](tests/corpus/samples/README.md) with Bun and a Lua 5.1.5 compiler.
+Run the public regression corpus with Bun and a Lua 5.1.5 compiler.
 
 ```sh
 bun tests/corpus/run.ts
 ```
 
-The runner discovers Lua files under `tests/corpus/samples/` and compiles each with and without debug information. It checks bytecode decoding, serialization, and source recompilation. A newly differing prototype or an increase in any difference count fails the check. Known differences are recorded per sample and can disappear as reconstruction improves. Use `--luac /path/to/luac` if Lua 5.1.5 is installed under a name other than `luac5.1`. The report is `target/corpus/samples.jsonl`.
+The runner compiles 144 [checked-in package files](tests/corpus/samples/README.md) and 4,736 [generated cases](tests/corpus/generate.ts) with and without debug information, for 9,760 chunks. The generated cases combine short-circuit guards, assignments, call frames, captures, loop exits, table constructor boundaries, expressions, lexical scopes, and open results. The runner creates the generated sources and compiled chunks under `target/` and removes them after the run.
+
+Each chunk must decode, serialize, and recompile. A newly differing prototype or an increase in any difference count fails the check. Known differences are recorded for [package files](tests/corpus/known-differences.ts) and [generated cases](tests/corpus/generated-differences.json). Use `--luac /path/to/luac` if Lua 5.1.5 is installed under a name other than `luac5.1`. The report is `target/corpus/samples.jsonl`.
 
 For a local corpus, pass an already extracted directory or a single compiled chunk. Use the Lua 5.1 compiler release that produced the inputs. The default report is `target/corpus/external.jsonl`.
 

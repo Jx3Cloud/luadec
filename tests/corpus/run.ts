@@ -1,6 +1,8 @@
 import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { generatedSamples } from "./generate";
+import generatedDifferences from "./generated-differences.json";
 import { knownDifferences } from "./known-differences";
 
 const project = resolve(import.meta.dir, "../..");
@@ -34,24 +36,55 @@ async function compileSamples(scratch: string, compiler: string) {
   }
 
   const chunks = join(scratch, "chunks");
-  const samples = new Set([...new Bun.Glob("**/*.lua").scanSync({
+  const samples = new Map<string, string>();
+  const vendored = new Bun.Glob("**/*.lua").scanSync({
     cwd: sampleDirectory,
     onlyFiles: true,
-  })].map((path) => process.platform === "win32" ? path.replaceAll("\\", "/") : path).sort());
+  });
+  for (const file of vendored) {
+    const path = process.platform === "win32" ? file.replaceAll("\\", "/") : file;
+    samples.set(path, join(sampleDirectory, path));
+  }
   if (!samples.size) throw new Error("No Lua samples found in the checked-in corpus");
-  for (const path of knownDifferences.keys()) {
+
+  const directories = new Set<string>();
+  async function prepareParent(file: string) {
+    const directory = dirname(file);
+    if (directories.has(directory)) return;
+    await mkdir(directory, { recursive: true });
+    directories.add(directory);
+  }
+
+  for (const { path, source } of generatedSamples()) {
+    if (samples.has(path)) throw new Error(`Duplicate corpus sample ${path}`);
+    const file = join(scratch, "sources", path);
+    await prepareParent(file);
+    await Bun.write(file, source);
+    samples.set(path, file);
+  }
+
+  const baseline = new Map<string, Differences>(knownDifferences);
+  for (const { samples: paths, prototypes, counts } of generatedDifferences) {
+    const differences = { prototypes, counts };
+    for (const path of paths) {
+      if (baseline.has(path)) throw new Error(`Duplicate baseline entry ${path}`);
+      baseline.set(path, differences);
+    }
+  }
+  for (const path of baseline.keys()) {
     if (!samples.has(path)) throw new Error(`Baseline refers to missing sample ${path}`);
   }
+
   const expected = new Map<string, Differences>();
   for (const variant of ["debug", "stripped"]) {
     const flags = variant === "stripped" ? ["-s"] : [];
-    for (const sample of samples) {
+    for (const [sample, source] of samples) {
       const path = `${variant}/${sample}c`;
       const output = join(chunks, path);
-      await mkdir(dirname(output), { recursive: true });
-      const result = Bun.spawnSync([compiler, ...flags, "-o", output, join(sampleDirectory, sample)]);
+      await prepareParent(output);
+      const result = Bun.spawnSync([compiler, ...flags, "-o", output, source]);
       if (!result.success) throw new Error(`Compile ${path}: ${result.stderr.toString().trim()}`);
-      expected.set(path, knownDifferences.get(sample) ?? exact);
+      expected.set(path, baseline.get(sample) ?? exact);
     }
   }
   return { chunks, expected };
