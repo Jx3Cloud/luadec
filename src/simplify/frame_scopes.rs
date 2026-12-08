@@ -1,6 +1,6 @@
 //! Recover consecutive lexical bindings that use the same register frame.
 
-use super::allocation::operand_frame_base;
+use super::allocation::{guard_call_at, operand_frame_base};
 use super::scopes::preserves_declaration_frame;
 use super::{before, captures, live_in};
 use crate::ir::{Expr, LocalScopeEnd, Stmt};
@@ -199,14 +199,20 @@ impl Plan<&[Stmt]> for PlanFrameScopes {
 }
 
 fn guarded_call_frame(statement: &Stmt) -> Option<usize> {
-  let Stmt::If(Expr::Reg(test) | Expr::RetainedLocal(test), yes, no) = statement else {
+  let Stmt::If(
+    test @ (Expr::Reg(_) | Expr::RetainedLocal(_) | Expr::Binary("and" | "or", ..)),
+    yes,
+    no,
+  ) = statement
+  else {
     return None;
   };
   let ([Stmt::Call { base, .. }], []) = (yes.as_slice(), no.as_slice()) else {
     return None;
   };
-  // Testing an enclosing local leaves the call at the first free slot.
-  (*test < *base).then_some(*base)
+  // The guard can use temporary operands. If it reads only lower
+  // locals, the guarded call still identifies the first free slot.
+  (test.reads() & !Live::below(*base) == Live::EMPTY).then_some(*base)
 }
 
 impl PlanFrameScopes {
@@ -332,7 +338,7 @@ fn uses_higher_frame(statement: &Stmt, top: usize) -> bool {
   let uses = |body: &[Stmt]| body.iter().any(|stmt| uses_higher_frame(stmt, top));
   operand_frame_base(statement).is_some_and(|frame| frame >= top)
     || match statement {
-      Stmt::If(_, yes, no) => uses(yes) || uses(no),
+      Stmt::If(test, yes, no) => guard_call_at(test, top) || uses(yes) || uses(no),
       Stmt::ElseIf(arms, tail) => uses(tail) || arms.iter().any(|(_, arm)| uses(arm)),
       Stmt::Locals(_, body, _) => uses(body),
       _ => false,

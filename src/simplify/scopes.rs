@@ -644,6 +644,10 @@ fn direct_branch_local_update(stmt: &Stmt, locals: Live) -> bool {
         matches!(table.as_ref(), Reg(_) | RetainedLocal(_))
           && matches!(key.as_ref(), Reg(_) | RetainedLocal(_) | K(_))
       }
+      Binary("+" | "-", left, right, None) => {
+        matches!(left.as_ref(), Reg(register) | RetainedLocal(register) if register == slot)
+          && matches!(right.as_ref(), K(index) if *index < 256)
+      }
       _ => false,
     }
 }

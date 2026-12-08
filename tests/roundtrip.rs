@@ -25621,6 +25621,39 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn ends_arithmetic_local_scopes_before_a_compound_guard_reuses_the_frame() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Move(item, enabled, bypass)
+        local changed = false
+        do
+          local x, y = 0, 0
+          if Input.Left > 0 then x = x - 1 end
+          if Input.Right > 0 then x = x + 1 end
+          if Input.Up > 0 then y = y - 1 end
+          if Input.Down > 0 then y = y + 1 end
+          local direction = 'none'
+          if x == 0 and y == 0 then
+            direction = 'none'
+          elseif x > 0 and y > 0 then
+            direction = 'downright'
+          elseif x < 0 and y < 0 then
+            direction = 'upleft'
+          elseif y > 0 then
+            direction = 'down'
+          end
+          if Apply(item, direction) then changed = true end
+        end
+        if enabled and (bypass or item.Ready) and not item.Locked and not item.Pending then
+          Notify()
+        end
+        return changed
+      end
+    "#,
+  )
+}
+
+#[test]
 fn groups_concatenations_that_reuse_a_short_circuit_value_slot() -> Result<()> {
   check_executable_roundtrip(
     r#"
