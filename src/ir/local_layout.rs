@@ -143,8 +143,8 @@ impl AnalyzeStoredBinding {
     {
       return false;
     }
-    // A field's RHS may use slots above the call that produced its
-    // receiver. The frame after the store shows whether it was a local.
+    // A field's RHS may use slots above a held receiver. The frame
+    // after the store shows whether the receiver still occupies its slot.
     let initialized = prefix
       .iter()
       .rev()
@@ -152,7 +152,9 @@ impl AnalyzeStoredBinding {
       .find(|&(slot, _)| slot <= receiver)
       .is_some_and(|(slot, value)| {
         slot == receiver
-          && matches!(value, Expr::Call(.., base) | Expr::Method(.., base) if *base == receiver)
+          && (matches!(value, Expr::Call(.., base) | Expr::Method(.., base) if *base == receiver)
+            || matches!(value, Expr::Field(..))
+              && value.reads() & !Registers::below(receiver) == Registers::EMPTY)
       });
     initialized
       && (AnalyzeFrameFrontier {

@@ -205,10 +205,30 @@ impl Lift<'_> {
   pub(super) fn branch_predicate(&self, pc: usize) -> Option<Expr> {
     let base = self
       .fallback_updates_local(pc)
+      .or_else(|| self.literal_updates_local(pc))
       .map(|slot| slot + 1)
       .or_else(|| self.branch_value_base(pc))
       .or_else(|| self.frame_after_control_flow(pc));
     self.predicate_with_base(pc, base.unwrap_or(0))
+  }
+
+  pub(super) fn literal_updates_local(&self, test: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let (26, local, _, 1, _) = self.ins(test)? else {
+      return None;
+    };
+    let start = test.checked_sub(1)?;
+    let join = test + 3;
+    // The next expression allocates above the slot initialized before
+    // the test. Keep the fallback as a write to that local.
+    (matches!(self.ins(start), Some((1, into, ..)) if into == local)
+      && self.plain_jump_target(test + 1) == Some(join)
+      && matches!(self.ins(test + 2), Some((1, into, ..)) if into == local)
+      && self.prepared_value_base(join, self.f.code.len()) == Some(local + 1)
+      && !self.has_external_entry(start, join))
+    .then_some(local)
   }
 
   fn fallback_updates_local(&self, test: usize) -> Option<usize> {

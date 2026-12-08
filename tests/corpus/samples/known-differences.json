@@ -1592,8 +1592,7 @@
     "prototypes": ["main.25"],
     "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
     "samples": [
-      "mini.nvim/lua/mini/colors.lua",
-      "snacks.nvim/lua/snacks/scope.lua"
+      "mini.nvim/lua/mini/colors.lua"
     ]
   },
   {

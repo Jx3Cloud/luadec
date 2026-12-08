@@ -25621,6 +25621,42 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn retains_a_literal_fallback_before_a_call_in_the_next_slot() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Initialize()
+        local panel = LoadPanel()
+        local root = panel:Child('main')
+        local name = 'ready'
+        if not name then name = 'start' end
+        local control = root:Child('start', 'setup')
+        Finish(control)
+      end
+    "#,
+  )
+}
+
+#[test]
+fn retains_a_field_receiver_below_a_later_lookup_and_method_calls() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Build(Config)
+        return function(panel, view, menu, mode)
+          local header = panel.Header
+          header.Width = Size(Config.Default)
+          local entries = Config.Entries
+          view:Update(mode)
+          menu:Refresh()
+          for key, entry in pairs(entries) do
+            menu:Insert(key, entry)
+          end
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

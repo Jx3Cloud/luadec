@@ -662,10 +662,19 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeCallAboveLiveInitializer {
     while pc < self.end.min(start + super::guards::MAX_GUARD_SETUP) {
       let instruction = lift.graph.lift(pc).ok()?;
       let flow = lift.graph.at(pc)?.flow;
-      if instruction.exit != Exit::Next || flow.reads.contains(local) {
+      // A field lookup can finish initializing the lower slot before
+      // the next call starts to prepare its own operands.
+      let extends_field = !loads_callee
+        && matches!(instruction.operation,
+          Operation::Load { destination, value: RegisterValue::Field { table, key } }
+            if destination == local && table == local
+              && (key.encoded() < local || key.constant().is_some()));
+      if instruction.exit != Exit::Next || flow.reads.contains(local) && !extends_field {
         return None;
       }
       match instruction.operation {
+        _ if extends_field => {}
+        Operation::Method { destination, .. } if destination == callee_slot => loads_callee = true,
         Operation::Load { destination, .. } if destination >= callee_slot => {
           loads_callee |= destination == callee_slot;
         }
