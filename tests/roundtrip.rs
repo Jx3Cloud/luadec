@@ -25717,6 +25717,27 @@ fn groups_guard_call_operands_before_a_branch_captures_their_slots() -> Result<(
 }
 
 #[test]
+fn retains_an_arithmetic_reassignment_before_comparing_its_result() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Direction(view, marker, active)
+        local label = 'center'
+        if active then
+          local angle = Bearing(marker.Left - view.Left, marker.Top - view.Top) - marker.Rotation
+          angle = (angle + 180) % 360
+          if angle < 90 then
+            label = 'left'
+          else
+            label = 'right'
+          end
+        end
+        view:SetLabel(label)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

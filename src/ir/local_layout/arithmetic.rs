@@ -7,6 +7,23 @@ use crate::pass::Analyze;
 use crate::registers::Registers;
 use crate::source::OptimizationLevel;
 
+impl Lift<'_> {
+  pub(in crate::ir) fn local_arithmetic_reassignment(&self, pc: usize) -> Option<usize> {
+    let (12..=17, local, temporary, constant, _) = self.ins(pc)? else {
+      return None;
+    };
+    let producer = pc.checked_sub(1)?;
+    // A higher temporary reads the old value before arithmetic writes
+    // back into its slot.
+    (temporary > local
+      && temporary < 256
+      && constant >= 256
+      && matches!(self.ins(producer), Some((12..=17, dst, left, right, _))
+        if dst == temporary && (left == local || right == local)))
+    .then_some(local)
+  }
+}
+
 pub(in crate::ir) struct AnalyzeArithmeticOperandBinding {
   pub start: usize,
   pub pc: usize,

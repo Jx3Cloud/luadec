@@ -243,20 +243,12 @@ impl Lift<'_> {
       && !self.enters_span_after_start(pc - 1, pc);
     // A computation in a higher temporary can assign back to a local
     // before a second expression reads it into a lower destination.
-    let reassigned = match self.ins(pc.saturating_sub(1)) {
-      Some((12..=17, local, temporary, constant, _))
-        if self.optimization == OptimizationLevel::Roundtrip
-          && pc >= start + 2
-          && local > a
-          && temporary > local
-          && temporary < 256
-          && constant >= 256
-          && matches!(self.ins(pc - 2), Some((12..=17, dst, left, right, _))
-            if dst == temporary && (left == local || right == local)) =>
-      {
-        Some(local)
-      }
-      _ => None,
+    let reassigned = if self.optimization == OptimizationLevel::Roundtrip && pc >= start + 2 {
+      self
+        .local_arithmetic_reassignment(pc - 1)
+        .filter(|&local| local > a)
+    } else {
+      None
     };
     let binding = AnalyzeArithmeticOperandBinding { start, pc, end };
     let operand = |slot| {

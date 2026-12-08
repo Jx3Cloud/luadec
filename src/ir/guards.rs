@@ -50,6 +50,11 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeTestedAssignment {
               })
             })
           }
+          RegisterValue::Arithmetic { .. }
+            if lift.local_arithmetic_reassignment(pc) == Some(destination) =>
+          {
+            pc.checked_sub(1)
+          }
           _ => None,
         };
         // A join at the test can read the same local on either path.
