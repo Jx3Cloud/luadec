@@ -560,8 +560,22 @@ fn trim_implicit_return(f: &Function, body: &mut Vec<Stmt>, optimization: Optimi
   // Lua appends an implicit return even after an explicit bare return.
   let explicit = optimization == OptimizationLevel::Roundtrip
     && matches!(f.code.as_slice(), [.., a, b] if is_bare_return(*a) && is_bare_return(*b))
-    && !ends_with_return(preceding)
-    && InstructionGraph::new(f).stays_in_prefix(f.code.len() - 1);
+    && {
+      let implicit = f.code.len() - 1;
+      let graph = InstructionGraph::new(f);
+      // An unreachable branch exit can still target the implicit return.
+      // Otherwise the preceding bare return can be the explicit join.
+      graph.stays_in_prefix(implicit)
+        && (!ends_with_return(preceding)
+          || !graph.iter().any(|(_, instruction)| {
+            instruction
+              .flow
+              .successors
+              .into_iter()
+              .flatten()
+              .any(|(next, _)| next == implicit)
+          }))
+    };
   if !explicit {
     body.pop();
   }

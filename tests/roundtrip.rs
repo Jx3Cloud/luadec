@@ -27213,6 +27213,38 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn keeps_an_explicit_return_at_the_join_of_returning_arms() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Choose(ready, first, second)
+        if ready then
+          if first > second then
+            return first, second
+          else
+            return second, first
+          end
+        else
+          if first < second then
+            return first, second
+          else
+            return second, first
+          end
+        end
+        return
+      end
+
+      function WithoutTail(ready, first, second)
+        if ready then
+          return first, second
+        else
+          return
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_an_unused_table_before_captured_nil_locals() -> Result<()> {
   check_executable_roundtrip(
     r#"
