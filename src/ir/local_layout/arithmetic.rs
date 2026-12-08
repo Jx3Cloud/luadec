@@ -4,7 +4,7 @@ use crate::bytecode::{Arity, BlockInstruction, Exit, Operand, Operation, Registe
 use crate::ir::frames::AnalyzeFrameFrontier;
 use crate::ir::Lift;
 use crate::pass::Analyze;
-use crate::registers::Registers;
+use crate::registers::{range, Registers};
 use crate::source::OptimizationLevel;
 
 impl Lift<'_> {
@@ -127,12 +127,32 @@ impl AnalyzeArithmeticOperandBinding {
       return false;
     };
     let start = self.start.max(update.saturating_sub(32));
-    let Some(result) = (AnalyzeRegisterProducer {
+    let initializer = AnalyzeRegisterProducer {
       start,
       consumer: update,
-    })
-    .analyze((lift, base))
-    .filter(|result| result.only_higher_loads) else {
+    };
+    // An arithmetic update can read and replace the first local from a
+    // multi-result call while another result still occupies its slot.
+    if initializer.analyze((lift, local)).is_some_and(|prior| {
+      prior.read_during_setup
+        && matches!(prior.instruction.operation,
+          Operation::Call { callee, results: Arity::Fixed(count @ 2..), .. }
+            if callee == local && base >= callee + count
+              && lift.live_at(self.pc) & range(callee + 1, callee + count) != Registers::EMPTY)
+        && (prior.instruction.end..update).all(|pc| {
+          lift
+            .graph
+            .value_destination(pc)
+            .is_some_and(|slot| slot >= base)
+        })
+        && !lift.has_external_entry(prior.instruction.pc, self.pc + 1)
+    }) {
+      return true;
+    }
+    let Some(result) = initializer
+      .analyze((lift, base))
+      .filter(|result| result.only_higher_loads)
+    else {
       return false;
     };
     if !matches!(result.instruction.operation, Operation::Call { callee, results: Arity::Fixed(1), .. }

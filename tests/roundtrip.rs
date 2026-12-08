@@ -25778,6 +25778,24 @@ fn releases_parallel_results_before_field_stores_with_default_values() -> Result
 }
 
 #[test]
+fn keeps_an_arithmetic_update_to_the_first_of_two_live_call_results() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Adjust(frame, enabled, weight, originX, originY)
+        local left, top = 0, 0
+        if enabled then
+          local x, y = Project(frame)
+          x = frame.Left + (x - frame.Left) * weight
+          left = x - (frame.Left - originX)
+          top = y - (frame.Top - originY)
+        end
+        return left, top
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
