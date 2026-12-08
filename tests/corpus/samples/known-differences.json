@@ -1956,13 +1956,6 @@
     ]
   },
   {
-    "prototypes": ["main.48"],
-    "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
-    "samples": [
-      "obsidian.nvim/lua/obsidian/lib/moment/parse.lua"
-    ]
-  },
-  {
     "prototypes": ["main.6","main.8"],
     "counts": {"signature":0,"instructions":2,"constants":0,"child_count":0},
     "samples": [

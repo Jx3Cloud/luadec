@@ -2142,6 +2142,57 @@ fn recovers_the_break_arm_at_the_end_of_a_while_branch() -> Result<()> {
 }
 
 #[test]
+fn reuses_private_slots_across_successive_iterators() -> Result<()> {
+  let generic = r#"
+    function Collect(records, checks)
+      local result = {}
+      for _, item in ipairs(records) do
+        local label = tostring(item.label)
+        if item.enabled then
+          local key = label .. ":tag"
+          Record(key)
+          result[key] = item
+        end
+      end
+      local stamp = Begin()
+      for _, item in ipairs(checks) do
+        local note = nil
+        if item.ok then note = item.note end
+        Check(stamp, note)
+      end
+      return result
+    end
+  "#;
+  let numeric = generic
+    .replace(
+      "for _, item in ipairs(records) do",
+      "for i = 1, #records do\n        local item = records[i]",
+    )
+    .replace(
+      "for _, item in ipairs(checks) do",
+      "for i = 1, #checks do\n        local item = checks[i]",
+    );
+  let exercise = r#"
+    local trace = {}
+    function Record(key) trace[#trace + 1] = key end
+    function Begin() return 14 end
+    function Check(stamp, note)
+      assert(stamp == 14)
+      trace[#trace + 1] = tostring(note)
+    end
+    local chosen = {label = "one", enabled = true}
+    local result = Collect({chosen, {label = "two"}}, {{ok = true, note = 0}, {ok = false}})
+    assert(result["one:tag"] == chosen and result["two:tag"] == nil)
+    return table.concat(trace, ',')
+  "#;
+  for sample in [generic, &numeric] {
+    check_executable_roundtrip(sample)?;
+    check(sample, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn combines_a_reused_loop_binding_with_a_terminal_break_arm() -> Result<()> {
   let sample = r#"
     function Scan(input, first, last, read)

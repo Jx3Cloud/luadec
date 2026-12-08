@@ -34,24 +34,24 @@ struct SuffixFacts {
   live: Live,
   next_nil_group: Live,
   later_nil: Live,
-  later_branch_nil: Live,
+  later_nested_nil: Live,
 }
 
 impl SuffixFacts {
-  fn analyze(body: &[Stmt], branch_nil_slots: Live) -> Vec<Self> {
+  fn analyze(body: &[Stmt], nested_nil_slots: Live) -> Vec<Self> {
     let mut facts = Self::default();
     body
       .iter()
       .rev()
       .map(|statement| {
         let after = facts;
-        facts.include(statement, branch_nil_slots);
+        facts.include(statement, nested_nil_slots);
         after
       })
       .collect()
   }
 
-  fn include(&mut self, statement: &Stmt, branch_nil_slots: Live) {
+  fn include(&mut self, statement: &Stmt, nested_nil_slots: Live) {
     let initializer = statement.local_initializer().unwrap_or(Live::EMPTY);
     let nil = match statement {
       Stmt::Set(_, values) if matches!(values.as_slice(), [Nil]) => initializer,
@@ -69,10 +69,14 @@ impl SuffixFacts {
       _ => used,
     };
     self.later_nil = (self.later_nil & !incoming_reads) | nil;
-    self.later_branch_nil = (self.later_branch_nil & !incoming_reads)
-      | branch_nil_declarations(statement, branch_nil_slots & !(incoming_reads | self.live));
+    self.later_nested_nil = (self.later_nested_nil & !incoming_reads)
+      | nested_nil_declarations(statement, nested_nil_slots & !(incoming_reads | self.live));
     self.surviving_values = (self.surviving_values | used) & !initializer;
     self.live = live_in(statement, self.live, Live::EMPTY);
+  }
+
+  fn reusable_nils(self) -> Live {
+    self.later_nil | self.later_nested_nil
   }
 }
 
@@ -116,16 +120,16 @@ fn scope_statement(
 ) {
   let live = earlier | after.live;
   match statement {
-    Stmt::For(first, bounds, body, _) => scope_suffix(
+    Stmt::For(first, bounds, body, _) => scope_iterator(
       body,
       live | reads(bounds) | Live::below(*first + 1),
-      ScopeKind::Iterator,
+      after.reusable_nils(),
       reservations,
     ),
-    Stmt::Each(first, count, iter, body, _) => scope_suffix(
+    Stmt::Each(first, count, iter, body, _) => scope_iterator(
       body,
       live | reads(iter) | Live::below(*first + *count),
-      ScopeKind::Iterator,
+      after.reusable_nils(),
       reservations,
     ),
     Stmt::Locals(slots, body, ..) => scope_suffix(
@@ -142,6 +146,22 @@ fn scope_statement(
     Stmt::Repeat(body, test, _, base) => scope_repeat(body, test, base, live, reservations),
     _ => {}
   }
+}
+
+fn scope_iterator(
+  body: &mut Vec<Stmt>,
+  outside: Live,
+  later_nil: Live,
+  reservations: ScopeReservations,
+) {
+  // The iterator's controls and inputs already occupy the lower slots.
+  // A later nil declaration can reuse a private slot after iteration ends.
+  let reusable = later_nil & !(outside | reservations.entry | reservations.captured);
+  let reservations = ScopeReservations {
+    nil: reservations.nil & !reusable,
+    ..reservations
+  };
+  scope_suffix(body, outside, ScopeKind::Iterator, reservations);
 }
 
 fn scope_suffix(
@@ -277,22 +297,26 @@ fn nil_initializers(body: &[Stmt]) -> Live {
     .fold(Live::EMPTY, |slots, initialized| slots | initialized)
 }
 
-fn branch_nil_declarations(statement: &Stmt, slots: Live) -> Live {
+fn nested_nil_declarations(statement: &Stmt, slots: Live) -> Live {
   if slots == Live::EMPTY {
     return Live::EMPTY;
   }
   match statement {
-    Stmt::If(_, yes, no) => first_arm_nils(yes, slots) | first_arm_nils(no, slots),
+    Stmt::If(_, yes, no) => first_nested_nils(yes, slots) | first_nested_nils(no, slots),
     Stmt::ElseIf(arms, tail) => arms
       .iter()
-      .fold(first_arm_nils(tail, slots), |found, (_, arm)| {
-        found | first_arm_nils(arm, slots)
+      .fold(first_nested_nils(tail, slots), |found, (_, arm)| {
+        found | first_nested_nils(arm, slots)
       }),
+    Stmt::For(first, _, body, _) => first_nested_nils(body, slots & !Live::below(*first + 1)),
+    Stmt::Each(first, count, _, body, _) => {
+      first_nested_nils(body, slots & !Live::below(*first + *count))
+    }
     _ => Live::EMPTY,
   }
 }
 
-fn first_arm_nils(body: &[Stmt], slots: Live) -> Live {
+fn first_nested_nils(body: &[Stmt], slots: Live) -> Live {
   let mut live = Live::EMPTY;
   let mut declarations = Live::EMPTY;
   for statement in body.iter().rev() {
@@ -300,8 +324,8 @@ fn first_arm_nils(body: &[Stmt], slots: Live) -> Live {
       Stmt::Set(_, values) if matches!(values.as_slice(), [Nil]) => {
         statement.local_initializer().unwrap_or(Live::EMPTY)
       }
-      Stmt::Locals(locals, body, _) => first_arm_nils(body, slots & !(*locals | live)),
-      _ => branch_nil_declarations(statement, slots & !live),
+      Stmt::Locals(locals, body, _) => first_nested_nils(body, slots & !(*locals | live)),
+      _ => nested_nil_declarations(statement, slots & !live),
     };
     declarations = (declarations & !statement.free_registers()) | (introduced & slots);
     live = live_in(statement, live, Live::EMPTY);
@@ -329,9 +353,8 @@ fn scope_if_arms(
     }
     _ => Live::EMPTY,
   };
-  // A later branch can initialize a fresh nil in a slot used by this
-  // arm when its value is private to that branch and dead at the join.
-  let reusable = after.later_nil | after.later_branch_nil;
+  // A later declaration can reuse a slot that is private to this arm.
+  let reusable = after.reusable_nils();
   let yes_reuse = field_read_slots(yes, no) | reusable;
   let no_reuse = field_read_slots(no, yes) | reusable;
   scope_arm(yes, outside | no_inputs, no_nil, yes_reuse, reservations);
