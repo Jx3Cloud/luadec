@@ -27211,6 +27211,29 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn keeps_a_returning_guard_local_before_iterator_initializers() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Choose(config)
+        local mode = CurrentMode
+        if mode ~= config.mode then
+          return
+        end
+        local entries = AvailableEntries
+        local present = false
+        for _, value in ipairs(entries) do
+          if value.id == config.id then
+            present = true
+            break
+          end
+        end
+        Publish(present)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn folds_method_name_loads_outside_the_rk_constant_range() -> Result<()> {
   let mut sample = String::from("function Complete(line)\n");
   for index in 0..256 {

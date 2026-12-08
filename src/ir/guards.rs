@@ -281,8 +281,10 @@ impl Lift<'_> {
           test = jump;
         }
         _ => {
+          let end = self.f.code.len();
           return self
-            .prepared_value_base(jump, self.f.code.len())
+            .prepared_value_base(jump, end)
+            .or_else(|| AnalyzeInitializerFrame { end }.analyze((self, jump)))
             .or_else(|| self.continuing_base_after_stores(test, jump))
             .or_else(|| self.field_local_before_call(jump));
         }

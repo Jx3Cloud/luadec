@@ -11,7 +11,7 @@ use crate::bytecode::{Arity, BlockInstruction, Capture, Exit, Operation, Registe
 use crate::pass::Analyze;
 use crate::registers::{range, Registers};
 use crate::source::OptimizationLevel;
-use crate::structure::{AnalyzeBranchRegion, BranchElse, BranchRegion};
+use crate::structure::{AnalyzeBranchRegion, BranchElse, BranchRegion, IteratorKind, LoopRegion};
 use branch::AnalyzeNilBranchFrame;
 pub(super) use initializers::{
   AnalyzeAdjacentValueFrames, AnalyzeConditionOperandFrame, AnalyzeReassignedInitializerFrame,
@@ -378,9 +378,19 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeInitializerFrame {
       return None;
     }
     let mut instruction = lift.graph.lift(start).ok()?;
-    let slots = fixed_initializer_slots(instruction)?;
-    let first = slots.start;
-    let mut next = slots.end;
+    let (first, mut next, fixed) = fixed_initializer_slots(instruction)
+      .map(|slots| (slots.start, slots.end, true))
+      .or_else(|| match (instruction.operation, instruction.exit) {
+        (
+          Operation::Load {
+            destination,
+            value:
+              RegisterValue::Global(_) | RegisterValue::Upvalue(_) | RegisterValue::Field { .. },
+          },
+          Exit::Next,
+        ) => Some((destination, destination + 1, false)),
+        _ => None,
+      })?;
     while lift.prepared_value_base(instruction.end, self.end) != Some(next) {
       // Consecutive literals and nil declarations can occupy several slots
       // before the next call, as in the setup for a generic loop.
@@ -402,13 +412,40 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeInitializerFrame {
       let instruction = lift.graph.lift(pc).ok()?;
       let flow = lift.graph.at(pc)?.flow;
       match instruction.operation {
-        Operation::Call { callee, .. } if callee == next => {
-          return lift
-            .live_at(instruction.end)
-            .contains(first)
+        Operation::Call {
+          callee,
+          arguments,
+          results,
+        } if callee == next => {
+          if fixed && lift.live_at(instruction.end).contains(first) {
+            return Some(first);
+          }
+          // A generic iterator can consume the initializer's final use.
+          // Moving it to the argument slot proves it was already a local.
+          if arguments.count != Arity::Fixed(1)
+            || results != Arity::Fixed(3)
+            || !matches!(lift.ins(pc.checked_sub(1)?),
+              Some((0, dst, src, ..)) if dst == next + 1 && src == first)
+          {
+            return None;
+          }
+          let initializes_iterator =
+            lift
+              .loop_regions
+              .get(&instruction.end)?
+              .iter()
+              .any(|region| {
+                let LoopRegion::Iterator(iterator) = region else {
+                  return false;
+                };
+                iterator.base == next
+                  && matches!(iterator.kind, IteratorKind::Generic { .. })
+                  && iterator.continuation <= self.end
+              });
+          return (initializes_iterator && !lift.has_external_entry(start, instruction.end + 1))
             .then_some(first);
         }
-        Operation::Test(_) if flow.reads.contains(next) => {
+        Operation::Test(_) if fixed && flow.reads.contains(next) => {
           let (taken, skipped) = instruction.exit.branch()?;
           return (lift.live_at(taken) | lift.live_at(skipped))
             .contains(first)
