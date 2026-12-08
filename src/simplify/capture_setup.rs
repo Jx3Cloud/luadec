@@ -230,6 +230,7 @@ pub(crate) struct CapturedCallOperands<'a> {
   pub live_after: Live,
   pub cells: Live,
   pub constants: &'a [Constant],
+  pub require_argument_capture: bool,
 }
 
 pub(crate) struct PlanCapturedCallOperands;
@@ -245,6 +246,7 @@ impl Plan<CapturedCallOperands<'_>> for PlanCapturedCallOperands {
       live_after,
       cells,
       constants,
+      require_argument_capture,
     } = operands;
     let Call(callee, args, base) = call else {
       return None;
@@ -292,7 +294,8 @@ impl Plan<CapturedCallOperands<'_>> for PlanCapturedCallOperands {
       captures_argument |= expression_captures(&value) != Live::EMPTY;
       remaining = values[0].reads() & temps;
       if remaining == Live::EMPTY {
-        return captures_argument.then(|| (index, values.pop().unwrap()));
+        return (!require_argument_capture || captures_argument)
+          .then(|| (index, values.pop().unwrap()));
       }
     }
     None
@@ -381,6 +384,7 @@ pub(super) fn fold_captured_calls(body: &mut Vec<Stmt>, constants: &[Constant], 
         live_after: after & !results,
         cells,
         constants,
+        require_argument_capture: true,
       })
     });
     if let Some((start, call)) = plan {

@@ -137,7 +137,6 @@
       "nvim-ufo/lua/ufo/preview/init.lua",
       "snacks.nvim/lua/snacks/picker/source/diff.lua",
       "tokyonight.nvim/lua/tokyonight/theme.lua",
-      "which-key.nvim/lua/which-key/health.lua",
       "which-key.nvim/lua/which-key/init.lua"
     ]
   },

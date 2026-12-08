@@ -1,7 +1,7 @@
-//! Keep a call frame together when an argument creates a local capture.
+//! Keep call operands together when a later capture reuses their slots.
 
 use super::CallFrameInput;
-use crate::bytecode::{Arity, Operation, Values};
+use crate::bytecode::{Arity, Operation, RegisterValue, Test, Values};
 use crate::ir::{origins::OperandGroup, Expr};
 use crate::pass::Plan;
 use crate::registers::{range, Registers};
@@ -22,7 +22,7 @@ impl Plan<&CallFrameInput<'_, '_>> for PlanCapturedCallFrame {
         count: Arity::Fixed(arguments),
         ..
       },
-      results: Arity::Fixed(0),
+      results: Arity::Fixed(results @ 0..=1),
     } = instruction.operation
     else {
       return None;
@@ -35,15 +35,31 @@ impl Plan<&CallFrameInput<'_, '_>> for PlanCapturedCallFrame {
       return None;
     }
     let continuation = instruction.end;
+    if results == 1 {
+      let next = lift.graph.lift(continuation).ok()?;
+      let consumes_result = match next.operation {
+        Operation::Test(Test::Truth { register, .. }) => register == callee,
+        Operation::Load {
+          destination,
+          value: RegisterValue::Copy(source),
+        } => source == callee && destination < callee && !lift.live_at(next.end).contains(callee),
+        _ => false,
+      };
+      if !consumes_result {
+        return None;
+      }
+    }
     // A subsequent closure can capture a slot we are still using as
     // scratch here. Use the captures and liveness at this call site.
+    // A live call result replaces the previous operand in the base slot.
     let (start, call) = PlanCapturedCallOperands.plan(CapturedCallOperands {
       setup: input.body,
       call: input.call,
       open: lift.captured_at(instruction.pc),
-      live_after: lift.live_at(continuation),
+      live_after: lift.live_at(continuation) & !range(callee, callee + results),
       cells: Registers::EMPTY,
       constants: &lift.f.constants,
+      require_argument_capture: results == 0,
     })?;
     let origin = input.origins.operand_at(start)?;
     if lift.has_external_entry(origin.instruction, continuation)

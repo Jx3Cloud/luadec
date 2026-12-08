@@ -25696,6 +25696,27 @@ fn keeps_short_circuit_assignment_jumps_to_the_end_of_the_arm() -> Result<()> {
 }
 
 #[test]
+fn groups_guard_call_operands_before_a_branch_captures_their_slots() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function RenderPanel(panel, mode)
+        if Enabled(mode, panel) then
+          local label = PanelLabel(panel)
+          local format
+          if panel.Small then
+            format = label .. '/compact'
+          else
+            format = label
+          end
+          panel.Handler = Wrap('format', function() return format end)
+          Display(label, format)
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
