@@ -252,6 +252,7 @@ impl Analyze<(&Lift<'_>, &[Stmt], Store)> for AnalyzeStoredFieldKey {
 }
 
 pub(super) struct AnalyzeFieldReceiver {
+  pub start: usize,
   pub pc: usize,
   pub end: usize,
 }
@@ -260,7 +261,10 @@ impl Analyze<(&Lift<'_>, usize, usize)> for AnalyzeFieldReceiver {
   type Facts = bool;
 
   fn analyze(&self, (lift, target, receiver): (&Lift<'_>, usize, usize)) -> Self::Facts {
-    if lift.optimization != OptimizationLevel::Roundtrip || target >= receiver {
+    if lift.optimization != OptimizationLevel::Roundtrip
+      || target >= receiver
+      || self.pc <= self.start
+    {
       return false;
     }
     let next = self.pc + 1;
@@ -271,11 +275,25 @@ impl Analyze<(&Lift<'_>, usize, usize)> for AnalyzeFieldReceiver {
     else {
       return false;
     };
-    if !matches!(previous.operation, Operation::Call { callee, results: Arity::Fixed(1), .. }
-      if callee == receiver)
-      || next >= self.end
-      || lift.live_at(next).contains(receiver)
-    {
+    let initialized = match previous.operation {
+      Operation::Call {
+        callee,
+        results: Arity::Fixed(1),
+        ..
+      } => callee == receiver,
+      Operation::Store(Store::Field { table, .. }) if table == receiver => {
+        // The last record write can be followed by a lookup that uses
+        // the completed table as a local through the next operand frame.
+        (self.start.max(self.pc.saturating_sub(64))..previous.pc)
+          .rev()
+          .find(|&pc| lift.graph.value_destination(pc) == Some(receiver))
+          .is_some_and(|pc| {
+            matches!(lift.ins(pc), Some((10, ..))) && !lift.has_external_entry(pc, self.pc)
+          })
+      }
+      _ => false,
+    };
+    if !initialized || next >= self.end || lift.live_at(next).contains(receiver) {
       return false;
     }
     let base = receiver + 1;

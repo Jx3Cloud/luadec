@@ -81,10 +81,11 @@ impl Lift<'_> {
 
   fn load_field(&self, pc: usize, bounds: &RegionBounds, a: usize, b: usize, key: Operand) -> Expr {
     let receiver = AnalyzeFieldReceiver {
+      start: bounds.start,
       pc,
       end: bounds.end,
     };
-    let table = if pc > bounds.start && receiver.analyze((self, a, b)) {
+    let table = if receiver.analyze((self, a, b)) {
       Expr::RetainedLocal(b)
     } else {
       retain_local_operand(b, a)

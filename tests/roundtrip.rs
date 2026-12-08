@@ -25827,6 +25827,22 @@ fn preserves_upvalue_order_for_entry_assignments_with_a_self_copy() -> Result<()
 }
 
 #[test]
+fn retains_a_constructor_receiver_across_later_arithmetic_guards() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Adjust(mode, id, amount, entry)
+        local offsets = { left = entry.Left, right = entry.Right, top = entry.Top }
+        amount = offsets[id]
+        if amount < 0 then amount = -amount end
+        if mode == 'wide' and id == 'left' then amount = amount * 2 + 1 end
+        amount = math.floor(amount)
+        return amount
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
