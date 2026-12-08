@@ -25621,6 +25621,30 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Refresh(first, second)
+        local mode = 'default'
+        if false then
+          first:Enable()
+          second:Disable()
+          mode = 'opening'
+        elseif false then
+          first:Enable()
+          second:Disable()
+          mode = 'closing'
+        else
+          first:Disable()
+          second:Enable()
+        end
+        Publish(mode)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_a_staged_length_copy_before_resetting_loop_bounds() -> Result<()> {
   check_executable_roundtrip(
     r#"

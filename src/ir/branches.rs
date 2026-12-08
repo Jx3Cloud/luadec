@@ -98,7 +98,10 @@ impl Lift<'_> {
       return Some(JumpStep::Break);
     }
     if self.optimization == OptimizationLevel::Roundtrip {
-      if let Some((statement, continuation)) = self.lift_threaded_arm(pc, bounds, body, offsets) {
+      if let Some((statement, continuation)) = self
+        .lift_skipped_literal_elseif(pc, bounds)
+        .or_else(|| self.lift_threaded_arm(pc, bounds, body, offsets))
+      {
         return Some(JumpStep::Arm {
           statement,
           continuation,
@@ -110,6 +113,60 @@ impl Lift<'_> {
     }
     (self.graph_budget.is_some() && pc < target && target < bounds.end)
       .then_some(JumpStep::Forward(target))
+  }
+
+  fn lift_skipped_literal_elseif(
+    &mut self,
+    pc: usize,
+    bounds: &RegionBounds,
+  ) -> Option<(Stmt, usize)> {
+    let otherwise = self.plain_jump_target(pc)?;
+    if otherwise <= pc + 3 || otherwise >= bounds.end {
+      return None;
+    }
+    let join = self.plain_jump_target(otherwise - 1)?;
+    if join <= otherwise
+      || join > bounds.end
+      || self.cuts_loop(pc, join)
+      || self.has_external_entry(pc, join)
+    {
+      return None;
+    }
+    // Lua threads each constant-false test directly to the else arm.
+    // The skipped bodies still end in jumps to the common continuation.
+    let mut heads = vec![pc];
+    heads.extend((pc + 2..otherwise - 1).filter(|&head| {
+      self.plain_jump_target(head) == Some(otherwise)
+        && self.plain_jump_target(head - 1) == Some(join)
+    }));
+    if heads.len() < 2 {
+      return None;
+    }
+    heads.push(otherwise);
+    let budget = self.graph_budget;
+    let depth = bounds.depth + 1;
+    let loop_exit = bounds.loop_exit;
+    let result = (|| {
+      let arms = heads
+        .windows(2)
+        .map(|pair| {
+          let statements = LowerRetainedRange.apply(RegionInput {
+            lift: self,
+            start: pair[0] + 1,
+            end: pair[1] - 1,
+            depth,
+            loop_exit,
+          })?;
+          Some((Expr::Bool(false), statements))
+        })
+        .collect::<Option<Vec<_>>>()?;
+      let tail = self.else_region(otherwise, join, depth, loop_exit)?;
+      Some((Stmt::ElseIf(arms, tail), join))
+    })();
+    if result.is_none() {
+      self.graph_budget = budget;
+    }
+    result
   }
 
   fn lift_threaded_arm(
