@@ -740,16 +740,36 @@ fn prepare_close_declarations(
     // The first use of a recursive function's slot can be its CLOSURE.
     // An earlier explicit declaration still owns the slot when present.
     let earlier = captured & !recursive.map_or(Live::EMPTY, |(slot, ..)| bit(slot));
-    let end = (next_slot..256)
+    let captured_end = (next_slot..256)
       .rfind(|&slot| earlier.contains(slot))
       .map_or(next_slot, |slot| slot + 1);
-    while next_slot < end {
+    // A higher local may already be declared before a closure first
+    // captures a lower binding. Try recovering both declarations together.
+    let end = match prefix[previous..index].last() {
+      Some(Stmt::Set(to, from))
+        if captured_end > next_slot && settings.optimization == OptimizationLevel::Roundtrip =>
+      {
+        match (to.as_slice(), from.as_slice()) {
+          ([Reg(dst)], [value])
+            if *dst >= captured_end
+              && slots.contains(*dst)
+              && (matches!(value, K(_) | Bool(_) | Nil)
+                || matches!(value, Closure { base, .. } if base == dst)) =>
+          {
+            *dst + 1
+          }
+          _ => captured_end,
+        }
+      }
+      _ => captured_end,
+    };
+    while next_slot < captured_end {
       let pinned = open | (slots & Live::below(next_slot));
       let prepare = |limit| {
         prepare_adjacent_locals(
           &prefix[previous..index],
           next_slot..limit,
-          limit == end,
+          limit >= captured_end,
           outside,
           |end| before(&prefix[previous + end..], Live::EMPTY, on_break),
           pinned,

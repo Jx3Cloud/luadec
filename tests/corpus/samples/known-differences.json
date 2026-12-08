@@ -1544,7 +1544,6 @@
     "prototypes": ["main.12"],
     "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
     "samples": [
-      "mason.nvim/lua/mason-core/async/init.lua",
       "neo-tree.nvim/lua/neo-tree/sources/common/preview.lua",
       "snacks.nvim/lua/snacks/picker/core/finder.lua"
     ]

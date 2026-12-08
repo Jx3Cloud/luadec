@@ -25621,6 +25621,61 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn closes_literal_locals_declared_before_the_first_capture_in_their_scope() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      do
+        local options = {{false, true}, {true, false}, {true, true}}
+        local format, offset = 3, 4
+        function ReadOptions() return options end
+        function AnyOptions() return #options > 0 end
+        local dirty = true
+        function NeedsUpdate() return dirty end
+        function Next() end
+        local function readNumbers() return format, offset end
+        local enabled = true
+        function Enabled() return enabled end
+        function Disabled() return not enabled end
+        Attach('enabled', function() return enabled end)
+        Attach('numbers', function() return readNumbers(), enabled end)
+      end
+
+      function Ready() return true end
+      function Work() return false end
+      local function Review() end
+      function Install() end
+      Attach('review', Review)
+    "#,
+  )
+}
+
+#[test]
+fn closes_callbacks_declared_before_the_first_capture_in_their_scope() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local handlers = {}
+      do
+        local options = {
+          [Keys.Primary] = { weight = 2, size = 3 },
+          [Keys.Secondary] = { weight = 5, size = 6 },
+        }
+        local function empty() return false end
+        local function read() return options end
+        local function reset() return empty end
+        handlers.Options = function() return options end
+        handlers.Action = function() return read, reset end
+        handlers.Other = function() return handlers end
+        handlers.Close = function() end
+      end
+
+      App.Ready = function() return handlers end
+      App.Stop = function() return false end
+      return handlers
+    "#,
+  )
+}
+
+#[test]
 fn groups_short_circuit_tests_before_a_break_with_elseif_arms() -> Result<()> {
   check_executable_roundtrip(
     r#"
