@@ -262,6 +262,7 @@ impl Lift<'_> {
           .or_else(|| AnalyzeInitializerFrame { end: jump }.analyze((self, start)))
           .or_else(|| self.reassigned_guard_base(test, start, jump))
           .or_else(|| self.disjunction_value_base(test, start, jump))
+          .or_else(|| self.comparison_base_before_choice(test, start, jump))
           .or_else(|| self.comparison_base_after_update(test, start, jump))
           .or_else(|| self.comparison_base_after_reset(test, start, jump))
           .or_else(|| self.branch_base_after_writes(test, start, jump))
@@ -537,14 +538,30 @@ impl Lift<'_> {
     let (6, tested, table, key, _) = self.ins(test.checked_sub(1)?)? else {
       return None;
     };
-    if table >= tested
-      || key < 256
-      || !((left == tested && right >= 256) || (right == tested && left >= 256))
-    {
+    if table >= tested || key < 256 {
       return None;
     }
+    let other = match (left == tested, right == tested) {
+      (true, false) => right,
+      (false, true) => left,
+      _ => return None,
+    };
     let (op, dest, source, value, _) = self.ins(start)?;
     if dest >= tested {
+      return None;
+    }
+    if op == 0
+      && source < tested
+      && other < tested
+      && self.optimization == OptimizationLevel::Roundtrip
+    {
+      // A copy between lower locals leaves the tested field's slot occupied
+      // if the next expression starts immediately above it.
+      return self
+        .prepared_value_base(start + 1, end)
+        .filter(|&base| base == tested + 1);
+    }
+    if other < 256 {
       return None;
     }
     // Updating an older local uses no new slot. Look for the first prepared
@@ -568,6 +585,28 @@ impl Lift<'_> {
       _ => None,
     };
     base.filter(|&base| base == tested + 1)
+  }
+
+  fn comparison_base_before_choice(&self, test: usize, start: usize, end: usize) -> Option<usize> {
+    if self.optimization != OptimizationLevel::Roundtrip || start + 3 >= end {
+      return None;
+    }
+    let (23..=25, _, left, right, _) = self.ins(test)? else {
+      return None;
+    };
+    let choice = self.test_set_for_lift(start)?;
+    let base = choice.copy.destination;
+    if left.max(right) != base || left.min(right) + 1 != base || choice.copy.source >= base {
+      return None;
+    }
+    // The choice reuses the comparison's upper operand. Its following
+    // expression starts above that result, leaving the lower operand local.
+    let join = start + 3;
+    (choice.jump_on_truthy() == Some(true)
+      && self.target(start + 1) == Some(join)
+      && matches!(self.ins(start + 2), Some((1, dst, ..)) if dst == base)
+      && self.prepared_value_base(join, end) == Some(base + 1))
+    .then_some(base)
   }
 
   fn branch_base_after_writes(&self, test: usize, start: usize, end: usize) -> Option<usize> {

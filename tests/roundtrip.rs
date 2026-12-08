@@ -25621,6 +25621,50 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn retains_comparison_locals_below_branch_operands() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Record(items, expected, sample)
+        for index = 1, #items do
+          local item = items[index]
+          local detail = item.Entry
+          if detail then
+            local key = detail.Name
+            if key == expected.Name then
+              local elapsed = (sample or 0) - Now()
+              local seconds, minutes, hours = 0, 0, 0
+              seconds = math.floor(elapsed / 60)
+              elapsed = elapsed - seconds * 60
+              minutes = math.floor(elapsed / 60)
+              hours = math.floor(elapsed / 3600)
+              Save(item, seconds, minutes, hours)
+            end
+          end
+        end
+      end
+
+      function Find(items, name)
+        local selected
+        for index = 1, #items do
+          local item = items[index]
+          local detail = item.Entry
+          if detail then
+            local current = detail.Name
+            if current == name then
+              selected = item
+              Report(selected)
+              break
+            end
+          end
+        end
+        if not selected then return end
+        return selected
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_parallel_field_writes_before_a_call_with_a_callback_field() -> Result<()> {
   check_executable_roundtrip(
     r#"
