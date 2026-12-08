@@ -25868,6 +25868,23 @@ fn retains_an_overwritten_literal_before_copied_branch_locals() -> Result<()> {
 }
 
 #[test]
+fn retains_a_field_fallback_staged_before_a_branch_copy() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Resolve(source, mode, label)
+        if mode == 'later' then
+          local prepared = Prepare(source)
+          local nextValue = Lookup(prepared)
+          local fallback = nextValue.Label or 'default'
+          label = fallback
+        end
+        if label then Publish(label) end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

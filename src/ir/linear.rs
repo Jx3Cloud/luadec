@@ -39,7 +39,20 @@ impl Lift<'_> {
             .is_some_and(|batch| {
               self.optimization != OptimizationLevel::Roundtrip || source >= batch.table
             });
-        if list_temporary {
+        // A field fallback can finish in a temporary before the arm
+        // copies it out. Keep that slot so the test stays in place.
+        let staged_choice = self.optimization == OptimizationLevel::Roundtrip
+          && destination < source
+          && pc + 1 == bounds.end
+          && pc >= bounds.start + 4
+          && matches!(self.ins(pc - 4), Some((6, into, ..)) if into == source)
+          && matches!(self.ins(pc - 3), Some((26, tested, _, 1, _)) if tested == source)
+          && self.plain_jump_target(pc - 2) == Some(pc)
+          && matches!(self.ins(pc - 1), Some((1, into, ..)) if into == source)
+          && !self.has_external_entry(pc - 4, pc + 1);
+        if staged_choice {
+          Expr::RetainedLocal(source)
+        } else if list_temporary {
           Reg(source)
         } else {
           retain_local_operand(source, destination)
