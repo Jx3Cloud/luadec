@@ -685,6 +685,28 @@ impl Lift<'_> {
       && !self.has_external_entry(producer, pc + 2)
   }
 
+  pub(super) fn literal_before_copy_and_guard(
+    &self,
+    pc: usize,
+    end: usize,
+    register: usize,
+  ) -> bool {
+    let base = register + 2;
+    let test = pc + 3;
+    // The copy and scalar can reserve two slots below the field test
+    // even when neither value is read on the test's outgoing edges.
+    test + 1 < end
+      && matches!(self.ins(pc + 1), Some((0, dst, source, ..))
+        if dst == register + 1 && source < register)
+      && matches!(self.ins(pc + 2), Some((6, dst, receiver, key, _))
+        if dst == base && receiver < register && key >= 256)
+      && matches!(self.ins(test), Some((23..=25, _, left, right, _))
+        if left == base && right >= 256 || right == base && left >= 256)
+      && self.plain_jump_target(test + 1).is_some()
+      && self.dead_on_edges(test, range(register, base))
+      && !self.has_external_entry(pc, test + 2)
+  }
+
   pub(super) fn arithmetic_reassigns_below_literal(
     &self,
     pc: usize,

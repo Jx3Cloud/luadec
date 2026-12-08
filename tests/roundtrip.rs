@@ -25621,6 +25621,31 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_literal_below_a_copied_local_and_field_guard() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Paint(canvas, mode, density)
+        local id = canvas.Id
+        local changed = false
+        local oldDensity = density
+        if canvas.Size == 'wide' or canvas.Size == 'tall' then
+          local x, y = 0, 0
+          if mode == 'scaled' then
+            canvas.Weight = canvas.Weight * 2
+            x = Settings[id].Left * 2
+            y = Settings[id].Top * 2
+          end
+          local left, top = Settings[id].Left, Settings[id].Top
+          canvas.Draw(Palette.Mid, Anchor.Left, x - left, 0)
+          canvas.Draw(Palette.Mid, Anchor.Top, y - top, 0)
+        end
+        return
+      end
+    "#,
+  )
+}
+
+#[test]
 fn closes_literal_locals_declared_before_the_first_capture_in_their_scope() -> Result<()> {
   check_executable_roundtrip(
     r#"
