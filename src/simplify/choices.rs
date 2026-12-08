@@ -58,11 +58,16 @@ impl Plan<(&Expr, &[Stmt], &[Stmt])> for PlanAssignedChoice {
       value
     } else if matches!(yes, Table { .. } | Closure { .. }) {
       if optimization == OptimizationLevel::Roundtrip
-        && matches!((yes, no), (Table { base: left, .. }, Table { base: right, .. })
-          if *left > dst && *right > dst)
+        && matches!(yes, Table { base, .. } if *base > dst)
+        && (matches!(no, Table { base, .. } if *base > dst)
+          || matches!(no, Field(table, key)
+            if matches!(table.as_ref(), Reg(_) | RetainedLocal(_))
+              && (matches!(key.as_ref(), Reg(_) | RetainedLocal(_))
+                || matches!(key.as_ref(), K(index) if *index < 256))
+              && no.reads() & !Live::below(dst) == Live::EMPTY))
       {
-        // Folding the two assignments inserts a truth test for the first
-        // constructor and compiles it into the destination instead of a temporary.
+        // Folding these assignments introduces a truth test for the
+        // constructor instead of copying its value directly into the local.
         return None;
       }
       // Constructors can reach this pass before they form a single operand.

@@ -25621,6 +25621,52 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_staged_length_copy_before_resetting_loop_bounds() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Scan(items)
+        local original = {}
+        local count, first, step = 0, 0, 0
+        for key, item in pairs(items) do
+          original[key] = { value = item, active = Check(item) }
+        end
+        do
+          local length = #original
+          count = length
+        end
+        first = 1
+        step = -1
+        local context = Context()
+        local found = {}
+        for index = count, first, step do
+          local entry = original[index]
+          if entry.active then found[#found + 1] = entry.value end
+        end
+        Publish(context, found)
+      end
+    "#,
+  )
+}
+
+#[test]
+fn keeps_a_temporary_table_copy_distinct_from_the_alternate_field_assignment() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Select(key, enabled, mode, defaults)
+        local custom = enabled == 'yes'
+        local result
+        if mode == Config.Custom and custom then
+          result = { option = mode, fallback = { key = key, name = 'fallback' } }
+        else
+          result = defaults[key]
+        end
+        Apply(key, result)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn frees_a_field_guard_slot_before_a_call_with_callback_arguments() -> Result<()> {
   check_executable_roundtrip(
     r#"

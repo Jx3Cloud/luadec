@@ -6,10 +6,10 @@ pub(super) use order::{ordered_store_source, AnalyzeStoredValueOrder};
 pub(crate) use window::AssignmentWindowRecovery;
 
 use super::origins::{OperandGroup, StatementOrigins};
-use super::{regs, Expr, Lift, OptimizationLevel, Stmt};
+use super::{regs, Expr, Lift, LocalScopeEnd, OptimizationLevel, Stmt};
 use crate::bytecode::{Operation, RegisterValue};
 use crate::pass::{Analyze, Plan, Transform};
-use crate::registers::{range, Registers};
+use crate::registers::{range, slot, Registers};
 use std::ops::RangeInclusive;
 
 use super::frames::{AnalyzeNumericIteratorFrame, AnalyzeStoreRun};
@@ -148,13 +148,16 @@ impl Lift<'_> {
       }
       .plan((body, origins))
     };
-    let rewrite = frame.and_then(&plan).or_else(|| {
-      if self.assignment_windows == AssignmentWindowRecovery::Disabled {
-        return None;
-      }
-      let window = AnalyzeAssignmentOperandWindow.analyze((&*self, pc, next))?;
-      PlanAssignmentOperandWindow { lift: self, end }.plan((body, origins, window))
-    });
+    let rewrite = frame
+      .and_then(&plan)
+      .or_else(|| self.staged_length_copy(pc, end, body, origins))
+      .or_else(|| {
+        if self.assignment_windows == AssignmentWindowRecovery::Disabled {
+          return None;
+        }
+        let window = AnalyzeAssignmentOperandWindow.analyze((&*self, pc, next))?;
+        PlanAssignmentOperandWindow { lift: self, end }.plan((body, origins, window))
+      });
     if let Some(rewrite) = rewrite {
       ApplyParallelAssignment.apply((self, rewrite, body, origins));
     }
@@ -217,6 +220,59 @@ impl Analyze<usize> for AnalyzeAssignmentFrame<'_, '_> {
 }
 
 impl Lift<'_> {
+  fn staged_length_copy(
+    &self,
+    pc: usize,
+    end: usize,
+    body: &[Stmt],
+    origins: &StatementOrigins,
+  ) -> Option<AssignmentRewrite> {
+    if self.optimization != OptimizationLevel::Roundtrip || pc + 2 >= end {
+      return None;
+    }
+    let (0, dst, base, ..) = self.ins(pc)? else {
+      return None;
+    };
+    let start = pc.checked_sub(1)?;
+    let following = pc + 3;
+    // The lower literal updates leave the slot free for the next frame.
+    // Its allocation can be just beyond the current region.
+    let limit = self.f.code.len().min(following + 32);
+    if dst + 2 >= base
+      || !matches!(self.ins(start), Some((20, result, input, ..)) if result == base && input < base)
+      || !matches!(self.ins(pc + 1), Some((1, local, ..)) if local == dst + 1)
+      || !matches!(self.ins(pc + 2), Some((1, local, ..)) if local == dst + 2)
+      || self.assignment_reuse_base(following, limit, false) != Some(base)
+      || (self.live_at(pc + 1) | self.captured_at(pc)).contains(base)
+      || self.has_external_entry(start, pc + 1)
+    {
+      return None;
+    }
+    let index = body.len().checked_sub(2)?;
+    let origin = origins.operand_at(index)?;
+    if origin.instruction != start {
+      return None;
+    }
+    let [Stmt::Set(from, value), Stmt::Set(to, copy)] = &body[index..] else {
+      return None;
+    };
+    Some(AssignmentRewrite {
+      group: OperandGroup {
+        origin,
+        continuation: pc + 1,
+      },
+      base,
+      statement: Stmt::Locals(
+        slot(base),
+        vec![
+          Stmt::Set(from.clone(), value.clone()),
+          Stmt::Set(to.clone(), copy.clone()),
+        ],
+        LocalScopeEnd::BeforeReuse,
+      ),
+    })
+  }
+
   fn retain_ordered_store_operands(
     &self,
     body: &mut [Stmt],
