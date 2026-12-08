@@ -1,0 +1,62 @@
+[
+  {
+    "prototypes": ["main.0"],
+    "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
+    "samples": [
+      "generated/guards/literal-adjust-fallback.lua",
+      "generated/guards/literal-adjust-notify.lua",
+      "generated/guards/literal-adjust-pair.lua",
+      "generated/guards/literal-adjust-table.lua",
+      "generated/guards/literal-adjust-test.lua",
+      "generated/guards/literal-capture-fallback.lua",
+      "generated/guards/literal-capture-notify.lua",
+      "generated/guards/literal-capture-pair.lua",
+      "generated/guards/literal-capture-result.lua",
+      "generated/guards/literal-capture-table.lua",
+      "generated/guards/literal-capture-test.lua",
+      "generated/guards/literal-forward-fallback.lua",
+      "generated/guards/literal-forward-notify.lua",
+      "generated/guards/literal-forward-pair.lua",
+      "generated/guards/literal-forward-result.lua",
+      "generated/guards/literal-forward-table.lua",
+      "generated/guards/literal-forward-test.lua",
+      "generated/guards/literal-method-fallback.lua",
+      "generated/guards/literal-method-notify.lua",
+      "generated/guards/literal-method-pair.lua",
+      "generated/guards/literal-method-result.lua",
+      "generated/guards/literal-method-table.lua",
+      "generated/guards/literal-method-test.lua",
+      "generated/guards/literal-multi-fallback.lua",
+      "generated/guards/literal-multi-notify.lua",
+      "generated/guards/literal-multi-pair.lua",
+      "generated/guards/literal-multi-result.lua",
+      "generated/guards/literal-multi-table.lua",
+      "generated/guards/literal-multi-test.lua",
+      "generated/guards/literal-scoped-fallback.lua",
+      "generated/guards/literal-scoped-notify.lua",
+      "generated/guards/literal-scoped-pair.lua",
+      "generated/guards/literal-scoped-result.lua",
+      "generated/guards/literal-scoped-table.lua",
+      "generated/guards/literal-scoped-test.lua",
+      "generated/guards/literal-store-fallback.lua",
+      "generated/guards/literal-store-notify.lua",
+      "generated/guards/literal-store-pair.lua",
+      "generated/guards/literal-store-result.lua",
+      "generated/guards/literal-store-table.lua",
+      "generated/guards/literal-store-test.lua",
+      "generated/guards/literal-thunk-fallback.lua",
+      "generated/guards/literal-thunk-notify.lua",
+      "generated/guards/literal-thunk-pair.lua",
+      "generated/guards/literal-thunk-result.lua",
+      "generated/guards/literal-thunk-table.lua",
+      "generated/guards/literal-thunk-test.lua"
+    ]
+  },
+  {
+    "prototypes": ["main.0"],
+    "counts": {"signature":1,"instructions":1,"constants":0,"child_count":0},
+    "samples": [
+      "generated/guards/literal-adjust-result.lua"
+    ]
+  }
+]

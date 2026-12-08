@@ -83,7 +83,13 @@ bun tests/corpus/run.ts all
 - `fixtures` runs the Rust round-trip integration tests with the bundled compiler, including runtime and solver checks for the 1,139 operand and replay cases. [Fixture sources](tests/corpus/fixtures)
 - `all` runs the three checked-in suites and checks each suite against its own expectations.
 
-The LuaRocks and generated suites use Lua 5.1.5 and write `target/corpus/luarocks.jsonl` and `target/corpus/generated.jsonl`. Each chunk is checked for bytecode decoding, serialization, and source recompilation. A newly differing prototype or an increase in any difference count fails the check. Use `--luac /path/to/luac` to select the compiler for these suites.
+The LuaRocks and generated suites default to Lua 5.1.5 and write `target/corpus/luarocks.jsonl` and `target/corpus/generated.jsonl`. Each chunk is checked for bytecode decoding, serialization, and source recompilation. A newly differing prototype or an increase in any difference count fails the check.
+
+Use `--lua-version 5.1.2` for the same source corpora with the matching compiler and its own baseline. Reports have a `-5.1.2.jsonl` suffix. The runner looks for `luac5.1.2` on `PATH`, or accepts a path with `--luac`. The Rust fixtures use the bundled Lua 5.1.5 compiler. [Official Lua source releases](https://www.lua.org/ftp/)
+
+```sh
+bun tests/corpus/run.ts luarocks --lua-version 5.1.2 --luac /path/to/lua-5.1.2/src/luac
+```
 
 Store Lua source when it reproduces the case with the corpus compiler. This keeps samples readable and lets the runner build both debug and stripped variants. Store original bytecode when a regression depends on a specific compiler output or serialized layout. LuaRocks samples use Lua source.
 

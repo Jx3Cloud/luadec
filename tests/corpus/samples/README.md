@@ -1,16 +1,17 @@
 # LuaRocks regression samples
 
 The corpus contains 5,189 checked-in Lua files from 109 LuaRocks releases.
-The runner compiles them with Lua 5.1.5, with and without debug information, for 10,378 chunks.
+The runner compiles them with and without debug information for 10,378 chunks per compiler version.
 It reads the local sample files without installing the rocks or their dependencies.
 
 The sample folders retain the upstream copyright and license notices.
 The expanded collection covers Lua modules and runtime files from the releases below, skipping
 byte-identical duplicates and files that require syntax beyond Lua 5.1.
 
-The baseline has 8,998 exact recompilations and 1,380 chunks with differences. All 10,378 original
-chunks decode and serialize byte for byte. The [baseline](known-differences.json) records differing
-prototypes and counts for each sample with known differences, shared by its debug and stripped variants.
+The default Lua 5.1.5 baseline has 8,998 exact recompilations and 1,380 chunks with differences.
+Lua 5.1.2 has 8,996 exact recompilations and 1,382 chunks with differences. All original chunks
+decode and serialize byte for byte with both compilers. The expected differing prototypes and counts
+are shared by each sample's debug and stripped variants. [Lua 5.1.5 baseline](known-differences.json) · [Lua 5.1.2 overrides](known-differences-5.1.2.json)
 
 ## Initial releases
 

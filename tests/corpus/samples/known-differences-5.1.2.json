@@ -1,0 +1,23 @@
+[
+  {
+    "prototypes": ["main.7","main.11"],
+    "counts": {"signature":0,"instructions":2,"constants":1,"child_count":0},
+    "samples": [
+      "avante.nvim/lua/avante/providers/copilot.lua"
+    ]
+  },
+  {
+    "prototypes": ["main","main.11"],
+    "counts": {"signature":0,"instructions":2,"constants":0,"child_count":0},
+    "samples": [
+      "luasnip/lua/luasnip/init.lua"
+    ]
+  },
+  {
+    "prototypes": ["main.1"],
+    "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
+    "samples": [
+      "snacks.nvim/lua/snacks/profiler/core.lua"
+    ]
+  }
+]
