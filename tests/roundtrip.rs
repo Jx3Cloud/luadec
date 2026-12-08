@@ -1206,6 +1206,63 @@ fn preserves_guard_bindings_across_allocations_on_the_continuing_edge() -> Resul
 }
 
 #[test]
+fn keeps_comparison_locals_below_allocations_inside_the_branch() -> Result<()> {
+  let exercise = r#"
+    local trace = {}
+    local function record(value) trace[#trace + 1] = tostring(value) end
+    local function watched(name, values)
+      return setmetatable({}, { __index = function(_, key)
+        record(name .. "." .. key)
+        return values[key]
+      end })
+    end
+    Options = watched("options", {disabled = 3})
+    Entries = watched("entries", {items = watched("items", {first = 7})})
+    Defaults = watched("defaults", {answer = false})
+    local row = watched("row", {key = "first"})
+    CurrentMode = 3
+    Select(row, record)
+    CurrentMode = 5
+    Select(row, record)
+    Choose(function() record("ready"); return nil end, record)
+    Choose(function() record("ready"); return true end, record)
+    local result = table.concat(trace, ",")
+    assert(result == "options.disabled,options.disabled,entries.items,row.key,items.first,7,ready,nil,ready,defaults.answer,false")
+    return result
+  "#;
+  for [mode_setup, mode, ready_setup, ready] in [
+    [
+      "local mode = CurrentMode",
+      "mode",
+      "local ready = probe()",
+      "ready",
+    ],
+    ["", "CurrentMode", "", "probe()"],
+  ] {
+    let sample = format!(
+      r#"
+      function Select(row, record)
+        {mode_setup}
+        if {mode} ~= Options.disabled then
+          local entry = Entries.items[row.key]
+          record(entry)
+        end
+      end
+      function Choose(probe, record)
+        local value
+        {ready_setup}
+        if {ready} then value = Defaults.answer end
+        record(value)
+      end
+      "#
+    );
+    check(&sample, exercise, &[])?;
+    check_executable_roundtrip(&sample)?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_arithmetic_operands_together_across_a_new_capture() -> Result<()> {
   let sample = r#"
     local output = {}

@@ -9,7 +9,6 @@
       "aerial.nvim/lua/aerial/loading.lua",
       "apioak/apioak/sys/plugin.lua",
       "apisix/apisix/stream/plugins/mqtt-proxy.lua",
-      "apisix/apisix/stream/router/ip_port.lua",
       "avante.nvim/lua/avante/llm_tools/create.lua",
       "avante.nvim/lua/avante/llm_tools/edit_file.lua",
       "avante.nvim/lua/avante/ui/confirm.lua",
@@ -76,7 +75,6 @@
     "counts": {"signature":1,"instructions":1,"constants":0,"child_count":0},
     "samples": [
       "aerial.nvim/lua/aerial/keymap_util.lua",
-      "avante.nvim/lua/avante/init.lua",
       "flash.nvim/lua/flash/search/init.lua",
       "lapis/lapis/cmd/templates/nginx/config.lua",
       "lua-resty-openssl/lib/resty/openssl/dh.lua",
@@ -372,13 +370,6 @@
     "samples": [
       "apisix/apisix/plugins/wolf-rbac.lua",
       "snacks.nvim/lua/snacks/image/terminal.lua"
-    ]
-  },
-  {
-    "prototypes": ["main.7"],
-    "counts": {"signature":1,"instructions":1,"constants":0,"child_count":0},
-    "samples": [
-      "apisix/apisix/upstream.lua"
     ]
   },
   {
@@ -2283,13 +2274,6 @@
     "counts": {"signature":0,"instructions":2,"constants":0,"child_count":0},
     "samples": [
       "snacks.nvim/lua/snacks/picker/core/picker.lua"
-    ]
-  },
-  {
-    "prototypes": ["main.15.0"],
-    "counts": {"signature":1,"instructions":1,"constants":0,"child_count":0},
-    "samples": [
-      "snacks.nvim/lua/snacks/picker/core/preview.lua"
     ]
   },
   {

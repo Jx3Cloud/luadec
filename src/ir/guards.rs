@@ -186,26 +186,31 @@ impl Lift<'_> {
       return None;
     }
     let instruction = self.graph.lift(test).ok()?;
-    let register = |operand| match operand {
-      Operand::Register(register) => Some(register),
-      Operand::Constant(_) => None,
-    };
-    let reserved = match instruction.operation {
-      Operation::Test(Test::Truth { register, .. }) => register,
-      Operation::Test(Test::Compare { left, right, .. }) => register(left).max(register(right))?,
-      _ => return None,
-    };
+    if !matches!(instruction.operation, Operation::Test(_)) {
+      return None;
+    }
+    let tested = self.graph.at(test)?.flow.reads;
+    let lowest = tested.iter().next()?;
+    let highest = tested.iter().last()?;
     let (taken, skipped) = instruction.exit.branch()?;
     let target = self.graph.lift(taken).ok()?;
     let dest = target.exit.jump()?;
     if !matches!(target.operation, Operation::Jump) || dest < skipped {
       return None;
     }
-    (AnalyzeFrameFrontier {
-      reserved,
-      end: self.f.code.len(),
+    // An allocation inside the fallthrough arm can prove that a tested
+    // slot is a local even if the other edge leaves its scope.
+    let arm = AnalyzeFrameFrontier {
+      reserved: lowest,
+      end: dest,
+    };
+    arm.analyze((self, &[skipped])).or_else(|| {
+      (AnalyzeFrameFrontier {
+        reserved: highest,
+        end: self.f.code.len(),
+      })
+      .analyze((self, &[skipped, dest]))
     })
-    .analyze((self, &[skipped, dest]))
   }
 
   // Expressions prepared for a call, return or store use free slots. If

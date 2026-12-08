@@ -1,7 +1,7 @@
 //! Find reuse of a completed operand window along its continuing paths.
 
 use super::{
-  AnalyzeArithmeticOperandFrame, AnalyzeNumericIteratorFrame, AnalyzeOperandFramePaths,
+  AnalyzeDirectAssignmentFrame, AnalyzeNumericIteratorFrame, AnalyzeOperandFramePaths,
   FramePathStep,
 };
 use crate::bytecode::{Arity, Exit, Operation, Values};
@@ -51,7 +51,7 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeReusedOperandFrame {
           .assignment_reuse_base(pc, self.end, false)
           .or_else(|| lift.prepared_assignment_base(pc, self.end))
           .or_else(|| lift.closure_frame_base(pc, self.end))
-          .or_else(|| AnalyzeArithmeticOperandFrame { end: self.end }.analyze((lift, pc)))
+          .or_else(|| AnalyzeDirectAssignmentFrame { end: self.end }.analyze((lift, pc)))
           .or_else(|| AnalyzeNumericIteratorFrame { end: self.end }.analyze((lift, pc)));
         return base
           .filter(|&base| base == self.base)

@@ -484,7 +484,7 @@ fn first_frame(
         let base = lift
           .prepared_value_base(pc, end)
           .or_else(|| lift.assignment_reuse_base(pc, end, false))
-          .or_else(|| AnalyzeArithmeticOperandFrame { end }.analyze((lift, pc)))
+          .or_else(|| AnalyzeDirectAssignmentFrame { end }.analyze((lift, pc)))
           .or_else(|| AnalyzeCallAboveLiveInitializer { end }.analyze((lift, pc)))
           .or_else(|| AnalyzeAdjacentValueFrames { end }.analyze((lift, pc)))
           .or_else(|| {
@@ -505,11 +505,11 @@ fn first_frame(
   bases.iter().next()
 }
 
-struct AnalyzeArithmeticOperandFrame {
+struct AnalyzeDirectAssignmentFrame {
   end: usize,
 }
 
-impl Analyze<(&Lift<'_>, usize)> for AnalyzeArithmeticOperandFrame {
+impl Analyze<(&Lift<'_>, usize)> for AnalyzeDirectAssignmentFrame {
   type Facts = Option<usize>;
 
   fn analyze(&self, (lift, start): (&Lift<'_>, usize)) -> Self::Facts {
@@ -535,12 +535,17 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeArithmeticOperandFrame {
         return None;
       }
       if destination < base {
-        // The expression is staged above the active locals, then
-        // consumed by arithmetic that writes directly to one of them.
-        return (matches!(value, RegisterValue::Arithmetic { .. })
-          && reads.contains(base)
+        // The expression uses temporary operands above the active locals
+        // and writes its result directly to one of those locals.
+        return (matches!(
+          value,
+          RegisterValue::Arithmetic { .. }
+            | RegisterValue::Field { .. }
+            | RegisterValue::Unary { .. }
+            | RegisterValue::Concat { .. }
+        ) && reads.contains(base)
           && lift.live_at(instruction.end) & frame == Registers::EMPTY
-          && !lift.enters_span_after_start(start, instruction.end))
+          && !lift.has_external_entry(start, instruction.end))
         .then_some(base);
       }
       prepared |= crate::registers::slot(destination);
