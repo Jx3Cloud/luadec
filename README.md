@@ -101,7 +101,7 @@ bun tests/corpus/run.ts bytecode /path/to/compiled-scripts --luac /path/to/luac 
   --baseline target/corpus/external.jsonl
 ```
 
-Compare reports for the same inputs and compiler. A comparison checks that the chunk paths match and writes `target/corpus/external-current.jsonl`. Keep private inputs wherever they were extracted. The runner reads them in place and stores its reports under the ignored `target/` directory.
+Compare reports for the same inputs and compiler. A comparison checks that the chunk paths match and writes `target/corpus/external-current.jsonl`. Store local fixture copies and baselines under the Git-ignored `tests/corpus/private/` directory. The runner also accepts an extraction directory directly.
 
 ## Runtime fixtures
 
