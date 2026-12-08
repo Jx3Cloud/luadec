@@ -25913,6 +25913,24 @@ fn rejoins_large_record_fields_before_a_later_capture_reuses_the_slot() -> Resul
 }
 
 #[test]
+fn retains_the_final_close_of_a_block_with_multiple_captures() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local app = App()
+      app.Active = true
+      do
+        local state, entries = Initialize(app)
+        local mode = app.Mode
+        local paint
+        paint = function() return state, entries, mode end
+        function Draw() return paint(), mode, app end
+        function Read() return paint, entries end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

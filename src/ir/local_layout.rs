@@ -621,7 +621,15 @@ impl Lift<'_> {
     }
     let mut kind = CloseKind::Scope(Registers::EMPTY);
     if let Some((30, _, results, ..)) = self.ins(next) {
-      if self.optimization != OptimizationLevel::Roundtrip || next != end {
+      // A final lexical block can close several live captures before
+      // the function's implicit return. Keep that scope boundary.
+      let closes_final_block = results == 1
+        && next + 1 == end
+        && end == self.f.code.len()
+        && closes.count() > 1
+        && !super::prototype::ends_with_nested_closes(self)
+        && self.captured_at(pc) & closes != Registers::EMPTY;
+      if self.optimization != OptimizationLevel::Roundtrip || next != end && !closes_final_block {
         return None;
       }
       // The covering return also closes upvalues, but this CLOSE ends an
@@ -634,7 +642,7 @@ impl Lift<'_> {
             && body
               .iter()
               .any(|stmt| stmt.table_destination() == Some(base)));
-      if !single_binding {
+      if !single_binding && !closes_final_block {
         // Consecutive closes at function exit have their own ordered
         // declaration recovery, with the inner close already available.
         let consecutive_closes =
