@@ -94,6 +94,7 @@ impl Analyze<(&Lift<'_>, usize, Range<usize>)> for AnalyzeNilStatementFrame {
             .is_some_and(|instruction| instruction.flow.reads & cleared == Registers::EMPTY) =>
       {
         discarded_call_end(lift, frame.end, self.end, base, 0)
+          .or_else(|| nil_frame_before_field_pair(lift, frame.pc, slots.start, base))
       }
       _ => None,
     }
@@ -102,6 +103,29 @@ impl Analyze<(&Lift<'_>, usize, Range<usize>)> for AnalyzeNilStatementFrame {
     });
     following.is_some_and(|next| next <= self.end && !lift.has_external_entry(clear, next))
   }
+}
+
+fn nil_frame_before_field_pair(
+  lift: &Lift<'_>,
+  start: usize,
+  first: usize,
+  scratch: usize,
+) -> Option<usize> {
+  let (6, into, table, key, _) = lift.ins(start)? else {
+    return None;
+  };
+  // The first lookup is saved above the declared locals while the
+  // second lookup writes its destination directly.
+  (into == scratch
+    && table < first
+    && (key < first || key >= 256)
+    && matches!(lift.ins(start + 1), Some((6, target, receiver, key, _))
+      if target == first + 1 && receiver == table && (key < first || key >= 256))
+    && matches!(lift.ins(start + 2), Some((0, target, source, ..))
+      if target == first && source == scratch)
+    && matches!(lift.ins(start + 3), Some((26, tested, ..)) if tested == first)
+    && lift.plain_jump_target(start + 4).is_some())
+  .then_some(start + 5)
 }
 
 fn method_statement_after_results(

@@ -214,7 +214,7 @@ fn plan_declarations(
       let local = statement.local_initializer().filter(|slots| {
         *slots & seen == Live::EMPTY
           && (*slots & reserved == Live::EMPTY
-            || can_reuse_reserved_slots(statement, kind, reservations))
+            || can_reuse_reserved_slots(statement, body.get(index + 1), kind, reservations))
           && (index == 0
             || slots.count() == 1
             || kind == ScopeKind::Arm
@@ -274,6 +274,7 @@ fn writes_nil(body: &[Stmt], register: usize) -> bool {
 
 fn can_reuse_reserved_slots(
   statement: &Stmt,
+  following: Option<&Stmt>,
   kind: ScopeKind,
   reservations: ScopeReservations,
 ) -> bool {
@@ -291,6 +292,16 @@ fn can_reuse_reserved_slots(
       .iter()
       .enumerate()
       .all(|(i, to)| matches!(to, Reg(r) if *r == *base + i)),
+    [Binary("..", first, ..)] if kind == ScopeKind::Arm && reservations.keep_nil_declarations => {
+      let ([Reg(register)], Some(Stmt::Set(next, values))) = (targets.as_slice(), following) else {
+        return false;
+      };
+      // The first concatenation consumes the call's frame. Its result
+      // stays local to this arm for the following update to a lower slot.
+      matches!(first.as_ref(), Call(_, _, base) | Method(_, _, _, base) if base == register)
+        && matches!((next.as_slice(), values.as_slice()), ([Reg(target)], [Binary("..", left, ..)])
+          if target < register && matches!(left.as_ref(), Reg(slot) | RetainedLocal(slot) if slot == register))
+    }
     _ => false,
   }
 }

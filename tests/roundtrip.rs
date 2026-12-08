@@ -30569,3 +30569,41 @@ fn closes_captured_iterator_locals_after_an_early_break() -> Result<()> {
   "#;
   check_executable_roundtrip(sample)
 }
+
+#[test]
+fn keeps_branch_concatenation_results_local_before_slot_reuse() -> Result<()> {
+  let sample = r#"
+    function Edit(mode, data, result)
+      if mode == "append" then
+        if result then
+          local prefix = Header() .. data.Banner .. data.Label
+          result = prefix .. " / " .. result
+        end
+      end
+      if mode == "reset" then
+        local value = Get()
+        if data.Mark then value = nil end
+        Send(value)
+      end
+      return result
+    end
+  "#;
+  check_executable_roundtrip(sample)
+}
+
+#[test]
+fn preserves_nil_declaration_width_before_a_field_pair() -> Result<()> {
+  let sample = r#"
+    function Score(value, records)
+      Trace()
+      if value then
+        local left, right, leftInfo, result, unused
+        left, right = value.Left, value.Right
+        if left then leftInfo = Info(left) end
+        if left and right then result = Pair(left, right) end
+        Publish(left, right, leftInfo, result)
+      end
+    end
+  "#;
+  check_executable_roundtrip(sample)
+}
