@@ -25843,6 +25843,31 @@ fn retains_a_constructor_receiver_across_later_arithmetic_guards() -> Result<()>
 }
 
 #[test]
+fn retains_an_overwritten_literal_before_copied_branch_locals() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local identity, adjusted = HandleIdentity, HandleAdjusted
+      function Select(list, current, fallback)
+        local key = list.Key or 0
+        local count = list.Count or 0
+        local duration = list.Duration or 0
+        local flags = list.Flags or 0
+        local action, argument, limit = 0, key, count
+        if key == 0 then
+          action, argument = identity, current
+        elseif key > 0 and key ~= current and count < Maximum then
+          action, argument, limit = adjusted, current, count + 1
+        else
+          return false
+        end
+        if flags <= 0 then return false end
+        return action(argument, limit, duration, fallback)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

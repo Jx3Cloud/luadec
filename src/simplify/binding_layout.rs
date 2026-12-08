@@ -441,14 +441,21 @@ fn keeps_initializer_across_branch(
   // Keep the declaration when the branches overwrite its value
   // and the code after them still uses the slot. An explicit nil
   // can also reserve the shared slot for writes confined to the arms.
-  let overwritten_in_branches = preserve_slot && {
-    let next_use = rev.iter().rev().find(|(stmt, _)| {
-      !matches!(value, K(_) | Bool(_)) || !uses_only_lower_registers(stmt, *r, cells)
+  let overwritten_in_branches = preserve_slot
+    && {
+      let next_use = rev.iter().rev().find(|(stmt, _)| {
+      // Copies from lower locals can initialize the neighboring slots
+      // before the guard while leaving this initializer in place.
+      let copy_above = keep_unused_initializers
+        && matches!(stmt, Stmt::Set(to, from)
+          if matches!((to.as_slice(), from.as_slice()), ([Reg(dst)], [Reg(src) | RetainedLocal(src)])
+            if dst > r && src < r));
+      !matches!(value, K(_) | Bool(_)) || !(copy_above || uses_only_lower_registers(stmt, *r, cells))
     });
-    matches!(next_use, Some((branch @ (Stmt::If(..) | Stmt::ElseIf(..)), after))
+      matches!(next_use, Some((branch @ (Stmt::If(..) | Stmt::ElseIf(..)), after))
       if after.contains(*r)
         || keep_unused_initializers && matches!(value, Nil) && branch.free_registers().contains(*r))
-  };
+    };
   let following_assignment = next_after_method_receiver(rev, r, keep_unused_initializers);
   // A scalar initialized above a call result can go unread when
   // the next branch assigns it.
