@@ -1,6 +1,7 @@
 //! Preserve bindings whose register slots affect subsequent allocations.
 mod arithmetic;
 
+use super::constructors::remaining_record_fields;
 use super::frames::{
   AnalyzeConditionOperandFrame, AnalyzeDeadInitializerFrame, AnalyzeFrameFrontier,
   AnalyzeGuardedScalarFrame, AnalyzeNilStatementFrame, AnalyzeNumericIteratorFrame,
@@ -37,6 +38,8 @@ impl Analyze<(&Lift<'_>, &[Stmt])> for AnalyzeStoredBinding {
     if lift.optimization != OptimizationLevel::Roundtrip || self.pc + 1 >= self.end {
       return None;
     }
+    let reads = lift.graph.at(self.pc)?.flow.reads;
+    let stored = reads.iter().last()?;
     let source = match prefix.last()? {
       Stmt::If(_, yes, no) => {
         let (source, _) = AnalyzeRegisterResult.analyze(yes.as_slice())?;
@@ -45,28 +48,28 @@ impl Analyze<(&Lift<'_>, &[Stmt])> for AnalyzeStoredBinding {
         // the store's register binding visible through that rewrite.
         (source == other).then_some(source)?
       }
-      statement => {
-        let (source, value) = AnalyzeRegisterResult.analyze(statement)?;
-        matches!(
-          value,
-          Expr::Call(..)
-            | Expr::Method(..)
-            | Expr::Closure { .. }
-            | Expr::Binary(..)
-            | Expr::Field(..)
-            | Expr::Global(_)
-            | Expr::Up(_)
-        )
-        .then_some(source)?
-      }
+      statement => AnalyzeRegisterResult
+        .analyze(statement)
+        .and_then(|(source, value)| {
+          matches!(
+            value,
+            Expr::Call(..)
+              | Expr::Method(..)
+              | Expr::Closure { .. }
+              | Expr::Binary(..)
+              | Expr::Field(..)
+              | Expr::Global(_)
+              | Expr::Up(_)
+              | Expr::Unary(..)
+          )
+          .then_some(source)
+        })
+        // The last statement can fill a field of the stored constructor.
+        .or_else(|| (remaining_record_fields(prefix, stored) == Some(0)).then_some(stored))?,
     };
-    let reads = lift.graph.at(self.pc)?.flow.reads;
     // The store is the local's last bytecode read. A subsequent operand
     // frame above it is evidence that the source slot remains allocated.
-    if !reads.contains(source)
-      || reads & !Registers::below(source + 1) != Registers::EMPTY
-      || lift.live_at(self.pc + 1).contains(source)
-    {
+    if source != stored || lift.live_at(self.pc + 1).contains(source) {
       return None;
     }
     let frontier = AnalyzeFrameFrontier {
@@ -74,6 +77,35 @@ impl Analyze<(&Lift<'_>, &[Stmt])> for AnalyzeStoredBinding {
       end: self.end,
     };
     (frontier.analyze((lift, &[self.pc + 1])) == Some(source + 1)).then_some(source)
+  }
+}
+
+impl AnalyzeStoredBinding {
+  pub(super) fn retains_receiver(&self, lift: &Lift<'_>, prefix: &[Stmt], receiver: usize) -> bool {
+    if lift.optimization != OptimizationLevel::Roundtrip
+      || self.pc + 1 >= self.end
+      || lift.live_at(self.pc + 1).contains(receiver)
+    {
+      return false;
+    }
+    // A field's RHS may use slots above the call that produced its
+    // receiver. The frame after the store shows whether it was a local.
+    let initialized = prefix
+      .iter()
+      .rev()
+      .map_while(|stmt| AnalyzeRegisterResult.analyze(stmt))
+      .find(|&(slot, _)| slot <= receiver)
+      .is_some_and(|(slot, value)| {
+        slot == receiver
+          && matches!(value, Expr::Call(.., base) | Expr::Method(.., base) if *base == receiver)
+      });
+    initialized
+      && (AnalyzeFrameFrontier {
+        reserved: receiver,
+        end: self.end,
+      })
+      .analyze((lift, &[self.pc + 1]))
+        == Some(receiver + 1)
   }
 }
 

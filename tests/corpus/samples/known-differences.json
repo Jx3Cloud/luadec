@@ -178,7 +178,6 @@
     "samples": [
       "apisix/apisix/balancer.lua",
       "apisix/apisix/plugins/zipkin.lua",
-      "blink.cmp/lua/blink/cmp/sources/lib/provider/init.lua",
       "kong/kong/clustering/rpc/concentrator.lua",
       "kong/kong/llm/plugin/shared-filters/normalize-request.lua",
       "lapis/lapis/cmd/templates/rockspec.lua",
@@ -493,9 +492,7 @@
     "samples": [
       "avante.nvim/lua/avante/utils/logo.lua",
       "gitsigns.nvim/lua/gitsigns/config.lua",
-      "kong/kong/plugins/request-size-limiting/handler.lua",
       "luasnip/lua/luasnip/loaders/from_vscode.lua",
-      "mason-lspconfig.nvim/lua/mason-lspconfig/settings.lua",
       "mason.nvim/lua/mason/settings.lua",
       "mason.nvim/lua/mason-core/platform.lua",
       "plenary.nvim/lua/plenary/async_lib/util.lua",

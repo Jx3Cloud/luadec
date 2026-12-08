@@ -375,6 +375,11 @@ impl<'a> Lift<'a> {
   fn target(&self, pc: usize) -> Option<usize> {
     jump_target(&self.f.code, pc)
   }
+  fn plain_jump_target(&self, pc: usize) -> Option<usize> {
+    let instruction = self.graph.lift(pc).ok()?;
+    instruction.has_zero_jump_operand().then_some(())?;
+    instruction.exit.jump()
+  }
   fn push_statement(&self, body: &mut Vec<Stmt>, mut statement: Stmt, next: usize, end: usize) {
     if self.optimization == OptimizationLevel::Roundtrip {
       guards::bindings::RetainGuardBindings {

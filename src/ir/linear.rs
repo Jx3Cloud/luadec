@@ -100,7 +100,8 @@ impl Lift<'_> {
     body: &[Stmt],
   ) -> Stmt {
     let RegionBounds { start, end, .. } = *bounds;
-    let stored_binding = AnalyzeStoredBinding { pc, end }.analyze((self, body));
+    let binding = AnalyzeStoredBinding { pc, end };
+    let stored_binding = binding.analyze((self, body));
     let ordered_value = AnalyzeStoredValueOrder {
       start,
       store_pc: pc,
@@ -165,6 +166,7 @@ impl Lift<'_> {
           || assigned_call == Some(a)
           || self.retains_assigned_field_receiver(pc, a, c)
           || self.retains_constructor_receiver(body, a, pc, end)
+          || binding.retains_receiver(self, body, a)
         {
           Expr::RetainedLocal(a)
         } else {

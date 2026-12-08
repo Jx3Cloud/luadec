@@ -4,6 +4,7 @@ use super::{
   binary, boolean, negate, regs, retain_local_operand, Expr, Lift, LocalScopeEnd,
   OptimizationLevel, Stmt,
 };
+use crate::bytecode::Operation;
 use crate::func::boolean::literal_boolean_tail;
 use crate::registers::{range, slot, Registers};
 
@@ -245,6 +246,39 @@ impl Lift<'_> {
     };
     let value = binary(operator, boolean(tested), Expr::RetainedLocal(reg));
     Some((join, Stmt::Set(vec![Expr::Reg(reg)], vec![value])))
+  }
+
+  pub(super) fn literal_true_with_local_fallback(
+    &self,
+    test: usize,
+    end: usize,
+  ) -> Option<(usize, Stmt)> {
+    let join = test + 6;
+    if self.optimization != OptimizationLevel::Roundtrip
+      || join > end
+      || !matches!(self.graph.lift(test).ok()?.operation, Operation::Test(_))
+      || self.plain_jump_target(test + 1) != Some(join)
+      || self.plain_jump_target(test + 2) != Some(join - 1)
+      || self.plain_jump_target(test + 3) != Some(join)
+      || self.has_external_entry(test, join)
+    {
+      return None;
+    }
+    // In `x = condition and true or x`, the fallback can keep x without
+    // emitting a MOVE. The earlier compiler leaves both literal jumps.
+    let result = self.graph.lift(join - 2).ok()?.boolean_load(false, true)?;
+    if result >= usize::from(self.f.signature[3])
+      || self.graph.lift(join - 1).ok()?.boolean_load(true, false) != Some(result)
+    {
+      return None;
+    }
+    let predicate = self.predicate_with_base(test, result + 1)?;
+    let value = binary(
+      "or",
+      binary("and", predicate, Expr::Bool(true)),
+      Expr::RetainedLocal(result),
+    );
+    Some((join, Stmt::Set(vec![Expr::Reg(result)], vec![value])))
   }
 
   // Both the guard's skip and TESTSET's rejected edge keep the old value.

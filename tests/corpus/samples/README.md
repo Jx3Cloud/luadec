@@ -8,9 +8,8 @@ The sample folders retain the upstream copyright and license notices.
 The expanded collection covers Lua modules and runtime files from the releases below, skipping
 byte-identical duplicates and files that require syntax beyond Lua 5.1.
 
-The default Lua 5.1.5 baseline has 8,998 exact recompilations and 1,380 chunks with differences.
-Lua 5.1.2 has 8,996 exact recompilations and 1,382 chunks with differences. All original chunks
-decode and serialize byte for byte with both compilers. The expected differing prototypes and counts
+Both Lua 5.1.5 and Lua 5.1.2 have 9,004 exact recompilations and 1,374 chunks with differences.
+All original chunks decode and serialize byte for byte. The expected differing prototypes and counts
 are shared by each sample's debug and stripped variants. [Lua 5.1.5 baseline](known-differences.json) · [Lua 5.1.2 overrides](known-differences-5.1.2.json)
 
 ## Initial releases

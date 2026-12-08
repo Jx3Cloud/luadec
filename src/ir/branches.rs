@@ -245,6 +245,12 @@ impl Lift<'_> {
     if let Some((join, value)) = self.literal_boolean_value(first, first, end, None) {
       return Some(BranchStep::value(join, value));
     }
+    if let Some((join, value)) = self.literal_true_with_local_fallback(first, end) {
+      return Some(BranchStep::value(join, value));
+    }
+    if let Some(branch) = self.lift_literal_guard(first, bounds) {
+      return Some(branch);
+    }
     let is_test_set = matches!(instruction.operation, Operation::TestSet(_));
     if self.graph_budget.is_some() && !is_test_set {
       if let Some((join, chain)) = self.elseif_chain(first, end, depth, loop_exit) {
@@ -361,6 +367,47 @@ impl Lift<'_> {
       return Some(BranchStep::pair(join, value));
     }
     self.lift_statement_branch(test, bounds, body, offsets)
+  }
+
+  fn lift_literal_guard(&mut self, test: usize, bounds: &RegionBounds) -> Option<BranchStep> {
+    if self.optimization != OptimizationLevel::Roundtrip {
+      return None;
+    }
+    let body_start = test + 4;
+    let skip = self.plain_jump_target(test + 1)?;
+    // Lua 5.1.2 can emit a jump over the false literal's jump for
+    // `if value and true or false then`.
+    if !(body_start..=bounds.end).contains(&skip)
+      || self.plain_jump_target(test + 2) != Some(body_start)
+      || self.plain_jump_target(test + 3) != Some(skip)
+      || self.has_external_entry(test, body_start)
+    {
+      return None;
+    }
+    let mut region = self.analyze_branch(test..=test, bounds)?;
+    if region.on_jump_copy.is_some() || !region.then_arm.contains(&body_start) {
+      return None;
+    }
+    region.then_arm.start = body_start;
+    let predicate = self.branch_predicate(test)?;
+    let condition = binary(
+      "or",
+      binary("and", predicate, Expr::Bool(true)),
+      Expr::Bool(false),
+    );
+    let budget = self.graph_budget;
+    let lifted = LiftBranchRegion.apply(BranchInput {
+      lift: self,
+      region,
+      depth: bounds.depth + 1,
+      loop_exit: bounds.loop_exit,
+      condition,
+      retain_copy_source: false,
+    });
+    if lifted.is_none() {
+      self.graph_budget = budget;
+    }
+    lifted.map(|(statement, join)| BranchStep::scoped(join, statement))
   }
 
   fn lift_conditional_break(

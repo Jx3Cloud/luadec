@@ -219,6 +219,52 @@ fn keeps_a_computed_local_when_a_field_store_and_call_share_its_scope() -> Resul
 }
 
 #[test]
+fn retains_field_store_operands_until_the_next_allocation() -> Result<()> {
+  let exercise = r#"
+    local events = {}
+    local function record(event)
+      events[#events + 1] = event
+    end
+    local child = setmetatable({}, {
+      __newindex = function(_, key, value) record(key .. ':' .. tostring(value)) end,
+    })
+    local out = setmetatable({
+      entry = function() record("entry") return child end,
+    }, {
+      __newindex = function(_, key, value)
+        if key == "options" then value = value.first end
+        record(key .. ':' .. tostring(value))
+      end,
+    })
+    Publish(out, { false, "second", "third" }, function(receiver)
+      assert(receiver == out)
+      record("notify")
+    end)
+    assert(table.concat(events, ",") == "count:3,notify,options:false,notify,entry,name:third,notify")
+    return table.concat(events, ",")
+  "#;
+  for [count, options, name] in [
+    [
+      "local count = #items\nout.count = count",
+      "local options = { first = items[1], second = items[2] }\nout.options = options",
+      "local entry = out:entry()\nentry.name = items[3]",
+    ],
+    [
+      "out.count = #items",
+      "out.options = { first = items[1], second = items[2] }",
+      "out:entry().name = items[3]",
+    ],
+  ] {
+    let sample = format!(
+      "function Publish(out, items, notify)\n{count}\nnotify(out)\n{options}\nnotify(out)\n{name}\nnotify(out)\nend"
+    );
+    check(&sample, exercise, &[])?;
+    check_executable_roundtrip(&sample).with_context(|| sample.clone())?;
+  }
+  Ok(())
+}
+
+#[test]
 fn recovers_an_entry_local_reserved_before_a_guard() -> Result<()> {
   let sample = r#"
     function Apply(panel, key, field, value)
@@ -2094,7 +2140,7 @@ fn solver_materializes_a_comparison_before_a_field_value() -> Result<()> {
 }
 
 #[test]
-fn solver_keeps_the_receiver_and_table_locals_after_a_field_store() -> Result<()> {
+fn keeps_the_receiver_and_table_locals_after_a_field_store() -> Result<()> {
   let sample = r#"
     function Install(widget, refresh)
       local target = widget:GetBindings()
@@ -2125,7 +2171,8 @@ fn solver_keeps_the_receiver_and_table_locals_after_a_field_store() -> Result<()
     assert(result == "bindings,Consume,reset,update,bindings,Consume,reset")
     return result
   "#;
-  check_solved_roundtrip(sample, exercise)
+  check(sample, exercise, &[])?;
+  check_executable_roundtrip(sample)
 }
 
 #[test]
@@ -10005,14 +10052,12 @@ fn keeps_verified_source_when_an_earlier_prototype_cannot_roundtrip() -> Result<
   let lua = Lua::new();
   let sample = r#"
     function First(receiver, value)
-      local record = {number = value}
-      receiver.first = record
-      Signal("first")
+      local matches = ReadLeader() == value
+      receiver.first = matches and Labels.confirm or Labels.cancel
     end
     function Second(receiver, value)
-      local record = {number = value}
-      receiver.second = record
-      Signal("second")
+      local matches = ReadLeader() == value
+      receiver.second = matches and Labels.confirm or Labels.cancel
     end
     function Done()
       return true

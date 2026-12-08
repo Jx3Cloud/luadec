@@ -12,12 +12,5 @@
     "samples": [
       "luasnip/lua/luasnip/init.lua"
     ]
-  },
-  {
-    "prototypes": ["main.1"],
-    "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
-    "samples": [
-      "snacks.nvim/lua/snacks/profiler/core.lua"
-    ]
   }
 ]
