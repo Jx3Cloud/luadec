@@ -57,13 +57,16 @@ impl Analyze<(&Lift<'_>, usize, usize)> for AnalyzeArithmeticOperandBinding {
         destination,
         value: RegisterValue::Arithmetic { left, right, .. },
       } if destination == operand => {
+        let update = producer.instruction.pc;
+        if self.updates_local_from_call(lift, update, operand, [left, right]) {
+          return true;
+        }
         let local = Operand::Register(operand);
         let input = match (left, right) {
           (left, input) if left == local => input,
           (input, right) if right == local => input,
           _ => return false,
         };
-        let update = producer.instruction.pc;
         if !matches!(input, Operand::Register(scratch) if scratch > operand
           && update.checked_sub(1).and_then(|pc| lift.graph.value_destination(pc)) == Some(scratch))
         {
@@ -84,6 +87,62 @@ impl Analyze<(&Lift<'_>, usize, usize)> for AnalyzeArithmeticOperandBinding {
       }
       _ => false,
     }
+  }
+}
+
+impl AnalyzeArithmeticOperandBinding {
+  fn updates_local_from_call(
+    &self,
+    lift: &Lift<'_>,
+    update: usize,
+    local: usize,
+    inputs: [Operand; 2],
+  ) -> bool {
+    let Some(base) = inputs
+      .into_iter()
+      .filter_map(|operand| match operand {
+        Operand::Register(register) => Some(register),
+        Operand::Constant(_) => None,
+      })
+      .min()
+      .filter(|&base| base > local)
+    else {
+      return false;
+    };
+    let start = self.start.max(update.saturating_sub(32));
+    let Some(result) = (AnalyzeRegisterProducer {
+      start,
+      consumer: update,
+    })
+    .analyze((lift, base))
+    .filter(|result| result.only_higher_loads) else {
+      return false;
+    };
+    if !matches!(result.instruction.operation, Operation::Call { callee, results: Arity::Fixed(1), .. }
+      if callee == base)
+    {
+      return false;
+    }
+    let setup = AnalyzeRegisterProducer {
+      start,
+      consumer: result.instruction.pc,
+    };
+    // The call setup reads the old binding. The arithmetic then stores
+    // the result back into the same slot below the call's operand frame.
+    setup.analyze((lift, local)).is_some_and(|prior| {
+      prior.read_during_setup
+        && matches!(
+          prior.instruction.operation,
+          Operation::Call {
+            results: Arity::Fixed(_),
+            ..
+          } | Operation::Load {
+            value: RegisterValue::Copy(_),
+            ..
+          }
+        )
+        && !lift.has_external_entry(prior.instruction.pc, self.pc + 1)
+    })
   }
 }
 

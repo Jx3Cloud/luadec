@@ -4146,6 +4146,52 @@ fn keeps_nil_arguments_in_a_call_before_return_slot_reuse() -> Result<()> {
 }
 
 #[test]
+fn keeps_an_arithmetic_update_below_its_call_operands() -> Result<()> {
+  let sample = r#"
+    local step = 3
+    function Adjust(view, target, offsets, key)
+      local width, height = view:bounds()
+      width = Round(width / step) * step
+      target = width + offsets[key]
+      local entry = view:find()
+      if entry == nil then return end
+      Report(target, height, entry)
+    end
+  "#;
+  let literal = sample
+    .replace("local step = 3", "")
+    .replace(" / step) * step", " / 3) * 3");
+  let exercise = r#"
+    local trace, found = {}, true
+    function Round(value)
+      trace[#trace + 1] = "round"
+      return math.floor(value + 0.5)
+    end
+    function Report(value, height, entry)
+      assert(value == 13 and height == 5 and entry == "entry")
+      trace[#trace + 1] = "report"
+    end
+    local view = {
+      bounds = function() trace[#trace + 1] = "bounds"; return 8, 5 end,
+      find = function() trace[#trace + 1] = "find"; if found then return "entry" end end,
+    }
+    local offsets = setmetatable({}, {__index = function(_, key)
+      trace[#trace + 1] = key
+      return 4
+    end})
+    Adjust(view, -1, offsets, "offset")
+    found = false
+    Adjust(view, -1, offsets, "offset")
+    return table.concat(trace, ',')
+  "#;
+  for variant in [sample, &literal] {
+    check_executable_roundtrip(variant)?;
+    check(variant, exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn keeps_a_call_result_copied_before_field_arithmetic() -> Result<()> {
   let sample = r#"
     local minH, padding = 96, 32
