@@ -26296,6 +26296,39 @@ fn reuses_a_guarded_field_slot_for_a_recursive_closure() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_local_copy_before_a_closure_fallback() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Selector(root, useDefault)
+        local settings = root:GetSettings().Options
+        local callback = useDefault
+        callback = callback or function() return settings.Contents end
+        local target = Connect()
+        if not target then return end
+        target:Apply(callback)
+      end
+    "#,
+  )
+}
+
+#[test]
+fn recovers_grouped_method_results_before_later_captures() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Region(object)
+        local region = {}
+        region.X, region.Y = object:Start()
+        region.Left, region.Right = object:Limits()
+        Render(region)
+        local width = ComputeWidth(region)
+        SetCallback(function() return width end)
+        return region
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

@@ -147,7 +147,7 @@ impl Plan<ValueGroupInput<'_, '_>> for PlanValueGroup {
     if dst >= lift.f.signature[3] as usize
       || lift.crosses_loop_header(first, join)
       || lift.materialized_fallback_binding(first, end).is_some()
-      || single_test_in_place && lift.literal_updates_local(first) == Some(dst)
+      || single_test_in_place && lift.guard_updates_initialized_local(first) == Some(dst)
       || (!operand && lift.discarded_guard_result(&region, end))
       || (!region.has_boolean_tail
         && single_test_in_place

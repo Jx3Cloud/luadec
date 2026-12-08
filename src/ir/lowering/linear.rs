@@ -171,8 +171,19 @@ fn lower_statement<'code>(
       }) {
         if group.consumes_receiver {
           state.body.pop();
+          state.origins.replace_suffix(state.body.len(), false);
         }
+        // The method's results can supply a staged field assignment.
+        // Retain the start of its setup across the grouped instructions.
+        let returns_values = matches!(group.statement, Stmt::Set(..));
+        let tracked = returns_values && state.origins.operand_at(state.body.len()).is_some();
         state.body.push(group.statement);
+        state.origins.finish_instruction(
+          group.continuation,
+          state.body.len(),
+          tracked,
+          returns_values,
+        );
         return Some(Boundary::Continue(group.continuation));
       }
       let [receiver, lookup] = LiftMethodOperands.apply(setup);

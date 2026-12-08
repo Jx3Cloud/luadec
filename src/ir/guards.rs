@@ -265,14 +265,14 @@ impl Lift<'_> {
     let base = self
       .fallback_updates_local(pc)
       .or_else(|| self.materialized_fallback_binding(pc, self.f.code.len()))
-      .or_else(|| self.literal_updates_local(pc))
+      .or_else(|| self.guard_updates_initialized_local(pc))
       .map(|slot| slot + 1)
       .or_else(|| self.branch_value_base(pc))
       .or_else(|| self.frame_after_control_flow(pc));
     self.predicate_with_base(pc, base.unwrap_or(0))
   }
 
-  pub(super) fn literal_updates_local(&self, test: usize) -> Option<usize> {
+  pub(super) fn guard_updates_initialized_local(&self, test: usize) -> Option<usize> {
     if self.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
@@ -280,12 +280,21 @@ impl Lift<'_> {
       return None;
     };
     let start = test.checked_sub(1)?;
-    let join = test + 3;
+    let join = self.plain_jump_target(test + 1)?;
+    let literal = matches!(self.ins(start), Some((1, into, ..)) if into == local)
+      && join == test + 3
+      && matches!(self.ins(test + 2), Some((1, into, ..)) if into == local);
+    let closure = matches!(self.ins(start), Some((0, into, from, ..))
+      if into == local && from < local)
+      && self.graph.lift(test + 2).is_ok_and(|fallback| {
+        matches!(fallback.operation, Operation::Closure { target, .. } if target == local)
+          && fallback.end == join
+          && self.graph.captures_in(fallback.pc..fallback.end) & !Registers::below(local)
+            == Registers::EMPTY
+      });
     // The next expression allocates above the slot initialized before
     // the test. Keep the fallback as a write to that local.
-    (matches!(self.ins(start), Some((1, into, ..)) if into == local)
-      && self.plain_jump_target(test + 1) == Some(join)
-      && matches!(self.ins(test + 2), Some((1, into, ..)) if into == local)
+    ((literal || closure)
       && self.prepared_value_base(join, self.f.code.len()) == Some(local + 1)
       && !self.has_external_entry(start, join))
     .then_some(local)
