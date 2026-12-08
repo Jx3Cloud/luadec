@@ -48,7 +48,11 @@ fn loaded_field_closure_start(
 
   let previous = capture.checked_sub(1)?;
   if let Reg(key) = key.as_ref() {
-    if *receiver + 1 < *key && *closure == key + 1 && !pins.contains(*key) {
+    let local_receiver = pins.contains(*receiver) || value[0].reads().contains(*receiver);
+    if (*receiver + 1 < *key || *receiver < *key && local_receiver)
+      && *closure == key + 1
+      && !pins.contains(*key)
+    {
       if matches!(single_store(&body[previous]),
         Some((Reg(slot), K(constant))) if slot == key && *constant >= 256)
       {

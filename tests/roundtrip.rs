@@ -25621,6 +25621,29 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn wide_field_keys_stay_temporary_when_the_closure_captures_the_receiver() -> Result<()> {
+  let constants = (0..275)
+    .map(|index| format!("\"unused_{index}\""))
+    .collect::<Vec<_>>()
+    .join(", ");
+  check_executable_roundtrip(&format!(
+    r#"
+      Publish({{{constants}}})
+      local low, handle, owner = GetValues()
+      function Seed() return owner end
+      local registry = {{}}
+      registry.First = function() return owner end
+      registry.Second = function() return owner, low, registry, handle end
+      registry.Third = function() return owner end
+      registry.Fourth = function() return handle end
+      local extra = NewValue()
+      function Expose() return extra end
+      return registry
+    "#,
+  ))
+}
+
+#[test]
 fn keeps_a_discarded_call_in_the_same_assignment_as_a_constructor() -> Result<()> {
   check_executable_roundtrip(
     r#"
