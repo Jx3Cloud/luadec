@@ -25621,6 +25621,19 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_discarded_call_in_the_same_assignment_as_a_constructor() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local version = 'demo'
+      SetApp('Settings', User)
+      Settings.Options = { enabled = false, logging = false, limit = 10, retry = 10 }, Notify('loaded')
+      local cache, pages, rows = {}, {}, {}
+      Publish(version, cache, pages, rows)
+    "#,
+  )
+}
+
+#[test]
 fn keeps_a_literal_below_a_copied_local_and_field_guard() -> Result<()> {
   check_executable_roundtrip(
     r#"

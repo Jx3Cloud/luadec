@@ -457,6 +457,14 @@ impl Lift<'_> {
     else {
       return None;
     };
+    if let Some((start, target, values)) =
+      self.discarded_call_after_constructor(pc, end, body, target, *base)
+    {
+      body.truncate(start);
+      *to = vec![target];
+      *from = values;
+      return Some(());
+    }
     let (_, last, ..) = self.ins(pc.checked_sub(1)?)?;
     if last <= *base || target.reads() & !Registers::below(*base) != Registers::EMPTY {
       return None;
@@ -497,5 +505,99 @@ impl Lift<'_> {
     body.truncate(previous);
     *from = values;
     Some(())
+  }
+
+  fn discarded_call_after_constructor(
+    &self,
+    pc: usize,
+    end: usize,
+    body: &[Stmt],
+    target: &Expr,
+    base: usize,
+  ) -> Option<(usize, Expr, Vec<Expr>)> {
+    let Expr::Field(receiver, key) = target else {
+      return None;
+    };
+    let (Expr::Reg(receiver), Expr::K(_)) = (receiver.as_ref(), key.as_ref()) else {
+      return None;
+    };
+    let captured = self.captured_at(pc);
+    let frame = !Registers::below(*receiver);
+    if *receiver + 1 != base
+      || pc + 1 >= end
+      || !matches!(self.ins(pc.checked_sub(1)?), Some((28, call, _, 1, _)) if call == base + 1)
+      || self.assignment_reuse_base(pc + 1, end, false) != Some(*receiver)
+      || (self.live_at(pc + 1) | captured) & frame != Registers::EMPTY
+    {
+      return None;
+    }
+    let table = body
+      .iter()
+      .rposition(|stmt| stmt.table_destination() == Some(base))?;
+    let start = table.checked_sub(1)?;
+    let first = (pc.saturating_sub(32)..pc)
+      .rev()
+      .find(|&at| matches!(self.ins(at), Some((10, dst, ..)) if dst == base))?
+      .checked_sub(1)?;
+    let [Stmt::Set(to, from), setup @ .., Stmt::Call {
+      base: call,
+      expression,
+    }] = &body[start..]
+    else {
+      return None;
+    };
+    let ([Expr::Reg(dst)], [global @ Expr::Global(name)]) = (to.as_slice(), from.as_slice()) else {
+      return None;
+    };
+    if dst != receiver
+      || *call != base + 1
+      || !matches!(self.ins(first), Some((5, dst, _, _, bx)) if dst == *receiver && bx == *name)
+      || self.has_external_entry(first, pc + 1)
+    {
+      return None;
+    }
+    // Fold the table and call together to preserve the evaluation of both
+    // RHS expressions before the target field is written.
+    let mut setup = setup
+      .iter()
+      .map(|stmt| match stmt {
+        Stmt::Set(to, from) => Some(Stmt::Set(to.clone(), from.clone())),
+        Stmt::List(slot, offset, values) => Some(Stmt::List(*slot, *offset, values.clone())),
+        _ => None,
+      })
+      .collect::<Option<Vec<_>>>()?;
+    setup.push(Stmt::Return {
+      base: None,
+      values: vec![Expr::Reg(base), expression.clone()],
+    });
+    crate::simplify::block(
+      &mut setup,
+      &self.f.constants,
+      captured,
+      Registers::below(base),
+      self.optimization,
+      false,
+      false,
+    );
+    let [Stmt::Return { values, .. }] = setup.as_mut_slice() else {
+      return None;
+    };
+    if !matches!(values.as_slice(), [Expr::Table { base: table, remaining_records: 0, .. }, Expr::Call(..) | Expr::Method(..)] if *table == base)
+      || values
+        .iter()
+        .any(|value| value.reads() & frame != Registers::EMPTY)
+    {
+      return None;
+    }
+    let target = Expr::Field(Box::new(global.clone()), key.clone());
+    let references = self.first_constant_references();
+    crate::simplify::assignment_constants_in_order(
+      &body[..start],
+      std::slice::from_ref(&target),
+      values,
+      &self.f.constants,
+      |index| references.get(index).is_some_and(|&pc| pc < first),
+    )
+    .then(|| (start, target, std::mem::take(values)))
   }
 }
