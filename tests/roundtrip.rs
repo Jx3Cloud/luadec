@@ -26040,6 +26040,26 @@ fn retains_a_call_result_copy_before_later_terms_of_a_guard() -> Result<()> {
 }
 
 #[test]
+fn closes_a_call_initializer_below_the_first_captured_callback() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      do
+        local cache = InitialiseCache()
+        local function done() return false end
+        local function reset() return done() end
+        if Callback then
+          Callback = Attach('reset', Callback)
+        end
+        Callback = Bind('reset', reset)
+      end
+      local first, second
+      function Options() return first, second end
+      function Refresh() return first end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

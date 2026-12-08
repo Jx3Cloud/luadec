@@ -1095,7 +1095,11 @@ fn analyze_close_scope(
   };
   let start = slots.contains(*base).then(single).flatten();
   let start = start.or_else(|| {
-    (matches!(position, ClosePosition::Function) && new_captures(&prefix[capture]) & slots == slots)
+    // An adjacent group of captures can stand alone when it begins at
+    // the close base. A lower initializer can belong to the same block.
+    (matches!(position, ClosePosition::Function)
+      && slots.contains(*base)
+      && new_captures(&prefix[capture]) & slots == slots)
       .then(|| adjacent_close_locals(initializers, slots, outside))
       .flatten()
       .filter(|(start, declarations)| start + declarations.len() == capture)
