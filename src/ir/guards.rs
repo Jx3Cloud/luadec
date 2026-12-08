@@ -137,7 +137,14 @@ impl Lift<'_> {
       }) else {
         break;
       };
-      clauses.push((cond, test + 2, next - 1));
+      let stop = next - 1;
+      if let Some(cond) =
+        loop_exit.and_then(|exit| self.elseif_break_condition(test, next, exit, depth, &cond))
+      {
+        clauses.push((cond, stop - 1, stop));
+      } else {
+        clauses.push((cond, test + 2, stop));
+      }
       start = next;
     }
     if clauses.len() < 2 {
@@ -151,6 +158,44 @@ impl Lift<'_> {
       join,
       Stmt::ElseIf(arms, self.else_region(start, join, depth + 1, loop_exit)?),
     ))
+  }
+
+  fn elseif_break_condition(
+    &mut self,
+    test: usize,
+    next_arm: usize,
+    exit: usize,
+    depth: usize,
+    first_condition: &Expr,
+  ) -> Option<Expr> {
+    let break_jump = next_arm.checked_sub(2)?;
+    if self.optimization != OptimizationLevel::Roundtrip
+      || break_jump <= test + 2
+      || self.plain_jump_target(break_jump) != Some(exit)
+      || self.has_external_entry(test, break_jump + 1)
+    {
+      return None;
+    }
+    // Earlier true edges can go directly to the loop exit. The last
+    // test keeps the explicit break and its false edge enters the next arm.
+    let budget = self.graph_budget;
+    let condition = self
+      .join_guard_terms(
+        test,
+        break_jump,
+        first_condition.clone(),
+        |target| if target == exit { break_jump } else { target },
+        next_arm,
+        |lift, start, test| lift.guard_operand(start, test, depth),
+      )
+      .filter(|(last, _)| {
+        last + 2 == break_jump && self.plain_jump_target(last + 1) == Some(next_arm)
+      })
+      .map(|(_, condition)| condition);
+    if condition.is_none() {
+      self.graph_budget = budget;
+    }
+    condition
   }
 
   pub(super) fn predicate(&self, pc: usize) -> Option<Expr> {

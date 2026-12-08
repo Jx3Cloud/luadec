@@ -25621,6 +25621,28 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn groups_short_circuit_tests_before_a_break_with_elseif_arms() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Choose(rows)
+        for index = 1, #rows do
+          local row = rows[index]
+          local state = Decode(row.Item)
+          if state and (state.Rank > 0 or CanUse(row)) then
+            break
+          elseif row.Dismissed then
+            break
+          elseif row.Pending then
+            Save(row)
+          end
+        end
+        return rows
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_comparison_operands_below_a_boolean_updated_in_the_branch() -> Result<()> {
   check_executable_roundtrip(
     r#"
