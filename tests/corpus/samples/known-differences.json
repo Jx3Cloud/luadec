@@ -463,13 +463,6 @@
     ]
   },
   {
-    "prototypes": ["main.4.0"],
-    "counts": {"signature":0,"instructions":1,"constants":1,"child_count":0},
-    "samples": [
-      "blink.cmp/lua/blink/cmp/sources/lsp/init.lua"
-    ]
-  },
-  {
     "prototypes": ["main","main.27"],
     "counts": {"signature":1,"instructions":2,"constants":0,"child_count":0},
     "samples": [

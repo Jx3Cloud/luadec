@@ -25738,6 +25738,19 @@ fn retains_an_arithmetic_reassignment_before_comparing_its_result() -> Result<()
 }
 
 #[test]
+fn preserves_parallel_field_names_when_the_call_reads_the_same_fields() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function NormalizeEntries(entries)
+        for _, entry in pairs(entries) do
+          entry.Left, entry.Right = Normalize(entry.Left, entry.Right)
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

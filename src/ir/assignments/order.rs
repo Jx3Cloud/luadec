@@ -35,19 +35,24 @@ impl Analyze<(&Lift<'_>, Range<usize>)> for AnalyzeParallelNameOrder {
       let Some((index, first, previous, interned)) = target else {
         continue;
       };
-      if first.get(index) != Some(&pc) {
+      let Some(&reference) = first.get(index) else {
         continue;
-      }
+      };
       // Targets precede the RHS in source, even when their constants
-      // first appear in store instructions after the values are loaded.
+      // first appear in an operand that reads the same field, or in the
+      // store after the values are loaded.
       let target_precedes_values = interned
+        && reference <= pc
         && first[index + 1..]
           .iter()
-          .any(|reference| (assignment.start..pc).contains(reference));
-      if target_precedes_values || previous.is_some_and(|higher| higher > index) {
+          .any(|at| (assignment.start..reference).contains(at));
+      if target_precedes_values || reference == pc && previous.is_some_and(|higher| higher > index)
+      {
         return true;
       }
-      *previous = Some(index);
+      if reference == pc {
+        *previous = Some(index);
+      }
     }
     false
   }
