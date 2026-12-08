@@ -26348,6 +26348,60 @@ fn reuses_assignment_slots_for_an_indexed_upvalue_initializer() -> Result<()> {
 }
 
 #[test]
+fn releases_a_table_local_before_a_wide_closure_store() -> Result<()> {
+  let mut source = String::from(
+    r#"
+      function Export()
+        local keep = GetValue()
+        for index = 1, 3 do Run(index) end
+    "#,
+  );
+  for index in 0..140 {
+    source.push_str(&format!("Record('entry-{index}', {index})\n"));
+  }
+  source.push_str(
+    r#"
+        do
+          local values = {}
+          Populate(values)
+          Report('prepared', values)
+          Exports["a/entry"] = values["a/entry"]
+        end
+        Exports["a/callback"] = function() return 42 end
+        local idle = function() return 43 end
+        Exports["a/other"] = function() return keep end
+        Register(idle)
+      end
+    "#,
+  );
+  check_executable_roundtrip(&source)
+}
+
+#[test]
+fn reuses_field_assignment_slots_in_following_lookups_and_guards() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Update(record, mode)
+        local current = Measure()
+        local style = Theme.Find(record.Kind)
+        record.Active = true
+        record.Left, record.Right = 0, 0
+        local preset = Profiles.Values[record.Kind]
+        if record.Kind == Profiles.Kinds.Compact then
+          Draw(style, preset)
+          local data = Fetch(preset)
+          if data then
+            record.Left, record.Right = data.Left, data.Right
+            record.Active = mode ~= 'expanded' and not data.Disabled
+          end
+        end
+        return current, preset
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

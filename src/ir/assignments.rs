@@ -232,15 +232,25 @@ impl Lift<'_> {
     let (op, base, table, key, _) = self.ins(start)?;
     let next = match op {
       6 if table < base && (key < base || key >= 256) => start + 1,
-      // An indexed upvalue can evaluate the key in the adjacent slot
-      // and then initialize the local in the first slot.
-      4 if matches!(self.ins(start + 1), Some((4, into, ..)) if into == base + 1)
-        && matches!(self.ins(start + 2), Some((6, into, receiver, key, _))
-          if into == base + 1 && receiver == into && key >= 256)
-        && matches!(self.ins(start + 3), Some((6, into, receiver, key, _))
-          if into == base && receiver == base && key == base + 1)
-        && !self.has_external_entry(start, start + 4) =>
-      {
+      4 | 5 => {
+        let indexed_upvalue = op == 4
+          && matches!(self.ins(start + 1), Some((4, into, ..)) if into == base + 1)
+          && matches!(self.ins(start + 2), Some((6, into, receiver, key, _))
+            if into == base + 1 && receiver == into && key >= 256);
+        let indexed_global = op == 5
+          && matches!(self.ins(start + 1), Some((6, into, receiver, key, _))
+            if into == base && receiver == base && key >= 256)
+          && matches!(self.ins(start + 2), Some((6, into, receiver, key, _))
+            if into == base + 1 && receiver < base && key >= 256);
+        // The receiver and its computed key occupy adjacent slots.
+        // The lookup initializes the local in the first slot.
+        if !(indexed_upvalue || indexed_global)
+          || !matches!(self.ins(start + 3), Some((6, into, receiver, key, _))
+            if into == base && receiver == base && key == base + 1)
+          || self.has_external_entry(start, start + 4)
+        {
+          return None;
+        }
         start + 4
       }
       _ => return None,
@@ -492,7 +502,8 @@ impl Lift<'_> {
     // for the first assignment or call in its fallthrough block.
     let base = self
       .assignment_reuse_base(start, stop, false)
-      .or_else(|| self.prepared_assignment_base(start, stop))?;
+      .or_else(|| self.prepared_assignment_base(start, stop))
+      .or_else(|| self.boolean_choice_base(pc, start, stop))?;
     let existing = |operand| operand < base || operand >= 256;
     (if op == 26 {
       tested < base

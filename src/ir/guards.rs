@@ -597,7 +597,12 @@ impl Lift<'_> {
     Some(())
   }
 
-  fn boolean_choice_base(&self, test: usize, start: usize, jump: usize) -> Option<usize> {
+  pub(super) fn boolean_choice_base(
+    &self,
+    test: usize,
+    start: usize,
+    jump: usize,
+  ) -> Option<usize> {
     if self.optimization != OptimizationLevel::Roundtrip {
       return None;
     }
@@ -614,9 +619,14 @@ impl Lift<'_> {
     let join = self.target(fallback - 1)?;
     let result = match self.ins(join)? {
       (30, result, 2, _, _) if matches!(op, 23..=25) && left.min(right) < result => result,
-      // A short-circuit field write can test a local below the value slots.
+      // A short-circuit field write can test existing operands below its value slots.
       (9, table, key, result, _)
-        if op == 26 && tested < result && table < result && (key < result || key >= 256) =>
+        if table < result
+          && (key < result || key >= 256)
+          && (op == 26 && tested < result
+            || matches!(op, 23..=25)
+              && (left < result || left >= 256)
+              && (right < result || right >= 256)) =>
       {
         result
       }

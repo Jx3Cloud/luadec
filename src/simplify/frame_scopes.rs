@@ -80,26 +80,7 @@ impl AnalyzeLiteralFrameExits {
     end: usize,
     live: Live,
   ) -> Option<FrameScopeExit> {
-    let Stmt::Set(targets, values) = &body[end] else {
-      return None;
-    };
-    let ([target], [Expr::Closure { base, .. }]) = (targets.as_slice(), values.as_slice()) else {
-      return None;
-    };
-    // A store of a newly allocated closure can start below the preceding
-    // operand frame. The slots it reuses must be free at this point.
-    let base = match target {
-      Expr::Global(_) | Expr::Up(_) => *base,
-      Expr::Field(receiver, key) if matches!(receiver.as_ref(), Expr::Global(_)) => {
-        let Expr::K(index) = key.as_ref() else {
-          return None;
-        };
-        // The receiver takes one slot before the closure. A key that
-        // exceeds the RK range takes a second slot.
-        base.checked_sub(1 + usize::from(*index >= 256))?
-      }
-      _ => return None,
-    };
+    let base = stored_closure_frame_base(&body[end])?;
     let top = operand_frame_base(body.get(end.checked_sub(1)?)?)?;
     if base >= top || top > first_uses.len() || live & !Live::below(base) != Live::EMPTY {
       return None;
@@ -145,6 +126,27 @@ impl Transform<&mut Vec<Stmt>> for RecoverLiteralFrameScopes {
   }
 }
 
+fn stored_closure_frame_base(statement: &Stmt) -> Option<usize> {
+  let Stmt::Set(targets, values) = statement else {
+    return None;
+  };
+  let ([target], [Expr::Closure { base, .. }]) = (targets.as_slice(), values.as_slice()) else {
+    return None;
+  };
+  match target {
+    Expr::Global(_) | Expr::Up(_) => Some(*base),
+    Expr::Field(receiver, key) if matches!(receiver.as_ref(), Expr::Global(_)) => {
+      let Expr::K(index) = key.as_ref() else {
+        return None;
+      };
+      // The receiver takes one slot before the closure. A key that
+      // exceeds the RK range takes a second slot.
+      base.checked_sub(1 + usize::from(*index >= 256))
+    }
+    _ => None,
+  }
+}
+
 fn initial_liveness(body: &[Stmt]) -> Vec<Live> {
   body
     .iter()
@@ -166,13 +168,20 @@ impl Plan<&[Stmt]> for PlanFrameScopes {
     let mut exits = Vec::new();
     let mut finished: Vec<Range<usize>> = Vec::new();
     for (index, (statement, live)) in body.iter().zip(live_at.into_iter().rev()).enumerate() {
-      let reuse = operand_frame_base(statement).or_else(|| {
-        if self.roundtrip && self.table_reuse.is_none() {
-          guarded_call_frame(statement)
-        } else {
-          None
-        }
-      });
+      let reuse = operand_frame_base(statement)
+        .or_else(|| {
+          self
+            .roundtrip
+            .then(|| stored_closure_frame_base(statement))
+            .flatten()
+        })
+        .or_else(|| {
+          if self.roundtrip && self.table_reuse.is_none() {
+            guarded_call_frame(statement)
+          } else {
+            None
+          }
+        });
       if let Some(base) = reuse.filter(|&base| base < declarations.len()) {
         if let Some(declaration) = declarations[base] {
           if let Some(exit) = self.exit(body, declaration, base, index, live) {
@@ -243,12 +252,13 @@ impl PlanFrameScopes {
       return None;
     };
     if let Some(captured) = self.table_reuse {
-      // A later closure can capture this register after the second table
-      // takes ownership of it. Only declarations and captures within the
-      // first table's lifetime belong to the first binding.
-      if !captured.contains(base)
-        || !matches!(values.as_slice(), [Expr::Table { .. }])
-        || body[end].table_destination() != Some(base)
+      // Reuse the table's slot for a later binding or a closure store.
+      // This pass runs before global capture information fixes the frame.
+      let initializes_table =
+        captured.contains(base) && body[end].table_destination() == Some(base);
+      let stores_closure = stored_closure_frame_base(&body[end]) == Some(base);
+      if !matches!(values.as_slice(), [Expr::Table { .. }])
+        || !(initializes_table || stores_closure)
       {
         return None;
       }
