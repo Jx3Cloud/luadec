@@ -156,13 +156,33 @@ impl AnalyzeStoredBinding {
             || matches!(value, Expr::Field(..))
               && value.reads() & !Registers::below(receiver) == Registers::EMPTY)
       });
-    initialized
+    (initialized || self.initializes_record_above_receiver(lift, receiver))
       && (AnalyzeFrameFrontier {
         reserved: receiver,
         end: self.end,
       })
       .analyze((lift, &[self.pc + 1]))
         == Some(receiver + 1)
+  }
+
+  fn initializes_record_above_receiver(&self, lift: &Lift<'_>, receiver: usize) -> bool {
+    let record = receiver + 1;
+    if !matches!(lift.ins(self.pc), Some((9, table, _, value, _)) if table == receiver && value == record)
+    {
+      return false;
+    }
+    // The record stores can separate the receiver lookup from the
+    // assignment that consumes the finished constructor.
+    let first_field = (self.pc.saturating_sub(super::guards::MAX_GUARD_SETUP)..self.pc)
+      .rev()
+      .take_while(|&at| matches!(lift.ins(at), Some((9, table, ..)) if table == record))
+      .last();
+    let Some(start) = first_field.and_then(|at| at.checked_sub(2)) else {
+      return false;
+    };
+    matches!(lift.ins(start), Some((6, destination, ..)) if destination == receiver)
+      && matches!(lift.ins(start + 1), Some((10, table, ..)) if table == record)
+      && !lift.has_external_entry(start, self.pc + 1)
   }
 }
 

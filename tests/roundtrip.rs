@@ -26060,6 +26060,20 @@ fn closes_a_call_initializer_below_the_first_captured_callback() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_field_receiver_below_a_record_constructor_and_return() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      local model = Model
+      function Patch(x, y, width, height)
+        local layout = model.Window.Layout
+        layout.Bounds = { x = x, y = y, width = width, height = height }
+        return model.Window
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
