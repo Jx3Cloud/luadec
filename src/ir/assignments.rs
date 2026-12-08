@@ -12,7 +12,7 @@ use crate::pass::{Analyze, Plan, Transform};
 use crate::registers::{range, slot, Registers};
 use std::ops::RangeInclusive;
 
-use super::frames::{AnalyzeNumericIteratorFrame, AnalyzeStoreRun};
+use super::frames::{AnalyzeFrameFrontier, AnalyzeNumericIteratorFrame, AnalyzeStoreRun};
 use order::AnalyzeParallelNameOrder;
 use window::{AnalyzeAssignmentOperandWindow, PlanAssignmentOperandWindow};
 
@@ -185,6 +185,7 @@ impl Analyze<usize> for AnalyzeAssignmentFrame<'_, '_> {
         lift
           .assignment_reuse_base(following, end, false)
           .or_else(|| lift.prepared_assignment_base(following, end))
+          .or_else(|| lift.field_initializer_after_assignment(following, end))
           .or_else(|| lift.guarded_assignment_reuse_base(following, end))
           .or_else(|| lift.closure_frame_base(following, end))
       })
@@ -220,6 +221,22 @@ impl Analyze<usize> for AnalyzeAssignmentFrame<'_, '_> {
 }
 
 impl Lift<'_> {
+  fn field_initializer_after_assignment(&self, start: usize, end: usize) -> Option<usize> {
+    let (6, base, table, key, _) = self.ins(start)? else {
+      return None;
+    };
+    if table >= base || (key >= base && key < 256) || start + 1 >= end {
+      return None;
+    }
+    // When the next operand frames start above this field value, the
+    // lookup can open a local in the slot previously used by the assignment.
+    let frontier = AnalyzeFrameFrontier {
+      reserved: base,
+      end,
+    };
+    (frontier.analyze((self, &[start + 1])) == Some(base + 1)).then_some(base)
+  }
+
   fn staged_length_copy(
     &self,
     pc: usize,

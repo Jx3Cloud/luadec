@@ -25657,6 +25657,27 @@ fn retains_a_field_receiver_below_a_later_lookup_and_method_calls() -> Result<()
 }
 
 #[test]
+fn releases_a_parallel_call_result_slot_before_a_guarded_field_local() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Refresh(widget, entries, kind)
+        for _, item in pairs(entries) do
+          local sizes = {}
+          local flag
+          sizes.left, sizes.top, sizes.width, sizes.height, flag = Arrange(widget, item)
+          local label = widget.Label
+          if kind and kind ~= 'skip' then
+            label = Labels[kind]
+            if not label then Log('unknown', kind) end
+          end
+          widget:Apply(sizes, label, flag, widget.Color)
+        end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
