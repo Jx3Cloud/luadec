@@ -743,9 +743,9 @@ impl Lift<'_> {
     } else {
       Registers::EMPTY
     };
-    let mut fallback_jump = None;
+    let mut next_instruction = start + 1;
     for pc in start + 1..end.min(start + 32) {
-      if fallback_jump == Some(pc) {
+      if pc < next_instruction {
         continue;
       }
       let (op, dest, count, other, _) = self.ins(pc)?;
@@ -801,6 +801,19 @@ impl Lift<'_> {
       if constructor_slots.contains(dest) && (op == 9 || op == 34 && count != 0 && other != 0) {
         continue;
       }
+      if roundtrip && op == 36 && constructor_slots != Registers::EMPTY {
+        let closure = self.graph.lift(pc).ok()?;
+        let field = self.graph.lift(closure.end).ok()?;
+        if matches!(field.operation, Operation::Store(Store::Field {
+          table, value: Operand::Register(value), ..
+        }) if constructor_slots.contains(table) && table < dest && value == dest)
+        {
+          // The closure and its capture descriptors produce a field value
+          // within the same constructor argument frame.
+          next_instruction = field.end;
+          continue;
+        }
+      }
       // A truthy argument can skip a single default load into its own slot.
       // The default and the value it replaces both leave the call base intact.
       if roundtrip
@@ -814,7 +827,7 @@ impl Lift<'_> {
         && matches!(self.ins(pc + 2),
           Some((1 | 4 | 5, fallback, ..) | (2, fallback, _, 0, _)) if fallback == dest)
       {
-        fallback_jump = Some(pc + 1);
+        next_instruction = pc + 2;
         continue;
       }
       if self

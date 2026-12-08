@@ -25621,6 +25621,26 @@ fn reconstructs_blocks_around_function_local_closes() -> Result<()> {
 }
 
 #[test]
+fn recovers_parallel_field_writes_before_a_call_with_a_callback_field() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Measure(widget, gap)
+        local result = {}
+        local x, y = widget:Origin()
+        local w, h = widget:Size()
+        local step = gap:Width()
+        result.width = w - step
+        result.left, result.height = x + 7, y + h
+        Present(result, {
+          style = Theme.Default,
+          onClose = function() return widget end,
+        })
+      end
+    "#,
+  )
+}
+
+#[test]
 fn retains_matching_unused_literals_after_nested_guards() -> Result<()> {
   check_executable_roundtrip(
     r#"
