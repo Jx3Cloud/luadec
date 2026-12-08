@@ -17,7 +17,7 @@ use crate::bytecode::{
 use crate::pass::{Analyze, Transform};
 use crate::registers::{range, slot, Registers};
 use crate::source::OptimizationLevel;
-use crate::structure::{IteratorRegion, LoopRegion};
+use crate::structure::{AnalyzeValueRegion, IteratorRegion, LoopRegion};
 pub(super) use arithmetic::AnalyzeArithmeticOperandBinding;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -90,11 +90,52 @@ impl Analyze<(&Lift<'_>, &[Stmt])> for AnalyzeStoredBinding {
       reserved: source,
       end: self.end,
     };
-    (frontier.analyze((lift, &[self.pc + 1])) == Some(source + 1)).then_some(source)
+    let next = self.pc + 1;
+    (frontier
+      .analyze((lift, &[next]))
+      .or_else(|| self.stored_choice_base(lift, next))
+      == Some(source + 1))
+    .then_some(source)
   }
 }
 
 impl AnalyzeStoredBinding {
+  fn stored_choice_base(&self, lift: &Lift<'_>, start: usize) -> Option<usize> {
+    let copy = lift.test_set_for_lift(start)?.copy;
+    let base = copy.destination;
+    if copy.source >= base {
+      return None;
+    }
+    let choice =
+      AnalyzeValueRegion::new(&lift.graph, lift.blocks.as_ref()).analyze(start..self.end)?;
+    let fallback = lift.graph.lift(choice.fallback.start).ok()?;
+    // The fallback prepares its receiver in the result slot before the
+    // field read. That slot must be free when the choice begins.
+    if choice.result != base
+      || !matches!(fallback.operation, Operation::Load {
+        destination, value: RegisterValue::Upvalue(_) | RegisterValue::Global(_),
+      } if destination == base)
+      || !matches!(lift.graph.lift(fallback.end).ok()?.operation, Operation::Load {
+        destination, value: RegisterValue::Field { table, .. },
+      } if destination == base && table == base)
+    {
+      return None;
+    }
+    let store = lift.graph.lift(choice.continuation).ok()?;
+    let consumed = match store.operation {
+      Operation::Store(Store::Upvalue { source, .. } | Store::Global { source, .. }) => {
+        source == base
+      }
+      Operation::Store(Store::Field {
+        table,
+        key,
+        value: Operand::Register(source),
+      }) => source == base && table < base && (key.encoded() < base || key.constant().is_some()),
+      _ => false,
+    };
+    (consumed && !lift.has_external_entry(start, store.end)).then_some(base)
+  }
+
   pub(super) fn retains_receiver(&self, lift: &Lift<'_>, prefix: &[Stmt], receiver: usize) -> bool {
     if lift.optimization != OptimizationLevel::Roundtrip
       || self.pc + 1 >= self.end

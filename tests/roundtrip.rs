@@ -27211,6 +27211,22 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn keeps_a_stored_call_result_below_a_short_circuit_store() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Reader(settings, first, second)
+        return function(item, override)
+          local result = item:Read()
+          first = result
+          second = override or settings.default
+          Notify()
+        end, function() return first, second end
+      end
+    "#,
+  )
+}
+
+#[test]
 fn scopes_a_capture_after_reusing_temporary_slots_in_branch_arms() -> Result<()> {
   check_executable_roundtrip(
     r#"
