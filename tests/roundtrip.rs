@@ -27213,6 +27213,24 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn keeps_an_unused_table_before_captured_nil_locals() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Prepare(first, second)
+        local results = {}
+        local scratch = {}
+        local item, alternate
+        local enabled = true
+        Announce(function() return enabled end)
+        Announce(function() return item, alternate end)
+        Update(results, first, second)
+        return results
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_a_guard_local_below_the_next_arithmetic_comparison() -> Result<()> {
   check_executable_roundtrip(
     r#"

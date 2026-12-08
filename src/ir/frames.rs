@@ -257,6 +257,23 @@ impl Analyze<(&Lift<'_>, BlockInstruction<'_>, usize)> for AnalyzeDeadInitialize
     if base == Some(slot + 1) {
       return true;
     }
+    if matches!(
+      initializer.operation,
+      Operation::NewTable {
+        record_capacity: 0,
+        ..
+      }
+    ) {
+      // An unused table can reserve the slot below a group of nil locals.
+      // A later read of a cleared slot establishes the group's lifetime.
+      if let Ok(clear) = lift.graph.lift(next) {
+        if matches!(clear.operation, Operation::Clear { first, last }
+          if first == slot + 1 && lift.live_at(clear.end) & range(first, last + 1) != Registers::EMPTY)
+        {
+          return !lift.has_external_entry(initializer.pc, clear.end);
+        }
+      }
+    }
     // An unread flag update can leave several existing locals below
     // the next frame, or reach an adjacent nil declaration at the join.
     matches!(initializer.operation, Operation::Load { value: RegisterValue::Boolean(_), .. })
