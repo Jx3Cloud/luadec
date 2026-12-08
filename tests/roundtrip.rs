@@ -25995,6 +25995,23 @@ fn ends_a_literal_scope_before_a_wide_field_closure_store() -> Result<()> {
 }
 
 #[test]
+fn reserves_a_nil_local_below_a_run_of_scalar_global_stores() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Boot()
+        Prepare('start')
+        local state
+        Active = nil
+        Pending = nil
+        Ready = false
+        Mode = 'default'
+        Options = { enabled = true, limit = 1 }
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

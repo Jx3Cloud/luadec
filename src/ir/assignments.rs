@@ -483,12 +483,34 @@ impl Lift<'_> {
   }
   pub(super) fn nil_store_reuses_top_slot(&self, pc: usize, end: usize, last: usize) -> bool {
     let following = pc + 2;
-    (following < end)
-      && matches!(self.ins(pc + 1), Some((7 | 8, source, ..)) if source == last)
-      && self.assignment_reuse_base(following, end, false) == Some(last)
-      && !self.captured_at(pc).contains(last)
-      && !self.live_at(following).contains(last)
-      && !self.has_external_entry(pc, following + 1)
+    if following >= end
+      || !matches!(self.ins(pc + 1), Some((7 | 8, source, ..)) if source == last)
+      || self.captured_at(pc).contains(last)
+      || self.live_at(following).contains(last)
+      || self.has_external_entry(pc, following + 1)
+    {
+      return false;
+    }
+    if self.assignment_reuse_base(following, end, false) == Some(last) {
+      return true;
+    }
+    // Consecutive scalar stores can keep using the same scratch slot
+    // before an independent expression starts there.
+    let mut next = following;
+    while next + 1 < end && next < following + 64 {
+      let Some((op, slot, rhs, skip, _)) = self.ins(next) else {
+        break;
+      };
+      let scalar = slot == last && (op == 1 || op == 2 && skip == 0 || op == 3 && rhs == last);
+      if !scalar || !matches!(self.ins(next + 1), Some((7 | 8, source, ..)) if source == last) {
+        break;
+      }
+      next += 2;
+    }
+    next > following
+      && next < end
+      && self.assignment_reuse_base(next, end, false) == Some(last)
+      && !self.has_external_entry(pc, next + 1)
   }
   fn terminal_assignment_base(&self, pc: usize, next: usize, end: usize) -> Option<usize> {
     let base = match self.ins(pc)? {
