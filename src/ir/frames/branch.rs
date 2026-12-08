@@ -21,15 +21,49 @@ impl Analyze<(&Lift<'_>, BlockInstruction<'_>, Range<usize>)> for AnalyzeNilBran
     (lift, first, slots): (&Lift<'_>, BlockInstruction<'_>, Range<usize>),
   ) -> Self::Facts {
     let base = slots.end;
+    let end = self.end.min(first.pc + MAX_FRAME_WORDS);
+    if matches!(first.operation, Operation::TestSet(_)) {
+      let successors = guard_after_field_choices(lift, first.pc, end, slots.clone())?;
+      return branch_assignment_end(lift, successors, slots, end);
+    }
     if !matches!(first.operation, Operation::Load { destination, .. }
       | Operation::Method { destination, .. } if destination == base)
     {
       return None;
     }
-    let end = self.end.min(first.pc + MAX_FRAME_WORDS);
     let successors = operand_frame_guard(lift, first.pc..end, slots.clone())?;
     branch_assignment_end(lift, successors, slots, end)
   }
+}
+
+fn guard_after_field_choices(
+  lift: &Lift<'_>,
+  mut at: usize,
+  end: usize,
+  slots: Range<usize>,
+) -> Option<[usize; 2]> {
+  let mut result = slots.end;
+  // The first alternatives fill consecutive slots above the nil group.
+  // They borrow an older receiver for both the test and the fallback.
+  while let Some(test) = lift.test_set_for_lift(at) {
+    if test.copy.destination != result
+      || test.copy.source >= slots.start
+      || test.jump_on_truthy() != Some(false)
+      || lift.plain_jump_target(at + 1) != Some(at + 3)
+      || !matches!(lift.ins(at + 2), Some((6, into, receiver, key, _))
+        if into == result && receiver == test.copy.source && (key < slots.start || key >= 256))
+      || at + 3 >= end
+    {
+      return None;
+    }
+    at += 3;
+    result += 1;
+  }
+  let test = lift.graph.lift(at).ok()?;
+  let (taken, skipped) = test.exit.branch()?;
+  (matches!(test.operation, Operation::Test(_))
+    && lift.graph.at(at)?.flow.reads & !Registers::below(slots.start) == Registers::EMPTY)
+    .then_some([taken, skipped])
 }
 
 fn operand_frame_guard(

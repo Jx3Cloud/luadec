@@ -26444,6 +26444,86 @@ fn keeps_guard_operands_private_and_reserves_nil_before_a_method_loop() -> Resul
 }
 
 #[test]
+fn preserves_operand_slots_after_a_clamp_and_parallel_arithmetic() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Clamp(item, query)
+        local limit = 0
+        local previous = query.Find(item.Name)
+        if previous ~= item.Size then limit = 1 end
+        local actual = Read(item.Name, item.Size)
+        return actual, limit
+      end
+
+      function Normalize(fields, enabled)
+        local preferred
+        if enabled then
+          fields.Left, fields.Right = fields.Left / Scale.Value, fields.Right / Scale.Value
+          preferred = fields.Left
+        else
+          fields.Left, fields.Right = fields.Left + Offset.Value, fields.Right + Offset.Value
+          preferred = fields.Right
+        end
+        return preferred
+      end
+    "#,
+  )
+}
+
+#[test]
+fn keeps_nil_groups_before_lower_updates_and_field_choices() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Switch(entry, default)
+        local field = One()
+        local current = Get()
+        local first, second
+        field = current.Tag
+        if entry then
+          first = entry.Value
+          second = Handle(entry)
+        else
+          first = current.Value
+          second = current.Special or 'normal'
+        end
+        Publish(first, second)
+        return field
+      end
+
+      function Prepare(state, options)
+        local seed = Seed()
+        local first, second, third, fourth
+        local left = options and options.Left
+        local right = options and options.Right
+        if state then
+          first = Get(state.X, state.Y)
+          second = first.Name or 'other'
+          third = state.Depth
+          fourth = Finish(first)
+        end
+        Render(seed, left, right, first, second, third, fourth)
+      end
+
+      function SwitchOptional(entry)
+        local field = One()
+        local current = Get()
+        local first, second
+        field = current.Tag
+        if entry then
+          first = entry.Value
+          second = Handle(entry)
+        else
+          second = current and current.Special or 'normal'
+          first = current and current.Value or 'empty'
+        end
+        Publish(first, second)
+        return field
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

@@ -675,11 +675,44 @@ impl Lift<'_> {
       .analyze((self, &[next]))
         == Some(last + 1);
     reserves_frame
+      || base < last && self.nil_group_before_field_update(next, end, base, last)
       || (AnalyzeNilStatementFrame { end }).analyze((self, pc, base..last + 1))
       || base < last
         && (self.call_reassigns_nil_group(pc, end, base, last)
           || self.field_store_reuses_slot_above_nil_group(pc, end, base, last))
       || self.closures_reserve_nil_group(pc, end, base, last)
+  }
+
+  fn nil_group_before_field_update(
+    &self,
+    update: usize,
+    end: usize,
+    base: usize,
+    last: usize,
+  ) -> bool {
+    let direct_field = |at| {
+      matches!(self.ins(at), Some((6, into, table, key, _))
+        if into == base && table < base && (key < base || key >= 256))
+    };
+    // A lower local can be updated while the nil group is already open.
+    // The guard's arms initialize those slots directly or from a fallback.
+    matches!(self.ins(update), Some((6, into, table, key, _))
+      if into < base && table < base && (key < base || key >= 256))
+      && matches!(self.ins(update + 1), Some((26, tested, ..)) if tested < base)
+      && direct_field(update + 3)
+      && self.plain_jump_target(update + 2).is_some_and(|other| {
+        other < end
+          && other > update + 3
+          && (direct_field(other)
+            || (matches!(self.ins(other), Some((26, tested, _, 0, _)) if tested < base)
+              && matches!(self.ins(other + 2), Some((6, into, table, key, _))
+                if into == last + 1 && table < base && (key < base || key >= 256))
+              && self.test_set_for_lift(other + 3).is_some_and(|test| {
+                test.copy.destination == last
+                  && test.copy.source == last + 1
+                  && test.jump_on_truthy() == Some(true)
+              })))
+      })
   }
 
   pub(super) fn lift_local_close(

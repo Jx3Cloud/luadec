@@ -562,6 +562,19 @@ impl Lift<'_> {
       (22, ..) if self.target(next)? >= end => Some(base),
       (23..=25, _, left, right, _) if existing(left) && existing(right) => Some(base),
       (26, tested, ..) if tested < base => Some(base),
+      // A final field read can assign to an older local after two
+      // staged arithmetic results are stored in reverse order.
+      (6, dst, receiver, key, _)
+        if dst < base
+          && receiver < base
+          && existing(key)
+          && next + 1 == end
+          && pc >= 2
+          && matches!(self.ins(pc - 1), Some((9, _, _, high, _)) if high == base + 1)
+          && matches!(self.ins(pc - 2), Some((12..=17, into, ..)) if into == base + 1) =>
+      {
+        Some(base)
+      }
       (31 | 33 | 35, ..) => Some(base),
       (1 | 3, dst, ..) if dst == base => Some(base),
       _ => None,
