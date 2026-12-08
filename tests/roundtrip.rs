@@ -30479,3 +30479,26 @@ fn reuses_operand_slots_after_terminal_branch_captures() -> Result<()> {
   "#;
   check_executable_roundtrip(sample)
 }
+
+#[test]
+fn keeps_adjacent_closures_with_their_captured_fields() -> Result<()> {
+  let sample = r#"
+    function Connect(flag, panel)
+      if flag then
+        local root = panel:Open('settings')
+        local model = root.Info.State
+        local active = model.Enabled
+        local title = model.Title
+        local count = model.Count
+        local caption = model.Caption
+        local first = function() Publish(model, count) end
+        local second = function() Publish(model, title, caption, count) end
+        local third = function() Publish(active, count, caption) end
+        Registry({ First = first, Second = second, Third = third, Update = function() first() end })
+        Send(function() second() end, function() third() end)
+      end
+      Finalize(flag)
+    end
+  "#;
+  check_executable_roundtrip(sample)
+}

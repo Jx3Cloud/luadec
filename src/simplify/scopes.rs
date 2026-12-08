@@ -736,6 +736,40 @@ fn prepare_adjacent_locals(
   })
 }
 
+fn prepare_adjacent_closures(
+  prefix: &[Stmt],
+  first: usize,
+  captured_end: usize,
+  closes: Live,
+  outside: Live,
+) -> Option<PreparedDeclarations> {
+  let mut setup = Vec::new();
+  for (slot, initializer) in (first..).zip(prefix) {
+    let Stmt::Set(targets, values) = initializer else {
+      break;
+    };
+    if !matches!((targets.as_slice(), values.as_slice()), ([Reg(destination)], [Closure { base, .. }])
+      if *destination == slot && *base == slot)
+      || !closes.contains(slot)
+      || outside.contains(slot)
+      || new_captures(initializer) & !Live::below(slot) != Live::EMPTY
+    {
+      break;
+    }
+    setup.push(Stmt::Set(targets.clone(), values.clone()));
+  }
+  let end = setup.len();
+  let next = first + end;
+  // Later users may mention just one of the closures. Keep the whole
+  // declaration run if the remaining slots belong to the same close.
+  (next > captured_end).then(|| PreparedDeclarations {
+    start: 0,
+    end,
+    bindings: (first..next).map(bit).collect(),
+    setup,
+  })
+}
+
 fn prepare_close_declarations(
   prefix: &[Stmt],
   base: usize,
@@ -786,7 +820,10 @@ fn prepare_close_declarations(
             if *dst >= captured_end
               && slots.contains(*dst)
               && (matches!(value, K(_) | Bool(_) | Nil)
-                || matches!(value, Closure { base, .. } if base == dst)) =>
+                || matches!(value, Closure { base, .. } if base == dst)
+                || matches!(value, Field(receiver, key)
+                  if matches!(receiver.as_ref(), Reg(slot) | RetainedLocal(slot) if slot < dst)
+                    && matches!(key.as_ref(), K(index) if *index < 256))) =>
           {
             *dst + 1
           }
@@ -810,9 +847,24 @@ fn prepare_close_declarations(
       };
       // One closure can first capture several locals with the same close,
       // even when earlier effects separate their declarations.
-      let (limit, mut group) = (next_slot + 1..=end)
-        .rev()
-        .find_map(|limit| prepare(limit).map(|group| (limit, group)))?;
+      let closures = (settings.optimization == OptimizationLevel::Roundtrip)
+        .then(|| {
+          prepare_adjacent_closures(
+            &prefix[previous..index],
+            next_slot,
+            captured_end,
+            slots,
+            outside,
+          )
+        })
+        .flatten();
+      let (limit, mut group) = if let Some(group) = closures {
+        (next_slot + group.bindings.len(), group)
+      } else {
+        (next_slot + 1..=end)
+          .rev()
+          .find_map(|limit| prepare(limit).map(|group| (limit, group)))?
+      };
       next_slot = limit;
       group.start += previous;
       group.end += previous;

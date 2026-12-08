@@ -404,7 +404,6 @@
     "prototypes": ["main.2"],
     "counts": {"signature":0,"instructions":1,"constants":0,"child_count":0},
     "samples": [
-      "avante.nvim/lua/avante/utils/curl.lua",
       "blink.cmp/lua/blink/cmp/sources/snippets/default/scan.lua",
       "fidget.nvim/lua/fidget/notification/window.lua",
       "grug-far.nvim/lua/grug-far/engine/ripgrep/replace.lua",
