@@ -27213,6 +27213,33 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn preserves_the_last_copy_of_a_fully_staged_assignment() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Pack(a, b, c, d, e, f, g, h)
+        if Kind(a) == 'scalar' then return Emit(a) end
+        if Kind(a) == 'shift' then
+          local p, q, r, s, t, u = nil, a, b, c, d, e
+          f = u
+          e = t
+          d = s
+          c = r
+          b = q
+          a = p
+        end
+        local row = {a = a, b = b, c = c, d = d, e = e, f = f, g = g, h = h}
+        return Emit(row)
+      end
+
+      function DirectPair(a, b, c)
+        b, c = a, b
+        return b, c
+      end
+    "#,
+  )
+}
+
+#[test]
 fn keeps_an_explicit_return_at_the_join_of_returning_arms() -> Result<()> {
   check_executable_roundtrip(
     r#"

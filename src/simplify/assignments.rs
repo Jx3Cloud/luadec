@@ -32,7 +32,7 @@ impl Plan<(&[Stmt], &[(Stmt, Live)])> for PlanStagedAssignment<'_, '_> {
       settings,
     } = *self;
     let assignment = staged_indexed_assignment(prefix, suffix, live, settings)
-      .or_else(|| staged_assignment(prefix, live))
+      .or_else(|| staged_assignment(prefix, live, settings.optimization))
       .or_else(|| staged_nonlocal_assignment(prefix, live));
     if let Some((start, statement)) = assignment {
       return Some(RecoveredAssignment {
@@ -144,7 +144,11 @@ pub(super) fn is_staged_result(body: &[Stmt], result: usize, roundtrip: bool) ->
 // Lua evaluates parallel assignment values from left to right and copies
 // them to their destinations from right to left. Recover that assignment
 // once each temporary is independent of the other values and dead afterward.
-fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
+fn staged_assignment(
+  body: &[Stmt],
+  live: Live,
+  optimization: OptimizationLevel,
+) -> Option<(usize, Stmt)> {
   fn assignment(stmt: &Stmt) -> Option<(usize, &Expr, &Expr)> {
     let (target @ (Reg(dst) | RetainedLocal(dst)), value) = single_store(stmt)? else {
       return None;
@@ -200,6 +204,33 @@ fn staged_assignment(body: &[Stmt], live: Live) -> Option<(usize, Stmt)> {
   let start = before_copies.len().checked_sub(copied)?;
   if copied > 1 {
     if let Some(values) = staged_values(&before_copies[start..]) {
+      if optimization == OptimizationLevel::Roundtrip
+        && matches!(values.last(), Some(Reg(_) | RetainedLocal(_)))
+        && values
+          .iter()
+          .all(|value| matches!(value, Reg(_) | RetainedLocal(_) | Nil))
+      {
+        // A parallel assignment would write the final local directly.
+        // Staging the copies in a local scope preserves the original moves.
+        let registers = *base..*base + copied;
+        let mut statements = vec![Stmt::Set(registers.clone().map(Reg).collect(), values)];
+        statements.extend(
+          targets
+            .into_iter()
+            .zip(registers)
+            .rev()
+            .map(|(target, source)| {
+              let (Reg(slot) | RetainedLocal(slot)) = target else {
+                unreachable!()
+              };
+              Stmt::Set(vec![RetainedLocal(slot)], vec![Reg(source)])
+            }),
+        );
+        return Some((
+          start,
+          Stmt::Locals(temps, statements, LocalScopeEnd::BeforeReuse),
+        ));
+      }
       return Some((start, Stmt::Set(targets, values)));
     }
   }
