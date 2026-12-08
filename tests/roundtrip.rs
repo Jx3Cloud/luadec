@@ -26012,6 +26012,34 @@ fn reserves_a_nil_local_below_a_run_of_scalar_global_stores() -> Result<()> {
 }
 
 #[test]
+fn retains_a_call_result_copy_before_later_terms_of_a_guard() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Update(item, delta, expected)
+        local view = GetView(item)
+        if view.Source and view.Source == item and view.Delta == delta then
+          local changed, clean, same, ready
+          changed = false
+          if view.Type and view.Type == expected then changed = true end
+          clean = true
+          if delta then
+            for index = 1, #delta do
+              if delta[index] ~= view[index] then clean = false end
+            end
+          else
+            clean = false
+          end
+          same = view.State == expected
+          ready = IsEqual(view.Content, delta)
+          if changed and clean and same and ready then return end
+        end
+        Record(view)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"

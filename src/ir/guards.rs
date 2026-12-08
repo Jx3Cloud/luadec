@@ -23,7 +23,29 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeTestedAssignment {
   fn analyze(&self, (lift, test): (&Lift<'_>, usize)) -> Self::Facts {
     let tested = lift.graph.at(test)?.flow.reads;
     let mut inputs = tested;
-    for pc in (test.saturating_sub(MAX_GUARD_SETUP)..test).rev() {
+    let mut setup_end = test;
+    if let (Some(join), Some(first_tested)) =
+      (lift.plain_jump_target(test + 1), tested.iter().next())
+    {
+      // The later term can read an assignment made before a chain of
+      // direct tests on lower locals. Those tests share its skip target.
+      for _ in 0..8 {
+        let Some(earlier) = setup_end.checked_sub(2) else {
+          break;
+        };
+        let Some(step) = lift.graph.at(earlier) else {
+          break;
+        };
+        if !matches!(lift.ins(earlier), Some((23..=26, ..)))
+          || step.flow.reads & !Registers::below(first_tested) != Registers::EMPTY
+          || lift.plain_jump_target(earlier + 1) != Some(join)
+        {
+          break;
+        }
+        setup_end = earlier;
+      }
+    }
+    for pc in (setup_end.saturating_sub(MAX_GUARD_SETUP)..setup_end).rev() {
       let instruction = lift.graph.lift(pc).ok()?;
       let Operation::Load { destination, value } = instruction.operation else {
         break;
