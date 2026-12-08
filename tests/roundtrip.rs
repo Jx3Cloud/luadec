@@ -21368,6 +21368,51 @@ fn folds_a_flat_arithmetic_chain_without_reordering_calls() -> Result<()> {
 }
 
 #[test]
+fn folds_long_concatenations_into_call_arguments() -> Result<()> {
+  for count in [25, 42] {
+    let message = (1..=count)
+      .map(|index| format!("Words.part{index}"))
+      .collect::<Vec<_>>()
+      .join(" .. ', ' .. ");
+    let tail = (1..=count)
+      .map(|index| index.to_string())
+      .collect::<Vec<_>>()
+      .join(", ");
+    let sample = format!(
+      "function Emit(sink, channel, tag)\n  sink.send(channel.current, tag, {message}, {tail})\nend"
+    );
+    let exercise = format!(
+      r#"
+        local trace, parts = {{}}, {{}}
+        for i = 1, {count} do parts[i] = tostring(i) end
+        Words = setmetatable({{}}, {{__index = function(_, key)
+          local i = tonumber(key:sub(5))
+          trace[#trace + 1] = key
+          return parts[i]
+        end}})
+        local channel = setmetatable({{}}, {{__index = function(_, key)
+          trace[#trace + 1] = key
+          return "test"
+        end}})
+        local sink = setmetatable({{}}, {{__index = function(_, key)
+          trace[#trace + 1] = key
+          return function(name, tag, message, ...)
+            assert(name == "test" and tag == "info" and message == table.concat(parts, ', '))
+            assert(select('#', ...) == {count})
+            for i = 1, {count} do assert(select(i, ...) == i) end
+          end
+        end}})
+        Emit(sink, channel, "info")
+        return table.concat(trace, ',')
+      "#
+    );
+    check_executable_roundtrip(&sample)?;
+    check(&sample, &exercise, &[])?;
+  }
+  Ok(())
+}
+
+#[test]
 fn arithmetic_updates_keep_the_original_local_declarations() -> Result<()> {
   let sample = r#"
     function Place(view, area)

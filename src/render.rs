@@ -2085,12 +2085,14 @@ pub(super) const MAX_EXPRESSION_HEIGHT: usize = 256;
 pub(super) fn fits_expression(value: &Expr) -> bool {
   // Lua's subexpr parses a left-associative chain in a loop. Charge only
   // for recursive operands and parentheses, while separately bounding
-  // the recursive walks over the IR itself.
-  fn fits(value: &Expr, nesting: usize, height: usize) -> bool {
-    if nesting > 32 || height == MAX_EXPRESSION_HEIGHT {
+  // the recursive walks over the IR itself. A flat concatenation is
+  // right-associative. Allow the chain more levels while leaving room
+  // for its enclosing statements under Lua 5.1's 200-level limit.
+  fn fits(value: &Expr, nesting: usize, height: usize, concat_levels: usize) -> bool {
+    if nesting > 32 || nesting + concat_levels > 96 || height == MAX_EXPRESSION_HEIGHT {
       return false;
     }
-    let child = |value: &Expr, extra| fits(value, nesting + extra, height + 1);
+    let child = |value: &Expr, extra| fits(value, nesting + extra, height + 1, concat_levels);
     let grouped = |value: &Expr, (level, same)| {
       // A negative numeric constant can render as a unary expression.
       let prec = if matches!(value, Expr::K(_)) {
@@ -2103,7 +2105,17 @@ pub(super) fn fits_expression(value: &Expr) -> bool {
     match value {
       Expr::Binary(op, left, right, _) => {
         let (l, r) = binary_operands(op, precedence(value));
-        child(left, grouped(left, l)) && child(right, 1 + grouped(right, r))
+        child(left, grouped(left, l))
+          && if *op == ".." {
+            fits(
+              right,
+              nesting + grouped(right, r),
+              height + 1,
+              concat_levels + 1,
+            )
+          } else {
+            child(right, 1 + grouped(right, r))
+          }
       }
       Expr::Unary(_, value) => child(value, 1 + grouped(value, (7, false))),
       Expr::Field(receiver, key) => {
@@ -2127,7 +2139,7 @@ pub(super) fn fits_expression(value: &Expr) -> bool {
       _ => true,
     }
   }
-  fits(value, 1, 0)
+  fits(value, 1, 0, 0)
 }
 fn call_result_name(name: &str) -> Option<String> {
   // Keep the verb in prefixed predicate names such as UI_IsDrawerOpen.
