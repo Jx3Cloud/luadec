@@ -27213,6 +27213,31 @@ fn keeps_the_first_guard_local_when_the_next_test_loads_an_upvalue() -> Result<(
 }
 
 #[test]
+fn retains_a_literal_write_before_copying_an_earlier_assignment_value() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Format(text, suffix, needed)
+        local result = text
+        local status = 'pending'
+        if needed then
+          result, status = result .. suffix.value, 'done'
+        end
+        return result
+      end
+
+      function Fetch(widget, previous)
+        local result = previous
+        local ready = false
+        if widget.ready then
+          result, ready = widget:Fetch(previous), true
+        end
+        return result
+      end
+    "#,
+  )
+}
+
+#[test]
 fn preserves_the_last_copy_of_a_fully_staged_assignment() -> Result<()> {
   check_executable_roundtrip(
     r#"

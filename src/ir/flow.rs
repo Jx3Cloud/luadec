@@ -671,6 +671,20 @@ impl Lift<'_> {
       && !self.has_external_entry(call, pc + 1)
   }
 
+  pub(super) fn literal_before_result_copy(&self, pc: usize, end: usize, register: usize) -> bool {
+    let Some(producer) = pc.checked_sub(1) else {
+      return false;
+    };
+    // A parallel assignment can write its final value directly before
+    // copying an earlier result from its temporary into another local.
+    let base = register + 1;
+    pc + 1 < end
+      && matches!(self.ins(producer), Some((12..=21, target, ..) | (28, target, _, 2, _))
+        if target == base)
+      && matches!(self.ins(pc + 1), Some((0, dst, src, ..)) if src == base && dst < register)
+      && !self.has_external_entry(producer, pc + 2)
+  }
+
   pub(super) fn arithmetic_reassigns_below_literal(
     &self,
     pc: usize,
