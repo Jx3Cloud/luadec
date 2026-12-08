@@ -22,6 +22,9 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeTestedAssignment {
 
   fn analyze(&self, (lift, test): (&Lift<'_>, usize)) -> Self::Facts {
     let tested = lift.graph.at(test)?.flow.reads;
+    if let Some(field) = field_loaded_before_nil(lift, test, tested) {
+      return Some(field);
+    }
     let mut inputs = tested;
     let mut setup_end = test;
     if let (Some(join), Some(first_tested)) =
@@ -99,6 +102,27 @@ impl Analyze<(&Lift<'_>, usize)> for AnalyzeTestedAssignment {
     }
     None
   }
+}
+
+fn field_loaded_before_nil(lift: &Lift<'_>, test: usize, tested: Registers) -> Option<usize> {
+  let load = test.checked_sub(2)?;
+  let (6, field, receiver, key, _) = lift.ins(load)? else {
+    return None;
+  };
+  let (3, first, last, ..) = lift.ins(load + 1)? else {
+    return None;
+  };
+  // The clear opens a binding above the field. Keep the field local
+  // through the comparison so the two initializers stay in order.
+  (first == field + 1
+    && first == last
+    && receiver < field
+    && (key < field || key >= 256)
+    && tested.contains(field)
+    && tested & !Registers::below(first) == Registers::EMPTY
+    && lift.plain_jump_target(test + 1).is_some()
+    && !lift.has_external_entry(load, test + 1))
+  .then_some(field)
 }
 
 fn call_producing_guard_result(lift: &Lift<'_>, copy: usize, base: usize) -> Option<usize> {

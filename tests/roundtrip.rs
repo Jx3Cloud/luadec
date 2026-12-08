@@ -26234,6 +26234,29 @@ fn retains_arithmetic_locals_across_guarded_values_and_joins() -> Result<()> {
 }
 
 #[test]
+fn keeps_a_tested_field_local_below_a_nil_binding() -> Result<()> {
+  check_executable_roundtrip(
+    r#"
+      function Compare(record, kind)
+        local data, amount = Input(record)
+        if not data then return end
+        local threshold = record.Threshold
+        local status
+        if amount < threshold then
+          local callback = function() return kind end
+          local value = Prepare(data, amount)
+          status = {callback, value}
+        else
+          status = Fallback(data)
+        end
+        if not status then return end
+        Report(status)
+      end
+    "#,
+  )
+}
+
+#[test]
 fn recovers_consecutive_false_elseif_arms_that_jump_to_the_else_body() -> Result<()> {
   check_executable_roundtrip(
     r#"
