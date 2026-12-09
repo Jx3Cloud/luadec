@@ -1,27 +1,66 @@
 use crate::func::{Constant, Function};
-use crate::listing::quoted_text;
-use anyhow::{Context, Result};
-use clap::ValueEnum;
+use crate::listing::{matches_quoted_bytes, quoted_text};
+use anyhow::{ensure, Context, Result};
+use encoding_rs::{Encoding, GB18030, UTF_8};
 use std::borrow::Cow;
 use std::io::Write;
+use std::str::FromStr;
 
 /// The encoding used to interpret existing Lua string bytes for display.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StringEncoding {
   #[default]
   Auto,
-  #[value(name = "utf-8", alias = "utf8")]
   Utf8,
   Gb18030,
+  Named(&'static Encoding),
+}
+
+impl FromStr for StringEncoding {
+  type Err = anyhow::Error;
+
+  fn from_str(label: &str) -> Result<Self> {
+    if label.eq_ignore_ascii_case("auto") {
+      return Ok(Self::Auto);
+    }
+    let codec = lookup(label)?;
+    Ok(if codec == UTF_8 {
+      Self::Utf8
+    } else if codec == GB18030 {
+      Self::Gb18030
+    } else {
+      Self::Named(codec)
+    })
+  }
 }
 
 /// The encoding of the reconstructed Lua source file.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
-pub enum OutputEncoding {
-  #[default]
-  #[value(name = "utf-8", alias = "utf8")]
-  Utf8,
-  Gb18030,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutputEncoding(&'static Encoding);
+
+impl Default for OutputEncoding {
+  fn default() -> Self {
+    Self::Utf8
+  }
+}
+
+impl FromStr for OutputEncoding {
+  type Err = anyhow::Error;
+
+  fn from_str(label: &str) -> Result<Self> {
+    let codec = lookup(label)?;
+    ensure!(
+      codec.is_ascii_compatible(),
+      "{} cannot encode Lua source because it is not ASCII-compatible",
+      codec.name()
+    );
+    Ok(Self(codec))
+  }
+}
+
+fn lookup(label: &str) -> Result<&'static Encoding> {
+  Encoding::for_label_no_replacement(label.as_bytes())
+    .with_context(|| format!("unknown or unsupported encoding {label:?}"))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -31,24 +70,25 @@ pub struct EncodingOptions {
 }
 
 impl OutputEncoding {
-  fn decode(self, bytes: &[u8]) -> Option<Cow<'_, str>> {
-    match self {
-      Self::Utf8 => std::str::from_utf8(bytes).ok().map(Cow::Borrowed),
-      Self::Gb18030 => {
-        encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(bytes)
-      }
-    }
-    .filter(|s| readable_text(s))
-  }
+  #[allow(non_upper_case_globals)]
+  pub const Utf8: Self = Self(UTF_8);
+  #[allow(non_upper_case_globals)]
+  pub const Gb18030: Self = Self(GB18030);
 
   fn encode(self, text: &str) -> Option<Cow<'_, [u8]>> {
-    match self {
-      Self::Utf8 => Some(Cow::Borrowed(text.as_bytes())),
-      Self::Gb18030 => {
-        let (bytes, _, replaced) = encoding_rs::GB18030.encode(text);
-        (!replaced).then_some(bytes)
-      }
+    let (bytes, _, replaced) = self.0.encode(text);
+    (!replaced).then_some(bytes)
+  }
+
+  fn quote(self, text: &str, bytes: &[u8]) -> Option<String> {
+    if self == Self::Utf8 {
+      return (text.as_bytes() == bytes).then(|| quoted_text(text));
     }
+    let literal = quoted_text(text);
+    self
+      .encode(&literal)
+      .is_some_and(|encoded| matches_quoted_bytes(bytes, &encoded))
+      .then_some(literal)
   }
 
   pub(crate) fn write(self, out: &mut impl Write, text: &str) -> Result<()> {
@@ -57,13 +97,12 @@ impl OutputEncoding {
       .context("encode reconstructed Lua source")?;
     Ok(out.write_all(&bytes)?)
   }
+}
 
-  fn other(self) -> Self {
-    match self {
-      Self::Utf8 => Self::Gb18030,
-      Self::Gb18030 => Self::Utf8,
-    }
-  }
+fn decode<'a>(codec: &'static Encoding, bytes: &'a [u8]) -> Option<Cow<'a, str>> {
+  codec
+    .decode_without_bom_handling_and_without_replacement(bytes)
+    .filter(|s| readable_text(s))
 }
 
 fn readable_text(text: &str) -> bool {
@@ -78,13 +117,11 @@ pub fn legacy_path_alternative(path: &str) -> Option<Cow<'_, str>> {
   if path.is_ascii() {
     return None;
   }
-  OutputEncoding::Gb18030
-    .decode(path.as_bytes())
-    .filter(|legacy| legacy != path)
+  decode(GB18030, path.as_bytes()).filter(|legacy| legacy != path)
 }
 
 // Only unambiguous printable strings vote on the interpretation of ambiguous ones.
-fn infer(f: &Function) -> OutputEncoding {
+fn infer(f: &Function) -> (&'static Encoding, &'static Encoding) {
   fn count(f: &Function, utf8: &mut usize, gb18030: &mut usize) {
     for k in &f.constants {
       let Constant::String(raw) = k else { continue };
@@ -93,8 +130,8 @@ fn infer(f: &Function) -> OutputEncoding {
         continue;
       }
       match (
-        OutputEncoding::Utf8.decode(bytes).is_some(),
-        OutputEncoding::Gb18030.decode(bytes).is_some(),
+        decode(UTF_8, bytes).is_some(),
+        decode(GB18030, bytes).is_some(),
       ) {
         (true, false) => *utf8 += 1,
         (false, true) => *gb18030 += 1,
@@ -108,47 +145,47 @@ fn infer(f: &Function) -> OutputEncoding {
   let (mut utf8, mut gb18030) = (0, 0);
   count(f, &mut utf8, &mut gb18030);
   if gb18030 > utf8 {
-    OutputEncoding::Gb18030
+    (GB18030, UTF_8)
   } else {
-    OutputEncoding::Utf8
+    (UTF_8, GB18030)
   }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct LiteralEncoding {
-  preferred: OutputEncoding,
-  allow_fallback: bool,
+  preferred: &'static Encoding,
+  fallback: Option<&'static Encoding>,
   pub output: OutputEncoding,
 }
 
 impl LiteralEncoding {
   pub fn new(f: &Function, options: EncodingOptions) -> Self {
+    let (preferred, fallback) = match options.strings {
+      StringEncoding::Auto => {
+        let (preferred, fallback) = infer(f);
+        (preferred, Some(fallback))
+      }
+      StringEncoding::Utf8 => (UTF_8, None),
+      StringEncoding::Gb18030 => (GB18030, None),
+      StringEncoding::Named(codec) => (codec, None),
+    };
     Self {
-      preferred: match options.strings {
-        StringEncoding::Auto => infer(f),
-        StringEncoding::Utf8 => OutputEncoding::Utf8,
-        StringEncoding::Gb18030 => OutputEncoding::Gb18030,
-      },
-      allow_fallback: options.strings == StringEncoding::Auto,
+      preferred,
+      fallback,
       output: options.output,
     }
   }
 
   pub(super) fn string_literal(self, bytes: &[u8], escaped: String) -> String {
-    if bytes.is_ascii() {
+    if self.preferred.is_ascii_compatible() && bytes.is_ascii() {
       return escaped;
     }
-    let mut encoding = self.preferred;
-    let mut decoded = encoding.decode(bytes);
-    if decoded.is_none() && self.allow_fallback {
-      encoding = encoding.other();
-      decoded = encoding.decode(bytes);
-    }
-    let Some(text) = decoded else {
+    let text = decode(self.preferred, bytes).or_else(|| decode(self.fallback?, bytes));
+    let Some(text) = text else {
       return escaped;
     };
-    if encoding == self.output && (encoding == OutputEncoding::Utf8 || safe_gb18030(bytes, &text)) {
-      return quoted_text(&text);
+    if let Some(literal) = self.output.quote(&text, bytes) {
+      return literal;
     }
     let hint = text
       .replace('\t', r"\t")
@@ -158,7 +195,7 @@ impl LiteralEncoding {
       return escaped;
     };
     let mut sep = "=".to_owned();
-    // Scan the emitted bytes because a GB18030 trail byte can be ']'.
+    // Scan the emitted bytes because a multibyte encoding can use ']' as a trail byte.
     // A partial delimiter at the end can also borrow the next ']'.
     loop {
       let end = format!("]{sep}]");
@@ -171,14 +208,4 @@ impl LiteralEncoding {
     }
     format!("{escaped} --[{sep}[{hint}]{sep}] ")
   }
-}
-
-fn safe_gb18030(bytes: &[u8], text: &str) -> bool {
-  // Lua can escape a standalone backslash, but it also sees a trail byte
-  // of 0x5c as a backslash. Quote that sequence using decimal byte escapes.
-  let backslashes = |s: &[u8]| s.iter().filter(|&&byte| byte == b'\\').count();
-  backslashes(bytes) == backslashes(text.as_bytes())
-    && OutputEncoding::Gb18030
-      .encode(text)
-      .is_some_and(|encoded| encoded == bytes)
 }

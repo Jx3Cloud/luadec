@@ -16,12 +16,12 @@ Generated local names get an underscore prefix where the renderer can verify tha
 
 Each reconstructed chunk starts with a Lua comment that records the original binary layout, the optimization level and the verification compiler. The compiler checks the emitted source and the comment reports executable bytecode equality and both indexed and resolved IR equality. Differences name the first affected prototype. Source verification uses bundled Lua 5.1.5 by default. Pass `--source --luac PROGRAM` to choose another compiler, or add `--solve` to try alternate layouts before reporting the emitted result.
 
-Use `--string-encoding auto|utf-8|gb18030` to choose how to interpret the string bytes stored in the chunk. The default, `auto`, uses unambiguous strings in the chunk to decide how to display strings that are valid in both encodings. Choose an explicit encoding when you know what the original code used.
+Use `--string-encoding ENCODING` to choose how to interpret the string bytes stored in the chunk. The default, `auto`, uses unambiguous strings in the chunk to decide how to display strings that are valid in both UTF-8 and GB18030. Explicit names and aliases come from `encoding_rs`, including `big5`, `shift_jis`, and `windows-1252`. The alias `iso-8859-1` selects Windows-1252. [Encoding names and aliases](https://encoding.spec.whatwg.org/#names-and-labels)
 
-Use `--output-encoding utf-8|gb18030` to choose the reconstructed file's encoding. The default is UTF-8. The renderer writes readable text directly in a literal when doing so preserves its bytes. Otherwise it uses byte escapes and includes a readable comment when possible. Both options work with `--source` and `--roundtrip`, including `--solve`.
+Use `--output-encoding ENCODING` to choose the reconstructed file's encoding. It accepts ASCII-compatible `encoding_rs` codecs and defaults to UTF-8. UTF-16 and ISO-2022-JP are available for interpreting strings. The renderer writes readable text directly in a literal when Lua 5.1 reads it back as the original bytes. Otherwise it uses byte escapes and includes a readable comment when possible. Both options work with `--source` and `--roundtrip`, including `--solve`.
 
 ```sh
-cargo run -- --source --string-encoding gb18030 --output-encoding utf-8 script.luac > recovered.lua
+cargo run -- --source --string-encoding shift_jis --output-encoding shift_jis script.luac > recovered.lua
 ```
 
 To reconstruct a directory of scripts, run the same tool on the local files.

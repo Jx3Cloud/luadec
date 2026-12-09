@@ -52,6 +52,15 @@ pub(crate) fn quoted_text(text: &str) -> String {
   quote_chars(text.chars(), true)
 }
 
+pub(crate) fn matches_quoted_bytes(bytes: &[u8], literal: &[u8]) -> bool {
+  // Quote the original byte sequence as Lua sees it, leaving high bytes raw.
+  // Each input byte maps to its own char so it can be recovered after quoting.
+  quote_chars(bytes.iter().copied().map(char::from), true)
+    .chars()
+    .map(|c| c as u8)
+    .eq(literal.iter().copied())
+}
+
 fn quote_chars(chars: impl Iterator<Item = char>, unicode: bool) -> String {
   let mut out = String::from("\"");
   for c in chars {

@@ -120,6 +120,83 @@ fn source_encoding_options_preserve_literal_bytes() -> Result<()> {
 }
 
 #[test]
+fn named_codecs_preserve_string_bytes_and_lua_syntax() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let path = dir.path().join("script.luac");
+  let lua = Lua::new();
+  let run = |sample: &str, strings: &str, output: &str| -> Result<Output> {
+    fs::write(&path, lua.load(sample).into_function()?.dump(true))?;
+    Ok(
+      Command::new(env!("CARGO_BIN_EXE_luadec"))
+        .args([
+          "--source",
+          "--string-encoding",
+          strings,
+          "--output-encoding",
+          output,
+        ])
+        .arg(&path)
+        .output()?,
+    )
+  };
+  for (encoding, codec, sample, recovered) in [
+    (
+      "BiG5",
+      encoding_rs::BIG5,
+      r#"return "\164\164\164\229""#,
+      r#""中文""#,
+    ),
+    (
+      "sjis",
+      encoding_rs::SHIFT_JIS,
+      r#"return "\149\092", "\147\250""#,
+      r#""\149\\" --[=[表]=] , "日""#,
+    ),
+    (
+      "iso-8859-1",
+      encoding_rs::WINDOWS_1252,
+      r#"return "\128""#,
+      r#""€""#,
+    ),
+  ] {
+    let result = run(sample, encoding, encoding)?;
+    assert!(
+      result.status.success(),
+      "{}",
+      String::from_utf8_lossy(&result.stderr)
+    );
+    let source = codec
+      .decode_without_bom_handling_and_without_replacement(&result.stdout)
+      .expect("source should decode in the selected codec");
+    assert!(source.contains(recovered), "{encoding}\n{source}");
+    let expected = Chunk::decode(&fs::read(&path)?)?;
+    let compiled = Chunk::decode(&lua.load(&result.stdout).into_function()?.dump(true))?;
+    assert!(
+      compiled.main.constants == expected.main.constants,
+      "{encoding}"
+    );
+    assert_eq!(compiled.main.code, expected.main.code, "{encoding}");
+  }
+
+  let wide = run(r#"return "AB""#, "utf-16le", "utf-8")?;
+  assert!(
+    wide.status.success(),
+    "{}",
+    String::from_utf8_lossy(&wide.stderr)
+  );
+  let source = String::from_utf8(wide.stdout)?;
+  assert!(source.contains(r#""AB" --[=[䉁]=]"#), "{source}");
+  assert_eq!(lua.load(&source).eval::<mlua::String>()?.as_bytes(), b"AB");
+
+  for codec in ["utf-16le", "iso-2022-jp"] {
+    let invalid = run("return", "utf-8", codec)?;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("ASCII-compatible"));
+  }
+  Ok(())
+}
+
+#[test]
 fn readability_optimization_removes_dead_initializers_and_preserves_bindings() -> Result<()> {
   let dir = tempfile::tempdir()?;
   let input = dir.path().join("input");

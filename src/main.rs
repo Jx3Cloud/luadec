@@ -50,11 +50,21 @@ struct Args {
   /// Source optimization level. 0 favors roundtrips. 3 also folds return branches and removes unused scalar initializers.
   #[arg(short = 'O', long, value_parser = ["0", "3"], requires = "reconstruction")]
   opt_level: Option<String>,
-  /// Assume existing Lua string bytes use this encoding.
-  #[arg(long, value_enum, default_value = "auto", requires = "reconstruction")]
+  /// Assume an encoding_rs codec for string bytes, or use auto for UTF-8 and GB18030 detection.
+  #[arg(
+    long,
+    value_name = "ENCODING",
+    default_value = "auto",
+    requires = "reconstruction"
+  )]
   string_encoding: StringEncoding,
-  /// Write reconstructed Lua source in this file encoding.
-  #[arg(long, value_enum, default_value = "utf-8", requires = "reconstruction")]
+  /// Write reconstructed Lua source with an ASCII-compatible encoding_rs codec.
+  #[arg(
+    long,
+    value_name = "ENCODING",
+    default_value = "utf-8",
+    requires = "reconstruction"
+  )]
   output_encoding: OutputEncoding,
 }
 
