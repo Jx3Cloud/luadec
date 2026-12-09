@@ -1,7 +1,10 @@
 use anyhow::{ensure, Context, Result};
 use luadec::{
   func::{Chunk, Function, LUA},
-  source::{compare_ir, render_source, solve_roundtrip, OptimizationLevel, BUNDLED_COMPILER},
+  source::{
+    compare_ir, render_source_with_encoding, solve_roundtrip_with_encoding, EncodingOptions,
+    OptimizationLevel, BUNDLED_COMPILER,
+  },
 };
 use mlua::Lua;
 use serde_json::{json, Value};
@@ -213,16 +216,23 @@ fn compare(
   let original = Chunk::decode(bytes).context("decode original chunk")?;
   let binary_identical = original.encode(original.layout)? == bytes;
   let (recompiled, solver) = if options.solve {
-    let result = solve_roundtrip(&original, |source| compiler.compile(source, path))
-      .context("solve Lua source layout")?;
+    let result = solve_roundtrip_with_encoding(&original, options.encoding, |source| {
+      compiler.compile(source, path)
+    })
+    .context("solve Lua source layout")?;
     (
       result.compiled,
       Some(json!({"attempts": result.attempts, "solved": result.solved})),
     )
   } else {
     let mut source = Vec::new();
-    render_source(&original, &mut source, options.optimization)
-      .context("reconstruct Lua source")?;
+    render_source_with_encoding(
+      &original,
+      &mut source,
+      options.optimization,
+      options.encoding,
+    )
+    .context("reconstruct Lua source")?;
     let recompiled = compiler
       .compile(&source, path)
       .context("compile reconstructed Lua source")?;
@@ -297,6 +307,7 @@ pub struct Options<'a> {
   pub require_identical: bool,
   pub details: bool,
   pub optimization: OptimizationLevel,
+  pub encoding: EncodingOptions,
   pub luac: Option<&'a Path>,
   pub compare_ir: bool,
   pub solve: bool,

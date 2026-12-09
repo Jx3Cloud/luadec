@@ -16,7 +16,13 @@ Generated local names get an underscore prefix where the renderer can verify tha
 
 Each reconstructed chunk starts with a Lua comment that records the original binary layout, the optimization level and the verification compiler. The compiler checks the emitted source and the comment reports executable bytecode equality and both indexed and resolved IR equality. Differences name the first affected prototype. Source verification uses bundled Lua 5.1.5 by default. Pass `--source --luac PROGRAM` to choose another compiler, or add `--solve` to try alternate layouts before reporting the emitted result.
 
-Printable UTF-8 appears directly in string literals. For GB18030, the renderer keeps the original byte escapes and adds a readable comment. When a byte sequence is valid in both encodings, the renderer uses the other strings in the chunk as evidence.
+Use `--string-encoding auto|utf-8|gb18030` to choose how to interpret the string bytes stored in the chunk. The default, `auto`, uses unambiguous strings in the chunk to decide how to display strings that are valid in both encodings. Choose an explicit encoding when you know what the original code used.
+
+Use `--output-encoding utf-8|gb18030` to choose the reconstructed file's encoding. The default is UTF-8. The renderer writes readable text directly in a literal when doing so preserves its bytes. Otherwise it uses byte escapes and includes a readable comment when possible. Both options work with `--source` and `--roundtrip`, including `--solve`.
+
+```sh
+cargo run -- --source --string-encoding gb18030 --output-encoding utf-8 script.luac > recovered.lua
+```
 
 To reconstruct a directory of scripts, run the same tool on the local files.
 

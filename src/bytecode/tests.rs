@@ -245,12 +245,14 @@ fn structured_and_fallback_sources_execute_the_same_block_operations() -> Result
   let chunk = compile(sample)?;
   let mut root = Node::lift(&chunk.main, OptimizationLevel::Roundtrip);
   assert!(root.body.is_some());
+  let encoding = crate::source::LiteralEncoding::new(&chunk.main, Default::default());
   let mut structured = Vec::new();
   crate::render::write_node(
     chunk.layout,
     &root,
     &mut structured,
     OptimizationLevel::Roundtrip,
+    encoding,
     None,
   )?;
 
@@ -265,6 +267,7 @@ fn structured_and_fallback_sources_execute_the_same_block_operations() -> Result
     &root,
     &mut fallback,
     OptimizationLevel::Roundtrip,
+    encoding,
     None,
   )?;
 

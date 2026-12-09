@@ -245,6 +245,7 @@ fn edge_copy_runs_before_the_taken_arm_and_keeps_exact_lua_values() -> Result<()
       &fallback,
       &mut output,
       OptimizationLevel::Roundtrip,
+      crate::source::LiteralEncoding::new(&chunk.main, Default::default()),
       None,
     )?;
     let reconstructed: Function = lua.load(&output).eval()?;

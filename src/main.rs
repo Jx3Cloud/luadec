@@ -4,7 +4,8 @@ mod tree;
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use luadec::source::{
-  reconstruct_with_compiler, solve_roundtrip, write_verified_source, OptimizationLevel,
+  reconstruct_with_compiler_and_encoding, solve_roundtrip_with_encoding, write_verified_source,
+  EncodingOptions, OptimizationLevel, OutputEncoding, StringEncoding,
 };
 use luadec::{func::Chunk, listing::listing};
 use std::io::{self, BufWriter, Write};
@@ -49,6 +50,12 @@ struct Args {
   /// Source optimization level. 0 favors roundtrips. 3 also folds return branches and removes unused scalar initializers.
   #[arg(short = 'O', long, value_parser = ["0", "3"], requires = "reconstruction")]
   opt_level: Option<String>,
+  /// Assume existing Lua string bytes use this encoding.
+  #[arg(long, value_enum, default_value = "auto", requires = "reconstruction")]
+  string_encoding: StringEncoding,
+  /// Write reconstructed Lua source in this file encoding.
+  #[arg(long, value_enum, default_value = "utf-8", requires = "reconstruction")]
+  output_encoding: OutputEncoding,
 }
 
 fn main() -> Result<()> {
@@ -62,6 +69,10 @@ fn main() -> Result<()> {
     !args.solve || optimization == OptimizationLevel::Roundtrip,
     "--solve requires -O0"
   );
+  let encoding = EncodingOptions {
+    strings: args.string_encoding,
+    output: args.output_encoding,
+  };
   if args.roundtrip {
     return roundtrip::run(
       &args.name,
@@ -70,6 +81,7 @@ fn main() -> Result<()> {
         require_identical: args.require_identical,
         details: args.roundtrip_details,
         optimization,
+        encoding,
         luac: args.luac.as_deref(),
         compare_ir: args.compare_ir,
         solve: args.solve,
@@ -82,7 +94,15 @@ fn main() -> Result<()> {
     .transpose()?;
   if let (Some(dest), Some(compiler)) = (args.output_dir, compiler.as_ref()) {
     let counts = tree::reconstruct_tree(&args.name, &dest, |chunk, name, out| {
-      write_source(chunk, name, out, optimization, compiler, args.solve)
+      write_source(
+        chunk,
+        name,
+        out,
+        optimization,
+        encoding,
+        compiler,
+        args.solve,
+      )
     })?;
     eprintln!(
       "Reconstructed {} chunks and copied {} other files.",
@@ -103,6 +123,7 @@ fn main() -> Result<()> {
       &args.name,
       &mut out,
       optimization,
+      encoding,
       compiler,
       args.solve,
     )?;
@@ -117,12 +138,14 @@ fn write_source(
   path: &std::path::Path,
   out: &mut impl Write,
   optimization: OptimizationLevel,
+  encoding: EncodingOptions,
   compiler: &roundtrip::Compiler<'_>,
   solve: bool,
 ) -> Result<()> {
   let label = compiler.label();
   if solve {
-    let result = solve_roundtrip(chunk, |source| compiler.compile(source, path))?;
+    let result =
+      solve_roundtrip_with_encoding(chunk, encoding, |source| compiler.compile(source, path))?;
     write_verified_source(
       chunk,
       &result.source,
@@ -133,7 +156,7 @@ fn write_source(
     )?;
     Ok(())
   } else {
-    reconstruct_with_compiler(chunk, out, optimization, label, |source| {
+    reconstruct_with_compiler_and_encoding(chunk, out, optimization, encoding, label, |source| {
       compiler.compile(source, path)
     })
   }

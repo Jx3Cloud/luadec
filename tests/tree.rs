@@ -18,6 +18,108 @@ fn recover(input: &Path, output: &Path) -> Result<Output> {
 }
 
 #[test]
+fn source_encoding_options_preserve_literal_bytes() -> Result<()> {
+  let dir = tempfile::tempdir()?;
+  let input = dir.path().join("input");
+  fs::create_dir(&input)?;
+  let path = input.join("script.luac");
+  let lua = Lua::new();
+  // The first string is ambiguous. The fourth has GB18030 trail bytes
+  // that Lua sees as a backslash and a long-comment delimiter.
+  let original = lua
+    .load(r#"return "\194\169", "\228\184\173", "\214\208", "\129\092\129\093=]", "\238\151\165""#)
+    .into_function()?
+    .dump(true);
+  fs::write(&path, &original)?;
+  let original = Chunk::decode(&original)?;
+  let command = || Command::new(env!("CARGO_BIN_EXE_luadec"));
+  let recover = |strings, output| -> Result<Vec<u8>> {
+    let result = command()
+      .args([
+        "--source",
+        "--string-encoding",
+        strings,
+        "--output-encoding",
+        output,
+      ])
+      .arg(&path)
+      .output()?;
+    assert!(
+      result.status.success(),
+      "{}",
+      String::from_utf8_lossy(&result.stderr)
+    );
+    let recompiled = Chunk::decode(&lua.load(&result.stdout).into_function()?.dump(true))?;
+    assert!(recompiled.main.constants == original.main.constants);
+    assert_eq!(recompiled.main.code, original.main.code);
+    assert_eq!(recompiled.main.signature, original.main.signature);
+    Ok(result.stdout)
+  };
+  let utf8 = String::from_utf8(recover("utf-8", "utf-8")?)?;
+  assert!(utf8.contains(r#""©", "中", "\214\208","#), "{utf8}");
+  let legacy = String::from_utf8(recover("gb18030", "utf-8")?)?;
+  assert!(legacy.contains(r#""\194\169" --[=[漏]=]"#), "{legacy}");
+  assert!(legacy.contains(r#""\214\208" --[=[中]=]"#), "{legacy}");
+
+  let gb18030 = recover("gb18030", "gb18030")?;
+  assert!(gb18030.windows(4).any(|s| s == b"\"\xD6\xD0\""));
+  let gb_text = encoding_rs::GB18030
+    .decode_without_bom_handling_and_without_replacement(&gb18030)
+    .expect("GB18030 output should decode");
+  assert!(
+    gb_text.contains(r#""\129\\\129]=]" --[==[乗乚=]]==]"#),
+    "{gb_text}"
+  );
+  let utf8_strings = recover("utf-8", "gb18030")?;
+  let gb_text = encoding_rs::GB18030
+    .decode_without_bom_handling_and_without_replacement(&utf8_strings)
+    .expect("GB18030 output should decode");
+  assert!(
+    gb_text.contains(r#""\228\184\173" --[=[中]=]"#),
+    "{gb_text}"
+  );
+  assert!(gb_text.contains(r#""\238\151\165""#), "{gb_text}");
+  assert!(!gb_text.contains("&#58853;"), "{gb_text}");
+
+  let output = dir.path().join("recovered");
+  let result = command()
+    .args([
+      "--source",
+      "--solve",
+      "--string-encoding",
+      "gb18030",
+      "--output-encoding",
+      "gb18030",
+    ])
+    .arg("--output-dir")
+    .arg(&output)
+    .arg(&input)
+    .output()?;
+  assert!(
+    result.status.success(),
+    "{}",
+    String::from_utf8_lossy(&result.stderr)
+  );
+  assert_eq!(fs::read(output.join("script.luac"))?, gb18030);
+  let result = command()
+    .args([
+      "--roundtrip",
+      "--solve",
+      "--require-identical",
+      "--output-encoding",
+      "gb18030",
+    ])
+    .arg(&path)
+    .output()?;
+  assert!(
+    result.status.success(),
+    "{}",
+    String::from_utf8_lossy(&result.stderr)
+  );
+  Ok(())
+}
+
+#[test]
 fn readability_optimization_removes_dead_initializers_and_preserves_bindings() -> Result<()> {
   let dir = tempfile::tempdir()?;
   let input = dir.path().join("input");

@@ -14,11 +14,11 @@ mod sites;
 mod terminal;
 mod value;
 
-use crate::func::{Chunk, Constant, Layout};
+use crate::func::{Constant, Layout};
 use crate::ir::{global_name, Capture, Expr, Node, Stmt, UnaryOp};
 use crate::pass::{Analyze, Plan};
 use crate::registers::{range, slot, Registers};
-use crate::source::{identifier, lua_literal, prototype, OptimizationLevel, TextEncoding};
+use crate::source::{identifier, lua_literal, prototype, LiteralEncoding, OptimizationLevel};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -31,7 +31,7 @@ pub(crate) use sites::{RenderSelection, RenderSite};
 struct Render<'a> {
   layout: Layout,
   optimization: OptimizationLevel,
-  encoding: TextEncoding,
+  encoding: LiteralEncoding,
   out: String,
   helpers: bool,
   env: bool,
@@ -2264,22 +2264,18 @@ fn prefix(e: &Expr, s: String) -> String {
     format!("({s})")
   }
 }
-pub fn write_chunk(c: &Chunk, out: &mut impl Write, optimization: OptimizationLevel) -> Result<()> {
-  let root = Node::lift(&c.main, optimization);
-  write_node(c.layout, &root, out, optimization, None).map(|_| ())
-}
-
 pub(super) fn write_node(
   layout: Layout,
   root: &Node,
   out: &mut impl Write,
   optimization: OptimizationLevel,
+  encoding: LiteralEncoding,
   selected: Option<RenderSelection<'_>>,
 ) -> Result<Vec<RenderSite>> {
   let mut r = Render {
     layout,
     optimization,
-    encoding: TextEncoding::infer(root.f),
+    encoding,
     out: String::new(),
     helpers: false,
     env: false,
@@ -2343,16 +2339,16 @@ end
   if r.helpers {
     writeln!(out, "local functions, H = {{}}, {{}}")?;
     if root.body.is_some() {
-      out.write_all(r.out.as_bytes())?;
+      encoding.output.write(out, &r.out)?;
       r.out.clear();
       r.line(0, "return __lua_main(...)");
     }
-    out.write_all(factories.as_bytes())?;
+    encoding.output.write(out, &factories)?;
     // Isolate helper locals from script globals such as 'type' and 'unpack'.
     writeln!(out, "do")?;
     out.write_all(include_bytes!("source_runtime.lua"))?;
     writeln!(out, "end\n")?;
   }
-  out.write_all(r.out.as_bytes())?;
+  encoding.output.write(out, &r.out)?;
   Ok(r.choices.map_or_else(Vec::new, RenderChoices::into_sites))
 }

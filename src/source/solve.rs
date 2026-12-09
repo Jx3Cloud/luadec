@@ -1,4 +1,4 @@
-use super::OptimizationLevel;
+use super::{EncodingOptions, LiteralEncoding, OptimizationLevel};
 use crate::func::{Chunk, Function, Layout};
 use crate::ir::{AssignmentWindowRecovery, LiftAlternatives, LiftOptions, Node};
 use crate::render::{write_node, RenderSelection, RenderSite};
@@ -68,10 +68,20 @@ fn layouts(sites: usize) -> impl Iterator<Item = Vec<usize>> {
 /// Candidate compilations may fail, for example when a block exhausts its locals.
 pub fn solve_roundtrip(
   original: &Chunk,
+  compile: impl FnMut(&[u8]) -> Result<Chunk>,
+) -> Result<SolvedSource> {
+  solve_roundtrip_with_encoding(original, EncodingOptions::default(), compile)
+}
+
+/// Search and verify source layouts in the selected file encoding.
+pub fn solve_roundtrip_with_encoding(
+  original: &Chunk,
+  encoding: EncodingOptions,
   mut compile: impl FnMut(&[u8]) -> Result<Chunk>,
 ) -> Result<SolvedSource> {
+  let encoding = LiteralEncoding::new(&original.main, encoding);
   let root = Node::lift(&original.main, OptimizationLevel::Roundtrip);
-  let initial = render(original.layout, &root, &[])?;
+  let initial = render(original.layout, &root, &[], encoding)?;
   let compiled = compile(&initial.source)?;
   let result = SolvedSource {
     source: initial.source,
@@ -88,6 +98,7 @@ pub fn solve_roundtrip(
   }
   let mut search = Search {
     original,
+    encoding,
     compile,
     result,
     differences,
@@ -107,14 +118,20 @@ struct Rendered {
   sites: Vec<RenderSite>,
 }
 
-fn render(layout: Layout, root: &Node<'_>, selected: &[RenderSite]) -> Result<Rendered> {
-  render_selection(layout, root, selected, false)
+fn render(
+  layout: Layout,
+  root: &Node<'_>,
+  selected: &[RenderSite],
+  encoding: LiteralEncoding,
+) -> Result<Rendered> {
+  render_selection(layout, root, selected, encoding, false)
 }
 
 fn render_selection(
   layout: Layout,
   root: &Node<'_>,
   selected: &[RenderSite],
+  encoding: LiteralEncoding,
   iteration_scopes: bool,
 ) -> Result<Rendered> {
   let mut source = Vec::new();
@@ -123,6 +140,7 @@ fn render_selection(
     root,
     &mut source,
     OptimizationLevel::Roundtrip,
+    encoding,
     Some(RenderSelection {
       sites: selected,
       iteration_scopes,
@@ -133,6 +151,7 @@ fn render_selection(
 
 struct Search<'a, Compile> {
   original: &'a Chunk,
+  encoding: LiteralEncoding,
   compile: Compile,
   result: SolvedSource,
   differences: HashSet<String>,
@@ -211,7 +230,7 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
     original_layout_source: Option<&[u8]>,
   ) -> Result<Option<Vec<RenderSite>>> {
     let alternate = self.lift(&choices);
-    let Rendered { source, sites } = render(self.original.layout, &alternate, &[])?;
+    let Rendered { source, sites } = render(self.original.layout, &alternate, &[], self.encoding)?;
     if original_layout_source.is_some_and(|baseline| source == baseline)
       || !self.lifted_sources.insert(source.clone())
       || !self.try_source(source, None)
@@ -252,7 +271,8 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
         renders_left -= 1;
         let mut trial = self.selected.clone();
         trial.extend(choices.into_iter().map(|position| sites[position].clone()));
-        let Rendered { source, .. } = render(self.original.layout, &self.root, &trial)?;
+        let Rendered { source, .. } =
+          render(self.original.layout, &self.root, &trial, self.encoding)?;
         if source != self.result.source
           && seen.insert(source.clone())
           && self.try_source(source, Some(&prototype))
@@ -270,7 +290,7 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
       return Ok(());
     }
     let layout = self.original.layout;
-    let initial = render_selection(layout, &self.root, &self.selected, true)?;
+    let initial = render_selection(layout, &self.root, &self.selected, self.encoding, true)?;
     let mut groups = BTreeMap::<String, Vec<RenderSite>>::new();
     for site in initial.sites {
       if site.reuses_iteration_locals() && self.differences.contains(site.prototype()) {
@@ -293,7 +313,8 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
         remaining -= 1;
         // Scope exits depend on the locals still bound after reclassifying
         // the iterator slots. Discover them with those rebindings in effect.
-        let Rendered { sites, .. } = render_selection(layout, &self.root, &rebinding, true)?;
+        let Rendered { sites, .. } =
+          render_selection(layout, &self.root, &rebinding, self.encoding, true)?;
         let exits: Vec<_> = sites
           .into_iter()
           .filter(|site| site.prototype() == prototype && site.shortens_iteration_scope())
@@ -305,7 +326,8 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
           let mut trial = rebinding.clone();
           trial.extend(choices.into_iter().map(|index| exits[index].clone()));
           remaining -= 1;
-          let Rendered { source, .. } = render_selection(layout, &self.root, &trial, true)?;
+          let Rendered { source, .. } =
+            render_selection(layout, &self.root, &trial, self.encoding, true)?;
           if seen.insert(source.clone()) && self.try_source(source, Some(&prototype)) {
             self.selected = trial;
             break 'rebindings;
@@ -397,7 +419,8 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
     alternate: &Node<'_>,
     selected: Vec<RenderSite>,
   ) -> Result<Option<Vec<RenderSite>>> {
-    let Rendered { source, sites } = render(self.original.layout, alternate, &selected)?;
+    let Rendered { source, sites } =
+      render(self.original.layout, alternate, &selected, self.encoding)?;
     if source == self.result.source {
       return Ok(None);
     }
@@ -418,7 +441,7 @@ impl<'a, Compile: FnMut(&[u8]) -> Result<Chunk>> Search<'a, Compile> {
       }
       let mut trial = selected.clone();
       trial.push(choice.clone());
-      let Rendered { source, .. } = render(self.original.layout, alternate, &trial)?;
+      let Rendered { source, .. } = render(self.original.layout, alternate, &trial, self.encoding)?;
       if source != self.result.source
         && self.lifted_sources.insert(source.clone())
         && self.try_source(source, Some(choice.prototype()))
@@ -513,8 +536,12 @@ mod tests {
     let chunk = Chunk::decode(&bytes)?;
     let first = Node::lift(&chunk.main, OptimizationLevel::Roundtrip);
     let second = Node::lift(&chunk.main, OptimizationLevel::Roundtrip);
-    let defaults = render(chunk.layout, &first, &[])?;
-    assert_eq!(defaults.sites, render(chunk.layout, &second, &[])?.sites);
+    let encoding = LiteralEncoding::new(&chunk.main, EncodingOptions::default());
+    let defaults = render(chunk.layout, &first, &[], encoding)?;
+    assert_eq!(
+      defaults.sites,
+      render(chunk.layout, &second, &[], encoding)?.sites
+    );
     let (_, other) = std::str::from_utf8(&defaults.source)?
       .split_once("function Other")
       .expect("fixture should render the second prototype as a global function");
@@ -525,11 +552,11 @@ mod tests {
       .filter(|site| site.prototype() == "0.0")
     {
       let selected = std::slice::from_ref(site);
-      let first_source = render(chunk.layout, &first, selected)?.source;
+      let first_source = render(chunk.layout, &first, selected, encoding)?.source;
       if first_source != defaults.source {
         assert_eq!(
           first_source,
-          render(chunk.layout, &second, selected)?.source
+          render(chunk.layout, &second, selected, encoding)?.source
         );
         assert!(first_source.ends_with(other.as_bytes()));
         exercised = true;
@@ -551,6 +578,7 @@ mod tests {
     let calls = Cell::new(0);
     let mut search = Search {
       original: &original,
+      encoding: LiteralEncoding::new(&original.main, EncodingOptions::default()),
       compile: |_: &[u8]| {
         calls.set(calls.get() + 1);
         anyhow::bail!("candidate did not compile")

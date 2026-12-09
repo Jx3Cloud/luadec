@@ -1,5 +1,5 @@
 //! Emit the register-based Lua fallback from lifted bytecode blocks.
-use super::{identifier, lua_literal, TextEncoding};
+use super::{identifier, lua_literal, LiteralEncoding};
 use crate::bytecode::{
   Arity, BlockInstruction, Capture, Exit, InstructionGraph, ListBatch, Operand, Operation,
   RegisterValue, Store, Test, Unary, Values,
@@ -338,7 +338,7 @@ pub(crate) fn prototype(
   id: &str,
   label: &str,
   layout: Layout,
-  encoding: TextEncoding,
+  encoding: LiteralEncoding,
   out: &mut impl Write,
 ) -> Result<()> {
   writeln!(
