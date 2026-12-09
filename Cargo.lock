@@ -247,7 +247,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "luadec"
+name = "deluac"
 version = "0.1.0"
 dependencies = [
  "anyhow",

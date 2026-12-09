@@ -1,14 +1,17 @@
-# luadec
+# deluac
 
-`luadec` disassembles Lua 5.1 bytecode and reconstructs Lua source. The bundled Lua compiler builds with a C toolchain. To install the CLI, run `cargo install --path .`. The following command reconstructs one compiled script directly from the checkout.
+`deluac` disassembles Lua 5.1 bytecode and reconstructs Lua source. Install the CLI from crates.io with Cargo. Building the bundled Lua compiler requires a C toolchain.
 
 ```sh
-cargo run -- --source script.luac > recovered.lua
+cargo install deluac --locked
+deluac --source script.luac > recovered.lua
 ```
+
+From a source checkout, use `cargo install --path . --locked` to install or `cargo run -- --source script.luac` to run directly.
 
 Omit `--source` for the instruction listing. The reader takes endianness, integer widths, instruction width and number format from each chunk header. The decompiler lifts functions into an intermediate representation, follows register uses and renders structured Lua. A function with unrecognized control flow uses explicit basic blocks. Its neighbors can still use ordinary Lua syntax.
 
-The [analysis and transform inventory](PASSES.md) describes the rules used during lifting, simplification and source layout, with their code entry points.
+The [analysis and transform inventory](PASSES.md) describes the rules used during lifting, simplification and source layout, with their code entry points. The decompiler code uses the [MIT license](LICENSE). The third-party corpus sources have their own [licenses and attributions](tests/corpus/samples/README.md).
 
 The default, `-O0`, favors bytecode roundtrips. It preserves explicit return branches, recoverable unreachable regions after an early return, and some unused initial values whose declarations affect Lua 5.1 register allocation. Add `-O3` to fold equivalent return branches and remove dead scalar initializers for readability. The cleanup checks liveness and captures before removing an assignment. Both levels apply to single files, directory reconstruction and `--roundtrip`.
 
@@ -45,7 +48,7 @@ Use `--luac PROGRAM` to verify with a specific Lua 5.1 compiler. By default the 
 Use the Lua 5.1 compiler release that produced the input when checking for bytecode equality. For chunks produced by Lua 5.1.2, select that release explicitly.
 
 ```sh
-target/release/luadec -O0 --roundtrip --roundtrip-details \
+target/release/deluac -O0 --roundtrip --roundtrip-details \
   --luac /path/to/lua-5.1.2/src/luac /path/to/compiled-scripts > roundtrip-5.1.2.jsonl
 ```
 
@@ -60,7 +63,7 @@ Add `--compare-ir` to include an `ir` field with indexed and resolved comparison
 Add `--solve` at `-O0` to search layout choices with the selected compiler. The renderer can keep a computed field receiver in a local, combine staged stores into a parallel assignment, or return a short-circuit expression that shares a fallback. It can also move a terminal return inside a loop or scope temporary locals so a later declaration can reuse their registers. It tries combinations of layout choices within each function, starting with the fewest changes. The search uses up to 32 additional compilations per chunk. Each accepted candidate fixes at least one differing prototype and preserves the earlier exact matches. The command emits the latest accepted source. Roundtrip reports include the number of attempts and whether the search found a new form that matches every prototype.
 
 ```sh
-target/release/luadec -O0 --source --solve \
+target/release/deluac -O0 --source --solve \
   --luac /path/to/lua-5.1.2/src/luac script.luac > recovered.lua
 ```
 

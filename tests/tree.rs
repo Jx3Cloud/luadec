@@ -1,6 +1,6 @@
 use anyhow::Result;
-use luadec::func::{Chunk, Layout};
-use luadec::source::{compare_ir, OptimizationLevel};
+use deluac::func::{Chunk, Layout};
+use deluac::source::{compare_ir, OptimizationLevel};
 use mlua::Lua;
 use std::fs;
 use std::path::Path;
@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 
 fn recover(input: &Path, output: &Path) -> Result<Output> {
   Ok(
-    Command::new(env!("CARGO_BIN_EXE_luadec"))
+    Command::new(env!("CARGO_BIN_EXE_deluac"))
       .arg("--source")
       .arg(input)
       .arg("--output-dir")
@@ -32,7 +32,7 @@ fn source_encoding_options_preserve_literal_bytes() -> Result<()> {
     .dump(true);
   fs::write(&path, &original)?;
   let original = Chunk::decode(&original)?;
-  let command = || Command::new(env!("CARGO_BIN_EXE_luadec"));
+  let command = || Command::new(env!("CARGO_BIN_EXE_deluac"));
   let recover = |strings, output| -> Result<Vec<u8>> {
     let result = command()
       .args([
@@ -127,7 +127,7 @@ fn named_codecs_preserve_string_bytes_and_lua_syntax() -> Result<()> {
   let run = |sample: &str, strings: &str, output: &str| -> Result<Output> {
     fs::write(&path, lua.load(sample).into_function()?.dump(true))?;
     Ok(
-      Command::new(env!("CARGO_BIN_EXE_luadec"))
+      Command::new(env!("CARGO_BIN_EXE_deluac"))
         .args([
           "--source",
           "--string-encoding",
@@ -245,7 +245,7 @@ fn readability_optimization_removes_dead_initializers_and_preserves_bindings() -
     vm.load(bytes).exec()?;
     Ok(vm.load(exercise).eval()?)
   };
-  let binary = env!("CARGO_BIN_EXE_luadec");
+  let binary = env!("CARGO_BIN_EXE_deluac");
   for strip in [false, true] {
     let bytes = function.dump(strip);
     let original = Chunk::decode(&bytes)?;
@@ -400,12 +400,12 @@ fn roundtrip_distinguishes_identical_code_from_unreachable_code() -> Result<()> 
   assert_eq!(lua.load(&recovered).eval::<(bool, bool)>()?, expected);
   fs::write(dir.path().join("unreachable.luac"), unreachable)?;
   fs::write(dir.path().join("plain.lua"), "return 1")?;
-  let default = Command::new(env!("CARGO_BIN_EXE_luadec"))
+  let default = Command::new(env!("CARGO_BIN_EXE_deluac"))
     .args(["--roundtrip", "--require-identical"])
     .arg(dir.path())
     .output()?;
   assert!(default.status.success(), "{:?}", default.stderr);
-  let result = Command::new(env!("CARGO_BIN_EXE_luadec"))
+  let result = Command::new(env!("CARGO_BIN_EXE_deluac"))
     .args([
       "--roundtrip",
       "--require-identical",
@@ -494,7 +494,7 @@ fn roundtrip_explains_boolean_conversion_bytecode() -> Result<()> {
   for layout in [branched.layout, foreign] {
     fs::write(&path, branched.encode(layout)?)?;
     for mode in ["-O0", "-O3"] {
-      let output = Command::new(env!("CARGO_BIN_EXE_luadec"))
+      let output = Command::new(env!("CARGO_BIN_EXE_deluac"))
         .args([
           "--roundtrip",
           "--roundtrip-details",
@@ -539,7 +539,7 @@ fn roundtrip_checks_the_selected_compiler_before_creating_an_export() -> Result<
   let lua = Lua::new();
   let chunk = lua.load("return 17").into_function()?.dump(true);
   fs::write(&input, chunk)?;
-  let output = Command::new(env!("CARGO_BIN_EXE_luadec"))
+  let output = Command::new(env!("CARGO_BIN_EXE_deluac"))
     .args(["--roundtrip", "--luac"])
     .arg(&missing)
     .arg("--recompiled-dir")
@@ -618,7 +618,7 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
   fs::write(&chunk, decoded.encode(foreign)?)?;
 
   let run = |flags: &[&str]| {
-    Command::new(env!("CARGO_BIN_EXE_luadec"))
+    Command::new(env!("CARGO_BIN_EXE_deluac"))
       .args(flags)
       .arg(&chunk)
       .output()
@@ -651,7 +651,7 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
 
   let source = run(&["--source", "--solve"])?;
   assert!(source.status.success(), "{:?}", source.stderr);
-  let directory = Command::new(env!("CARGO_BIN_EXE_luadec"))
+  let directory = Command::new(env!("CARGO_BIN_EXE_deluac"))
     .args(["--source", "--solve", "--output-dir"])
     .arg(&output)
     .arg(&input)
@@ -671,7 +671,7 @@ fn solver_preserves_receiver_scope_and_parallel_evaluation() -> Result<()> {
     "{interacting}"
   );
   let rebuilt = Chunk::decode(&lua.load(&source.stdout).into_function()?.dump(true))?;
-  fn same_function(a: &luadec::func::Function, b: &luadec::func::Function) {
+  fn same_function(a: &deluac::func::Function, b: &deluac::func::Function) {
     assert_eq!(a.signature, b.signature);
     assert_eq!(a.code, b.code);
     assert!(a.constants == b.constants);
@@ -709,7 +709,7 @@ fn ir_comparison_resolves_constant_values() -> Result<()> {
   let dir = tempfile::tempdir()?;
   let path = dir.path().join("reordered.luac");
   fs::write(&path, reordered.encode(reordered.layout)?)?;
-  let output = Command::new(env!("CARGO_BIN_EXE_luadec"))
+  let output = Command::new(env!("CARGO_BIN_EXE_deluac"))
     .args(["--roundtrip", "--require-identical"])
     .arg(path)
     .output()?;
@@ -791,7 +791,7 @@ fn roundtrip_exports_in_the_original_layout_and_preserves_the_tree() -> Result<(
   fs::write(input.join("nested/labels.lua"), b"return '\xd2\xbb'\r\n")?;
   fs::write(input.join("resource.dat"), [0xff, 0, 1, 2, 3, 4, 5])?;
   let run = |dest: &Path, optimization| {
-    Command::new(env!("CARGO_BIN_EXE_luadec"))
+    Command::new(env!("CARGO_BIN_EXE_deluac"))
       .args([
         optimization,
         "--roundtrip",
@@ -844,6 +844,6 @@ fn roundtrip_exports_in_the_original_layout_and_preserves_the_tree() -> Result<(
 
 fn recover_source(chunk: &Chunk) -> Result<Vec<u8>> {
   let mut bytes = Vec::new();
-  luadec::source::reconstruct(chunk, &mut bytes)?;
+  deluac::source::reconstruct(chunk, &mut bytes)?;
   Ok(bytes)
 }

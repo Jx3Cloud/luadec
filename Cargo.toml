@@ -1,8 +1,15 @@
 [package]
-name = "luadec"
+name = "deluac"
 version = "0.1.0"
 edition = "2021"
-description = "Disassemble and reconstruct Lua 5.1 bytecode"
+description = "Disassemble and decompile Lua 5.1 bytecode with round-trip verification"
+license = "MIT"
+repository = "https://github.com/Jx3Cloud/deluac"
+documentation = "https://docs.rs/deluac"
+readme = "README.md"
+keywords = ["lua", "lua51", "bytecode", "decompiler", "disassembler"]
+categories = ["command-line-utilities", "development-tools"]
+include = ["/Cargo.toml", "/Cargo.lock", "/LICENSE", "/README.md", "/PASSES.md", "/src/**"]
 
 [dependencies]
 clap = { version = "4.3.19", features = ["derive"] }

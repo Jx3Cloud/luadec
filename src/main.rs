@@ -3,16 +3,17 @@ mod tree;
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use luadec::source::{
+use deluac::source::{
   reconstruct_with_compiler_and_encoding, solve_roundtrip_with_encoding, write_verified_source,
   EncodingOptions, OptimizationLevel, OutputEncoding, StringEncoding,
 };
-use luadec::{func::Chunk, listing::listing};
+use deluac::{func::Chunk, listing::listing};
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 
 /// Disassemble a Lua 5.1 chunk or reconstruct source from local scripts.
 #[derive(Parser)]
+#[command(version)]
 #[command(group(clap::ArgGroup::new("reconstruction").args(["source", "roundtrip"])))]
 struct Args {
   /// Compiled chunk, or a directory of extracted files.

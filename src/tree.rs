@@ -1,5 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use luadec::func::{Chunk, LUA};
+use deluac::func::{Chunk, LUA};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;

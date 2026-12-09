@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use luadec::func::{Chunk, Constant, Function, Layout};
-use luadec::source::{
+use deluac::func::{Chunk, Constant, Function, Layout};
+use deluac::source::{
   reconstruct, reconstruct_with_optimization, solve_roundtrip, OptimizationLevel,
 };
 use mlua::Lua;
@@ -16107,7 +16107,7 @@ fn discovers_the_names_actually_exported_by_a_package_module() -> Result<()> {
   reconstruct(&foreign, &mut source)?;
   let recompiled = Chunk::decode(&compiler.load(&source).into_function()?.dump(false))?;
   for script in [&foreign, &recompiled] {
-    let names = luadec::exports::published_names(&script.main, "page_options");
+    let names = deluac::exports::published_names(&script.main, "page_options");
     assert_eq!(
       names.into_iter().collect::<Vec<_>>(),
       ["DISABLED", "OpenPage", "PAGE", "PAGE_HOME", "PAGE_SETTINGS"]

@@ -1,5 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use luadec::{
+use deluac::{
   func::{Chunk, Function, LUA},
   source::{
     compare_ir, render_source_with_encoding, solve_roundtrip_with_encoding, EncodingOptions,

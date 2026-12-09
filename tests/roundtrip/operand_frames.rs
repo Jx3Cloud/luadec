@@ -1,7 +1,7 @@
 use super::{check_with_runner, compare_executable, run};
 use anyhow::{ensure, Context, Result};
-use luadec::func::{Chunk, Function};
-use luadec::source::{render_source, solve_roundtrip, OptimizationLevel};
+use deluac::func::{Chunk, Function};
+use deluac::source::{render_source, solve_roundtrip, OptimizationLevel};
 use mlua::Lua;
 use std::collections::{BTreeMap, BTreeSet};
 
